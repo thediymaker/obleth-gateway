@@ -29,8 +29,10 @@ mod keys;
 pub mod knowledge;
 mod managed;
 mod mcp;
+mod members;
 mod models;
 mod models_io;
+mod owned_keys;
 mod settings;
 mod tenants;
 pub use audit::*;
@@ -44,9 +46,22 @@ pub use health::*;
 pub use jobs::{JobOwner, JobRecord};
 pub use keys::*;
 pub use managed::*;
+pub use members::*;
 pub use models::*;
 pub use models_io::{ModelImportOutcome, ModelImportWrite};
+pub use owned_keys::*;
 pub use tenants::*;
+
+/// Options for [`Store::provision_identity_key_with`].
+#[derive(Clone, Copy, Default)]
+pub struct ProvisionOptions<'a> {
+    /// Applied only when the tenant is created.
+    pub defaults: Option<&'a obleth_config::TenantDefaults>,
+    /// Create the tenant as `personal` and add the identity as its owner.
+    pub personal: bool,
+    /// Move an existing identity key into `tenant_name`.
+    pub rehome: bool,
+}
 
 /// Process-wide cipher for upstream secret columns, initialized once from the
 /// environment. Kept global so the row-mapping helpers can transparently
@@ -140,6 +155,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0050_replica_api_key"),
     migration!("0051_slurm_clusters"),
     migration!("0052_endpoint_placement"),
+    migration!("0053_accounts"),
+    migration!("0054_projects_fairshare_group"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`
