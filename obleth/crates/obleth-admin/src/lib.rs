@@ -16,6 +16,7 @@ pub mod capacity_discovery;
 mod endpoints;
 pub mod energy_probe;
 mod error;
+mod identities;
 mod keys;
 mod keys_page;
 pub mod knowledge;
@@ -24,6 +25,7 @@ pub mod live_catalog;
 pub mod live_load;
 mod managed;
 mod mcp;
+mod members;
 pub mod model_health;
 mod models;
 mod models_io;
@@ -216,6 +218,8 @@ pub struct AdminState {
     /// Who owns each client network and which addresses are Tor exits, for
     /// the key-watch feeds (`Config::network_owners`).
     pub network_owners: network_owners::NetworkOwners,
+    /// JWT issuers the gateway accepts, from the same config as the data plane.
+    pub jwt_issuers: Vec<obleth_config::JwtIssuerConfig>,
 }
 
 impl AdminState {
@@ -658,6 +662,25 @@ pub fn router(state: AdminState) -> Router {
             // limit; raise it for this route only.
             post(backup::restore_backup)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/tenants/:id/members",
+            get(members::list_members)
+                .put(members::put_member)
+                .delete(members::delete_member),
+        )
+        .route(
+            "/api/v1/tenants/:id/owned-keys",
+            get(members::list_owned_keys).post(members::create_owned_key),
+        )
+        .route("/api/v1/member-counts", get(members::member_counts))
+        .route(
+            "/api/v1/identities",
+            get(identities::identities_by_email).post(identities::provision_identity),
+        )
+        .route(
+            "/api/v1/identities/memberships",
+            get(identities::memberships),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),

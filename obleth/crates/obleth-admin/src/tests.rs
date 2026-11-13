@@ -11,11 +11,11 @@ use harness::{
 /// Live-service plumbing for the handful of admin tests that need a real
 /// router. Everything here self-skips when the integration datastores are
 /// not configured, so a plain `cargo test` stays hermetic.
-mod harness {
+pub(crate) mod harness {
     use super::*;
     use tower::ServiceExt;
 
-    pub(super) const TEST_ADMIN_TOKEN: &str = "test-admin-token";
+    pub(crate) const TEST_ADMIN_TOKEN: &str = "test-admin-token";
 
     /// Serialises the DB-backed tests in this crate, mirroring
     /// `obleth-store`'s `serial()`. These tests share one Postgres
@@ -28,7 +28,7 @@ mod harness {
     /// CI). Held via `TestApp` so every DB-backed test carries it for its
     /// full duration and a new test cannot forget to take it.
     static SERIAL: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    fn serial() -> &'static tokio::sync::Mutex<()> {
+    pub(crate) fn serial() -> &'static tokio::sync::Mutex<()> {
         SERIAL.get_or_init(tokio::sync::Mutex::default)
     }
 
@@ -196,6 +196,24 @@ mod harness {
         }
     }
 
+    /// An `AdminState` over the given datastores that trusts `issuers`, for
+    /// the member and identity route tests in their own modules.
+    pub(crate) fn state_with_issuers(
+        store: Store,
+        redis: RedisStore,
+        issuers: Vec<obleth_config::JwtIssuerConfig>,
+    ) -> AdminState {
+        AdminState {
+            jwt_issuers: issuers,
+            ..test_state(
+                store,
+                redis,
+                capacity_discovery::CapacityDiscovery::disabled(),
+                clickhouse::Client::default(),
+            )
+        }
+    }
+
     /// One replica's `AdminState` over the given datastores.
     fn test_state(
         store: Store,
@@ -234,6 +252,7 @@ mod harness {
             client_address: Default::default(),
             compressor: Default::default(),
             network_owners: crate::network_owners::NetworkOwners::disabled(),
+            jwt_issuers: vec![],
             health: ModelHealthRuntime {
                 scheduled_enabled: false,
                 default_interval_secs: 60,
@@ -5271,6 +5290,30 @@ async fn fairshare_history_scopes_to_a_pool_or_the_aggregate() {
     );
     assert_eq!(points[1]["in_flight"], 0);
     assert!(points[1]["groups"].as_object().expect("groups").is_empty());
+}
+
+/// The member, owned-key, member-count and identity routes live in child
+/// modules; each handler must be listed in `paths(...)`.
+#[test]
+fn openapi_doc_exposes_member_and_identity_handlers() {
+    use utoipa::OpenApi;
+    let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize the openapi doc");
+    for (path, method) in [
+        ("/api/v1/tenants/{id}/members", "get"),
+        ("/api/v1/tenants/{id}/members", "put"),
+        ("/api/v1/tenants/{id}/members", "delete"),
+        ("/api/v1/tenants/{id}/owned-keys", "get"),
+        ("/api/v1/tenants/{id}/owned-keys", "post"),
+        ("/api/v1/member-counts", "get"),
+        ("/api/v1/identities", "post"),
+        ("/api/v1/identities", "get"),
+        ("/api/v1/identities/memberships", "get"),
+    ] {
+        assert!(
+            doc["paths"][path][method].is_object(),
+            "{method} {path} is missing from paths(...)"
+        );
+    }
 }
 
 /// A handler can carry `#[utoipa::path]` and still be missing from the
