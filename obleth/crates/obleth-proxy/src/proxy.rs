@@ -1643,6 +1643,7 @@ async fn run_pipeline(
     // once an answer starts.
     let mut accounting = StreamAccounting {
         state: state.clone(),
+        pardon: permit.pardon(),
         request_id,
         resolved: resolved.clone(),
         meta: req_meta.clone(),

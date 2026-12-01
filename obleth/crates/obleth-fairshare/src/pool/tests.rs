@@ -67,7 +67,18 @@ impl Sim {
         self.queue_req(AdmitRequest::new(tenant, "m", cost).key(key, 100));
     }
 
+    /// A request with no key cap of its own may fill the pool: these tests
+    /// are about the order of service, not the default key cap. Pools the
+    /// default would not bind in are left alone.
+    fn may_fill(&self, req: AdmitRequest) -> AdmitRequest {
+        match (req.key_max_in_flight, key_share_limit(self.pool.cap)) {
+            (None, Some(_)) => req.key_cap(self.pool.cap),
+            _ => req,
+        }
+    }
+
     fn queue_req(&mut self, req: AdmitRequest) {
+        let req = self.may_fill(req);
         self.pool.track_meta(&req);
         let (respond, admitted) = oneshot::channel();
         self.pool.enqueue(req, respond, Instant::now(), false);
@@ -90,6 +101,7 @@ impl Sim {
     /// Admit `req` straight into a free slot, as the admit path does
     /// when nothing is queued, and finish it at once.
     fn fast(&mut self, req: AdmitRequest) {
+        let req = self.may_fill(req);
         self.pool.track_meta(&req);
         assert!(self.pool.can_grant_immediately(&req, self.pool.cap));
         let (tenant, key) = (req.tenant, req.key);
@@ -1341,7 +1353,7 @@ fn key_held_at_its_cap_gains_no_credit() {
     sim.queue(tenant, capped, 100);
     let grants: Vec<Uuid> = (0..2_000).map(|_| sim.grant()).collect();
     assert!(
-        grants.contains(&capped) && !sim.pool.key_cap.contains_key(&capped),
+        grants.contains(&capped) && sim.pool.key_cap.get(&capped) != Some(&1),
         "the cap was lifted"
     );
     let wait = longest_wait(&grants, busy);
@@ -1611,4 +1623,301 @@ fn claim_of_a_moved_key_does_not_keep_its_old_tenant_waiting() {
     );
     sim.queue(c, moved, 10);
     assert!(sim.pool.tenant_held(&a));
+}
+
+/// Two keys of one tenant, both always backlogged, in a pool of 10: one
+/// sends short prompts with long answers (billed 13, holds its slot 475
+/// ms), the other long prompts with short answers (billed 29, holds 123
+/// ms), as on glm-5-3 in 2026-11. Runs virtual time and returns the share
+/// of slot time the first key got.
+fn long_answer_share(settle: bool) -> f64 {
+    let mut sim = Sim::new(10);
+    let tenant = Uuid::new_v4();
+    let (long, short) = (Uuid::new_v4(), Uuid::new_v4());
+    let bill = |key: Uuid| {
+        if key == long {
+            (13u32, 475u64)
+        } else {
+            (29, 123)
+        }
+    };
+    for _ in 0..4_000 {
+        sim.queue(tenant, long, 13);
+        sim.queue(tenant, short, 29);
+    }
+    // (finishes at, key)
+    let mut running: Vec<(u64, Uuid)> = Vec::new();
+    let mut held: HashMap<Uuid, u64> = HashMap::new();
+    let mut now = 0;
+    for _ in 0..3_000 {
+        if running.len() >= 10 {
+            running.sort();
+            let (at, key) = running.remove(0);
+            now = at;
+            let (cost, ms) = bill(key);
+            if settle {
+                sim.pool
+                    .settle(tenant, key, cost, Duration::from_millis(ms), 1);
+            }
+            sim.pool.release(tenant, key, 1);
+        }
+        let (next, _) = sim.pool.take_next(10);
+        let (_, key, _) = next.expect("both keys are backlogged");
+        let ms = bill(key).1;
+        running.push((now + ms, key));
+        *held.entry(key).or_insert(0) += ms;
+    }
+    held[&long] as f64 / (held[&long] + held[&short]) as f64
+}
+
+/// Billed only up front, the key with long answers takes most of the slot
+/// time; settled to slot time held, the two split it about evenly.
+#[test]
+fn settling_bills_by_slot_time_so_long_answers_do_not_take_the_pool() {
+    let unsettled = long_answer_share(false);
+    assert!(unsettled > 0.8, "up-front billing alone: {unsettled:.2}");
+    let settled = long_answer_share(true);
+    assert!((0.4..0.6).contains(&settled), "settled: {settled:.2}");
+}
+
+/// Settling moves a request's bill to its slot time at the pool's going
+/// rate: the first request sets the rate, so it is billed as charged; a
+/// later one held twice as long per unit billed pays more, and the totals
+/// stay close to what was billed.
+#[test]
+fn settling_trues_up_to_the_going_rate() {
+    let mut sim = Sim::new(4);
+    let tenant = Uuid::new_v4();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    sim.queue(tenant, a, 100);
+    sim.queue(tenant, b, 100);
+    sim.grant();
+    sim.grant();
+    let (before_a, before_b) = (sim.pool.key_served[&a], sim.pool.key_served[&b]);
+    sim.pool
+        .settle(tenant, a, 100, Duration::from_millis(1_000), 1);
+    assert!(
+        (sim.pool.key_served[&a] - before_a).abs() < 1e-9,
+        "first sets the rate"
+    );
+    sim.pool
+        .settle(tenant, b, 100, Duration::from_millis(3_000), 1);
+    assert!(
+        sim.pool.key_served[&b] > before_b + 40.0,
+        "held longer: billed more"
+    );
+    // Nothing billed, or a key the pool forgot: no change, no panic.
+    sim.pool
+        .settle(tenant, a, 0, Duration::from_millis(5_000), 1);
+    sim.pool.settle(
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        10,
+        Duration::from_millis(5),
+        1,
+    );
+}
+
+/// A pool shaped like a busy production model: one key always backlogged,
+/// sending short prompts that run long, next to many keys that each send a
+/// request, wait for it, and pause before the next. Returns the mean and
+/// median queue wait of the intermittent keys, in seconds, after a warm-up,
+/// and the backlogged key's share of slot time, with the backlogged key
+/// capped at `bot_cap` slots.
+fn intermittent_wait(bot_cap: usize) -> (f64, f64, f64) {
+    const CAP: usize = 96;
+    const USERS: usize = 41;
+    const WARM: f64 = 5_000.0;
+    const HORIZON: f64 = 25_000.0;
+    enum Ev {
+        Release(Uuid),
+        Ready(usize),
+    }
+    let mut sim = Sim::new(CAP);
+    let tenant = Uuid::new_v4();
+    let bot = Uuid::new_v4();
+    let users: Vec<Uuid> = (0..USERS).map(|_| Uuid::new_v4()).collect();
+    let (bot_cost, bot_hold) = (13_900u32, 500.0f64);
+    let (user_cost, user_hold) = (30_000u32, 138.0f64);
+    // Think time between a user's requests: 60..420 s, from a fixed
+    // pseudo-random sequence so the users do not move in lockstep.
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut gap = move || {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        60.0 + 360.0 * ((seed >> 11) as f64 / (1u64 << 53) as f64)
+    };
+    let queue_bot = |sim: &mut Sim| {
+        sim.queue_req(
+            AdmitRequest::new(tenant, "m", bot_cost)
+                .key(bot, 100)
+                .key_cap(bot_cap),
+        );
+    };
+    let mut events: Vec<(f64, Ev)> = (0..USERS)
+        .map(|i| (gap() * (i as f64 / 4.0), Ev::Ready(i)))
+        .collect();
+    let mut queued_at: HashMap<Uuid, f64> = HashMap::new();
+    let mut waits: Vec<f64> = Vec::new();
+    let mut held: HashMap<Uuid, f64> = HashMap::new();
+    let mut now = 0.0;
+    for _ in 0..100 {
+        queue_bot(&mut sim);
+    }
+    loop {
+        while sim.pool.in_flight < CAP {
+            let (next, _) = sim.pool.take_next(CAP);
+            let Some((_, key, _)) = next else { break };
+            let hold = if key == bot { bot_hold } else { user_hold };
+            events.push((now + hold, Ev::Release(key)));
+            if now > WARM {
+                *held.entry(key).or_insert(0.0) += hold;
+            }
+            if key == bot {
+                queue_bot(&mut sim);
+            } else if let Some(at) = queued_at.remove(&key) {
+                if now > WARM {
+                    waits.push(now - at);
+                }
+            }
+        }
+        events.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (at, ev) = events.remove(0);
+        if at > HORIZON {
+            break;
+        }
+        now = at;
+        match ev {
+            Ev::Release(key) => {
+                let (cost, hold) = if key == bot {
+                    (bot_cost, bot_hold)
+                } else {
+                    (user_cost, user_hold)
+                };
+                sim.pool
+                    .settle(tenant, key, cost, Duration::from_secs_f64(hold), 1);
+                sim.pool.release(tenant, key, 1);
+                if let Some(i) = users.iter().position(|u| *u == key) {
+                    events.push((now + gap(), Ev::Ready(i)));
+                }
+            }
+            Ev::Ready(i) => {
+                sim.queue(tenant, users[i], user_cost);
+                queued_at.insert(users[i], now);
+            }
+        }
+    }
+    waits.sort_by(f64::total_cmp);
+    let mean = waits.iter().sum::<f64>() / waits.len() as f64;
+    let bot_share = held[&bot] / held.values().sum::<f64>();
+    (mean, waits[waits.len() / 2], bot_share)
+}
+
+/// Fair queueing hands out freed slots, and a backlogged key holding most
+/// of a pool frees them slowly: the intermittent keys win every freed slot
+/// yet wait minutes for one. A cap on the backlogged key keeps slots free
+/// for them, for a small part of its throughput.
+#[test]
+fn a_key_cap_keeps_headroom_for_intermittent_keys_beside_a_backlogged_one() {
+    let (mean, _, share) = intermittent_wait(96);
+    assert!(mean > 60.0, "uncapped: users wait {mean:.0}s on average");
+    assert!(share > 0.8, "uncapped: the backlogged key holds {share:.2}");
+    let (mean, p50, share) = intermittent_wait(key_share_cap(96));
+    assert!(
+        p50 == 0.0 && mean < 5.0,
+        "capped at 75%: users wait {mean:.1}s, median {p50:.1}s"
+    );
+    assert!(
+        share > 0.75,
+        "capped at 75%: the backlogged key still holds {share:.2}"
+    );
+}
+
+/// A request's slot time counts every slot it held.
+#[test]
+fn settling_counts_every_slot_held() {
+    let mut sim = Sim::new(8);
+    let tenant = Uuid::new_v4();
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    sim.queue(tenant, a, 100);
+    sim.queue(tenant, b, 100);
+    sim.grant();
+    sim.grant();
+    sim.pool
+        .settle(tenant, a, 100, Duration::from_millis(1_000), 4);
+    sim.pool
+        .settle(tenant, b, 100, Duration::from_millis(4_000), 1);
+    assert!((sim.pool.key_served[&a] - sim.pool.key_served[&b]).abs() < 1e-9);
+}
+
+/// A pardoned request releases with nothing charged, so its bill stays as
+/// it was; the slots it held still go back.
+#[test]
+fn a_pardoned_permit_releases_with_nothing_to_settle() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let permit = Permit {
+        release: Some(tx),
+        tenant: Uuid::new_v4(),
+        key: Uuid::new_v4(),
+        pool: PoolKey::Model("m".into()),
+        session: None,
+        slots: 3,
+        granted: Instant::now(),
+        charged: 500,
+        pardoned: Arc::new(AtomicBool::new(false)),
+    };
+    permit.pardon().grant();
+    drop(permit);
+    match rx.try_recv() {
+        Ok(Ctl::Release { charged, slots, .. }) => {
+            assert_eq!(charged, 0);
+            assert_eq!(slots, 3);
+        }
+        _ => panic!("the permit releases on drop"),
+    }
+}
+
+/// A background pool's floor never exceeds its share: an interactive pool
+/// reserves no slot the background pool could not fill.
+#[test]
+fn the_floor_never_exceeds_the_background_share() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut bg = Pool::new(
+        PoolKey::Background("m".into()),
+        FairshareAlgorithm::Weighted,
+        40,
+        tx,
+    );
+    bg.share = 0.75;
+    assert_eq!(bg.floor_at(40), 4);
+    bg.share = 0.05;
+    assert_eq!(bg.floor_at(40), 2);
+    bg.share = 0.0;
+    assert_eq!(bg.floor_at(40), 0);
+    let fg = Sim::new(40).pool;
+    assert_eq!(fg.floor_at(40), 0, "an interactive pool has no floor");
+    // Background waits: interactive leaves its floor, and no more.
+    assert_eq!(fg.effective_with(40, 0, 1, 2, 0, 40), 38);
+    assert_eq!(fg.effective_with(40, 0, 1, 0, 0, 40), 40);
+    // Nothing waits: the floor is not kept.
+    assert_eq!(fg.effective_with(40, 0, 0, 2, 0, 40), 40);
+}
+
+/// While yielding to waiting interactive requests, a background request
+/// that does not fit in the floor whole waits, even with the pool empty.
+#[test]
+fn a_yielding_pool_takes_only_what_fits_in_its_floor() {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let mut bg = Pool::new(
+        PoolKey::Background("m".into()),
+        FairshareAlgorithm::Weighted,
+        10,
+        tx,
+    );
+    bg.set_yielding(1);
+    assert!(bg.fits(1, 1));
+    assert!(!bg.fits(7, 1), "a 7-slot request does not fit a floor of 1");
+    bg.set_yielding(0);
+    assert!(bg.fits(7, 1), "alone with room, it may start");
 }

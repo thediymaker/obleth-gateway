@@ -218,6 +218,8 @@ impl RedisStore {
             .arg(claim.sibling.as_deref().unwrap_or(""))
             .arg(if claim.background { "1" } else { "0" })
             .arg(claim.slots.max(1) as u64)
+            .arg(claim.floor as u64)
+            .arg(claim.model_cap as u64)
             .invoke_async(&mut conn)
             .await?;
         let outcome = match code {

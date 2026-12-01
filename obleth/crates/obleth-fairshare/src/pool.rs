@@ -10,7 +10,7 @@ pub(crate) struct Waiter {
     group_weight: i64,
     tenant_max_in_flight: Option<usize>,
     key_max_in_flight: Option<usize>,
-    cost: u32,
+    pub(crate) cost: u32,
     /// The pool slots it asks for; once taken, the slots it holds (capped
     /// by [`Pool::slots_for`]).
     pub(crate) slots: usize,
@@ -78,6 +78,8 @@ pub(crate) struct Grant {
     jumped: bool,
     /// The pool slots it holds.
     slots: usize,
+    /// The cost billed for it (see [`Pool::charge`]).
+    cost: u32,
 }
 
 impl Grant {
@@ -88,7 +90,13 @@ impl Grant {
             session,
             jumped,
             slots: 1,
+            cost: 0,
         }
+    }
+
+    pub(crate) fn costing(mut self, cost: u32) -> Self {
+        self.cost = cost;
+        self
     }
 
     pub(crate) fn holding(mut self, slots: usize) -> Self {
@@ -148,6 +156,10 @@ impl TenantQueue {
     }
 }
 
+/// How much of the going rate each settled request keeps (see
+/// [`Pool::settle`]): the rate follows roughly the last few hundred requests.
+const SETTLE_DECAY: f64 = 0.995;
+
 /// One model's scheduling pool: the group → tenant → key share tree.
 ///
 /// The key-level maps (`key_in_flight`, `key_served`, `key_weight`, `key_cap`,
@@ -190,6 +202,11 @@ pub(crate) struct Pool {
     in_flight_owner: HashMap<Uuid, Uuid>,
     owner_in_flight: HashMap<Uuid, usize>,
     key_served: HashMap<Uuid, f64>,
+    /// Decayed sums of what finished requests were billed and how long they
+    /// held their slots, in ms: the pool's going rate of cost per slot-ms,
+    /// which [`Pool::settle`] bills actual slot time at.
+    settled_cost: f64,
+    settled_ms: f64,
     key_weight: HashMap<Uuid, i64>,
     /// Configured per-key caps; enforced as this replica's share.
     key_cap: HashMap<Uuid, usize>,
@@ -248,6 +265,10 @@ pub(crate) struct Pool {
     /// Background pools: the share of the model's pool and of the global
     /// ceiling this pool may fill (see [`background_cap`]).
     pub(crate) share: f64,
+    /// Background pools: the model's interactive requests are waiting, so
+    /// only the floor is open, and only to requests that fit in it whole
+    /// (see [`Pool::fits`]).
+    yielding: bool,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
 }
 
@@ -280,6 +301,8 @@ impl Pool {
             in_flight_owner: HashMap::new(),
             owner_in_flight: HashMap::new(),
             key_served: HashMap::new(),
+            settled_cost: 0.0,
+            settled_ms: 0.0,
             key_weight: HashMap::new(),
             key_cap: HashMap::new(),
             key_tenant: HashMap::new(),
@@ -300,6 +323,7 @@ impl Pool {
             affinity: affinity::Affinity::default(),
             affinity_source: PoolAffinity::Scheduler,
             share: DEFAULT_BACKGROUND_SHARE,
+            yielding: false,
             ctl_tx,
         }
     }
@@ -322,11 +346,26 @@ impl Pool {
             .map(|cap| replica_share(*cap, self.divisor))
     }
 
-    /// The key's enforced cap in this pool, if it has one.
+    /// The key's enforced cap in this pool: its share of the one configured
+    /// for it, or in an interactive pool the default share of this pool
+    /// ([`key_share_cap`]).
     fn key_limit(&self, key: &Uuid) -> Option<usize> {
-        self.key_cap
-            .get(key)
-            .map(|cap| replica_share(*cap, self.divisor))
+        match self.key_cap.get(key) {
+            Some(cap) => Some(replica_share(*cap, self.divisor)),
+            None if self.key.is_background() => None,
+            None => key_share_limit(self.cap),
+        }
+    }
+
+    /// The key's cap in the whole model's pool, for a claim on the shared
+    /// backend: the one configured for it, or in an interactive pool the
+    /// default share ([`key_share_cap`]).
+    fn key_cap_of(&self, key: &Uuid) -> Option<usize> {
+        match self.key_cap.get(key) {
+            Some(cap) => Some(*cap),
+            None if self.key.is_background() => None,
+            None => key_share_limit(self.configured_cap),
+        }
     }
 
     /// Forget every cluster-wide refusal: something may have been freed.
@@ -775,10 +814,12 @@ impl Pool {
     /// (`sibling_queued`), and the replica's in-flight total against its
     /// ceiling.
     ///
-    /// An interactive pool gives up the slots background work holds. A
-    /// background pool takes nothing new while an interactive request waits,
-    /// and fills at most its share of the pool and of the ceiling, both
-    /// counting every request in flight; the rest stays free for
+    /// An interactive pool gives up the slots background work holds, and
+    /// while background work waits, at least that pool's floor
+    /// (`sibling_floor`, see [`Pool::floor_at`]). A background pool takes
+    /// nothing new while an interactive request waits, except up to its
+    /// floor, and fills at most its share of the pool and of the ceiling,
+    /// both counting every request in flight; the rest stays free for
     /// interactive arrivals. See [`Pool::fits`] for a request of several
     /// slots.
     pub(crate) fn effective_with(
@@ -786,22 +827,55 @@ impl Pool {
         headroom: usize,
         sibling_in_flight: usize,
         sibling_queued: usize,
+        sibling_floor: usize,
         replica_in_flight: usize,
         ceiling: usize,
     ) -> usize {
         if !self.key.is_background() {
+            let reserved = if sibling_queued > 0 {
+                sibling_in_flight.max(sibling_floor)
+            } else {
+                sibling_in_flight
+            };
             return self
                 .cap
-                .saturating_sub(sibling_in_flight)
+                .saturating_sub(reserved)
                 .min(self.slots.saturating_add(headroom))
                 .max(1);
         }
         if sibling_queued > 0 {
-            return self.slots;
+            let floor = self.floor_at(self.cap);
+            return self
+                .slots
+                .max(floor.min(self.cap.saturating_sub(sibling_in_flight)));
         }
         let pool_room = background_cap(self.cap, self.share).saturating_sub(sibling_in_flight);
         let global_room = background_cap(ceiling, self.share).saturating_sub(replica_in_flight);
         pool_room.min(self.slots.saturating_add(global_room))
+    }
+
+    /// A background pool's floor in a model pool of `cap`
+    /// ([`background_floor`]), never above its share, which a share too
+    /// small for the floor, or of zero, keeps: an interactive pool reserves
+    /// no slot its background pool could not fill. 0 for an interactive
+    /// pool.
+    pub(crate) fn floor_at(&self, cap: usize) -> usize {
+        if !self.key.is_background() {
+            return 0;
+        }
+        background_floor(cap).min(background_cap(cap, self.share))
+    }
+
+    /// This pool's floor here, in this replica's pool, and in the whole
+    /// model's pool, for claims on the shared backend.
+    pub(crate) fn floors(&self) -> (usize, usize) {
+        (self.floor_at(self.cap), self.floor_at(self.configured_cap))
+    }
+
+    /// Note whether the model's interactive requests are waiting on this
+    /// pool (see [`Pool::fits`]): only a background pool yields.
+    pub(crate) fn set_yielding(&mut self, sibling_queued: usize) {
+        self.yielding = self.key.is_background() && sibling_queued > 0;
     }
 
     /// The slots a request asking for `asked` holds here: one in an
@@ -817,8 +891,12 @@ impl Pool {
     /// Whether a request holding `slots` fits under `effective`: in the room
     /// left, or alone, with nothing else holding a slot here and some room,
     /// so a request as big as the whole share is not starved by smaller ones.
+    /// Not alone while yielding: the room is then the floor kept from
+    /// waiting interactive requests, and a request bigger than it waits
+    /// for them, as it does in the shared backend.
     fn fits(&self, slots: usize, effective: usize) -> bool {
-        self.slots.saturating_add(slots) <= effective || (self.slots == 0 && effective > 0)
+        self.slots.saturating_add(slots) <= effective
+            || (self.slots == 0 && effective > 0 && !self.yielding)
     }
 
     fn compute_group_caps(&self, effective: usize) -> HashMap<String, usize> {
@@ -1044,6 +1122,9 @@ impl Pool {
                 pool: self.key.clone(),
                 session: grant.session,
                 slots: grant.slots,
+                granted: Instant::now(),
+                charged: grant.cost,
+                pardoned: Arc::new(AtomicBool::new(false)),
             },
             admission,
             waited,
@@ -1078,7 +1159,9 @@ impl Pool {
     pub(crate) fn grant_fast(&mut self, req: AdmitRequest, respond: oneshot::Sender<Admitted>) {
         let slots = self.slots_for(req.slots);
         self.occupy(req.tenant, req.key, req.cost, slots);
-        let grant = Grant::new(req.tenant, req.key, req.session, false).holding(slots);
+        let grant = Grant::new(req.tenant, req.key, req.session, false)
+            .holding(slots)
+            .costing(req.cost);
         self.send(grant, respond, Admission::Fast, Duration::ZERO);
     }
 
@@ -1092,7 +1175,7 @@ impl Pool {
     ) {
         self.charge(hold.tenant, hold.key, req.cost);
         let jumped = self.queued_total > 0;
-        let grant = Grant::new(hold.tenant, hold.key, req.session, jumped);
+        let grant = Grant::new(hold.tenant, hold.key, req.session, jumped).costing(req.cost);
         self.send(grant, respond, Admission::Fast, Duration::ZERO);
     }
 
@@ -1155,7 +1238,9 @@ impl Pool {
             return (false, dropped);
         };
         let waited = waiter.enqueued.elapsed();
-        let grant = Grant::new(tenant, key, waiter.session, waiter.jumped).holding(waiter.slots);
+        let grant = Grant::new(tenant, key, waiter.session, waiter.jumped)
+            .holding(waiter.slots)
+            .costing(waiter.cost);
         self.send(grant, waiter.respond, Admission::Queued, waited);
         (true, dropped)
     }
@@ -1227,13 +1312,16 @@ impl Pool {
     /// Shared mode: the claim for a waiter [`Pool::take_next`] or
     /// [`Pool::take_probe`] gave its local slot. With `holds`, it names the
     /// slot held for the waiter's session, if any; `redeem_only` claims that
-    /// slot alone.
+    /// slot alone. `sibling_floor` is the model's other pool's floor here
+    /// ([`Pool::floors`]), `None` while that pool is not on this replica.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn claim(
         &self,
         tenant: Uuid,
         key: Uuid,
         waiter: &Waiter,
         global_cap: usize,
+        sibling_floor: Option<usize>,
         holds: bool,
         redeem_only: bool,
     ) -> SlotClaim {
@@ -1256,7 +1344,7 @@ impl Pool {
             sibling: self.key.sibling().map(|k| k.slot_id()),
             background,
             tenant_cap: self.tenant_cap.get(&tenant).copied(),
-            key_cap: self.key_cap.get(&key).copied(),
+            key_cap: self.key_cap_of(&key),
             hold: waiter
                 .session
                 .as_deref()
@@ -1264,6 +1352,20 @@ impl Pool {
                 .map(|session| hold_id(&self.key, session)),
             redeem_only,
             starving: holds && self.starving(waiter),
+            // Background work may wait on another replica only, whose pool
+            // and share this replica cannot see: the floor at the default
+            // share is kept for it.
+            floor: if background {
+                self.floor_at(self.configured_cap)
+            } else {
+                sibling_floor.unwrap_or_else(|| {
+                    background_floor(self.configured_cap).min(background_cap(
+                        self.configured_cap,
+                        DEFAULT_BACKGROUND_SHARE,
+                    ))
+                })
+            },
+            model_cap: self.configured_cap,
         }
     }
 
@@ -1644,6 +1746,40 @@ impl Pool {
         }
     }
 
+    /// Settle a finished request's bill. A grant is billed its estimated
+    /// cost up front, mostly its prompt, which is all that is known then; a
+    /// slot's real cost is how long it is held, which a long answer
+    /// stretches. Unsettled, a key sending short prompts with long answers
+    /// is billed a fraction of the slot time it takes and wins most freed
+    /// slots. So the bill is trued up to the slot time held, at the pool's
+    /// going rate of cost per slot-ms: the pool's total stays what was
+    /// billed, and each tenant and key ends up billed by its share of slot
+    /// time, over all the `slots` it held. A request that was pardoned
+    /// ([`Pardon`]) comes with nothing charged and is left as billed, as is
+    /// one whose tenant or key the pool no longer remembers.
+    pub(crate) fn settle(
+        &mut self,
+        tenant: Uuid,
+        key: Uuid,
+        charged: u32,
+        held: Duration,
+        slots: usize,
+    ) {
+        let ms = held.as_secs_f64() * 1000.0 * slots.max(1) as f64;
+        if charged == 0 || ms <= 0.0 {
+            return;
+        }
+        self.settled_cost = self.settled_cost * SETTLE_DECAY + charged as f64;
+        self.settled_ms = self.settled_ms * SETTLE_DECAY + ms;
+        let delta = ms * self.settled_cost / self.settled_ms - charged as f64;
+        if let Some(served) = self.served.get_mut(&tenant) {
+            *served += delta;
+        }
+        if let Some(served) = self.key_served.get_mut(&key) {
+            *served += delta;
+        }
+    }
+
     /// Give back one request's `slots`.
     pub(crate) fn release(&mut self, tenant: Uuid, key: Uuid, slots: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
@@ -1862,7 +1998,8 @@ impl Pool {
                 self.track_waiter_meta(queued, key, &waiter);
                 self.charge(tenant, key, waiter.cost);
                 let waited = waiter.enqueued.elapsed();
-                let grant = Grant::new(hold.tenant, hold.key, waiter.session, jumped);
+                let grant =
+                    Grant::new(hold.tenant, hold.key, waiter.session, jumped).costing(waiter.cost);
                 self.send(grant, waiter.respond, Admission::Queued, waited);
                 granted += 1;
                 break;

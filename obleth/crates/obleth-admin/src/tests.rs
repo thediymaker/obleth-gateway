@@ -4653,6 +4653,8 @@ async fn fairshare_live_reports_cluster_wide_counts_in_shared_mode() {
             starving: false,
             sibling: None,
             background: false,
+            floor: 0,
+            model_cap: 9,
         };
         use obleth_fairshare::SharedSlots;
         other.acquire(claim).await.expect("claimed");

@@ -97,7 +97,7 @@ pub use view::{
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -230,6 +230,48 @@ pub fn background_cap(cap: usize, share: f64) -> usize {
         DEFAULT_BACKGROUND_SHARE
     };
     (cap as f64 * share).floor() as usize
+}
+
+/// The share of a model's pool kept for its background work while that work
+/// waits, even when interactive requests wait too (see [`background_floor`]).
+pub const BACKGROUND_FLOOR_SHARE: f64 = 0.1;
+
+/// The slots of a model's pool of `cap` kept for its background work while
+/// it waits: [`BACKGROUND_FLOOR_SHARE`] of the pool, rounded down, and at
+/// least one. Background work yields to interactive requests above it, so a
+/// model kept full by interactive traffic still finishes background work,
+/// slowly, instead of never. Interactive requests may use those slots while
+/// no background work waits for them.
+pub fn background_floor(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    background_cap(cap, BACKGROUND_FLOOR_SHARE).max(1)
+}
+
+/// The share of a model's pool one key may hold while it has no cap of its
+/// own (see [`key_share_cap`]).
+pub const DEFAULT_KEY_SHARE: f64 = 0.75;
+
+/// The most slots of an interactive pool of `cap` one key may hold when no
+/// cap is configured for it: [`DEFAULT_KEY_SHARE`] of the pool, rounded up,
+/// so a pool of three or fewer slots is not capped at all. Fair queueing
+/// hands out slots as they free and never takes one back, so a key that
+/// filled a model while nobody else wanted it would keep it for as long as
+/// its requests run, and everyone arriving after it would wait for the
+/// next slot to free. This keeps the rest free for them to start at once.
+/// A cap configured on the key, higher or lower, wins; background pools
+/// have their share instead. Applied to a replica's pool locally and to
+/// the whole model's pool in the shared backend, each from its own size.
+pub fn key_share_cap(cap: usize) -> usize {
+    (cap as f64 * DEFAULT_KEY_SHARE).ceil() as usize
+}
+
+/// [`key_share_cap`] as a limit: `None` where it would not bind, so a key
+/// in a small pool is not treated as capped.
+pub fn key_share_limit(cap: usize) -> Option<usize> {
+    let share = key_share_cap(cap);
+    (share < cap).then_some(share)
 }
 
 /// The end user a scheduler key stands for. When a key with per-end-user
@@ -398,6 +440,13 @@ pub struct Permit {
     session: Option<String>,
     /// The pool slots it holds; all of them go back together.
     slots: usize,
+    /// When it was granted, and the cost its key was billed then: on release
+    /// the bill is settled to the slot time actually held (see
+    /// [`Pool::settle`]).
+    granted: Instant,
+    charged: u32,
+    /// Set through [`Pardon`]: the bill stays what was charged.
+    pardoned: Arc<AtomicBool>,
 }
 
 impl Permit {
@@ -405,6 +454,24 @@ impl Permit {
     /// work with a long prompt (see [`AdmitRequest::slots`]).
     pub fn slots(&self) -> usize {
         self.slots
+    }
+
+    /// A handle to pardon the request's slot time (see [`Pardon`]).
+    pub fn pardon(&self) -> Pardon {
+        Pardon(Arc::clone(&self.pardoned))
+    }
+}
+
+/// Keeps a request's bill at what it was charged on admission instead of
+/// settling it to the slot time it held: for a request whose slot time was
+/// the platform's doing, such as a model server that failed or stalled, so
+/// its key is not sent to the back of the line for it.
+#[derive(Clone, Debug)]
+pub struct Pardon(Arc<AtomicBool>);
+
+impl Pardon {
+    pub fn grant(&self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -417,6 +484,12 @@ impl Drop for Permit {
                 pool: std::mem::replace(&mut self.pool, PoolKey::Unrouted),
                 session: self.session.take(),
                 slots: self.slots,
+                held: self.granted.elapsed(),
+                charged: if self.pardoned.load(Ordering::Relaxed) {
+                    0
+                } else {
+                    self.charged
+                },
             });
         }
     }
