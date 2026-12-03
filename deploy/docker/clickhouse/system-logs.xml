@@ -9,9 +9,10 @@
   clickhouse.systemLogRetentionDays, clickhouse.logLevel, clickhouse.metricLog
   and clickhouse.memoryRatio.
 
-  metric_log is removed: it snapshots about 1,000 counters once a second, and
-  merging such parts holds a buffer per column, about 4 GiB on this image.
-  Nothing in Obleth reads it. The server also caps its own memory at 0.75 of
+  metric_log and query_metric_log are removed: the first snapshots about
+  1,000 counters once a second and the second does the same for each query
+  that runs longer than a second, and merging such parts holds a buffer per
+  column, about 4 GiB. Nothing in Obleth reads either. The server also caps its own memory at 0.75 of
   what the container (or host) has, instead of the image's 0.9, so an
   oversized merge fails inside ClickHouse rather than getting the container
   killed. Its caches are sized for a container of a few GiB (256 MiB of
@@ -59,6 +60,7 @@
         <level>warning</level>
     </text_log>
     <metric_log remove="remove"/>
+    <query_metric_log remove="remove"/>
     <error_log>
         <partition_by>event_date</partition_by>
         <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
@@ -79,4 +81,9 @@
         <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
         <settings>ttl_only_drop_parts = 1</settings>
     </backup_log>
+    <background_schedule_pool_log>
+        <partition_by>event_date</partition_by>
+        <ttl>event_date + INTERVAL 7 DAY DELETE</ttl>
+        <settings>ttl_only_drop_parts = 1</settings>
+    </background_schedule_pool_log>
 </clickhouse>

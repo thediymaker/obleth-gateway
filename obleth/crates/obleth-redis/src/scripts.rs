@@ -481,6 +481,8 @@ return out
 /// pool as waited on, never the global ceiling
 /// ARGV[17] = slots the claim takes in the pool (missing: 1); the global,
 /// tenant and key counts take one whatever it is
+/// ARGV[18] = the model's background floor (missing: 0, none), ARGV[19] =
+/// the model's whole pool, interactive and background together
 ///
 /// A replica whose heartbeat has expired may not take slots: its holdings
 /// are about to be (or have been) reclaimed. Held slots that ran out are
@@ -500,7 +502,11 @@ return out
 /// A background claim (ARGV[16]) is refused as pool full while its model's
 /// interactive pool (ARGV[15]) or the global ceiling is marked as waited on
 /// on any replica: a slot freed while an interactive request waits anywhere
-/// goes to that request, never to background work that reached it first.
+/// goes to that request, never to background work that reached it first;
+/// except under the floor (ARGV[18]): a background claim whose pool holds
+/// fewer slots takes one if the whole model (ARGV[19]) has room, and an
+/// interactive claim counts its background pool as holding at least the
+/// floor while that pool is marked as waited on.
 ///
 /// Returns `{code, pool count, global count}`, counts after the call. Codes:
 /// 1 granted, 2 took over a held slot, 3 no slot held (claim for a held
@@ -560,12 +566,20 @@ if ARGV[15] ~= '' then
 end
 local code = 1
 local yield = false
-if ARGV[16] == '1' then
+local floor = tonumber(ARGV[18] or '0') or 0
+local under_floor = ARGV[16] == '1' and p + slots <= floor
+  and p + sib + slots <= (tonumber(ARGV[19] or '0') or 0)
+if ARGV[16] == '1' and not under_floor then
   local w = redis.call('HMGET', totals, 'w|' .. ARGV[15], 'w')
   yield = (tonumber(w[1]) or 0) > now or (tonumber(w[2]) or 0) > now
 end
+local reserved = sib
+if ARGV[16] ~= '1' and ARGV[15] ~= '' and floor > sib then
+  local bw = tonumber(redis.call('HGET', totals, 'w|' .. ARGV[15])) or 0
+  if bw > now then reserved = floor end
+end
 local pcap = tonumber(ARGV[5])
-local fits = p + sib + slots <= pcap or (p == 0 and sib < pcap)
+local fits = under_floor or p + reserved + slots <= pcap or (p == 0 and reserved < pcap)
 if yield or not fits then code = 0
 elseif g >= tonumber(ARGV[6]) then code = -1
 elseif tcap > 0 and tn >= tcap then code = -2

@@ -99,7 +99,7 @@ async fn a_single_tenant_full_pool_reads_as_full_from_any_gateway() {
     let gws = gateways(&cluster, 3, config());
     shared(&gws).await;
     let tenant = Uuid::new_v4();
-    let req = || AdmitRequest::new(tenant, MODEL, 1).model_cap(6);
+    let req = || AdmitRequest::new(tenant, MODEL, 1).model_cap(6).key_cap(6);
     let mut permits = Vec::new();
     for fs in &gws {
         for _ in 0..2 {
@@ -181,7 +181,13 @@ async fn shares_are_recomputed_over_every_gateways_tenants() {
     let (busy, starved) = (Uuid::new_v4(), Uuid::new_v4());
     let mut permits = Vec::new();
     for _ in 0..4 {
-        permits.push(admit_now(&gws[0], AdmitRequest::new(busy, MODEL, 1).model_cap(4)).await);
+        permits.push(
+            admit_now(
+                &gws[0],
+                AdmitRequest::new(busy, MODEL, 1).model_cap(4).key_cap(4),
+            )
+            .await,
+        );
     }
     let waiting = waiter(&gws[1], AdmitRequest::new(starved, MODEL, 1).model_cap(4));
 
@@ -264,7 +270,7 @@ async fn every_gateway_samples_the_whole_pool_for_history() {
     let gws = gateways(&cluster, 3, config());
     shared(&gws).await;
     let tenant = Uuid::new_v4();
-    let req = || AdmitRequest::new(tenant, MODEL, 1).model_cap(6);
+    let req = || AdmitRequest::new(tenant, MODEL, 1).model_cap(6).key_cap(6);
     let mut permits = Vec::new();
     for fs in &gws {
         for _ in 0..2 {

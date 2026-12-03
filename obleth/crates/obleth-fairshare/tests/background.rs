@@ -121,30 +121,60 @@ async fn background_fills_only_its_share_of_the_pool() {
     admitted(seventh).await;
 }
 
-/// Background takes nothing new while an interactive request waits for the
-/// model, even when the background share has room.
+/// While interactive requests wait for the model, background work still
+/// gets its floor (one slot of four here) and nothing above it: a model kept
+/// full by people finishes background work slowly, not never.
 #[tokio::test]
-async fn background_yields_to_waiting_interactive_requests() {
+async fn background_keeps_its_floor_and_yields_above_it_to_waiting_interactive_requests() {
     let fs = local(1024);
     let mut busy = Vec::new();
     for _ in 0..4 {
         busy.push(admit_now(&fs, interactive(), req(Uuid::new_v4(), 4)).await);
     }
-    let person = waiter(&fs, interactive(), req(Uuid::new_v4(), 4));
-    still_waiting(&person).await;
-    let batch = waiter(&fs, background(), bg_req(Uuid::new_v4(), 4, 0.75));
+    let first = waiter(&fs, interactive(), req(Uuid::new_v4(), 4));
+    let second = waiter(&fs, interactive(), req(Uuid::new_v4(), 4));
+    // One batch tenant, so its two requests go in order.
+    let batch_tenant = Uuid::new_v4();
+    let batch = waiter(&fs, background(), bg_req(batch_tenant, 4, 0.75));
     still_waiting(&batch).await;
+    let more = waiter(&fs, background(), bg_req(batch_tenant, 4, 0.75));
+    still_waiting(&first).await;
 
-    // One slot frees: the person gets it.
+    // The first freed slot is background's floor.
     busy.pop();
-    let person = admitted(person).await;
-    still_waiting(&batch).await;
+    let batch = admitted(batch).await;
+    still_waiting(&first).await;
+    still_waiting(&more).await;
 
-    // Occupancy falls under the background share (3 of 4): batch goes.
+    // Above the floor, freed slots go to the people waiting (fairshare
+    // picks which first).
     busy.pop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        first.is_finished() != second.is_finished(),
+        "one person got the slot"
+    );
+    still_waiting(&more).await;
     busy.pop();
-    admitted(batch).await;
-    drop((person, busy));
+    let (first, second) = (admitted(first).await, admitted(second).await);
+    still_waiting(&more).await;
+
+    // Nobody waits now: background fills up to its share again.
+    drop((first, second, busy));
+    admitted(more).await;
+    drop(batch);
+}
+
+/// With no background work waiting, interactive requests may use every slot,
+/// the floor included.
+#[tokio::test]
+async fn the_floor_is_kept_only_while_background_work_waits() {
+    let fs = local(1024);
+    let mut busy = Vec::new();
+    for _ in 0..4 {
+        busy.push(admit_now(&fs, interactive(), req(Uuid::new_v4(), 4)).await);
+    }
+    assert_eq!(busy.len(), 4);
 }
 
 /// The background share applies to the gateway's ceiling as well, counting
@@ -264,12 +294,12 @@ async fn the_background_share_holds_across_gateways() {
     admitted(more).await;
 }
 
-/// A slot freed while an interactive request waits on another gateway goes
-/// to that request, even when background work waits on the gateway nearer
-/// the release: background never takes a slot an interactive request anywhere
-/// is waiting for.
+/// Across gateways, background work waiting anywhere gets its floor first,
+/// then every release while an interactive request waits goes to that
+/// request, even when more background work waits on gateways nearer the
+/// release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn background_yields_to_interactive_waiters_on_other_gateways() {
+async fn background_keeps_its_floor_across_gateways_and_yields_above_it() {
     let cluster = InMemoryCluster::new();
     let gws = gateways(&cluster, 3, 4096);
     for fs in &gws {
@@ -290,32 +320,33 @@ async fn background_yields_to_interactive_waiters_on_other_gateways() {
     still_waiting(&b0).await;
     still_waiting(&b2).await;
 
-    // Each release while gw-1 still has a waiter goes to one of its waiters
-    // (whichever fairshare picks), never to background.
+    let bg_now = || cluster.pool_in_flight(&background().slot_id());
     let fg_now = || cluster.pool_in_flight(&interactive().slot_id());
+    // The first release is background's floor (one slot of four).
     running.pop();
-    let one = tokio::time::timeout(Duration::from_secs(2), async {
-        while !(w1.is_finished() || w2.is_finished()) {
+    let floor = tokio::time::timeout(Duration::from_secs(2), async {
+        while !(b0.is_finished() || b2.is_finished()) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await;
-    assert!(one.is_ok(), "an interactive waiter got the slot");
-    assert_eq!(fg_now(), 4);
-    still_waiting(&b0).await;
-    still_waiting(&b2).await;
+    assert!(floor.is_ok(), "background got its floor");
+    assert_eq!(bg_now(), 1);
+    still_waiting(&w1).await;
+
+    // Above the floor, releases go to gw-1's waiters, never to background.
+    running.pop();
     running.pop();
     let (a, b) = (admitted(w1).await, admitted(w2).await);
     running.extend([a, b]);
-    assert_eq!(fg_now(), 4);
-    still_waiting(&b0).await;
-    still_waiting(&b2).await;
-    assert_eq!(cluster.pool_in_flight(&background().slot_id()), 0);
+    assert_eq!(fg_now(), 3);
+    assert_eq!(bg_now(), 1);
+    let rest = if b0.is_finished() { b2 } else { b0 };
+    still_waiting(&rest).await;
 
     // Nobody waits now: freed slots go to background, up to its share.
     running.clear();
-    admitted(b0).await;
-    admitted(b2).await;
+    admitted(rest).await;
 }
 
 /// The backend rule under the scheduler: while an interactive claim on the
@@ -340,6 +371,8 @@ async fn a_waited_on_interactive_pool_refuses_background_claims() {
         hold: None,
         redeem_only: false,
         starving: false,
+        floor: 0,
+        model_cap: cap,
     };
     let bg = SlotClaim {
         pool: background().slot_id(),

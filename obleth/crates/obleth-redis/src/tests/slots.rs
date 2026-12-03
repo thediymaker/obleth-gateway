@@ -24,6 +24,8 @@ fn claim(pool: &str, pool_cap: usize, global_cap: usize) -> SlotClaim {
         starving: false,
         sibling: None,
         background: false,
+        floor: 0,
+        model_cap: pool_cap,
     }
 }
 
@@ -1444,4 +1446,91 @@ async fn gateways_publish_views_and_merge_them_through_redis() {
     la.abort();
     lb.abort();
     drop_test_keys(&store, &keys, &["a", "b"]).await;
+}
+
+/// A model kept full by interactive work still gives its waiting background
+/// work its floor: a background claim under the floor is granted although
+/// an interactive request waits, an interactive claim leaves the floor free
+/// while background waits, and above the floor background yields as before.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn background_keeps_its_floor_on_a_full_model() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let keys = replica_test_key();
+    live(&store, &keys, &["a", "b"]).await;
+    let fg = || SlotClaim {
+        sibling: Some("b:f".into()),
+        floor: 1,
+        model_cap: 4,
+        ..claim("m:f", 4, 100)
+    };
+    let bg = || SlotClaim {
+        sibling: Some("m:f".into()),
+        background: true,
+        floor: 1,
+        model_cap: 4,
+        ..claim("b:f", 3, 100)
+    };
+    // Interactive fills the model and has one more waiting.
+    let mut running = Vec::new();
+    for _ in 0..4 {
+        running.push(take_slot(&store, &keys, "a", &fg()).await);
+    }
+    let (outcome, _) = store.slot_acquire(&keys, "a", &fg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    // No room at all: background is refused, which marks it as waiting.
+    let (outcome, _) = store.slot_acquire(&keys, "b", &bg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    assert!(totals_field(&store, &keys, "w|b:f").await > 0);
+
+    // A slot frees. Interactive leaves it for background's floor...
+    let slot = running.pop().unwrap();
+    let (freed, _) = store.slot_release(&keys, "a", &slot).await.unwrap();
+    assert!(freed);
+    let (outcome, _) = store.slot_acquire(&keys, "a", &fg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    // ...which background takes, although an interactive request waits.
+    let (outcome, counts) = store.slot_acquire(&keys, "b", &bg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Granted);
+    assert_eq!(counts.pool, 1);
+
+    // Above the floor, background yields to the waiting interactive request.
+    let slot = running.pop().unwrap();
+    store.slot_release(&keys, "a", &slot).await.unwrap();
+    let (outcome, _) = store.slot_acquire(&keys, "b", &bg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    let (outcome, _) = store.slot_acquire(&keys, "a", &fg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Granted);
+    drop_test_keys(&store, &keys, &["a", "b"]).await;
+}
+
+/// A claim from a replica that predates the floor (no floor sent) behaves as
+/// before: background takes nothing while an interactive request waits.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn without_a_floor_background_yields_as_before() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let keys = replica_test_key();
+    live(&store, &keys, &["a"]).await;
+    let fg = || SlotClaim {
+        sibling: Some("b:g".into()),
+        ..claim("m:g", 2, 100)
+    };
+    let bg = || SlotClaim {
+        sibling: Some("m:g".into()),
+        background: true,
+        ..claim("b:g", 2, 100)
+    };
+    let one = take_slot(&store, &keys, "a", &fg()).await;
+    let _two = take_slot(&store, &keys, "a", &fg()).await;
+    let (outcome, _) = store.slot_acquire(&keys, "a", &fg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    store.slot_release(&keys, "a", &one).await.unwrap();
+    let (outcome, _) = store.slot_acquire(&keys, "a", &bg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    drop_test_keys(&store, &keys, &["a"]).await;
 }

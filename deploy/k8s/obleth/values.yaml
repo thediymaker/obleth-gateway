@@ -504,8 +504,11 @@ redis:
 
 clickhouse:
   enabled: true
-  # A fixed patch release, so a restart never brings a different server.
-  image: clickhouse/clickhouse-server:24.8.14.39
+  # A fixed patch release of ClickHouse's current long-term line, so a restart
+  # never brings a different server. Long-term lines are supported for a year:
+  # move to the next one when it is out (ClickHouse upgrades its data in
+  # place and can't go back to an older line afterwards).
+  image: clickhouse/clickhouse-server:26.8.53.10
   db: obleth
   user: obleth
   # REQUIRED when clickhouse.enabled=true. Supply via --set or an external Secret.
@@ -523,10 +526,11 @@ clickhouse:
   # table drops days older than this, and text_log keeps warnings and errors.
   systemLogRetentionDays: 7
   # ClickHouse's per-second snapshot of its own counters (system.metric_log,
-  # about 1,000 columns). Nothing in Obleth reads it, and merging it costs
-  # about 4 GiB of memory per merge on this image, so it is off. Turn it on
-  # only while diagnosing ClickHouse itself; the chart then merges it column
-  # by column so the cost stays small.
+  # about 1,000 columns), and the same per query for queries that run longer
+  # than a second (system.query_metric_log). Nothing in Obleth reads either,
+  # and merging such wide parts costs about 4 GiB of memory per merge, so
+  # both are off. Turn them on only while diagnosing ClickHouse itself; the
+  # chart then merges them column by column so the cost stays small.
   metricLog: false
   # The server caps its own memory at this fraction of the container limit
   # (the image default is 0.9). The rest is headroom for memory ClickHouse

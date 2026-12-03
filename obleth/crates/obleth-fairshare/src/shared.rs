@@ -102,6 +102,16 @@ pub struct SlotClaim {
     /// slots: the pool's other held slots are freed first, and none is held
     /// there while such claims keep coming.
     pub starving: bool,
+    /// The slots of the model's pool kept for background work while it waits
+    /// ([`crate::background_floor`]). A background claim may take a slot
+    /// while its pool holds fewer, even while an interactive request waits;
+    /// an interactive claim leaves that many free for its background pool
+    /// while that pool is marked as waited on. 0: none, as before.
+    pub floor: usize,
+    /// The model's whole pool, interactive and background together: what a
+    /// background claim under its floor is checked against, since its own
+    /// `pool_cap` is only its share.
+    pub model_cap: usize,
 }
 
 /// A finished request's slot to keep for its session's next step.
@@ -660,16 +670,29 @@ impl SharedSlots for InMemorySlots {
         // its model or on the ceiling anywhere, as the Redis backend does.
         let now = Instant::now();
         let marked = |s: &MemState, mark: &str| s.waiting.get(mark).is_some_and(|t| *t > now);
-        let yield_to_interactive = claim.background
-            && (claim.sibling.as_deref().is_some_and(|sib| marked(&s, sib)) || marked(&s, ""));
+        // Background work under its floor does not step aside, and an
+        // interactive claim leaves the floor free while its background pool
+        // waits, so background work on a full model still moves.
         let slots = claim.slots.max(1);
         let own = s.count(&pf);
-        let used = own
-            + claim
-                .sibling
-                .as_deref()
-                .map_or(0, |sib| s.count(&pool_field(sib)));
-        let fits = used + slots <= claim.pool_cap || (own == 0 && used < claim.pool_cap);
+        let sib = claim
+            .sibling
+            .as_deref()
+            .map_or(0, |sib| s.count(&pool_field(sib)));
+        let under_floor =
+            claim.background && own + slots <= claim.floor && own + sib + slots <= claim.model_cap;
+        let yield_to_interactive = claim.background
+            && !under_floor
+            && (claim.sibling.as_deref().is_some_and(|sib| marked(&s, sib)) || marked(&s, ""));
+        let reserved =
+            if !claim.background && claim.sibling.as_deref().is_some_and(|sib| marked(&s, sib)) {
+                sib.max(claim.floor)
+            } else {
+                sib
+            };
+        let used = own + reserved;
+        let fits =
+            under_floor || used + slots <= claim.pool_cap || (own == 0 && used < claim.pool_cap);
         let outcome = if !live {
             AcquireOutcome::NotRegistered
         } else if let Some(id) = held {

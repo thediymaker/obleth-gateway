@@ -1070,6 +1070,7 @@ async fn handler_inner(
     // client that leaves mid fan-out settles as unbilled 499 and refunds.
     let mut accounting = proxy::StreamAccounting {
         state: state.clone(),
+        pardon: permit.pardon(),
         request_id,
         resolved: resolved.clone(),
         meta: req_meta.clone(),

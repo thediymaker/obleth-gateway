@@ -260,11 +260,26 @@ pub(crate) struct StreamAccounting {
     pub(crate) modality_cost: f64,
     pub(crate) energy: crate::energy::RequestEnergy,
     pub(crate) holds: TermHolds,
+    /// Keeps the request's fairshare bill as charged when it fails on the
+    /// platform's side (see [`platform_fault`]).
+    pub(crate) pardon: obleth_fairshare::Pardon,
+}
+
+/// Whether a failure of `class` was the platform's doing, so the slot time
+/// the request held is pardoned in fairshare rather than billed to its key:
+/// a model server that failed, stalled or could not be reached. A client
+/// that left, or sent what the model could not take, keeps its bill.
+pub(crate) fn platform_fault(class: obleth_config::ErrorClass) -> bool {
+    use obleth_config::ErrorClass::*;
+    matches!(class, UpstreamTimeout | UpstreamError | Network | Gateway)
 }
 
 impl StreamAccounting {
     /// Record why the request failed, for its ledger row.
     pub(crate) fn fail(&mut self, class: obleth_config::ErrorClass, reason: &str) {
+        if platform_fault(class) {
+            self.pardon.grant();
+        }
         self.meta.failure = Some(obleth_config::Failure::new(class, reason));
     }
 
@@ -826,6 +841,19 @@ pub(crate) fn finalize(
 mod tests {
     use super::*;
     use crate::proxy::lifecycle_tests::{content_event, squash};
+
+    /// Slot time a model server failure or stall cost is pardoned; what the
+    /// client did is not.
+    #[test]
+    fn only_the_platforms_failures_pardon_slot_time() {
+        use obleth_config::ErrorClass::*;
+        for class in [UpstreamTimeout, UpstreamError, Network, Gateway] {
+            assert!(platform_fault(class), "{class:?}");
+        }
+        for class in [ClientInput, ClientCancel, Retired, Limit, Capacity] {
+            assert!(!platform_fault(class), "{class:?}");
+        }
+    }
 
     #[test]
     fn only_a_streamed_reply_records_a_first_token() {

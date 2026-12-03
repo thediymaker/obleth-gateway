@@ -221,6 +221,8 @@ is on, its merges run column by column (the vertical algorithm), which keeps
 the peak to tens of MiB. The server's own memory cap is set to
 clickhouse.memoryRatio of the container limit instead of the image's 0.9, so
 a runaway allocation fails inside ClickHouse before the kernel kills the pod.
+query_metric_log, which ClickHouse 26 adds, is the same wide row once a second
+for each query that runs longer than a second, and follows the same switch.
 */}}
 {{- define "obleth.clickhouseConfig" -}}
 {{- /* An upgrade with --reuse-values from a chart before this setting carries no key: use the default. */ -}}
@@ -246,14 +248,15 @@ a runaway allocation fails inside ClickHouse before the kernel kills the pod.
     <mark_cache_size>268435456</mark_cache_size>
     <index_mark_cache_size>67108864</index_mark_cache_size>
     <uncompressed_cache_size>0</uncompressed_cache_size>
-{{- range list "query_log" "query_thread_log" "query_views_log" "part_log" "trace_log" "text_log" "metric_log" "error_log" "asynchronous_metric_log" "processors_profile_log" "backup_log" }}
-{{- if and (eq . "metric_log") (not $.Values.clickhouse.metricLog) }}
-    <metric_log remove="remove"/>
+{{- $wide := list "metric_log" "query_metric_log" }}
+{{- range list "query_log" "query_thread_log" "query_views_log" "part_log" "trace_log" "text_log" "metric_log" "query_metric_log" "error_log" "asynchronous_metric_log" "processors_profile_log" "backup_log" "background_schedule_pool_log" }}
+{{- if and (has . $wide) (not $.Values.clickhouse.metricLog) }}
+    <{{ . }} remove="remove"/>
 {{- else }}
     <{{ . }}>
         <partition_by>event_date</partition_by>
         <ttl>event_date + INTERVAL {{ $days }} DAY DELETE</ttl>
-        {{- if eq . "metric_log" }}
+        {{- if has . $wide }}
         <settings>ttl_only_drop_parts = 1, vertical_merge_algorithm_min_rows_to_activate = 1, vertical_merge_algorithm_min_columns_to_activate = 1</settings>
         {{- else }}
         <settings>ttl_only_drop_parts = 1</settings>

@@ -3,6 +3,18 @@
 
 use super::*;
 
+/// What a model's other pool holds, waits for and keeps (see
+/// [`Scheduler::sibling_load`]).
+#[derive(Default)]
+struct SiblingLoad {
+    in_flight: usize,
+    queued: usize,
+    floor: usize,
+    /// `None`: the other pool does not exist on this replica, though it may
+    /// on another (see [`Pool::claim`]).
+    claim_floor: Option<usize>,
+}
+
 pub(crate) enum Ctl {
     Admit {
         pool: PoolKey,
@@ -16,6 +28,9 @@ pub(crate) enum Ctl {
         pool: PoolKey,
         session: Option<String>,
         slots: usize,
+        /// How long the request held its slot, and what it was billed.
+        held: Duration,
+        charged: u32,
     },
     Snapshot {
         /// Include each pool's tenants and keys.
@@ -180,23 +195,37 @@ impl Scheduler {
         replica_share(self.capacity.max_in_flight(), self.divisor)
     }
 
-    /// What the same model's other pool holds and has waiting here.
-    fn sibling_load(&self, key: &PoolKey) -> (usize, usize) {
+    /// What the same model's other pool holds and has waiting here, and the
+    /// floor it keeps ([`Pool::floor_at`]): in this replica's pool, and in
+    /// the whole model's for claims on the shared backend.
+    fn sibling_load(&self, key: &PoolKey) -> SiblingLoad {
         key.sibling()
             .and_then(|s| self.pools.get(&s))
-            .map(|p| (p.slots, p.queued_total))
-            .unwrap_or((0, 0))
+            .map(|p| {
+                let (floor, claim_floor) = p.floors();
+                SiblingLoad {
+                    in_flight: p.slots,
+                    queued: p.queued_total,
+                    floor,
+                    claim_floor: Some(claim_floor),
+                }
+            })
+            .unwrap_or_default()
     }
 
     /// The slots `key`'s pool may fill now (see [`Pool::effective_with`]).
-    fn effective_of(&self, key: &PoolKey, headroom: usize, ceiling: usize) -> Option<usize> {
-        let pool = self.pools.get(key)?;
-        let (sibling_in_flight, sibling_queued) = self.sibling_load(key);
+    /// Also notes whether the pool is yielding (see [`Pool::fits`]).
+    fn effective_of(&mut self, key: &PoolKey, headroom: usize, ceiling: usize) -> Option<usize> {
+        let sibling = self.sibling_load(key);
+        let in_flight = self.in_flight;
+        let pool = self.pools.get_mut(key)?;
+        pool.set_yielding(sibling.queued);
         Some(pool.effective_with(
             headroom,
-            sibling_in_flight,
-            sibling_queued,
-            self.in_flight,
+            sibling.in_flight,
+            sibling.queued,
+            sibling.floor,
+            in_flight,
             ceiling,
         ))
     }
@@ -300,7 +329,7 @@ impl Scheduler {
                     }
                     PoolKey::Unrouted => None,
                 };
-                let (sibling_in_flight, sibling_queued) = self.sibling_load(&key);
+                let sibling = self.sibling_load(&key);
                 let replica_in_flight = self.in_flight;
                 let shared_mode = self.mode == SlotMode::Shared;
                 let quiescing = self.quiescing();
@@ -331,10 +360,12 @@ impl Scheduler {
                     self.publish_stats();
                     return;
                 }
+                pool.set_yielding(sibling.queued);
                 let effective = pool.effective_with(
                     headroom,
-                    sibling_in_flight,
-                    sibling_queued,
+                    sibling.in_flight,
+                    sibling.queued,
+                    sibling.floor,
                     replica_in_flight,
                     ceiling,
                 );
@@ -362,7 +393,12 @@ impl Scheduler {
                 pool: pool_key,
                 session,
                 slots,
+                held,
+                charged,
             } => {
+                if let Some(pool) = self.pools.get_mut(&pool_key) {
+                    pool.settle(tenant, key, charged, held, slots);
+                }
                 // In shared mode the slot is the backend's, so a hold is kept
                 // there, where the session's next step can take it from any
                 // replica. Not while a quiesced reconcile holds releases back.
@@ -829,10 +865,11 @@ impl Scheduler {
                     continue;
                 }
                 let headroom = ceiling.saturating_sub(self.in_flight);
-                let Some(effective) = self.effective_of(key, headroom, ceiling) else {
+                let key = key.clone();
+                let Some(effective) = self.effective_of(&key, headroom, ceiling) else {
                     continue;
                 };
-                let key = key.clone();
+                let sibling_floor = self.sibling_load(&key).claim_floor;
                 let Some(pool) = self.pools.get_mut(&key) else {
                     continue;
                 };
@@ -847,7 +884,15 @@ impl Scheduler {
                 let id = self.next_op_id;
                 self.next_op_id += 1;
                 let holds = pool.affinity.holds_on();
-                let claim = pool.claim(tenant, key_id, &waiter, global_cap, holds, false);
+                let claim = pool.claim(
+                    tenant,
+                    key_id,
+                    &waiter,
+                    global_cap,
+                    sibling_floor,
+                    holds,
+                    false,
+                );
                 pool.pending.insert(
                     id,
                     PendingClaim {
@@ -867,6 +912,7 @@ impl Scheduler {
         // replica while the step before it ran on another: each such queued
         // request tries once for the held slot alone, out of queue order.
         for key in self.pool_order.iter() {
+            let sibling_floor = self.sibling_load(key).claim_floor;
             let Some(pool) = self.pools.get_mut(key).filter(|p| p.affinity.holds_on()) else {
                 continue;
             };
@@ -877,7 +923,15 @@ impl Scheduler {
                 };
                 let id = self.next_op_id;
                 self.next_op_id += 1;
-                let claim = pool.claim(tenant, key_id, &waiter, global_cap, true, true);
+                let claim = pool.claim(
+                    tenant,
+                    key_id,
+                    &waiter,
+                    global_cap,
+                    sibling_floor,
+                    true,
+                    true,
+                );
                 pool.pending.insert(
                     id,
                     PendingClaim {
@@ -966,8 +1020,9 @@ impl Scheduler {
                     Admission::Queued
                 };
                 let waited = waiter.enqueued.elapsed();
-                let grant =
-                    Grant::new(tenant, key_id, waiter.session, waiter.jumped).holding(waiter.slots);
+                let grant = Grant::new(tenant, key_id, waiter.session, waiter.jumped)
+                    .holding(waiter.slots)
+                    .costing(waiter.cost);
                 pool.send(grant, waiter.respond, admission, waited);
                 if let Some(s) = self.shared.as_mut() {
                     s.cluster_in_flight = Some(counts.global);
@@ -1288,7 +1343,8 @@ impl Scheduler {
                     continue;
                 }
                 let headroom = ceiling.saturating_sub(self.in_flight);
-                let effective = self.effective_of(&self.pool_order[idx], headroom, ceiling);
+                let key = self.pool_order[idx].clone();
+                let effective = self.effective_of(&key, headroom, ceiling);
                 let (granted, dropped) =
                     match (self.pools.get_mut(&self.pool_order[idx]), effective) {
                         (Some(pool), Some(effective)) => {
