@@ -830,7 +830,10 @@ async fn keys_inside_a_tenant_share_by_key_weight() {
                     .await
                     .unwrap();
                 grants.lock().unwrap().push(key);
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                // Each bill is settled to the slot time held, so the hold must
+                // be long against scheduler jitter: at 5 ms a few ms either way
+                // reordered the grants in about one run in forty.
+                tokio::time::sleep(Duration::from_millis(40)).await;
                 drop(a.permit);
             }));
         }
