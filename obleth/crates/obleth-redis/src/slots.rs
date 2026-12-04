@@ -160,8 +160,8 @@ fn parse_peer_views(reply: redis::Value) -> Result<PeerViews, SlotError> {
 }
 
 /// The totals-hash fields a pool's holdings occupy: every pool together (in
-/// requests), the pool (in slots), and each tenant and key in it (in
-/// requests). Must match the slot scripts.
+/// requests), the pool (in slots), a background pool's requests, and each
+/// tenant and key in it (in requests). Must match the slot scripts.
 fn holding_fields(holdings: &[PoolHoldings]) -> Vec<(String, usize)> {
     let mut fields = Vec::new();
     let global: usize = holdings.iter().map(|h| h.in_flight).sum();
@@ -171,6 +171,9 @@ fn holding_fields(holdings: &[PoolHoldings]) -> Vec<(String, usize)> {
     for h in holdings {
         if h.slots > 0 {
             fields.push((format!("p|{}", h.pool), h.slots));
+        }
+        if h.is_background() {
+            fields.push((format!("n|{}", h.pool), h.in_flight));
         }
         for (tenant, n) in &h.tenants {
             fields.push((format!("t|{}|{tenant}", h.pool), *n));

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FairshareLiveView, ModelPoolView, TenantFairshareView } from "@/lib/obleth";
-import { backgroundRoom, belowShareInPools, countsScope, isBackgroundPool, isWaitingBelowShare, tenantsAboveShare, tenantsBelowShare } from "./fairshare";
+import { backgroundRoom, backgroundRunning, belowShareInPools, countsScope, isBackgroundPool, isWaitingBelowShare, tenantsAboveShare, tenantsBelowShare } from "./fairshare";
 
 const tenant = (id: string, o: Partial<TenantFairshareView> = {}): TenantFairshareView => ({
   tenant_id: id, name: id, fairshare_group: "default", weight: 100, in_flight: 0, queued: 0,
@@ -93,6 +93,17 @@ describe("background pools", () => {
     expect(backgroundRoom(v, "m (background)")).toEqual({ cap: 192, modelCap: 256 });
     expect(backgroundRoom(view([pool("m (background)", 192, [])]), "m (background)")).toEqual({ cap: 192, modelCap: null });
     expect(backgroundRoom(v, "m")).toBeNull();
+  });
+});
+
+describe("backgroundRunning", () => {
+  it("counts the requests a model's background work runs, not their slots", () => {
+    const bg = { ...pool("m (background)", 384, [tenant("b", { in_flight: 11 })]), slots: 49 };
+    const v = view([pool("m", 512, [tenant("a", { in_flight: 461 })]), bg], { mode: "shared" });
+    expect(backgroundRunning(v, "m")).toBe(11);
+    expect(backgroundRunning(v, "m (background)")).toBe(0);
+    expect(backgroundRunning(view([pool("m", 512, [])]), "m")).toBe(0);
+    expect(backgroundRunning(undefined, "m")).toBe(0);
   });
 });
 

@@ -7,7 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, RefreshCw } from "lucide-react";
 import { Select } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { backgroundRoom, countsScope, isWaitingBelowShare, tenantsAboveShare, tenantsBelowShare } from "@/lib/fairshare";
+import { backgroundRoom, backgroundRunning, countsScope, isWaitingBelowShare, tenantsAboveShare, tenantsBelowShare } from "@/lib/fairshare";
 import {
   buildPoolRows,
   groupShares,
@@ -373,6 +373,10 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
   const rows = poolTenantRows(view.tenants);
   const cap = poolRow?.cap || view.max_in_flight;
   const running = poolRow?.inFlight ?? view.global_in_flight;
+  // Background work runs on the same servers: one slot per request.
+  const background = backgroundRunning(raw, poolRow?.model);
+  const free = Math.max(0, cap - running - background);
+  const runningDetail = free === 0 ? "Every slot is taken" : `${formatNumber(free)} free${shared ? " · cluster-wide" : ""}`;
   const waiting = rows.filter((r) => r.tenant.queued > 0);
   const mostWaiting = [...waiting].sort((a, b) => b.tenant.queued - a.tenant.queued)[0];
   const below = rows.filter((r) => r.standing === "next");
@@ -386,7 +390,7 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
   return (
     <>
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label="Running" value={<>{formatNumber(running)} <span className="text-sm font-normal text-muted-foreground">of {formatNumber(cap)} slots</span></>} meter={[running, cap]} detail={running >= cap ? "Every slot is taken" : `${formatNumber(Math.max(0, cap - running))} free${shared ? " · cluster-wide" : ""}`} />
+        <Tile label="Running" value={<>{formatNumber(running)} <span className="text-sm font-normal text-muted-foreground">of {formatNumber(cap)} slots</span></>} meter={[running, cap]} detail={background > 0 ? `${runningDetail} · ${formatNumber(background)} running as background work` : runningDetail} />
         <Tile label="Waiting" value={formatNumber(view.global_queued)} emphasis={view.global_queued > 0} detail={waiting.length ? `From ${waiting.length} tenant${waiting.length === 1 ? "" : "s"} · ${mostWaiting.tenant.queued} from ${mostWaiting.tenant.name}` : "Nothing waiting"} />
         <Tile label="Below fair share" value={`${below.length} tenant${below.length === 1 ? "" : "s"}`} detail={below.length ? `${below.map((r) => r.tenant.name).join(" and ")} ${below.length === 1 ? "is" : "are"} next in line` : "No one is short of their share"} />
         <Tile label="Above fair share" value={aboveTotal ? `+${aboveTotal}` : "0"} detail={above.length ? `${above[0].tenant.name}${above.length > 1 ? ` and ${above.length - 1} more` : ""}, borrowed while there was room` : "No one is over their share"} />

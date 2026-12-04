@@ -270,11 +270,14 @@ return { tokens, cost }
 //   limit, `g` for every pool together, `p|<pool>` per pool, and
 //   `t|<pool>|<tenant>` and `k|<pool>|<key>` per tenant and key in a pool,
 //   all counting requests except `p|<pool>`, which counts slots: one per
-//   request, or more for a background request with a long prompt,
+//   request, or more for a background request with a long prompt; a
+//   background pool also counts its requests in `n|<pool>`, since each runs
+//   as one sequence on the model's servers whatever slots it holds;
 //   plus wait markers (`w|<pool>`, and `w` for the global ceiling) holding
-//   the Redis time until which some replica is waiting for a slot there, and
-//   starving markers (`wa|<pool>`) until which a request there has waited
-//   too long for slots to be held;
+//   the Redis time until which some replica is waiting for a slot there,
+//   with `ws|<pool>` the slots of the last background request refused there,
+//   and starving markers (`wa|<pool>`) until which a request there has
+//   waited too long for slots to be held;
 // - one holdings hash per replica (`obleth:fairshare:held:<instance>`) with
 //   the same count fields for what that replica holds;
 // - one holdings hash per held slot (`obleth:fairshare:hold:<id>`, session
@@ -329,7 +332,7 @@ local function wake(totals, pool, channel, now)
   if wp > now or wg > now then
     redis.call('PUBLISH', channel, pool)
   end
-  if wp ~= 0 and wp <= now then redis.call('HDEL', totals, 'w|' .. pool) end
+  if wp ~= 0 and wp <= now then redis.call('HDEL', totals, 'w|' .. pool, 'ws|' .. pool) end
   if wg ~= 0 and wg <= now then redis.call('HDEL', totals, 'w') end
 end
 local function reclaim(totals, held, channel, now)
@@ -480,7 +483,8 @@ return out
 /// ARGV[16] = '1' for a background claim: any refusal marks only its own
 /// pool as waited on, never the global ceiling
 /// ARGV[17] = slots the claim takes in the pool (missing: 1); the global,
-/// tenant and key counts take one whatever it is
+/// tenant and key counts take one whatever it is, and so does a background
+/// pool's request count (`n|<pool>`)
 /// ARGV[18] = the model's background floor (missing: 0, none), ARGV[19] =
 /// the model's whole pool, interactive and background together
 ///
@@ -503,10 +507,19 @@ return out
 /// interactive pool (ARGV[15]) or the global ceiling is marked as waited on
 /// on any replica: a slot freed while an interactive request waits anywhere
 /// goes to that request, never to background work that reached it first;
-/// except under the floor (ARGV[18]): a background claim whose pool holds
-/// fewer slots takes one if the whole model (ARGV[19]) has room, and an
-/// interactive claim counts its background pool as holding at least the
-/// floor while that pool is marked as waited on.
+/// except under the floor (ARGV[18]): a background claim that keeps its pool
+/// within the floor takes a slot if the whole model (ARGV[19]) has room for
+/// one more request.
+///
+/// The model's room counts requests, since each runs as one sequence on its
+/// servers: an interactive claim counts its background pool by the requests
+/// it runs (`n|<pool>`; its slots where an older replica kept no count),
+/// not by the slots their prompts take there, which only bound the
+/// background pool's own share and floor. While the background pool is
+/// marked as waited on and the request refused there last (`ws|<pool>`)
+/// would fit within its floor, the interactive claim also leaves one free
+/// for it, so background work on a full model still moves, without slots
+/// standing empty for a request that could not take them.
 ///
 /// Returns `{code, pool count, global count}`, counts after the call. Codes:
 /// 1 granted, 2 took over a held slot, 3 no slot held (claim for a held
@@ -533,9 +546,10 @@ if ARGV[14] == '1' then
   redis.call('HSET', totals, 'wa|' .. pool, now + tonumber(ARGV[9]))
   free_pool_holds(totals, KEYS[4], ARGV[10], ARGV[11], now, pool, ARGV[12])
 end
-local c = redis.call('HMGET', totals, 'g', pf, tf, kf)
+local c = redis.call('HMGET', totals, 'g', pf, tf, kf, 'n|' .. pool)
 local g, p = tonumber(c[1]) or 0, tonumber(c[2]) or 0
 local tn, kn = tonumber(c[3]) or 0, tonumber(c[4]) or 0
+local pn = tonumber(c[5]) or p
 
 if ARGV[12] ~= '' then
   local hold = ARGV[10] .. ARGV[12]
@@ -559,24 +573,31 @@ if ARGV[12] ~= '' then
 end
 
 local tcap, kcap = tonumber(ARGV[7]), tonumber(ARGV[8])
+local background = ARGV[16] == '1'
 local slots = math.max(1, tonumber(ARGV[17] or '1') or 1)
-local sib = 0
+-- The model's other pool: the slots it holds, the requests it runs, and,
+-- for a background pool, whether it waits and for how many slots.
+local sib, sibn, sibw, sibws = 0, 0, 0, 1
 if ARGV[15] ~= '' then
-  sib = tonumber(redis.call('HGET', totals, 'p|' .. ARGV[15])) or 0
+  local s = redis.call('HMGET', totals, 'p|' .. ARGV[15], 'n|' .. ARGV[15],
+    'w|' .. ARGV[15], 'ws|' .. ARGV[15])
+  sib = tonumber(s[1]) or 0
+  sibn = tonumber(s[2]) or sib
+  sibw = tonumber(s[3]) or 0
+  sibws = tonumber(s[4]) or 1
 end
 local code = 1
 local yield = false
 local floor = tonumber(ARGV[18] or '0') or 0
-local under_floor = ARGV[16] == '1' and p + slots <= floor
-  and p + sib + slots <= (tonumber(ARGV[19] or '0') or 0)
-if ARGV[16] == '1' and not under_floor then
+local under_floor = background and p + slots <= floor
+  and pn + sibn + 1 <= (tonumber(ARGV[19] or '0') or 0)
+if background and not under_floor then
   local w = redis.call('HMGET', totals, 'w|' .. ARGV[15], 'w')
   yield = (tonumber(w[1]) or 0) > now or (tonumber(w[2]) or 0) > now
 end
-local reserved = sib
-if ARGV[16] ~= '1' and ARGV[15] ~= '' and floor > sib then
-  local bw = tonumber(redis.call('HGET', totals, 'w|' .. ARGV[15])) or 0
-  if bw > now then reserved = floor end
+local reserved = sibn
+if not background and sibw > now and sib + sibws <= floor then
+  reserved = sibn + 1
 end
 local pcap = tonumber(ARGV[5])
 local fits = under_floor or p + reserved + slots <= pcap or (p == 0 and reserved < pcap)
@@ -587,12 +608,15 @@ elseif kcap > 0 and kn >= kcap then code = -3
 end
 if code ~= 1 then
   local mark = 'w|' .. pool
-  if code == -1 and ARGV[16] ~= '1' then mark = 'w' end
+  if code == -1 and not background then mark = 'w' end
   redis.call('HSET', totals, mark, now + tonumber(ARGV[9]))
+  if background then redis.call('HSET', totals, 'ws|' .. pool, slots) end
   return { code, p, g }
 end
 
-for _, f in ipairs({ 'g', tf, kf }) do
+local counted = { 'g', tf, kf }
+if background then counted[4] = 'n|' .. pool end
+for _, f in ipairs(counted) do
   redis.call('HINCRBY', totals, f, 1)
   redis.call('HINCRBY', held, f, 1)
 end
@@ -609,8 +633,9 @@ return { 1, p + slots, g + 1 }
 /// channel, ARGV[5] = the same model's other pool ('' for none),
 /// ARGV[6] = the slots its claim took in the pool (missing: 1)
 ///
-/// The pool count drops by ARGV[6] and the global, tenant and key counts by
-/// one, each only as far as this replica's holdings still record it, so a
+/// The pool count drops by ARGV[6] and the global, tenant and key counts
+/// (and a background pool's request count) by one, each only as far as
+/// this replica's holdings still record it, so a
 /// release after a reclaim or a reconcile that already dropped the slot
 /// frees nothing twice. Publishes the pool id when a slot
 /// was freed and someone is waiting on the pool or the ceiling, and the
@@ -625,7 +650,7 @@ local pool = ARGV[1]
 local pf = 'p|' .. pool
 local slots = math.max(1, tonumber(ARGV[6] or '1') or 1)
 local freed = 0
-for _, f in ipairs({ 'g', pf, 't|' .. pool .. '|' .. ARGV[2], 'k|' .. pool .. '|' .. ARGV[3] }) do
+for _, f in ipairs({ 'g', pf, 't|' .. pool .. '|' .. ARGV[2], 'k|' .. pool .. '|' .. ARGV[3], 'n|' .. pool }) do
   local h = tonumber(redis.call('HGET', held, f)) or 0
   if h > 0 then
     local n = 1
@@ -667,8 +692,9 @@ return { freed, tonumber(c[1]) or 0, tonumber(c[2]) or 0 }
 /// ARGV[8] held and nothing is held under the id yet, the slot's counts
 /// move from this replica's
 /// holdings to the held slot's hash, which also counts `h|<pool>` (in the
-/// totals too), and the id is scored by expiry. The totals' `g`, `p|`, `t|`
-/// and `k|` stay as they are: a held slot still counts against every limit.
+/// totals too), and the id is scored by expiry. The totals' `g`, `p|`, `t|`,
+/// `k|` and `n|` stay as they are: a held slot still counts against every
+/// limit.
 /// A hold while the pool is waited on adds one to the session's count, one
 /// while nobody waits clears it. Otherwise the slot is released exactly as
 /// `SLOT_RELEASE` does and the count is cleared: the session has given way.
@@ -697,7 +723,7 @@ local waited = (tonumber(w[1]) or 0) > now or (tonumber(w[2]) or 0) > now
 local starving = (tonumber(w[3]) or 0) > now
 if w[3] and not starving then redis.call('HDEL', totals, 'wa|' .. pool) end
 local run = tonumber(redis.call('HGET', chain, ARGV[6])) or 0
-local fields = { 'g', pf, 't|' .. pool .. '|' .. ARGV[2], 'k|' .. pool .. '|' .. ARGV[3] }
+local fields = { 'g', pf, 't|' .. pool .. '|' .. ARGV[2], 'k|' .. pool .. '|' .. ARGV[3], 'n|' .. pool }
 local hold = ARGV[5] .. ARGV[6]
 
 if chained
