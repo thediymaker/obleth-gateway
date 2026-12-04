@@ -194,7 +194,6 @@ async fn hierarchical_group_gets_reserved_slot() {
         let adm = fs
             .admit(
                 AdmitRequest::new(chatbot, "chat-model", 10)
-                    .key_cap(64)
                     .weight(500)
                     .group("chatbot", 500),
             )
@@ -207,7 +206,6 @@ async fn hierarchical_group_gets_reserved_slot() {
     let api_handle = tokio::spawn(async move {
         fs2.admit(
             AdmitRequest::new(api, "api-model", 10)
-                .key_cap(64)
                 .weight(50)
                 .group("api", 50),
         )
@@ -243,7 +241,6 @@ async fn hierarchical_group_slots_split_across_tenants() {
 
     let request = |tenant| {
         AdmitRequest::new(tenant, "chat-model", 10)
-            .key_cap(64)
             .weight(500)
             .group("chatbot", 500)
     };
@@ -455,12 +452,10 @@ async fn hierarchical_backlogged_group_borrows_idle_sibling_slots() {
     let big = Uuid::new_v4();
     let small = Uuid::new_v4();
 
-    // The keys may hold the whole pool: this is about the groups' shares.
     let req = |tenant: Uuid, group: &'static str, gw: i64| {
         AdmitRequest::new(tenant, "m", 10)
             .weight(100)
             .group(group, gw)
-            .key_cap(8)
     };
 
     // High-weight group: active, but holding only 1 of the ~7 slots it is due.
@@ -530,7 +525,6 @@ async fn lender_reclaims_borrowed_slots_as_they_drain() {
 
     let req = |tenant: Uuid, group: &'static str, gw: i64| {
         AdmitRequest::new(tenant, "m", 10)
-            .key_cap(64)
             .weight(100)
             .group(group, gw)
     };
@@ -600,7 +594,6 @@ async fn borrowed_slots_accrue_served_tokens() {
         AdmitRequest::new(tenant, "m", cost)
             .weight(100)
             .group(group, gw)
-            .key_cap(8)
     };
 
     let _big = fs
@@ -718,11 +711,12 @@ async fn model_without_cap_gets_the_default_pool_size() {
     );
 }
 
-/// A key with no cap of its own may fill three quarters of a model, so a
-/// key arriving after it starts at once instead of waiting for one of the
-/// backlog's requests to finish. A cap set on the key wins over the default.
+/// A key with no cap of its own may fill every free slot of a model: an
+/// idle slot is never held back while a request waits for it. A key arriving
+/// after it is first in line for the next slot that frees. A cap set on the
+/// key still binds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_key_without_a_cap_leaves_a_quarter_of_the_model_free() {
+async fn a_key_without_a_cap_may_fill_the_model() {
     let cap = Arc::new(StaticCapacity::new(8));
     let fs = FairShare::start(cap, FairshareAlgorithm::Weighted, 8);
     let tenant = Uuid::new_v4();
@@ -733,33 +727,45 @@ async fn a_key_without_a_cap_leaves_a_quarter_of_the_model_free() {
             .model_cap(8)
     };
     let mut held = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..8 {
         held.push(fs.admit(req(backlog)).await.expect("admit").permit);
     }
     let fs_wait = fs.clone();
-    let seventh = tokio::spawn(async move { fs_wait.admit(req(backlog)).await });
+    let ninth = tokio::spawn(async move { fs_wait.admit(req(backlog)).await });
     wait_for_queued(&fs, "m", 1).await;
-    let other = tokio::time::timeout(Duration::from_millis(500), fs.admit(req(Uuid::new_v4())))
-        .await
-        .expect("a newcomer starts at once")
-        .expect("admit");
-    assert!(!seventh.is_finished(), "the backlog waits at its share");
-    drop(other);
+    let fs_other = fs.clone();
+    let newcomer = tokio::spawn(async move { fs_other.admit(req(Uuid::new_v4())).await });
+    wait_for_queued(&fs, "m", 2).await;
     held.pop();
-    let seventh = tokio::time::timeout(Duration::from_secs(2), seventh)
+    let other = tokio::time::timeout(Duration::from_secs(2), newcomer)
+        .await
+        .expect("the newcomer takes the freed slot")
+        .expect("join")
+        .expect("admit");
+    assert!(
+        !ninth.is_finished(),
+        "the backlog waits behind the newcomer"
+    );
+    drop(other);
+    let ninth = tokio::time::timeout(Duration::from_secs(2), ninth)
         .await
         .expect("the backlog's next request follows a release")
         .expect("join")
         .expect("admit");
-    drop(seventh);
+    drop(ninth);
     drop(held);
-    // An explicit cap on the key, however large, replaces the default.
-    let uncapped = |key| req(key).key_cap(8);
-    let mut all = Vec::new();
-    for _ in 0..8 {
-        all.push(fs.admit(uncapped(backlog)).await.expect("admit").permit);
+    // A cap set on the key binds below the pool.
+    let capped = move |key| req(key).key_cap(6);
+    let mut six = Vec::new();
+    for _ in 0..6 {
+        six.push(fs.admit(capped(backlog)).await.expect("admit").permit);
     }
-    assert_eq!(all.len(), 8);
+    let fs_wait = fs.clone();
+    let seventh = tokio::spawn(async move { fs_wait.admit(capped(backlog)).await });
+    wait_for_queued(&fs, "m", 1).await;
+    assert!(!seventh.is_finished(), "the key waits at its own cap");
+    drop(six);
+    seventh.await.expect("join").expect("admit");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1690,7 +1696,7 @@ async fn shrinking_keeps_in_flight_and_stops_admitting() {
         8,
     );
     let t = Uuid::new_v4();
-    let req = move || AdmitRequest::new(t, "m", 1).key_cap(64).model_cap(8);
+    let req = move || AdmitRequest::new(t, "m", 1).model_cap(8);
     let mut permits = admit_fast(&fs, 8, req).await;
 
     fs.set_replicas(2);
@@ -1724,8 +1730,6 @@ async fn shrinking_keeps_in_flight_and_stops_admitting() {
 
 /// Growing dispatches waiters at once, without waiting for a release.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-// Keys here may fill their pools (`key_cap`): the tests are about pool
-// sizes and groups, not the default key cap.
 async fn growing_wakes_waiters() {
     let fs = FairShare::start(
         Arc::new(StaticCapacity::new(64)),
@@ -1734,7 +1738,7 @@ async fn growing_wakes_waiters() {
     );
     fs.set_replicas(4);
     let t = Uuid::new_v4();
-    let req = move || AdmitRequest::new(t, "m", 1).key_cap(64).model_cap(8);
+    let req = move || AdmitRequest::new(t, "m", 1).model_cap(8);
     let permits = admit_fast(&fs, 2, req).await;
     let mut waiters = Vec::new();
     for n in 1..=3 {
@@ -1865,7 +1869,7 @@ async fn model_caps_set_from_outside_resize_the_pool() {
     );
     let t = Uuid::new_v4();
     // The route says 2; the override (say, discovered from the backend) says 4.
-    let req = move || AdmitRequest::new(t, "m", 1).key_cap(64).model_cap(2);
+    let req = move || AdmitRequest::new(t, "m", 1).model_cap(2);
     fs.set_model_caps([("m".to_string(), 4)].into());
     let mut permits = admit_fast(&fs, 4, req).await;
     let snap = fs.snapshot().await.unwrap();

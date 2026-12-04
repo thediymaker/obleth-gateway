@@ -249,31 +249,6 @@ pub fn background_floor(cap: usize) -> usize {
     background_cap(cap, BACKGROUND_FLOOR_SHARE).max(1)
 }
 
-/// The share of a model's pool one key may hold while it has no cap of its
-/// own (see [`key_share_cap`]).
-pub const DEFAULT_KEY_SHARE: f64 = 0.75;
-
-/// The most slots of an interactive pool of `cap` one key may hold when no
-/// cap is configured for it: [`DEFAULT_KEY_SHARE`] of the pool, rounded up,
-/// so a pool of three or fewer slots is not capped at all. Fair queueing
-/// hands out slots as they free and never takes one back, so a key that
-/// filled a model while nobody else wanted it would keep it for as long as
-/// its requests run, and everyone arriving after it would wait for the
-/// next slot to free. This keeps the rest free for them to start at once.
-/// A cap configured on the key, higher or lower, wins; background pools
-/// have their share instead. Applied to a replica's pool locally and to
-/// the whole model's pool in the shared backend, each from its own size.
-pub fn key_share_cap(cap: usize) -> usize {
-    (cap as f64 * DEFAULT_KEY_SHARE).ceil() as usize
-}
-
-/// [`key_share_cap`] as a limit: `None` where it would not bind, so a key
-/// in a small pool is not treated as capped.
-pub fn key_share_limit(cap: usize) -> Option<usize> {
-    let share = key_share_cap(cap);
-    (share < cap).then_some(share)
-}
-
 /// The end user a scheduler key stands for. When a key with per-end-user
 /// fairshare admits on behalf of one of its users, the scheduler key is
 /// derived from the real key and the end user, so each user queues on their

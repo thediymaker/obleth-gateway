@@ -67,18 +67,7 @@ impl Sim {
         self.queue_req(AdmitRequest::new(tenant, "m", cost).key(key, 100));
     }
 
-    /// A request with no key cap of its own may fill the pool: these tests
-    /// are about the order of service, not the default key cap. Pools the
-    /// default would not bind in are left alone.
-    fn may_fill(&self, req: AdmitRequest) -> AdmitRequest {
-        match (req.key_max_in_flight, key_share_limit(self.pool.cap)) {
-            (None, Some(_)) => req.key_cap(self.pool.cap),
-            _ => req,
-        }
-    }
-
     fn queue_req(&mut self, req: AdmitRequest) {
-        let req = self.may_fill(req);
         self.pool.track_meta(&req);
         let (respond, admitted) = oneshot::channel();
         self.pool.enqueue(req, respond, Instant::now(), false);
@@ -101,7 +90,6 @@ impl Sim {
     /// Admit `req` straight into a free slot, as the admit path does
     /// when nothing is queued, and finish it at once.
     fn fast(&mut self, req: AdmitRequest) {
-        let req = self.may_fill(req);
         self.pool.track_meta(&req);
         assert!(self.pool.can_grant_immediately(&req, self.pool.cap));
         let (tenant, key) = (req.tenant, req.key);
@@ -1353,7 +1341,7 @@ fn key_held_at_its_cap_gains_no_credit() {
     sim.queue(tenant, capped, 100);
     let grants: Vec<Uuid> = (0..2_000).map(|_| sim.grant()).collect();
     assert!(
-        grants.contains(&capped) && sim.pool.key_cap.get(&capped) != Some(&1),
+        grants.contains(&capped) && !sim.pool.key_cap.contains_key(&capped),
         "the cap was lifted"
     );
     let wait = longest_wait(&grants, busy);
@@ -1817,20 +1805,21 @@ fn intermittent_wait(bot_cap: usize) -> (f64, f64, f64) {
 /// Fair queueing hands out freed slots, and a backlogged key holding most
 /// of a pool frees them slowly: the intermittent keys win every freed slot
 /// yet wait minutes for one. A cap on the backlogged key keeps slots free
-/// for them, for a small part of its throughput.
+/// for them, for a small part of its throughput. Such a cap is set on a
+/// key by hand (`max_in_flight`); a key has none by default.
 #[test]
 fn a_key_cap_keeps_headroom_for_intermittent_keys_beside_a_backlogged_one() {
     let (mean, _, share) = intermittent_wait(96);
     assert!(mean > 60.0, "uncapped: users wait {mean:.0}s on average");
     assert!(share > 0.8, "uncapped: the backlogged key holds {share:.2}");
-    let (mean, p50, share) = intermittent_wait(key_share_cap(96));
+    let (mean, p50, share) = intermittent_wait(72);
     assert!(
         p50 == 0.0 && mean < 5.0,
-        "capped at 75%: users wait {mean:.1}s, median {p50:.1}s"
+        "capped at 72 of 96: users wait {mean:.1}s, median {p50:.1}s"
     );
     assert!(
         share > 0.75,
-        "capped at 75%: the backlogged key still holds {share:.2}"
+        "capped at 72 of 96: the backlogged key still holds {share:.2}"
     );
 }
 

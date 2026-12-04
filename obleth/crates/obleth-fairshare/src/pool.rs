@@ -346,26 +346,11 @@ impl Pool {
             .map(|cap| replica_share(*cap, self.divisor))
     }
 
-    /// The key's enforced cap in this pool: its share of the one configured
-    /// for it, or in an interactive pool the default share of this pool
-    /// ([`key_share_cap`]).
+    /// The key's enforced cap in this pool, if it has one.
     fn key_limit(&self, key: &Uuid) -> Option<usize> {
-        match self.key_cap.get(key) {
-            Some(cap) => Some(replica_share(*cap, self.divisor)),
-            None if self.key.is_background() => None,
-            None => key_share_limit(self.cap),
-        }
-    }
-
-    /// The key's cap in the whole model's pool, for a claim on the shared
-    /// backend: the one configured for it, or in an interactive pool the
-    /// default share ([`key_share_cap`]).
-    fn key_cap_of(&self, key: &Uuid) -> Option<usize> {
-        match self.key_cap.get(key) {
-            Some(cap) => Some(*cap),
-            None if self.key.is_background() => None,
-            None => key_share_limit(self.configured_cap),
-        }
+        self.key_cap
+            .get(key)
+            .map(|cap| replica_share(*cap, self.divisor))
     }
 
     /// Forget every cluster-wide refusal: something may have been freed.
@@ -1344,7 +1329,7 @@ impl Pool {
             sibling: self.key.sibling().map(|k| k.slot_id()),
             background,
             tenant_cap: self.tenant_cap.get(&tenant).copied(),
-            key_cap: self.key_cap_of(&key),
+            key_cap: self.key_cap.get(&key).copied(),
             hold: waiter
                 .session
                 .as_deref()
