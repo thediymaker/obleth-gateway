@@ -1506,6 +1506,150 @@ async fn background_keeps_its_floor_on_a_full_model() {
     drop_test_keys(&store, &keys, &["a", "b"]).await;
 }
 
+/// The model's room counts requests, as its servers run them: long
+/// background prompts hold several slots of the background pool but take
+/// one place each on the model (`n|<pool>`), and while background work
+/// waits, an interactive claim leaves one place free only for a request
+/// that fits within its floor (`ws|<pool>`), never the floor's slots.
+/// Releases and reconciles keep the request count with the slots.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn long_background_prompts_leave_interactive_work_every_other_place() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let keys = replica_test_key();
+    live(&store, &keys, &["a", "b"]).await;
+    let fg = || SlotClaim {
+        sibling: Some("b:r".into()),
+        floor: 4,
+        model_cap: 20,
+        ..claim("m:r", 20, 100)
+    };
+    let bg = |slots| SlotClaim {
+        sibling: Some("m:r".into()),
+        background: true,
+        slots,
+        floor: 4,
+        model_cap: 20,
+        ..claim("b:r", 10, 100)
+    };
+    let release = |c: &SlotClaim| SlotRelease {
+        pool: c.pool.clone(),
+        tenant: c.tenant,
+        key: c.key,
+        slots: c.slots,
+        sibling: c.sibling.clone(),
+    };
+    let acquire = |instance: &'static str, c: SlotClaim| {
+        let (store, keys) = (store.clone(), keys.clone());
+        async move { store.slot_acquire(&keys, instance, &c).await.unwrap().0 }
+    };
+
+    // One long prompt: 3 slots of the background pool, one place on the model.
+    let long = bg(3);
+    assert_eq!(acquire("b", long.clone()).await, AcquireOutcome::Granted);
+    assert_eq!(totals_field(&store, &keys, "p|b:r").await, 3);
+    assert_eq!(totals_field(&store, &keys, "n|b:r").await, 1);
+    let mut people = Vec::new();
+    loop {
+        let c = fg();
+        if acquire("a", c.clone()).await != AcquireOutcome::Granted {
+            break;
+        }
+        people.push(c);
+    }
+    assert_eq!(people.len(), 19, "every place but the long prompt's");
+
+    // A one-slot background request waits (the model is full); it fits
+    // within the floor (3 + 1 of 4), so a freed place is kept for it.
+    let small = bg(1);
+    assert_ne!(acquire("b", small.clone()).await, AcquireOutcome::Granted);
+    assert_eq!(totals_field(&store, &keys, "ws|b:r").await, 1);
+    let freed = people.pop().unwrap();
+    store
+        .slot_release(&keys, "a", &release(&freed))
+        .await
+        .unwrap();
+    assert_ne!(
+        acquire("a", fg()).await,
+        AcquireOutcome::Granted,
+        "kept for background"
+    );
+    assert_eq!(acquire("b", small.clone()).await, AcquireOutcome::Granted);
+
+    // The floor is reached: a background request waiting now could not take
+    // a freed place, so interactive work gets it.
+    assert_ne!(acquire("b", bg(1)).await, AcquireOutcome::Granted);
+    let freed = people.pop().unwrap();
+    store
+        .slot_release(&keys, "a", &release(&freed))
+        .await
+        .unwrap();
+    let c = fg();
+    assert_eq!(
+        acquire("a", c.clone()).await,
+        AcquireOutcome::Granted,
+        "nothing kept"
+    );
+    people.push(c);
+    assert_eq!(totals_field(&store, &keys, "p|b:r").await, 4);
+    assert_eq!(totals_field(&store, &keys, "n|b:r").await, 2);
+    assert_eq!(totals_field(&store, &keys, "g").await, 20);
+
+    // A reconcile rewrites the request count with the slots.
+    let outcome = store
+        .slot_reconcile(
+            &keys,
+            "b",
+            &[PoolHoldings {
+                pool: "b:r".into(),
+                in_flight: 2,
+                slots: 4,
+                tenants: vec![(long.tenant, 1), (small.tenant, 1)],
+                keys: vec![(long.key, 1), (small.key, 1)],
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReconcileOutcome::Synced);
+    assert_eq!(held_field(&store, &keys, "b", "n|b:r").await, 2);
+    assert_eq!(totals_field(&store, &keys, "n|b:r").await, 2);
+
+    // Releases bring the request count back with the slots.
+    for c in [&long, &small] {
+        let (freed, _) = store.slot_release(&keys, "b", &release(c)).await.unwrap();
+        assert!(freed);
+    }
+    assert_eq!(totals_field(&store, &keys, "p|b:r").await, 0);
+    assert_eq!(totals_field(&store, &keys, "n|b:r").await, 0);
+    drop_test_keys(&store, &keys, &["a", "b"]).await;
+}
+
+/// A background pool with no request count (its claims came from a replica
+/// that kept none) counts its slots instead, as before, so a mixed rollout
+/// never overfills the model.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn without_a_request_count_background_counts_its_slots() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let keys = replica_test_key();
+    live(&store, &keys, &["a"]).await;
+    let mut conn = store.conn.clone();
+    let _: () = conn.hset(&keys.totals, "p|b:o", 3).await.unwrap();
+    let fg = || SlotClaim {
+        sibling: Some("b:o".into()),
+        model_cap: 4,
+        ..claim("m:o", 4, 100)
+    };
+    let _one = take_slot(&store, &keys, "a", &fg()).await;
+    let (outcome, _) = store.slot_acquire(&keys, "a", &fg()).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Denied(SlotDenial::Pool));
+    drop_test_keys(&store, &keys, &["a"]).await;
+}
+
 /// A claim from a replica that predates the floor (no floor sent) behaves as
 /// before: background takes nothing while an interactive request waits.
 /// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.

@@ -3,18 +3,6 @@
 
 use super::*;
 
-/// What a model's other pool holds, waits for and keeps (see
-/// [`Scheduler::sibling_load`]).
-#[derive(Default)]
-struct SiblingLoad {
-    in_flight: usize,
-    queued: usize,
-    floor: usize,
-    /// `None`: the other pool does not exist on this replica, though it may
-    /// on another (see [`Pool::claim`]).
-    claim_floor: Option<usize>,
-}
-
 pub(crate) enum Ctl {
     Admit {
         pool: PoolKey,
@@ -204,8 +192,10 @@ impl Scheduler {
             .map(|p| {
                 let (floor, claim_floor) = p.floors();
                 SiblingLoad {
-                    in_flight: p.slots,
+                    slots: p.slots,
+                    requests: p.in_flight,
                     queued: p.queued_total,
+                    next: p.next_slots(floor),
                     floor,
                     claim_floor: Some(claim_floor),
                 }
@@ -220,14 +210,7 @@ impl Scheduler {
         let in_flight = self.in_flight;
         let pool = self.pools.get_mut(key)?;
         pool.set_yielding(sibling.queued);
-        Some(pool.effective_with(
-            headroom,
-            sibling.in_flight,
-            sibling.queued,
-            sibling.floor,
-            in_flight,
-            ceiling,
-        ))
+        Some(pool.effective_with(headroom, &sibling, in_flight, ceiling))
     }
 
     /// The mode the current state calls for (see [`SlotMode`]).
@@ -361,14 +344,7 @@ impl Scheduler {
                     return;
                 }
                 pool.set_yielding(sibling.queued);
-                let effective = pool.effective_with(
-                    headroom,
-                    sibling.in_flight,
-                    sibling.queued,
-                    sibling.floor,
-                    replica_in_flight,
-                    ceiling,
-                );
+                let effective = pool.effective_with(headroom, &sibling, replica_in_flight, ceiling);
                 let fast = headroom > 0 && pool.can_grant_immediately(&req, effective);
                 if shared_mode {
                     // Every admission takes a cluster-wide slot first.

@@ -160,6 +160,26 @@ impl TenantQueue {
 /// [`Pool::settle`]): the rate follows roughly the last few hundred requests.
 const SETTLE_DECAY: f64 = 0.995;
 
+/// What a model's other pool holds, waits for and keeps (see
+/// [`Pool::effective_with`]).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SiblingLoad {
+    /// Slots its requests hold: its requests, or more in a background pool
+    /// with long prompts.
+    pub(crate) slots: usize,
+    /// Requests it runs: each one sequence on the model's servers.
+    pub(crate) requests: usize,
+    pub(crate) queued: usize,
+    /// Slots of the request it would admit next, if any waits.
+    pub(crate) next: Option<usize>,
+    /// Its floor here ([`Pool::floor_at`]).
+    pub(crate) floor: usize,
+    /// Its floor in the whole model's pool, for claims on the shared
+    /// backend. `None`: the other pool does not exist on this replica,
+    /// though it may on another (see [`Pool::claim`]).
+    pub(crate) claim_floor: Option<usize>,
+}
+
 /// One model's scheduling pool: the group → tenant → key share tree.
 ///
 /// The key-level maps (`key_in_flight`, `key_served`, `key_weight`, `key_cap`,
@@ -794,49 +814,69 @@ impl Pool {
         }
     }
 
-    /// The slots this pool may fill now, given the slots the same model's
-    /// other pool holds (`sibling_in_flight`) and what it has waiting
-    /// (`sibling_queued`), and the replica's in-flight total against its
-    /// ceiling.
+    /// The slots this pool may fill now, given what the same model's other
+    /// pool holds and has waiting (`sibling`), and the replica's in-flight
+    /// total against its ceiling.
     ///
-    /// An interactive pool gives up the slots background work holds, and
-    /// while background work waits, at least that pool's floor
-    /// (`sibling_floor`, see [`Pool::floor_at`]). A background pool takes
-    /// nothing new while an interactive request waits, except up to its
-    /// floor, and fills at most its share of the pool and of the ceiling,
-    /// both counting every request in flight; the rest stays free for
-    /// interactive arrivals. See [`Pool::fits`] for a request of several
+    /// The model's room counts requests, since its servers run each as one
+    /// sequence: an interactive pool gives up one slot per request
+    /// background work runs, whatever slots their prompts take in the
+    /// background pool, and while background work waits with a request that
+    /// fits within its floor ([`Pool::floor_at`]), one more for that
+    /// request. A background pool takes nothing new while an interactive
+    /// request waits, except up to its floor while the model has room for
+    /// one more request, and fills at most its share of the pool and of the
+    /// ceiling, both counting every request in flight; the rest stays free
+    /// for interactive arrivals. See [`Pool::fits`] for a request of several
     /// slots.
     pub(crate) fn effective_with(
         &self,
         headroom: usize,
-        sibling_in_flight: usize,
-        sibling_queued: usize,
-        sibling_floor: usize,
+        sibling: &SiblingLoad,
         replica_in_flight: usize,
         ceiling: usize,
     ) -> usize {
         if !self.key.is_background() {
-            let reserved = if sibling_queued > 0 {
-                sibling_in_flight.max(sibling_floor)
-            } else {
-                sibling_in_flight
-            };
+            let next_fits = sibling
+                .next
+                .is_some_and(|next| sibling.slots + next <= sibling.floor);
+            let reserved = sibling.requests + usize::from(sibling.queued > 0 && next_fits);
             return self
                 .cap
                 .saturating_sub(reserved)
                 .min(self.slots.saturating_add(headroom))
                 .max(1);
         }
-        if sibling_queued > 0 {
-            let floor = self.floor_at(self.cap);
-            return self
-                .slots
-                .max(floor.min(self.cap.saturating_sub(sibling_in_flight)));
+        if sibling.queued > 0 {
+            let model_room = self.in_flight + sibling.requests < self.cap;
+            return if model_room {
+                self.slots.max(self.floor_at(self.cap))
+            } else {
+                self.slots
+            };
         }
-        let pool_room = background_cap(self.cap, self.share).saturating_sub(sibling_in_flight);
+        let pool_room = background_cap(self.cap, self.share).saturating_sub(sibling.slots);
         let global_room = background_cap(ceiling, self.share).saturating_sub(replica_in_flight);
         pool_room.min(self.slots.saturating_add(global_room))
+    }
+
+    /// The slots of the request this pool would admit next, were `room`
+    /// slots free: what a background pool waits to fit within its floor.
+    /// `None` with nothing queued.
+    pub(crate) fn next_slots(&self, room: usize) -> Option<usize> {
+        if self.queued_total == 0 {
+            return None;
+        }
+        let tenant = self.pick_tenant(room)?;
+        let key = self.pick_key(&tenant)?;
+        let queue = &self.queues[&tenant].keys[&key];
+        let at = self.affinity.pick(
+            queue
+                .iter()
+                .map(|w| (w.session.as_deref(), w.enqueued, w.passed)),
+            Instant::now(),
+        );
+        Some(self.slots_for(queue[at].slots))
     }
 
     /// A background pool's floor in a model pool of `cap`

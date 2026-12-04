@@ -43,7 +43,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::view::{PeerView, PeerViews, ReplicaView};
-use crate::FairShare;
+use crate::{FairShare, PoolKey};
 
 /// How long a refused claim marks its pool (or the ceiling) as waited on,
 /// as the Redis backend does.
@@ -194,6 +194,14 @@ pub struct PoolHoldings {
     pub slots: usize,
     pub tenants: Vec<(Uuid, usize)>,
     pub keys: Vec<(Uuid, usize)>,
+}
+
+impl PoolHoldings {
+    /// Whether these are a background pool's holdings, which also count
+    /// their requests apart from their slots.
+    pub fn is_background(&self) -> bool {
+        PoolKey::from_slot_id(&self.pool).is_some_and(|k| k.is_background())
+    }
 }
 
 /// The answer to a reconcile.
@@ -357,6 +365,11 @@ fn key_field(pool: &str, key: &Uuid) -> String {
 fn held_field(pool: &str) -> String {
     format!("h|{pool}")
 }
+/// A background pool's requests: each runs as one sequence on the model's
+/// servers, whatever slots its prompt takes in the pool.
+fn requests_field(pool: &str) -> String {
+    format!("n|{pool}")
+}
 const GLOBAL_FIELD: &str = "g";
 
 /// The holdings owner a held slot is recorded under, beside the replicas.
@@ -385,6 +398,8 @@ struct MemState {
     /// Until when someone waits for each pool, by pool id ("" for the
     /// global ceiling), as the Redis wait markers.
     waiting: HashMap<String, Instant>,
+    /// The slots of the last background request refused in each pool.
+    waiting_slots: HashMap<String, usize>,
     /// Until when a request for each pool has waited too long for slots to
     /// be held there, by pool id.
     starving: HashMap<String, Instant>,
@@ -552,6 +567,12 @@ impl InMemoryCluster {
         self.state.lock().unwrap().count(&pool_field(pool))
     }
 
+    /// Cluster-wide requests a background pool runs, whatever slots they
+    /// hold.
+    pub fn background_requests(&self, pool: &str) -> usize {
+        self.state.lock().unwrap().count(&requests_field(pool))
+    }
+
     /// Cluster-wide occupancy of every pool together.
     pub fn global_in_flight(&self) -> usize {
         self.state.lock().unwrap().count(GLOBAL_FIELD)
@@ -671,25 +692,39 @@ impl SharedSlots for InMemorySlots {
         let now = Instant::now();
         let marked = |s: &MemState, mark: &str| s.waiting.get(mark).is_some_and(|t| *t > now);
         // Background work under its floor does not step aside, and an
-        // interactive claim leaves the floor free while its background pool
-        // waits, so background work on a full model still moves.
+        // interactive claim leaves one request free while its background
+        // pool waits with a request that fits within its floor, so
+        // background work on a full model still moves. The model's room
+        // counts requests, as its servers run them, not a background
+        // request's slots.
         let slots = claim.slots.max(1);
         let own = s.count(&pf);
-        let sib = claim
+        let requests = |s: &MemState, pool: &str| {
+            s.totals
+                .get(&requests_field(pool))
+                .copied()
+                .unwrap_or_else(|| s.count(&pool_field(pool)))
+        };
+        let own_requests = requests(&s, &claim.pool);
+        let (sib, sib_requests) = claim
             .sibling
             .as_deref()
-            .map_or(0, |sib| s.count(&pool_field(sib)));
-        let under_floor =
-            claim.background && own + slots <= claim.floor && own + sib + slots <= claim.model_cap;
+            .map_or((0, 0), |sib| (s.count(&pool_field(sib)), requests(&s, sib)));
+        let under_floor = claim.background
+            && own + slots <= claim.floor
+            && own_requests + sib_requests < claim.model_cap;
         let yield_to_interactive = claim.background
             && !under_floor
             && (claim.sibling.as_deref().is_some_and(|sib| marked(&s, sib)) || marked(&s, ""));
-        let reserved =
-            if !claim.background && claim.sibling.as_deref().is_some_and(|sib| marked(&s, sib)) {
-                sib.max(claim.floor)
-            } else {
-                sib
-            };
+        let background_next = claim
+            .sibling
+            .as_deref()
+            .filter(|sib| marked(&s, sib))
+            .map(|sib| s.waiting_slots.get(sib).copied().unwrap_or(1));
+        let reserved = match background_next {
+            Some(next) if !claim.background && sib + next <= claim.floor => sib_requests + 1,
+            _ => sib_requests,
+        };
         let used = own + reserved;
         let fits =
             under_floor || used + slots <= claim.pool_cap || (own == 0 && used < claim.pool_cap);
@@ -713,6 +748,9 @@ impl SharedSlots for InMemorySlots {
             for f in [GLOBAL_FIELD, &tf, &kf] {
                 s.add(&self.instance, f, 1);
             }
+            if claim.background {
+                s.add(&self.instance, &requests_field(&claim.pool), 1);
+            }
             s.add(&self.instance, &pf, slots as isize);
             AcquireOutcome::Granted
         };
@@ -722,6 +760,9 @@ impl SharedSlots for InMemorySlots {
                 _ => claim.pool.clone(),
             };
             s.waiting.insert(mark, Instant::now() + WAIT_MARK);
+            if claim.background {
+                s.waiting_slots.insert(claim.pool.clone(), slots);
+            }
         }
         let c = counts(&s);
         let subs = s.subscribers.clone();
@@ -779,6 +820,7 @@ impl SharedSlots for InMemorySlots {
             pf.clone(),
             tenant_field(&slot.pool, &slot.tenant),
             key_field(&slot.pool, &slot.key),
+            requests_field(&slot.pool),
         ] {
             if mine(&s, &f) > 0 {
                 s.add(&self.instance, &f, -1);
@@ -815,6 +857,7 @@ impl SharedSlots for InMemorySlots {
                 pf.clone(),
                 tenant_field(&slot.pool, &slot.tenant),
                 key_field(&slot.pool, &slot.key),
+                requests_field(&slot.pool),
             ] {
                 let held = s
                     .held
@@ -857,6 +900,13 @@ impl SharedSlots for InMemorySlots {
             for h in &holdings {
                 s.add(&self.instance, &pool_field(&h.pool), h.slots as isize);
                 s.add(&self.instance, GLOBAL_FIELD, h.in_flight as isize);
+                if h.is_background() {
+                    s.add(
+                        &self.instance,
+                        &requests_field(&h.pool),
+                        h.in_flight as isize,
+                    );
+                }
                 for (t, n) in &h.tenants {
                     s.add(&self.instance, &tenant_field(&h.pool, t), *n as isize);
                 }

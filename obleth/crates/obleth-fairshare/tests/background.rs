@@ -8,7 +8,7 @@ use std::time::Duration;
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::{
     AcquireOutcome, AdmitRequest, Admitted, FairShare, InMemoryCluster, PoolKey, SharedSlots,
-    SharedSlotsConfig, SlotClaim, SlotDenial, SlotMode, StaticCapacity,
+    SharedSlotsConfig, SlotClaim, SlotDenial, SlotMode, SlotRelease, StaticCapacity,
 };
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -396,6 +396,99 @@ async fn a_waited_on_interactive_pool_refuses_background_claims() {
     assert_eq!(outcome, AcquireOutcome::Granted);
 }
 
+/// The backend counts the model's room in requests, as its servers run
+/// them: long background prompts hold several slots of the background pool
+/// but leave interactive claims every other place on the model, and while
+/// background work waits, interactive claims leave one place free only for
+/// a request that fits within its floor, never the floor's slots.
+#[tokio::test]
+async fn long_background_prompts_leave_interactive_work_every_other_place() {
+    let cluster = InMemoryCluster::new();
+    let gw = cluster.gateway("gw-a");
+    let (fg_pool, bg_pool) = (interactive().slot_id(), background().slot_id());
+    let fg = || SlotClaim {
+        pool: fg_pool.clone(),
+        tenant: Uuid::new_v4(),
+        key: Uuid::new_v4(),
+        slots: 1,
+        pool_cap: 20,
+        global_cap: 100,
+        sibling: Some(bg_pool.clone()),
+        background: false,
+        tenant_cap: None,
+        key_cap: None,
+        hold: None,
+        redeem_only: false,
+        starving: false,
+        floor: 4,
+        model_cap: 20,
+    };
+    let bg = |slots| SlotClaim {
+        pool: bg_pool.clone(),
+        sibling: Some(fg_pool.clone()),
+        background: true,
+        slots,
+        pool_cap: 10,
+        ..fg()
+    };
+    let release = |c: &SlotClaim| SlotRelease {
+        pool: c.pool.clone(),
+        tenant: c.tenant,
+        key: c.key,
+        slots: c.slots,
+        sibling: c.sibling.clone(),
+    };
+    let granted = |o: (AcquireOutcome, _)| o.0 == AcquireOutcome::Granted;
+
+    // One long prompt: 3 slots of the background pool, one place on the model.
+    let long = bg(3);
+    assert!(granted(gw.acquire(long.clone()).await.unwrap()));
+    let mut people = Vec::new();
+    loop {
+        let c = fg();
+        if !granted(gw.acquire(c.clone()).await.unwrap()) {
+            break;
+        }
+        people.push(c);
+    }
+    assert_eq!(people.len(), 19, "every place but the long prompt's");
+
+    // A one-slot background request waits (the model is full); it fits
+    // within the floor (3 + 1 of 4), so a freed place is kept for it.
+    let small = bg(1);
+    assert!(!granted(gw.acquire(small.clone()).await.unwrap()));
+    gw.release(release(&people.pop().unwrap())).await.unwrap();
+    assert!(
+        !granted(gw.acquire(fg()).await.unwrap()),
+        "kept for background"
+    );
+    assert!(granted(gw.acquire(small.clone()).await.unwrap()));
+
+    // The floor is reached: a background request waiting now could not take
+    // a freed place, so interactive work gets it.
+    assert!(!granted(gw.acquire(bg(1)).await.unwrap()));
+    gw.release(release(&people.pop().unwrap())).await.unwrap();
+    let c = fg();
+    assert!(
+        granted(gw.acquire(c.clone()).await.unwrap()),
+        "nothing kept"
+    );
+    people.push(c);
+    assert_eq!(cluster.pool_in_flight(&bg_pool), 4);
+    assert_eq!(cluster.background_requests(&bg_pool), 2);
+    assert_eq!(cluster.global_in_flight(), 20);
+
+    // Releases bring the request count back with the slots.
+    gw.release(release(&long)).await.unwrap();
+    gw.release(release(&small)).await.unwrap();
+    for c in &people {
+        gw.release(release(c)).await.unwrap();
+    }
+    assert_eq!(cluster.pool_in_flight(&bg_pool), 0);
+    assert_eq!(cluster.background_requests(&bg_pool), 0);
+    assert_eq!(cluster.global_in_flight(), 0);
+}
+
 /// Views size a background pool by the share it may fill, which is what
 /// admission enforces, so fair shares come out of those slots and not the
 /// whole model's.
@@ -558,16 +651,20 @@ async fn a_long_prompt_holds_slots_and_the_cap_counts_them() {
     let small = waiter(&fs, background(), long(t, 16, 1));
     still_waiting(&small).await;
 
-    // Interactive has the 10 slots background does not hold, and no more.
+    // Interactive has the model's room the two background requests leave:
+    // one each, as the servers run them, not the 6 slots their prompts take
+    // in the background pool. The third waits for more than its floor (1)
+    // allows, so nothing is kept for it.
     let mut people = Vec::new();
-    for _ in 0..10 {
+    for _ in 0..14 {
         people.push(admit_now(&fs, interactive(), req(Uuid::new_v4(), 16)).await);
     }
     assert!(people.iter().all(|p| p.permit.slots() == 1));
     let eleventh = waiter(&fs, interactive(), req(Uuid::new_v4(), 16));
     still_waiting(&eleventh).await;
-    // One background request ends: its 3 slots come back, and the waiting
-    // interactive request goes first (background yields while it waits).
+    // One background request ends: the waiting interactive request takes
+    // its place, and the third still does not fit in the background share
+    // beside the 15 interactive requests.
     drop(a);
     let eleventh = admitted(eleventh).await;
     still_waiting(&third).await;
@@ -597,9 +694,10 @@ async fn a_prompt_bigger_than_the_share_runs_alone() {
     assert_eq!(bg_load(&fs).await, (1, 8));
     let next = waiter(&fs, background(), long(t, 16, 1));
     still_waiting(&next).await;
-    // The interactive pool still has what neither holds: 16 - 8 - 1.
+    // The interactive pool still has the room neither runs in: 16 - 1 - 1,
+    // whatever slots the long prompt holds in the background pool.
     let mut people = Vec::new();
-    for _ in 0..7 {
+    for _ in 0..14 {
         people.push(admit_now(&fs, interactive(), req(Uuid::new_v4(), 16)).await);
     }
     let over = waiter(&fs, interactive(), req(Uuid::new_v4(), 16));

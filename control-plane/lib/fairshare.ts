@@ -66,6 +66,17 @@ export function backgroundRoom(view: FairshareLiveView | undefined, model: strin
   return { cap: sizeOf(pool), modelCap: sibling ? sizeOf(sibling) : null };
 }
 
+/**
+ * Requests a model's background work runs, from its background pool in the
+ * view: each takes one of the model's slots on its servers, whatever slots
+ * its prompt holds in the background pool. 0 for a background pool itself
+ * or a model with none.
+ */
+export function backgroundRunning(view: FairshareLiveView | undefined, model: string | undefined): number {
+  if (!model || isBackgroundPool(model)) return 0;
+  return view?.pools?.find((p) => p.model === `${model}${BACKGROUND_POOL_SUFFIX}`)?.in_flight ?? 0;
+}
+
 /** A tenant waiting below its fair share in one pool. */
 export interface BelowShare {
   /** The pool's model, or null when the view has no per-pool detail. */

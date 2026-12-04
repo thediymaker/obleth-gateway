@@ -1886,11 +1886,35 @@ fn the_floor_never_exceeds_the_background_share() {
     assert_eq!(bg.floor_at(40), 0);
     let fg = Sim::new(40).pool;
     assert_eq!(fg.floor_at(40), 0, "an interactive pool has no floor");
-    // Background waits: interactive leaves its floor, and no more.
-    assert_eq!(fg.effective_with(40, 0, 1, 2, 0, 40), 38);
-    assert_eq!(fg.effective_with(40, 0, 1, 0, 0, 40), 40);
-    // Nothing waits: the floor is not kept.
-    assert_eq!(fg.effective_with(40, 0, 0, 2, 0, 40), 40);
+    let waits = |slots, requests, next| SiblingLoad {
+        slots,
+        requests,
+        queued: 1,
+        next: Some(next),
+        floor: 4,
+        claim_floor: None,
+    };
+    // Background waits with a request that fits within its floor:
+    // interactive leaves one request free for it, not the whole floor.
+    assert_eq!(fg.effective_with(40, &waits(0, 0, 1), 0, 40), 39);
+    assert_eq!(fg.effective_with(40, &waits(0, 0, 4), 0, 40), 39);
+    // Its requests count once each, however many slots their prompts take.
+    assert_eq!(fg.effective_with(40, &waits(3, 1, 1), 0, 40), 38);
+    // The one it waits for would not fit within the floor: none is kept.
+    assert_eq!(fg.effective_with(40, &waits(3, 1, 2), 0, 40), 39);
+    // A floor of zero keeps nothing.
+    let no_floor = SiblingLoad {
+        floor: 0,
+        ..waits(0, 0, 1)
+    };
+    assert_eq!(fg.effective_with(40, &no_floor, 0, 40), 40);
+    // Nothing waits: only the requests running are given up.
+    let running = SiblingLoad {
+        slots: 12,
+        requests: 2,
+        ..SiblingLoad::default()
+    };
+    assert_eq!(fg.effective_with(40, &running, 0, 40), 38);
 }
 
 /// While yielding to waiting interactive requests, a background request
