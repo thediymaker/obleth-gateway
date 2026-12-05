@@ -1333,6 +1333,7 @@ mod tests {
         let reasoning = obleth_config::ModelReasoning {
             mode: obleth_config::ReasoningMode::Mapped,
             default_level: Some(obleth_config::ReasoningLevel::Medium),
+            json_default_level: None,
             levels: [
                 (
                     obleth_config::ReasoningLevel::None,

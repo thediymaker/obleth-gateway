@@ -1224,7 +1224,9 @@ async fn run_pipeline(
                     Err(msg) => return error_json(StatusCode::BAD_REQUEST, &msg),
                 },
             };
-            let plan = r.reasoning.plan(level);
+            let plan = r
+                .reasoning
+                .plan_for(level, obleth_config::reasoning::wants_json(&json));
             plan.apply_to(&mut json);
             if let obleth_config::ReasoningPlan::Apply { served, .. } = &plan {
                 effort_served = Some(*served);
@@ -6632,7 +6634,9 @@ mod lifecycle_tests {
         let check = h
             .find("obleth_config::rejected_request_field(&json,&r.rejected_request_fields)")
             .expect("rejected field check");
-        let effort = h.find("r.reasoning.plan(level)").expect("reasoning effort");
+        let effort = h
+            .find("r.reasoning.plan_for(level,obleth_config::reasoning::wants_json(&json))")
+            .expect("reasoning effort");
         let boons = h.find(".enrich_request(").expect("boons");
         let pool = h
             .find("letadmitted=matchBox::pin(admit(&state,Admit{")

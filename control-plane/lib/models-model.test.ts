@@ -387,6 +387,18 @@ describe("reasoning effort", () => {
     });
   });
 
+  it("keeps the JSON default through a save and lets it be cleared", () => {
+    const m = model({ reasoning: { ...glmLike, json_default_level: "low" } });
+    const draft = reasoningDraft(m);
+    expect(draft.jsonDefaultLevel).toBe("low");
+    expect(reasoningDirty(draft, m)).toBe(false);
+    expect(reasoningFromDraft({ ...draft, defaultLevel: "high" }, m)).toMatchObject({ ok: true, reasoning: { default_level: "high", json_default_level: "low" } });
+    const cleared = reasoningFromDraft({ ...draft, jsonDefaultLevel: "" }, m);
+    expect(cleared.ok && "json_default_level" in cleared.reasoning).toBe(false);
+    expect(reasoningDirty({ ...draft, jsonDefaultLevel: "" }, m)).toBe(true);
+    expect(reasoningPreview({ ...glmLike, json_default_level: "low" }).at(-1)).toBe("no effort set, JSON asked for → served as low");
+  });
+
   it("names the level whose row is unfinished", () => {
     const m = model({ reasoning: glmLike });
     const draft = reasoningDraft(m);

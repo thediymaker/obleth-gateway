@@ -142,7 +142,7 @@ fn family_entry(
 /// The `reasoning` a discovery entry carries: nothing for a model that
 /// passes effort through; `unsupported`; or, for a mapped model, the level
 /// each of the four is served at and the level a request that names none
-/// gets.
+/// gets (and a JSON request that names none, when it differs).
 fn reasoning_fields(reasoning: &obleth_config::ModelReasoning) -> Option<serde_json::Value> {
     match reasoning.mode {
         obleth_config::ReasoningMode::Passthrough => None,
@@ -156,6 +156,9 @@ fn reasoning_fields(reasoning: &obleth_config::ModelReasoning) -> Option<serde_j
             });
             if let Some(level) = reasoning.default_level {
                 out["default_level"] = serde_json::json!(level);
+            }
+            if let Some(level) = reasoning.json_default_level {
+                out["json_default_level"] = serde_json::json!(level);
             }
             Some(out)
         }

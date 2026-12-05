@@ -639,9 +639,19 @@ export const RESERVED_REASONING_FIELDS = ["model", "messages", "prompt", "input"
 export const MAX_REASONING_SEND_BYTES = 4096;
 
 /** A model's map with what older gateways leave out filled in: pass-through, no default, no levels. */
-export function modelReasoning(model: Pick<ModelRoute, "reasoning">): { mode: ReasoningMode; default_level: ReasoningLevel | null; levels: Partial<Record<ReasoningLevel, ReasoningAction>> } {
+export function modelReasoning(model: Pick<ModelRoute, "reasoning">): {
+  mode: ReasoningMode;
+  default_level: ReasoningLevel | null;
+  json_default_level: ReasoningLevel | null;
+  levels: Partial<Record<ReasoningLevel, ReasoningAction>>;
+} {
   const r = model.reasoning;
-  return { mode: r?.mode ?? "passthrough", default_level: r?.default_level ?? null, levels: { ...(r?.levels ?? {}) } };
+  return {
+    mode: r?.mode ?? "passthrough",
+    default_level: r?.default_level ?? null,
+    json_default_level: r?.json_default_level ?? null,
+    levels: { ...(r?.levels ?? {}) },
+  };
 }
 
 /** The section list's word for a model that does something with effort, or undefined when it passes it through. */
@@ -766,6 +776,8 @@ export interface ReasoningDraft {
   mode: ReasoningMode;
   /** "" leaves a request without effort to the model's server. */
   defaultLevel: ReasoningLevel | "";
+  /** "" serves a JSON request without effort like any other (defaultLevel). */
+  jsonDefaultLevel: ReasoningLevel | "";
   levels: Record<ReasoningLevel, LevelDraft>;
 }
 
@@ -774,6 +786,7 @@ export function reasoningDraft(model: Pick<ModelRoute, "reasoning">): ReasoningD
   return {
     mode: r.mode,
     defaultLevel: r.default_level ?? "",
+    jsonDefaultLevel: r.json_default_level ?? "",
     levels: Object.fromEntries(REASONING_LEVELS.map((l) => [l, levelDraft(l, r.levels[l])])) as Record<ReasoningLevel, LevelDraft>,
   };
 }
@@ -788,7 +801,12 @@ function canonical(value: unknown): string {
 /** The stored map in the shape the section writes, for comparing. */
 function storedForm(model: Pick<ModelRoute, "reasoning">): ModelReasoning {
   const r = modelReasoning(model);
-  return { mode: r.mode, ...(r.default_level ? { default_level: r.default_level } : {}), ...(Object.keys(r.levels).length ? { levels: r.levels } : {}) };
+  return {
+    mode: r.mode,
+    ...(r.default_level ? { default_level: r.default_level } : {}),
+    ...(r.json_default_level ? { json_default_level: r.json_default_level } : {}),
+    ...(Object.keys(r.levels).length ? { levels: r.levels } : {}),
+  };
 }
 
 export type ReasoningBuild = { ok: true; reasoning: ModelReasoning } | { ok: false; error: string };
@@ -815,6 +833,7 @@ export function reasoningFromDraft(draft: ReasoningDraft, model: Pick<ModelRoute
   const reasoning: ModelReasoning = {
     mode: draft.mode,
     ...(draft.defaultLevel ? { default_level: draft.defaultLevel } : {}),
+    ...(draft.jsonDefaultLevel ? { json_default_level: draft.jsonDefaultLevel } : {}),
     ...(Object.keys(levels).length ? { levels } : {}),
   };
   const problem = reasoningProblem(reasoning, model.model_type);
@@ -859,6 +878,7 @@ export function reasoningPreview(r: ModelReasoning): string[] {
     return `${level} → served as ${action.use}${then}${level === "none" ? " (this model has no off switch)" : ""}`;
   });
   lines.push(r.default_level ? `no effort set → served as ${r.default_level}` : "no effort set → sent as it came, so the server's own default applies");
+  if (r.json_default_level) lines.push(`no effort set, JSON asked for → served as ${r.json_default_level}`);
   return lines;
 }
 
