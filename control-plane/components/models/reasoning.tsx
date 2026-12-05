@@ -52,7 +52,7 @@ function previewMap(draft: ReasoningDraft): ModelReasoning {
     const built = levelAction(draft.levels[level]);
     if (built.ok) levels[level] = built.action;
   }
-  return { mode: draft.mode, default_level: draft.defaultLevel || null, levels };
+  return { mode: draft.mode, default_level: draft.defaultLevel || null, json_default_level: draft.jsonDefaultLevel || null, levels };
 }
 
 /**
@@ -156,6 +156,19 @@ export const ReasoningSection = memo(function ReasoningSection({ model, onChange
                 value={draft.defaultLevel}
                 onChange={(v) => setDraft((d) => ({ ...d, defaultLevel: v as ReasoningLevel | "" }))}
                 options={[{ value: "", label: "Leave it to the model's server" }, ...REASONING_LEVELS.map((l) => ({ value: l, label: `Serve it as ${l}` }))]}
+              />
+            </div>
+          </Setting>
+          <Setting
+            label="When a caller asks for JSON and sets no effort"
+            hint="For models that think long enough at their usual level to run a JSON reply out of tokens. A request that sets its own effort keeps it."
+          >
+            <div className="w-72">
+              <SelectField
+                label="When a caller asks for JSON and sets no effort"
+                value={draft.jsonDefaultLevel}
+                onChange={(v) => setDraft((d) => ({ ...d, jsonDefaultLevel: v as ReasoningLevel | "" }))}
+                options={[{ value: "", label: "Same as any other request" }, ...REASONING_LEVELS.map((l) => ({ value: l, label: `Serve it as ${l}` }))]}
               />
             </div>
           </Setting>

@@ -110,6 +110,12 @@ pub struct ModelReasoning {
     /// sends nothing, which leaves the server's own default in charge.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_level: Option<ReasoningLevel>,
+    /// The level served when the caller names none and asks for JSON
+    /// (`response_format` `json_object` or `json_schema`; `mapped` only).
+    /// Unset: `default_level`. For models that think long enough at their
+    /// own default to run a JSON reply out of tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json_default_level: Option<ReasoningLevel>,
     /// One action per level. `mapped` needs all four; the other modes keep
     /// whatever is here so switching back restores it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -208,11 +214,23 @@ impl ModelReasoning {
     /// The plan for a request that asked for `requested` (`None`: the caller
     /// named no level).
     pub fn plan(&self, requested: Option<ReasoningLevel>) -> ReasoningPlan {
+        self.plan_for(requested, false)
+    }
+
+    /// As [`Self::plan`], for a request that asks for JSON output when
+    /// `wants_json`: a level the caller did not name comes from
+    /// `json_default_level` before `default_level`.
+    pub fn plan_for(&self, requested: Option<ReasoningLevel>, wants_json: bool) -> ReasoningPlan {
         match self.mode {
             ReasoningMode::Passthrough => ReasoningPlan::Untouched,
             ReasoningMode::Unsupported => ReasoningPlan::Strip { requested },
             ReasoningMode::Mapped => {
-                let Some(level) = requested.or(self.default_level) else {
+                let default = if wants_json {
+                    self.json_default_level.or(self.default_level)
+                } else {
+                    self.default_level
+                };
+                let Some(level) = requested.or(default) else {
                     return ReasoningPlan::Untouched;
                 };
                 match self.resolve(level) {
@@ -314,6 +332,16 @@ impl ModelReasoning {
         }
         Ok(())
     }
+}
+
+/// Whether a chat request asks for JSON output (`response_format` of type
+/// `json_object` or `json_schema`).
+pub fn wants_json(body: &Value) -> bool {
+    matches!(
+        body.pointer("/response_format/type")
+            .and_then(Value::as_str),
+        Some("json_object" | "json_schema")
+    )
 }
 
 /// The effort a chat request asks for: `reasoning_effort`, or the
@@ -470,6 +498,7 @@ mod tests {
         ModelReasoning {
             mode: ReasoningMode::Mapped,
             default_level: None,
+            json_default_level: None,
             levels: BTreeMap::from([
                 (
                     ReasoningLevel::None,
@@ -568,6 +597,52 @@ mod tests {
         assert_eq!(plan, ReasoningPlan::Untouched);
         plan.apply_to(&mut body);
         assert_eq!(body, json!({"model": "m"}));
+    }
+
+    #[test]
+    fn a_json_default_level_applies_to_json_requests_that_name_none() {
+        let mut r = glm_like();
+        r.default_level = Some(ReasoningLevel::High);
+        r.json_default_level = Some(ReasoningLevel::Low);
+        let served = |plan: ReasoningPlan| match plan {
+            ReasoningPlan::Apply { served, .. } => Some(served),
+            _ => None,
+        };
+        assert_eq!(served(r.plan_for(None, true)), Some(ReasoningLevel::Low));
+        assert_eq!(served(r.plan_for(None, false)), Some(ReasoningLevel::High));
+        assert_eq!(served(r.plan(None)), Some(ReasoningLevel::High));
+        // A level the caller names wins over both defaults.
+        assert_eq!(
+            served(r.plan_for(Some(ReasoningLevel::High), true)),
+            Some(ReasoningLevel::High)
+        );
+        // Unset falls back to default_level, then to the server's own.
+        r.json_default_level = None;
+        assert_eq!(served(r.plan_for(None, true)), Some(ReasoningLevel::High));
+        r.default_level = None;
+        assert_eq!(r.plan_for(None, true), ReasoningPlan::Untouched);
+        // Stored only when set.
+        assert!(serde_json::to_value(&r)
+            .unwrap()
+            .get("json_default_level")
+            .is_none());
+        r.json_default_level = Some(ReasoningLevel::Low);
+        assert_eq!(
+            serde_json::to_value(&r).unwrap()["json_default_level"],
+            json!("low")
+        );
+    }
+
+    #[test]
+    fn wants_json_reads_the_response_format_type() {
+        assert!(wants_json(
+            &json!({"response_format": {"type": "json_schema", "json_schema": {}}})
+        ));
+        assert!(wants_json(
+            &json!({"response_format": {"type": "json_object"}})
+        ));
+        assert!(!wants_json(&json!({"response_format": {"type": "text"}})));
+        assert!(!wants_json(&json!({"messages": []})));
     }
 
     #[test]

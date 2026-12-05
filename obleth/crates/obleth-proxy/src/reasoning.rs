@@ -604,6 +604,7 @@ mod pipeline {
         ModelReasoning {
             mode: ReasoningMode::Mapped,
             default_level: None,
+            json_default_level: None,
             levels: [
                 (
                     ReasoningLevel::None,
@@ -659,6 +660,45 @@ mod pipeline {
         body["reasoning_effort"] = json!("turbo");
         let resp = gw.post("/v1/chat/completions", &secret, body).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_json_request_without_effort_gets_the_json_default() {
+        let Some(gw) = gateway().await else { return };
+        let (seen, base) = spawn_upstream().await;
+        let mut map = two_level_map();
+        map.json_default_level = Some(ReasoningLevel::Low);
+        gw.register(route("json-low", &base, map)).await;
+        let secret = gw.key().await;
+
+        let mut body = chat("json-low");
+        body["response_format"] = json!({"type": "json_object"});
+        let resp = gw.post("/v1/chat/completions", &secret, body).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[SERVED_HEADER], "low");
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap()["reasoning_effort"],
+            "low"
+        );
+
+        // The caller's own level wins; a request without JSON is untouched.
+        let mut body = chat("json-low");
+        body["response_format"] = json!({"type": "json_object"});
+        body["reasoning_effort"] = json!("high");
+        gw.post("/v1/chat/completions", &secret, body).await;
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap()["reasoning_effort"],
+            "max"
+        );
+        gw.post("/v1/chat/completions", &secret, chat("json-low"))
+            .await;
+        assert!(seen
+            .lock()
+            .unwrap()
+            .pop()
+            .unwrap()
+            .get("reasoning_effort")
+            .is_none());
     }
 
     #[tokio::test]

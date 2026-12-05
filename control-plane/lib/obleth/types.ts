@@ -145,6 +145,8 @@ export interface ModelReasoning {
   mode: ReasoningMode;
   /** The level served when a caller names none (`mapped` only). Unset sends nothing. */
   default_level?: ReasoningLevel | null;
+  /** The level served when a caller names none and asks for JSON (`response_format` json_object / json_schema). Unset: `default_level`. */
+  json_default_level?: ReasoningLevel | null;
   /** One action per level. `mapped` needs all four; the other modes keep them for later. */
   levels?: Partial<Record<ReasoningLevel, ReasoningAction>>;
 }
