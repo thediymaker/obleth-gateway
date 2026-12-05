@@ -28,6 +28,7 @@ pub mod model_health;
 mod models;
 mod models_io;
 mod names;
+pub mod network_owners;
 mod openapi;
 pub mod recipes;
 pub mod replica_settings;
@@ -212,6 +213,9 @@ pub struct AdminState {
     /// The prompt-compressor sidecar (`Config::compressor`), probed by the
     /// compressor status.
     pub compressor: obleth_config::CompressorConfig,
+    /// Who owns each client network and which addresses are Tor exits, for
+    /// the key-watch feeds (`Config::network_owners`).
+    pub network_owners: network_owners::NetworkOwners,
 }
 
 impl AdminState {

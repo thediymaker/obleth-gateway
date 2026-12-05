@@ -242,6 +242,13 @@ services:
       # http://compressor:8080 and start the `compressor` profile to enable.
       OBLETH_COMPRESSOR_URL: ${OBLETH_COMPRESSOR_URL:-}
       OBLETH_COMPRESSOR_TIMEOUT_MS: ${OBLETH_COMPRESSOR_TIMEOUT_MS:-}
+      # Network owners and Tor exits for the key-watch feeds (optional; empty
+      # = off). E.g. https://download.db-ip.com/free/dbip-asn-lite-{year}-{month}.mmdb.gz
+      # and https://check.torproject.org/torbulkexitlist.
+      OBLETH_NETWORK_OWNER_DB: ${OBLETH_NETWORK_OWNER_DB:-}
+      OBLETH_TOR_EXIT_LIST: ${OBLETH_TOR_EXIT_LIST:-}
+      OBLETH_NETWORK_OWNER_REFRESH_HOURS: ${OBLETH_NETWORK_OWNER_REFRESH_HOURS:-}
+      OBLETH_TOR_EXIT_REFRESH_HOURS: ${OBLETH_TOR_EXIT_REFRESH_HOURS:-}
       RUST_LOG: ${OBLETH_LOG_LEVEL:-info,obleth=debug}
     # host 8088 -> container 8080 (8080 may be taken by other local stacks);
     # internal networking + HAProxy still use 8080.

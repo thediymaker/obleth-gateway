@@ -108,13 +108,17 @@ pub(crate) async fn get_usage_key_sources(
         .map_err(AdminError::BadRequest)?;
     let usage::KeySources {
         mut rows,
+        addresses,
         truncated,
     } = usage::query_key_sources(&state.clickhouse, &q, since, until).await?;
     let names = NetworkNames::new(&state.store.named_networks().await?);
-    if !names.is_empty() {
-        for r in &mut rows {
-            r.network_name = names.name_of(&r.network).map(str::to_string);
+    let owners = &state.network_owners;
+    for (r, addrs) in rows.iter_mut().zip(&addresses) {
+        r.network_name = names.name_of(&r.network).map(str::to_string);
+        if let Some(owner) = owners.owner_of_text(&r.network) {
+            (r.as_number, r.as_name) = (owner.as_number, owner.as_name);
         }
+        r.tor_exit_ips = owners.tor_exit_count(addrs.iter().map(String::as_str));
     }
     Ok((truncated_header(truncated), Json(rows)))
 }
@@ -163,9 +167,14 @@ pub(crate) async fn get_usage_key_rejections(
     } = usage::query_key_rejections(&state.clickhouse, &q, since, until).await?;
     let headers = truncated_header(truncated);
     let names = NetworkNames::new(&state.store.named_networks().await?);
-    if !names.is_empty() {
-        for r in &mut rows {
-            r.network_name = names.name_of(&r.client_ip).map(str::to_string);
+    let owners = &state.network_owners;
+    for r in rows.iter_mut().filter(|r| !r.client_ip.is_empty()) {
+        r.network_name = names.name_of(&r.client_ip).map(str::to_string);
+        if let Ok(addr) = r.client_ip.parse() {
+            if let Some(owner) = owners.owner_of(addr) {
+                (r.as_number, r.as_name) = (owner.as_number, owner.as_name);
+            }
+            r.tor_exit = owners.is_tor_exit(addr);
         }
     }
     Ok((headers, Json(rows)))

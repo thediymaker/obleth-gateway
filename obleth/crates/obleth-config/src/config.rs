@@ -187,6 +187,10 @@ pub struct Config {
     /// The prompt-compressor sidecar.
     pub compressor: CompressorConfig,
 
+    /// Where the network-owner database and the Tor exit list come from
+    /// (`OBLETH_NETWORK_OWNER_DB`, `OBLETH_TOR_EXIT_LIST`).
+    pub network_owners: NetworkOwnerSettings,
+
     /// Batch and background-work settings.
     pub batches: BatchSettings,
 
@@ -618,6 +622,7 @@ impl Config {
             ssrf: SsrfConfig::read(&mut r),
             client_address: client_address(&mut r),
             compressor: CompressorConfig::read(&mut r),
+            network_owners: NetworkOwnerSettings::read(&mut r),
             batches: BatchSettings::read(&mut r),
             object_store: ObjectStoreSettings::read(&r),
             warnings: Vec::new(),
@@ -911,6 +916,58 @@ impl Default for CompressorConfig {
         CompressorConfig {
             url: None,
             timeout: Duration::from_millis(Self::DEFAULT_TIMEOUT_MS),
+        }
+    }
+}
+
+/// Where the key-watch feeds learn who owns a client network and which
+/// addresses are Tor exits. Each source is an `http(s)` URL or a file path;
+/// unset or blank leaves that lookup off.
+///
+/// - `OBLETH_NETWORK_OWNER_DB`: a MaxMind-format ASN database (GeoLite2-ASN,
+///   DB-IP ASN Lite, ipinfo Lite), plain or gzipped. `{year}` and `{month}`
+///   in a URL become the current UTC year and month, falling back to last
+///   month while this month's file isn't published yet.
+/// - `OBLETH_TOR_EXIT_LIST`: one address per line, `#` comments allowed (the
+///   Tor Project's bulk exit list).
+/// - `OBLETH_NETWORK_OWNER_REFRESH_HOURS` (default 168) and
+///   `OBLETH_TOR_EXIT_REFRESH_HOURS` (default 6): how often each is re-read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkOwnerSettings {
+    pub owner_db: Option<String>,
+    pub tor_exit_list: Option<String>,
+    pub owner_db_refresh: Duration,
+    pub tor_exit_refresh: Duration,
+}
+
+impl NetworkOwnerSettings {
+    pub const DEFAULT_OWNER_DB_REFRESH_HOURS: u64 = 168;
+    pub const DEFAULT_TOR_EXIT_REFRESH_HOURS: u64 = 6;
+
+    fn read(r: &mut EnvReader) -> Self {
+        let hours = |h: u64| Duration::from_secs(h.saturating_mul(3600));
+        NetworkOwnerSettings {
+            owner_db: r.get("OBLETH_NETWORK_OWNER_DB"),
+            tor_exit_list: r.get("OBLETH_TOR_EXIT_LIST"),
+            owner_db_refresh: hours(r.positive(
+                "OBLETH_NETWORK_OWNER_REFRESH_HOURS",
+                Self::DEFAULT_OWNER_DB_REFRESH_HOURS,
+            )),
+            tor_exit_refresh: hours(r.positive(
+                "OBLETH_TOR_EXIT_REFRESH_HOURS",
+                Self::DEFAULT_TOR_EXIT_REFRESH_HOURS,
+            )),
+        }
+    }
+}
+
+impl Default for NetworkOwnerSettings {
+    fn default() -> Self {
+        NetworkOwnerSettings {
+            owner_db: None,
+            tor_exit_list: None,
+            owner_db_refresh: Duration::from_secs(Self::DEFAULT_OWNER_DB_REFRESH_HOURS * 3600),
+            tor_exit_refresh: Duration::from_secs(Self::DEFAULT_TOR_EXIT_REFRESH_HOURS * 3600),
         }
     }
 }
@@ -1342,6 +1399,7 @@ mod tests {
         assert!(c.fail_open && !c.schema_verify_only);
         assert_eq!(c.ssrf, SsrfConfig::default());
         assert_eq!(c.compressor, CompressorConfig::default());
+        assert_eq!(c.network_owners, NetworkOwnerSettings::default());
         assert_eq!(c.batches, BatchSettings::default());
         assert_eq!(c.batches.share, DEFAULT_BACKGROUND_SHARE);
         assert!(c.batches.runner);

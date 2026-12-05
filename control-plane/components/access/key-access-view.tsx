@@ -104,6 +104,7 @@ function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range:
             {row.refused > 0 && (
               <Pill inverted className="h-[18px] px-1.5 text-[10.5px]">{compact(row.refused)} refused</Pill>
             )}
+            {row.tor && <Pill inverted className="h-[18px] px-1.5 text-[10.5px]">Tor</Pill>}
           </span>
           <span className="truncate text-xs text-muted-foreground">{row.tenantName}</span>
         </span>
@@ -120,7 +121,9 @@ function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range:
             <thead className="text-muted-foreground">
               <tr>
                 <th className="py-1.5 pr-3 font-medium">Network</th>
+                <th className="py-1.5 pr-3 font-medium">Owner</th>
                 <th className="py-1.5 pr-3 font-medium">Country</th>
+                <th className="py-1.5 pr-3 font-medium">Clients</th>
                 <th className="py-1.5 pr-3 text-right font-medium">Requests</th>
                 <th className="py-1.5 pr-3 text-right font-medium">Addresses</th>
                 <th className="py-1.5 text-right font-medium">Last seen</th>
@@ -136,11 +139,24 @@ function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range:
                       {p.newNetwork && <NewTag />}
                     </span>
                   </td>
+                  <td className={cn("max-w-[14rem] py-1.5 pr-3", !p.owner && "text-muted-foreground")}>
+                    <span className="inline-flex max-w-full items-center gap-2">
+                      <span className="truncate" title={p.owner ?? undefined}>{p.owner ?? "—"}</span>
+                      {p.torExits > 0 && <Pill inverted className="h-[18px] px-1.5 text-[10.5px]">Tor</Pill>}
+                    </span>
+                  </td>
                   <td className="py-1.5 pr-3">
                     <span className={cn("inline-flex items-center gap-2", !p.country && "text-muted-foreground")}>
                       {placeLabel(p.country, p.network)}
                       {p.newCountry && <NewTag />}
                     </span>
+                  </td>
+                  <td
+                    className="max-w-[16rem] truncate py-1.5 pr-3 text-muted-foreground"
+                    title={p.clients.join("\n") || undefined}
+                  >
+                    {p.clients[0] ?? "—"}
+                    {p.distinctClients > 1 && ` +${p.distinctClients - 1}`}
                   </td>
                   <td className="py-1.5 pr-3 text-right font-mono tabular-nums">{formatNumber(p.requests)}</td>
                   <td className="py-1.5 pr-3 text-right font-mono tabular-nums">{formatNumber(p.distinctIps)}</td>
@@ -353,12 +369,16 @@ export function KeyAccessView({
                     <td className="py-[9px] pr-3">{REFUSAL_REASON[r.reason] ?? r.reason}</td>
                     <td className="py-[9px] pr-3">
                       <span className="block font-mono text-xs">{r.client_ip || "—"}</span>
-                      {r.network_name && <span className="mt-0.5 block text-xs text-muted-foreground">{r.network_name}</span>}
+                      {(r.network_name || r.as_name || r.tor_exit) && (
+                        <span className="mt-0.5 block text-xs text-muted-foreground">
+                          {[r.network_name, r.as_name, r.tor_exit ? "Tor exit" : null].filter(Boolean).join(" · ")}
+                        </span>
+                      )}
                     </td>
                     <td className={cn("py-[9px] pr-3", !r.client_country && "text-muted-foreground")}>{placeLabel(r.client_country, r.client_ip)}</td>
                     <td className="py-[9px] pr-3 text-right font-mono text-xs tabular-nums">{formatNumber(r.count)}</td>
                     <td className="py-[9px] pr-3 text-right text-xs text-muted-foreground" title={`First ${fullDateTime(r.first_seen_ms)}, last ${fullDateTime(r.last_seen_ms)}`}>{ago(r.last_seen_ms, now)}</td>
-                    <td className="max-w-[18rem] truncate py-[9px] pr-[18px] text-xs text-muted-foreground" title={r.sample_user_agent}>{r.sample_user_agent || "—"}</td>
+                    <td className="max-w-[18rem] truncate py-[9px] pr-[18px] text-xs text-muted-foreground" title={[r.sample_user_agent, r.sample_path].filter(Boolean).join("\n")}>{r.sample_user_agent || "—"}</td>
                   </tr>
                 ))}
               </tbody>

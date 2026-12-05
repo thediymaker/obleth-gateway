@@ -389,6 +389,8 @@ use obleth_config::{
         KeyPrefixView,
         UpdateKeyPrefix,
         crate::NetworkSettingsView,
+        crate::network_owners::NetworkOwnersStatus,
+        crate::network_owners::SourceStatus,
         crate::ClientAddressView,
         crate::UpdateNamedNetworks,
         obleth_config::network::NamedNetwork,

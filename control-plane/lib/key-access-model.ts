@@ -32,6 +32,14 @@ export interface KeyPlace {
   newNetwork: boolean;
   /** First seen from this country inside the window. */
   newCountry: boolean;
+  /** Who owns the network (a hosting company, an ISP), or null when unknown. */
+  owner: string | null;
+  /** Addresses in it that are Tor exits. */
+  torExits: number;
+  /** The most common clients (User-Agents), busiest first. */
+  clients: string[];
+  distinctClients: number;
+  distinctModels: number;
 }
 
 /** One key's use in the window. */
@@ -54,6 +62,10 @@ export interface KeyAccessRow {
   newCountries: string[];
   newNetworks: number;
   refused: number;
+  /** Used from a Tor exit. */
+  tor: boolean;
+  /** Distinct clients (User-Agents) across its networks, at least. */
+  clients: string[];
 }
 
 export interface KeyAccessSummary {
@@ -87,6 +99,8 @@ export function keyAccessRows(sources: KeySource[], rejections: KeyRejectionAgg[
         newCountries: [],
         newNetworks: 0,
         refused: 0,
+        tor: false,
+        clients: [],
       } satisfies KeyAccessRow);
     const country = s.client_country.toUpperCase();
     const newCountry = !!country && s.first_seen_ms !== null && s.first_seen_ms >= sinceMs;
@@ -103,7 +117,14 @@ export function keyAccessRows(sources: KeySource[], rejections: KeyRejectionAgg[
       lastSeenMs: s.last_seen_ms,
       newNetwork,
       newCountry,
+      owner: s.as_name || null,
+      torExits: s.tor_exit_ips ?? 0,
+      clients: s.user_agents ?? [],
+      distinctClients: s.distinct_user_agents ?? 0,
+      distinctModels: s.distinct_models ?? 0,
     });
+    if ((s.tor_exit_ips ?? 0) > 0) row.tor = true;
+    for (const ua of s.user_agents ?? []) if (!row.clients.includes(ua)) row.clients.push(ua);
     row.requests += s.requests;
     row.distinctIps += s.distinct_ips;
     row.lastSeenMs = Math.max(row.lastSeenMs, s.last_seen_ms);
@@ -149,7 +170,8 @@ export function filterKeyAccess(rows: KeyAccessRow[], search: string, sort: KeyA
     r.keyId.startsWith(q) ||
     r.countries.some((c) => c.toLowerCase() === q) ||
     r.names.some((n) => n.toLowerCase().includes(q)) ||
-    r.places.some((p) => p.network.startsWith(q));
+    r.clients.some((c) => c.toLowerCase().includes(q)) ||
+    r.places.some((p) => p.network.startsWith(q) || !!p.owner?.toLowerCase().includes(q));
   const out = rows.filter((r) => hit(r) && (!onlyNew || r.newCountries.length > 0 || r.newNetworks > 0));
   const by: Record<KeyAccessSort, (a: KeyAccessRow, b: KeyAccessRow) => number> = {
     requests: (a, b) => b.requests - a.requests,

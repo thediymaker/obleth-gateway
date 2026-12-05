@@ -2066,6 +2066,30 @@ pub struct KeySource {
     /// holds this network, or `null`.
     #[serde(default)]
     pub network_name: Option<String>,
+    /// Up to 5 of the most common User-Agents from this network, busiest
+    /// first. Empty once the client address retention has passed.
+    #[serde(default)]
+    pub user_agents: Vec<String>,
+    /// Distinct User-Agents from this network.
+    #[serde(default)]
+    pub distinct_user_agents: u64,
+    /// Up to 20 of the models the key used from this network.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Distinct models the key used from this network.
+    #[serde(default)]
+    pub distinct_models: u64,
+    /// The network owner's autonomous system number, when the network-owner
+    /// database (`OBLETH_NETWORK_OWNER_DB`) knows it.
+    #[serde(default)]
+    pub as_number: Option<u32>,
+    /// The network owner's name, e.g. a hosting company or an ISP.
+    #[serde(default)]
+    pub as_name: Option<String>,
+    /// How many of this network's client addresses (up to the first 64) are
+    /// Tor exits, per `OBLETH_TOR_EXIT_LIST`; 0 when the list is off.
+    #[serde(default)]
+    pub tor_exit_ips: u64,
 }
 
 #[derive(Debug, Row, Deserialize)]
@@ -2083,12 +2107,19 @@ struct KeySourceRow {
     last_seen_ms: i64,
     country_first_ms: i64,
     network_first_ms: i64,
+    user_agents: Vec<String>,
+    distinct_user_agents: u64,
+    models: Vec<String>,
+    distinct_models: u64,
+    client_ips: Vec<String>,
 }
 
-impl From<KeySourceRow> for KeySource {
-    fn from(r: KeySourceRow) -> Self {
+impl KeySourceRow {
+    /// The row for callers, and its client addresses (kept back from the
+    /// response, used for the Tor check).
+    fn split(r: Self) -> (KeySource, Vec<String>) {
         let seen = |ms: i64| (ms > 0).then_some(ms);
-        KeySource {
+        let source = KeySource {
             first_seen_ms: if r.client_country.is_empty() {
                 None
             } else {
@@ -2105,9 +2136,20 @@ impl From<KeySourceRow> for KeySource {
             distinct_ips: r.distinct_ips,
             last_seen_ms: r.last_seen_ms,
             network_name: None,
-        }
+            user_agents: r.user_agents,
+            distinct_user_agents: r.distinct_user_agents,
+            models: r.models,
+            distinct_models: r.distinct_models,
+            as_number: None,
+            as_name: None,
+            tor_exit_ips: 0,
+        };
+        (source, r.client_ips)
     }
 }
+
+/// Most client addresses read per key-sources row for the Tor check.
+const KEY_SOURCE_ADDRESS_SAMPLE: u32 = 64;
 
 /// The `key-sources` query and its filters, in bind order: the window's,
 /// then the first-seen tables' (country, then network).
@@ -2127,12 +2169,19 @@ fn key_sources_sql(q: &KeyWatchQuery, since: i64, until: i64) -> (String, [Filte
         "select w.key_id as key_id, w.kname as key_name, w.tid as tenant_id, \
          w.tname as tenant_name, w.net as network, w.country as client_country, \
          w.reqs as requests, w.ips as distinct_ips, w.last_ms as last_seen_ms, \
-         c.first_ms as country_first_ms, n.first_ms as network_first_ms \
+         c.first_ms as country_first_ms, n.first_ms as network_first_ms, \
+         w.uas as user_agents, w.n_uas as distinct_user_agents, \
+         w.models as models, w.n_models as distinct_models, w.addrs as client_ips \
          from ( \
            select key_id, any(usage.tenant_id) as tid, \
                   argMax(key_name, ts_ms) as kname, argMax(tenant_name, ts_ms) as tname, \
                   client_network as net, client_country as country, \
-                  count() as reqs, uniqExact(client_ip) as ips, max(ts_ms) as last_ms \
+                  count() as reqs, uniqExact(client_ip) as ips, max(ts_ms) as last_ms, \
+                  topKIf(5)(user_agent, user_agent != '') as uas, \
+                  uniqExactIf(user_agent, user_agent != '') as n_uas, \
+                  groupUniqArrayIf(20)(model, model != '') as models, \
+                  uniqExactIf(model, model != '') as n_models, \
+                  groupUniqArray({KEY_SOURCE_ADDRESS_SAMPLE})(client_ip) as addrs \
            from usage{} \
            group by key_id, net, country \
          ) as w \
@@ -2160,6 +2209,9 @@ fn key_sources_sql(q: &KeyWatchQuery, since: i64, until: i64) -> (String, [Filte
 /// 10,000-row cap let through.
 pub struct KeySources {
     pub rows: Vec<KeySource>,
+    /// Up to 64 client addresses of each row, in row order: for the Tor
+    /// check, never sent to callers.
+    pub addresses: Vec<Vec<String>>,
     pub truncated: bool,
 }
 
@@ -2180,8 +2232,10 @@ pub async fn query_key_sources(
     let mut rows = query.fetch_all::<KeySourceRow>().await?;
     let truncated = rows.len() > KEY_WATCH_MAX_ROWS as usize;
     rows.truncate(KEY_WATCH_MAX_ROWS as usize);
+    let (rows, addresses) = rows.into_iter().map(KeySourceRow::split).unzip();
     Ok(KeySources {
-        rows: rows.into_iter().map(KeySource::from).collect(),
+        rows,
+        addresses,
         truncated,
     })
 }
@@ -2211,6 +2265,17 @@ pub struct KeyRejectionAgg {
     /// holds the address, or `null`.
     #[serde(default)]
     pub network_name: Option<String>,
+    /// The path of the most recent of them, e.g. `/v1/chat/completions`.
+    #[serde(default)]
+    pub sample_path: String,
+    /// The address's network owner, as for `key-sources`.
+    #[serde(default)]
+    pub as_number: Option<u32>,
+    #[serde(default)]
+    pub as_name: Option<String>,
+    /// Whether the address is a Tor exit, per `OBLETH_TOR_EXIT_LIST`.
+    #[serde(default)]
+    pub tor_exit: bool,
 }
 
 #[derive(Debug, Row, Deserialize)]
@@ -2228,6 +2293,7 @@ struct KeyRejectionAggRow {
     first_ms: i64,
     last_ms: i64,
     sample_ua: String,
+    sample_path: String,
 }
 
 fn key_rejections_sql(q: &KeyWatchQuery, since: i64, until: i64) -> (String, Filter) {
@@ -2245,7 +2311,7 @@ fn key_rejections_sql(q: &KeyWatchQuery, since: i64, until: i64) -> (String, Fil
          any(key_rejections.tenant_id) as tid, argMax(tenant_name, ts_ms) as tname, \
          reason as why, client_ip as ip, client_country as cc, \
          sum(count) as total, min(ts_ms) as first_ms, max(ts_ms) as last_ms, \
-         argMax(user_agent, ts_ms) as sample_ua \
+         argMax(user_agent, ts_ms) as sample_ua, argMax(path, ts_ms) as sample_path \
          from key_rejections{} \
          group by key_id, reason, client_ip, client_country \
          order by last_ms desc{per_key} \
@@ -2296,6 +2362,10 @@ pub async fn query_key_rejections(
             last_seen_ms: r.last_ms,
             sample_user_agent: r.sample_ua,
             network_name: None,
+            sample_path: r.sample_path,
+            as_number: None,
+            as_name: None,
+            tor_exit: false,
         })
         .collect();
     Ok(KeyRejections { rows, truncated })
@@ -3190,11 +3260,11 @@ mod alias_tests {
             assert_eq!(filter.binds.len(), 4 + filters);
             assert_eq!(sql.matches('?').count(), filter.binds.len(), "{sql}");
             assert_no_shadowing(&sql);
-            assert_eq!(select_items(&sql).len(), 11);
+            assert_eq!(select_items(&sql).len(), 12);
         }
         let (sql, _) = key_sources_sql(&watch_query(true, true), 1, 2);
         assert_no_shadowing(&sql);
-        assert_eq!(select_items(&sql).len(), 11);
+        assert_eq!(select_items(&sql).len(), 16);
         assert!(sql.contains("usage.tenant_id = toUUID(?)"));
         assert!(sql.contains("key_country_seen.key_id = toUUID(?)"));
         assert!(sql.contains("key_network_seen.key_id = toUUID(?)"));
@@ -3325,17 +3395,29 @@ mod alias_tests {
             last_seen_ms: 9,
             country_first_ms: country_first,
             network_first_ms: network_first,
+            user_agents: vec!["sub2api/1.0".into()],
+            distinct_user_agents: 1,
+            models: vec!["m".into()],
+            distinct_models: 1,
+            client_ips: vec!["203.0.113.7".into()],
         };
-        let seen = KeySource::from(row("DE", 5, 4));
+        let (seen, addresses) = KeySourceRow::split(row("DE", 5, 4));
+        // The clients and models pass through; the addresses are kept back.
+        assert_eq!(seen.user_agents, ["sub2api/1.0"]);
+        assert_eq!((seen.distinct_models, seen.tor_exit_ips), (1, 0));
+        assert_eq!(addresses, ["203.0.113.7"]);
+        assert!(!serde_json::to_string(&seen)
+            .unwrap()
+            .contains("203.0.113.7"));
         assert_eq!(
             (seen.first_seen_ms, seen.network_first_seen_ms),
             (Some(5), Some(4))
         );
         // No country: no country first-seen, whatever the join gave.
-        let no_country = KeySource::from(row("", 5, 4));
+        let (no_country, _) = KeySourceRow::split(row("", 5, 4));
         assert_eq!(no_country.first_seen_ms, None);
         // A missing join row reads as 0 in ClickHouse: unknown.
-        let unknown = KeySource::from(row("DE", 0, 0));
+        let (unknown, _) = KeySourceRow::split(row("DE", 0, 0));
         assert_eq!(
             (unknown.first_seen_ms, unknown.network_first_seen_ms),
             (None, None)
