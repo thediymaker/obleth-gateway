@@ -1934,3 +1934,45 @@ fn a_yielding_pool_takes_only_what_fits_in_its_floor() {
     bg.set_yielding(0);
     assert!(bg.fits(7, 1), "alone with room, it may start");
 }
+
+/// Shared mode on a full model: a round of refused claims leaves the clock
+/// ahead of a backlogged key, since a refusal gives back its charge but not
+/// the clock's move. A key, or a tenant, arriving with nothing running used
+/// to start at the clock and wait for the backlogged key to catch up to it,
+/// one grant per refused claim (tens of grants on prod's qwen38-27b). It now
+/// starts level with the backlogged key and is served next.
+#[test]
+fn an_arrival_is_not_put_behind_a_backlogged_key_the_clock_has_passed() {
+    for new_tenant in [false, true] {
+        let mut sim = Sim::new(8);
+        let (tenant, flood) = (Uuid::new_v4(), Uuid::new_v4());
+        for _ in 0..40 {
+            sim.queue(tenant, flood, 100);
+        }
+        let round = 6;
+        for id in 0..round {
+            let (next, _) = sim.pool.take_claim(sim.pool.cap);
+            let (tenant, key, waiter) = next.expect("a request can be taken");
+            sim.pool.pending.insert(
+                id,
+                PendingClaim {
+                    tenant,
+                    key,
+                    waiter,
+                },
+            );
+        }
+        for id in 0..round {
+            let claim = sim.pool.pending.remove(&id).unwrap();
+            sim.pool.requeue(claim);
+        }
+        let arrival = Uuid::new_v4();
+        let arrival_tenant = if new_tenant { Uuid::new_v4() } else { tenant };
+        sim.queue(arrival_tenant, arrival, 100);
+        let before = sim.grants_before(arrival);
+        assert!(
+            before <= 1,
+            "new tenant {new_tenant}: {before} grants went to the backlogged key first"
+        );
+    }
+}

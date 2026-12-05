@@ -963,18 +963,24 @@ impl Pool {
     /// for a new slot; a held slot taken by its session is billed alone,
     /// since it was never given back.
     fn charge(&mut self, tenant: Uuid, key: Uuid, cost: u32) {
-        let start = self.tenant_start(&tenant);
-        let served = self.served.entry(tenant).or_insert_with(|| {
+        // Placing a newcomer reads every waiting tenant or key: only done
+        // for one not tracked yet.
+        if !self.served.contains_key(&tenant) {
+            let start = self.tenant_start(&tenant);
+            self.served.insert(tenant, start);
             self.served_base.insert(tenant, start);
-            start
-        });
+        }
+        let served = self.served.get_mut(&tenant).expect("tracked above");
         let began = *served;
         *served += cost as f64;
         let began = began / self.tenant_weight_of(&tenant);
         self.advance_tenant_clock(tenant, began);
         let owner = self.key_owner(&key, tenant);
-        let start = self.key_start(owner, key);
-        let served = self.key_served.entry(key).or_insert(start);
+        if !self.key_served.contains_key(&key) {
+            let start = self.key_start(owner, key);
+            self.key_served.insert(key, start);
+        }
+        let served = self.key_served.get_mut(&key).expect("tracked above");
         let began = *served;
         *served += cost as f64;
         let began = began / self.key_weight_of(&key);
@@ -999,20 +1005,14 @@ impl Pool {
     /// back level with the sibling and gets about one request per sibling
     /// request, whatever its weight or request size.
     ///
-    /// Keys with nothing behind them start at the clock and so go first: new
-    /// keys arriving more slowly than the tenant is served take turns with a
-    /// backlogged sibling, and a stream of them as fast as the tenant is
-    /// served takes all of it, as fair queueing does.
+    /// Keys with nothing behind them start at the clock, or level with the
+    /// lowest waiting key if the clock has passed it ([`Pool::key_level`]),
+    /// and so go first or next: new keys arriving more slowly than the
+    /// tenant is served take turns with a backlogged sibling, and a stream
+    /// of them as fast as the tenant is served takes all of it, as fair
+    /// queueing does.
     fn advance_key_clock(&mut self, tenant: Uuid, began: f64) {
-        let waiting = self
-            .queues
-            .get(&tenant)
-            .into_iter()
-            .flat_map(|q| q.keys.iter())
-            .filter(|(k, d)| !d.is_empty() && !self.key_held(k))
-            .map(|(k, _)| self.key_standing(k))
-            .fold(f64::INFINITY, f64::min);
-        let target = if waiting.is_finite() { waiting } else { began };
+        let target = self.lowest_waiting_key(&tenant).unwrap_or(began);
         let clock = self.key_clock.entry(tenant).or_insert(0.0);
         if target <= *clock {
             return;
@@ -1045,13 +1045,13 @@ impl Pool {
         let Some(idle) = self.key_idle.get(&tenant) else {
             return;
         };
-        let clock = self.key_clock.get(&tenant).copied().unwrap_or(0.0);
+        let level = self.key_level(&tenant);
         let mut active = Vec::new();
         let mut caught_up = Vec::new();
         for key in idle {
             if !self.key_idle_here(&tenant, key) {
                 active.push(*key);
-            } else if self.key_standing(key) <= clock {
+            } else if self.key_standing(key) <= level {
                 caught_up.push(*key);
             }
         }
@@ -1129,9 +1129,39 @@ impl Pool {
     }
 
     /// Where a key of `tenant` starts, in `key_served`: its tenant's key
-    /// clock at the key's weight.
+    /// level ([`Pool::key_level`]) at the key's weight.
     fn key_start(&self, tenant: Uuid, key: Uuid) -> f64 {
-        self.key_clock.get(&tenant).copied().unwrap_or(0.0) * self.key_weight_of(&key)
+        self.key_level(&tenant) * self.key_weight_of(&key)
+    }
+
+    /// The standing a key of `tenant` starts at: the tenant's key clock, or
+    /// the lowest standing among its keys waiting now if that is lower.
+    ///
+    /// The clock alone can sit ahead of every waiting key. It moves on each
+    /// claim's charge, and a claim the shared backend refuses gives its
+    /// charge back but not the move; settling a bill can also lower a
+    /// key's standing after the clock passed it. On a full model both
+    /// happen all the time, and a backlogged key fell tens of its own
+    /// requests behind the clock: a key arriving at the clock then waited
+    /// for all of them, though it had nothing running. Starting no higher
+    /// than the lowest waiting key keeps the arrival level with the next in
+    /// line, as fair queueing's virtual time does.
+    fn key_level(&self, tenant: &Uuid) -> f64 {
+        let clock = self.key_clock.get(tenant).copied().unwrap_or(0.0);
+        self.lowest_waiting_key(tenant)
+            .map_or(clock, |lowest| lowest.min(clock))
+    }
+
+    /// The lowest standing among `tenant`'s keys that are queued and could
+    /// be picked (not held at their cap); `None` when none is.
+    fn lowest_waiting_key(&self, tenant: &Uuid) -> Option<f64> {
+        self.queues
+            .get(tenant)
+            .into_iter()
+            .flat_map(|q| q.keys.iter())
+            .filter(|(k, d)| !d.is_empty() && !self.key_held(k))
+            .map(|(k, _)| self.key_standing(k))
+            .reduce(f64::min)
     }
 
     fn key_weight_of(&self, key: &Uuid) -> f64 {
@@ -1678,13 +1708,7 @@ impl Pool {
     /// up to that round's service ahead of the tenants it refunded.
     fn advance_tenant_clock(&mut self, tenant: Uuid, began: f64) {
         let scope = self.clock_scope(&tenant).to_string();
-        let waiting = self
-            .queues
-            .iter()
-            .filter(|(t, q)| !q.is_empty() && self.clock_scope(t) == scope && !self.tenant_held(t))
-            .filter_map(|(t, _)| self.tenant_standing(t))
-            .fold(f64::INFINITY, f64::min);
-        let target = if waiting.is_finite() { waiting } else { began };
+        let target = self.lowest_waiting_tenant(&scope).unwrap_or(began);
         let clock = self.tenant_clock.entry(scope.clone()).or_insert(0.0);
         if target <= *clock {
             return;
@@ -1734,17 +1758,36 @@ impl Pool {
             .map(|served| served / self.tenant_weight_of(tenant))
     }
 
-    /// Where `tenant` starts: its tenant clock, at its weight.
+    /// Where `tenant` starts: its tenant level, at its weight.
     fn tenant_start(&self, tenant: &Uuid) -> f64 {
-        self.tenant_clock_of(tenant) * self.tenant_weight_of(tenant)
+        self.tenant_level(tenant) * self.tenant_weight_of(tenant)
+    }
+
+    /// The standing `tenant` starts at: its tenant clock, or the lowest
+    /// standing among the tenants waiting in its scope now if that is
+    /// lower, for the reason [`Pool::key_level`] gives for keys.
+    fn tenant_level(&self, tenant: &Uuid) -> f64 {
+        let clock = self.tenant_clock_of(tenant);
+        self.lowest_waiting_tenant(self.clock_scope(tenant))
+            .map_or(clock, |lowest| lowest.min(clock))
+    }
+
+    /// The lowest standing among the tenants of clock scope `scope` that
+    /// are queued and could be picked (not held); `None` when none is.
+    fn lowest_waiting_tenant(&self, scope: &str) -> Option<f64> {
+        self.queues
+            .iter()
+            .filter(|(t, q)| !q.is_empty() && self.clock_scope(t) == scope && !self.tenant_held(t))
+            .filter_map(|(t, _)| self.tenant_standing(t))
+            .reduce(f64::min)
     }
 
     /// Place `tenant` as it starts queueing with nothing queued: a new
-    /// tenant starts at its tenant clock, and one below it is raised to it,
-    /// so it carries no credit for time it was away or only had requests
-    /// running. One above it keeps its lead. Called before a request goes
-    /// into the tenant's queue, whether it arrives there or moves there with
-    /// its key.
+    /// tenant starts at its tenant level ([`Pool::tenant_level`]), and one
+    /// below it is raised to it, so it carries no credit for time it was
+    /// away or only had requests running. One above it keeps its lead.
+    /// Called before a request goes into the tenant's queue, whether it
+    /// arrives there or moves there with its key.
     fn join_tenant(&mut self, tenant: Uuid) {
         if self.queues.get(&tenant).is_some_and(|q| !q.is_empty()) {
             return;
@@ -2065,8 +2108,7 @@ impl Pool {
             return;
         }
         let scope = self.clock_scope(&tenant);
-        let caught_up =
-            self.tenant_standing(&tenant).unwrap_or(0.0) <= self.tenant_clock_of(&tenant);
+        let caught_up = self.tenant_standing(&tenant).unwrap_or(0.0) <= self.tenant_level(&tenant);
         let alone = !self
             .served
             .keys()
