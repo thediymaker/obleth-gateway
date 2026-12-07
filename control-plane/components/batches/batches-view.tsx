@@ -110,17 +110,8 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
   };
 
   return (
-    <div className="mx-auto flex max-w-[1600px] flex-col gap-[18px]">
+    <div className="flex flex-col gap-[18px]">
       {confirmElement}
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div className="flex min-w-0 flex-col gap-1.5">
-          <h1 className="text-[26px] font-semibold tracking-tight">Batches</h1>
-          <p className="text-[13px] text-secondary-foreground">
-            Files of requests that run in the background, only while no one is waiting for the model. Callers submit them through <span className="font-mono text-[12px]">/v1/batches</span>.
-          </p>
-        </div>
-      </div>
-
       <ReadNotice query={live} what="the batch list" />
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">

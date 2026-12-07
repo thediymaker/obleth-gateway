@@ -4,6 +4,10 @@ The release workflow uses the matching `## vX.Y.Z` section below as the GitHub
 Release notes. Add a section here when cutting a release; if none exists, the
 workflow falls back to auto-generated notes.
 
+## Unreleased
+
+- **Batches › Usage shows what batches have used over time.** The Batches page listed batches only until their retention ran out (24 hours after they end, by default), so nothing showed how much batch work a gateway had done. A new Usage tab reads the usage ledger's `batch` rows, which outlive the batches: requests, tokens, spend and keys for the last 7, 30 or 90 days or for all that is kept, a running total of tokens, requests or spend with what each period added, and the busiest keys and models. It is served by `GET /api/v1/batches/usage` (`since_ms`, `until_ms`, `bucket_ms`; with no `since_ms` it starts at the oldest batch row kept). Every usage read that takes a `model` filter (`/api/v1/usage`, `/usage/keys`, `/usage/models`, the three `/usage/series` reads, `/usage/cache`, `/costs` and `/overview/summary`) also takes `request_type`, and `/usage/keys` rows carry `cost_usd`. No migration.
+
 ## v2.14.0
 
 Fair share bills by the slot time a request held, places a newly arriving key beside the others instead of behind a backlogged one, and gives background work a floor of each model's slots, held by prompt length. The `auto` classifier asks two questions instead of ten and reads difficulty from what the person wrote. A Slurm deployment can give each replica its own API key, the key-watch feeds name network owners, Tor exits and clients, and a model can set its own reasoning effort for JSON requests. The bundled ClickHouse moves to 26.8. The review's later waves read every setting once at boot, let the chart and Compose set every gateway setting, put every Management API route in the OpenAPI document, give the dashboard one set of shared components and formats, and remove a long list of copies, repeated reads and Redis round trips from the request path.

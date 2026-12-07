@@ -112,9 +112,13 @@ impl Default for UsageCache {
 
 impl TotalsKey {
     /// The key of a totals read, or `None` when it is filtered to a tenant,
-    /// key or model (those are not polled, so they are not cached).
+    /// key, model or request type (those are not polled, so they are not
+    /// cached).
     pub fn of(q: &crate::usage::UsageQuery, since: i64) -> Option<Self> {
-        let unfiltered = q.tenant_id.is_none() && q.key_id.is_none() && q.model.is_none();
+        let unfiltered = q.tenant_id.is_none()
+            && q.key_id.is_none()
+            && q.model.is_none()
+            && q.request_type.is_none();
         unfiltered.then(|| Self {
             since: bucketed(since),
             until: q.until_ms.map(bucketed),
