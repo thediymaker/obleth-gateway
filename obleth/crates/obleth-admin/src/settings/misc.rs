@@ -2,6 +2,7 @@
 //! networks, usage retention and global capacity settings.
 
 use super::*;
+use crate::network_owners::NetworkOwnersStatus;
 
 /// Total in-flight ceiling across all model pools, not a fairness budget.
 #[derive(Debug, Deserialize, ToSchema)]
@@ -300,6 +301,9 @@ pub struct ClientAddressView {
 pub struct NetworkSettingsView {
     pub networks: Vec<NamedNetwork>,
     pub client_address: ClientAddressView,
+    /// Whether the network-owner database and the Tor exit list are loaded
+    /// (`OBLETH_NETWORK_OWNER_DB`, `OBLETH_TOR_EXIT_LIST`).
+    pub network_owners: NetworkOwnersStatus,
 }
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -313,9 +317,11 @@ pub struct UpdateNamedNetworks {
 fn network_settings_view(
     networks: Vec<NamedNetwork>,
     env: &obleth_config::network::ClientAddressSettings,
+    network_owners: NetworkOwnersStatus,
 ) -> NetworkSettingsView {
     NetworkSettingsView {
         networks,
+        network_owners,
         client_address: ClientAddressView {
             trusted_proxies: env.trusted.iter().map(|n| n.to_string()).collect(),
             trusted_proxies_default: !env.explicit,
@@ -338,6 +344,7 @@ pub(crate) async fn get_network_settings(
     Ok(Json(network_settings_view(
         state.store.named_networks().await?,
         &state.client_address,
+        state.network_owners.status(),
     )))
 }
 
@@ -368,7 +375,11 @@ pub(crate) async fn put_network_settings(
             serde_json::json!({ "networks": networks, "previous": previous }),
         )
         .await?;
-    Ok(Json(network_settings_view(networks, &state.client_address)))
+    Ok(Json(network_settings_view(
+        networks,
+        &state.client_address,
+        state.network_owners.status(),
+    )))
 }
 
 /// View of the persisted raw-usage retention window.
@@ -557,8 +568,12 @@ mod tests {
         .expect("legacy and group rows parse");
         let networks =
             obleth_config::network::normalize_named_networks(&body.networks).expect("valid");
-        let view = serde_json::to_value(network_settings_view(networks, &Default::default()))
-            .expect("serialize");
+        let view = serde_json::to_value(network_settings_view(
+            networks,
+            &Default::default(),
+            Default::default(),
+        ))
+        .expect("serialize");
         assert_eq!(
             view["networks"],
             serde_json::json!([

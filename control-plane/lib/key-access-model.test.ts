@@ -127,6 +127,25 @@ describe("named and private networks", () => {
     expect(filterKeyAccess([row], "research", "requests", false)).toHaveLength(1);
   });
 
+  it("carries each network's owner, Tor exits and clients, and finds keys by them", () => {
+    const [row] = keyAccessRows(
+      [
+        src({ network: "129.146.101.0/24", client_country: "US", as_name: "Oracle Corporation", user_agents: ["axonhub/1.0", "Go-http-client/2.0"], distinct_user_agents: 3, distinct_models: 9 }),
+        src({ network: "185.220.100.0/24", client_country: "DE", as_name: "F3 Netze e.V.", tor_exit_ips: 1, user_agents: ["Go-http-client/2.0"] }),
+        src({ network: "198.51.100.0/24", client_country: "US" }),
+      ],
+      [],
+      SINCE,
+    );
+    expect(row.tor).toBe(true);
+    expect(row.clients).toEqual(["axonhub/1.0", "Go-http-client/2.0"]);
+    expect(row.places.find((p) => p.network === "129.146.101.0/24")).toMatchObject({ owner: "Oracle Corporation", torExits: 0, distinctClients: 3, distinctModels: 9 });
+    // An older gateway sends none of these: unknown, not an error.
+    expect(row.places.find((p) => p.network === "198.51.100.0/24")).toMatchObject({ owner: null, torExits: 0, clients: [], distinctClients: 0 });
+    expect(filterKeyAccess([row], "oracle", "requests", false)).toHaveLength(1);
+    expect(filterKeyAccess([row], "axonhub", "requests", false)).toHaveLength(1);
+  });
+
   it("knows private ranges, v4 and v6", () => {
     for (const p of ["10.42.1.0/24", "172.16.0.0/24", "172.31.255.0/24", "192.168.1.0/24", "127.0.0.1", "169.254.0.0/16", "100.64.0.0/24", "fd12:3456::/48", "fc00::/48", "fe80::/48", "::1", "::ffff:10.1.2.3"])
       expect(isPrivateNetwork(p), p).toBe(true);

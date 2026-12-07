@@ -150,6 +150,22 @@ obleth:
     addressHeader: ""
     countryHeader: "cf-ipcountry"
     ipRetentionDays: 90
+  # Who owns each client network (a hosting company, a VPN, a home ISP) and
+  # which addresses are Tor exits, shown in the key-watch feeds
+  # (/api/v1/usage/key-sources, key-rejections) so an account system can tell
+  # a stolen key from its owner. Each pod downloads the sources and looks
+  # addresses up in memory; no address leaves the cluster. Empty = off.
+  # `database` is a MaxMind-format ASN database URL or path, plain or gzipped;
+  # {year} and {month} become the current month (last month until it's out).
+  # Free options: DB-IP ASN Lite (CC BY 4.0, credit "IP data by DB-IP"):
+  #   https://download.db-ip.com/free/dbip-asn-lite-{year}-{month}.mmdb.gz
+  # or MaxMind GeoLite2-ASN / ipinfo Lite with your own download token.
+  # `torExitList`: https://check.torproject.org/torbulkexitlist
+  networkOwners:
+    database: ""
+    torExitList: ""
+    databaseRefreshHours: 168
+    torExitRefreshHours: 6
   # Milliseconds each gateway pod buffers usage rows and trace spans before it
   # inserts them into ClickHouse (100-60000). ClickHouse rewrites every insert
   # in later merges, so fewer, larger inserts cost much less disk I/O; rows

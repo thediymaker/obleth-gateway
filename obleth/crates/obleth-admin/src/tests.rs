@@ -233,6 +233,7 @@ mod harness {
             slurm_http: Default::default(),
             client_address: Default::default(),
             compressor: Default::default(),
+            network_owners: crate::network_owners::NetworkOwners::disabled(),
             health: ModelHealthRuntime {
                 scheduled_enabled: false,
                 default_interval_secs: 60,

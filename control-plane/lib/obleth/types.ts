@@ -824,6 +824,17 @@ export interface KeySource {
   network_first_seen_ms: number | null;
   /** The narrowest named network (Settings › Networks) holding this network. */
   network_name?: string | null;
+  /** Up to 5 of the most common User-Agents from this network, busiest first. */
+  user_agents?: string[];
+  distinct_user_agents?: number;
+  /** Up to 20 of the models used from this network. */
+  models?: string[];
+  distinct_models?: number;
+  /** Who owns the network (a hosting company, an ISP), when the gateway's network-owner database knows. */
+  as_number?: number | null;
+  as_name?: string | null;
+  /** How many of its client addresses are Tor exits; 0 when the gateway has no Tor list. */
+  tor_exit_ips?: number;
 }
 
 /** Refused uses of one key for one reason from one address (`GET /usage/key-rejections`). */
@@ -842,6 +853,12 @@ export interface KeyRejectionAgg {
   sample_user_agent: string;
   /** The narrowest named network (Settings › Networks) holding the address. */
   network_name?: string | null;
+  /** The path of the most recent refusal. */
+  sample_path?: string;
+  as_number?: number | null;
+  as_name?: string | null;
+  /** The address is a Tor exit. */
+  tor_exit?: boolean;
 }
 
 /** Rows the Key access page asks for: the most the gateway returns. */

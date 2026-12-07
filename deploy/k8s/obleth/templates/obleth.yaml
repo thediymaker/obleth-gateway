@@ -92,6 +92,10 @@ spec:
             - { name: OBLETH_CLIENT_ADDRESS_HEADER, value: {{ .Values.obleth.clientAddress.addressHeader | default "" | quote }} }
             - { name: OBLETH_CLIENT_COUNTRY_HEADER, value: {{ .Values.obleth.clientAddress.countryHeader | quote }} }
             - { name: OBLETH_CLIENT_IP_RETENTION_DAYS, value: {{ .Values.obleth.clientAddress.ipRetentionDays | default 90 | quote }} }
+            - { name: OBLETH_NETWORK_OWNER_DB, value: {{ .Values.obleth.networkOwners.database | default "" | quote }} }
+            - { name: OBLETH_TOR_EXIT_LIST, value: {{ .Values.obleth.networkOwners.torExitList | default "" | quote }} }
+            - { name: OBLETH_NETWORK_OWNER_REFRESH_HOURS, value: {{ .Values.obleth.networkOwners.databaseRefreshHours | default 168 | quote }} }
+            - { name: OBLETH_TOR_EXIT_REFRESH_HOURS, value: {{ .Values.obleth.networkOwners.torExitRefreshHours | default 6 | quote }} }
             - { name: OBLETH_TELEMETRY_FLUSH_INTERVAL_MS, value: {{ .Values.obleth.telemetryFlushIntervalMs | default 5000 | quote }} }
             - { name: OBLETH_OTEL_ENDPOINT, value: {{ .Values.obleth.otelEndpoint | quote }} }
             - { name: OBLETH_SLACK_ALERT_MIN_INTERVAL_SECS, value: {{ .Values.obleth.slackAlertMinIntervalSecs | quote }} }

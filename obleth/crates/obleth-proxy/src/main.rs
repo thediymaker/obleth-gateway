@@ -797,6 +797,12 @@ async fn main() -> anyhow::Result<()> {
         slurm_http: Default::default(),
         client_address: cfg.client_address.clone(),
         compressor: cfg.compressor.clone(),
+        network_owners: {
+            let owners =
+                obleth_admin::network_owners::NetworkOwners::new(cfg.network_owners.clone());
+            owners.spawn();
+            owners
+        },
     };
     obleth_admin::advice::spawn_output_stats_refresher(
         admin_state.clickhouse.clone(),
