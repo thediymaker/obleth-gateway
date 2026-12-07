@@ -15,6 +15,9 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::error::AdminError;
+use crate::usage::{
+    self, UsageModelAgg, UsageQuery, UsageSeriesQuery, UsageTimePoint, UsageTotals,
+};
 
 type Result<T> = std::result::Result<T, AdminError>;
 use crate::AdminState;
@@ -250,4 +253,134 @@ pub async fn cancel_batch(
             .await?;
     }
     Ok(Json(named(&state, b).await))
+}
+
+/// Default width of the usage series buckets: one (UTC) day.
+const USAGE_BUCKET_MS: i64 = 86_400_000;
+/// Narrowest usage series bucket: one hour.
+const USAGE_BUCKET_MIN_MS: i64 = 3_600_000;
+/// Most keys and models the usage read returns, busiest first.
+const USAGE_ROWS: u64 = 100;
+
+#[derive(Debug, Deserialize, IntoParams)]
+pub struct BatchUsageQuery {
+    /// Inclusive start, unix epoch millis. Defaults to the first batch
+    /// request still in the usage ledger.
+    pub since_ms: Option<i64>,
+    /// Exclusive end, unix epoch millis. Defaults to now.
+    pub until_ms: Option<i64>,
+    /// Width of the series buckets: default one day, at least one hour.
+    pub bucket_ms: Option<i64>,
+}
+
+/// One key's batch usage in the window.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BatchKeyUsage {
+    pub key_id: Uuid,
+    /// `null` once the key is deleted.
+    pub key_name: Option<String>,
+    pub tenant_id: Uuid,
+    /// `null` once the tenant is deleted.
+    pub tenant_name: Option<String>,
+    pub requests: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    /// Sum of each request's frozen `cost_usd`.
+    pub cost_usd: f64,
+}
+
+/// What batch requests used in a window: the usage ledger's rows with
+/// `request_type` `batch`, which outlive the batches themselves.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct BatchUsageView {
+    pub since_ms: i64,
+    pub until_ms: i64,
+    pub bucket_ms: i64,
+    /// When the oldest batch request still in the ledger ran; `null` when
+    /// there is none.
+    pub first_ms: Option<i64>,
+    pub totals: UsageTotals,
+    /// One point per bucket with batch requests, oldest first.
+    pub series: Vec<UsageTimePoint>,
+    /// Busiest (most tokens) first.
+    pub models: Vec<UsageModelAgg>,
+    /// Busiest (most tokens) first.
+    pub keys: Vec<BatchKeyUsage>,
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/batches/usage", tag = "batches",
+    params(BatchUsageQuery),
+    responses((status = 200, body = BatchUsageView))
+)]
+pub async fn batch_usage(
+    State(state): State<AdminState>,
+    Query(q): Query<BatchUsageQuery>,
+) -> Result<Json<BatchUsageView>> {
+    let kind = obleth_config::BATCH_REQUEST_TYPE;
+    let ch = &state.clickhouse;
+    let first_ms = usage::first_use_ms(ch, kind).await?;
+    let until = q.until_ms.unwrap_or_else(usage::now_ms);
+    let since = q.since_ms.or(first_ms).unwrap_or(until);
+    // The bucket the series read will use, widened to fit its bucket cap.
+    let bucket_ms = usage::series_bucket_ms(
+        since,
+        Some(q.bucket_ms.unwrap_or(USAGE_BUCKET_MS)),
+        USAGE_BUCKET_MIN_MS,
+        until,
+    );
+    let window = || UsageQuery {
+        request_type: Some(kind.to_string()),
+        since_ms: Some(since),
+        until_ms: Some(until),
+        limit: Some(USAGE_ROWS),
+        ..Default::default()
+    };
+    let totals_q = window();
+    let (totals, series, models, keys) = tokio::try_join!(
+        usage::query_usage_totals(ch, &totals_q),
+        usage::query_usage_series(
+            ch,
+            UsageSeriesQuery {
+                request_type: Some(kind.to_string()),
+                since_ms: Some(since),
+                until_ms: Some(until),
+                bucket_ms: Some(bucket_ms),
+                ..Default::default()
+            },
+        ),
+        usage::query_usage_by_model(ch, window()),
+        usage::query_usage_by_key(ch, window()),
+    )?;
+    let names = crate::names::resolve_names(
+        &state,
+        keys.iter().map(|k| k.tenant_id),
+        keys.iter().map(|k| k.key_id),
+    )
+    .await?;
+    let keys = keys
+        .into_iter()
+        .map(|k| BatchKeyUsage {
+            key_name: names.key_name(&k.key_id).map(str::to_owned),
+            tenant_name: names.tenant_name(&k.tenant_id).map(str::to_owned),
+            key_id: k.key_id,
+            tenant_id: k.tenant_id,
+            requests: k.requests,
+            input_tokens: k.input_tokens,
+            output_tokens: k.output_tokens,
+            total_tokens: k.total_tokens,
+            cost_usd: k.cost_usd,
+        })
+        .collect();
+    Ok(Json(BatchUsageView {
+        since_ms: since,
+        until_ms: until,
+        bucket_ms,
+        first_ms,
+        totals,
+        series,
+        models,
+        keys,
+    }))
 }

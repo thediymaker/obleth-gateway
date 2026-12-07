@@ -183,6 +183,7 @@ use obleth_config::{
         // audit & capacity
         crate::get_audit,
         crate::batches::list_batches,
+        crate::batches::batch_usage,
         crate::batches::get_batch,
         crate::batches::cancel_batch,
         crate::get_daily_stats,
@@ -382,6 +383,9 @@ use obleth_config::{
         crate::UsageBreakdownEntry,
         crate::batches::AdminBatchView,
         crate::batches::AdminBatchList,
+        crate::batches::BatchUsageView,
+        crate::usage::UsageTotals,
+        crate::batches::BatchKeyUsage,
         CapacityView,
         crate::replica_settings::CeilingSource,
         SetCapacity,

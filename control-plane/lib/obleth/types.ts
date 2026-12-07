@@ -2384,6 +2384,45 @@ export interface AdminBatchList {
   counts: Partial<Record<BatchStatus, number>>;
 }
 
+/** One key's batch usage in the window. */
+export interface BatchKeyUsage {
+  key_id: string;
+  /** Null once the key is deleted. */
+  key_name: string | null;
+  tenant_id: string;
+  /** Null once the tenant is deleted. */
+  tenant_name: string | null;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cost_usd: number;
+}
+
+/** What batch requests used in a window (`GET /api/v1/batches/usage`), from the usage ledger. */
+export interface BatchUsageView {
+  since_ms: number;
+  until_ms: number;
+  bucket_ms: number;
+  /** When the oldest batch request still in the ledger ran; null when there is none. */
+  first_ms: number | null;
+  totals: {
+    requests: number;
+    total_tokens: number;
+    input_tokens: number;
+    output_tokens: number;
+    cost_usd: number;
+    active_tenants: number;
+    errors: number;
+  };
+  /** One point per bucket with batch requests, oldest first. */
+  series: UsageTimePoint[];
+  /** Busiest (most tokens) first. */
+  models: UsageModelAgg[];
+  /** Busiest (most tokens) first. */
+  keys: BatchKeyUsage[];
+}
+
 export interface BatchListParams {
   /** One status, or `active` for every unfinished one. */
   status?: string;

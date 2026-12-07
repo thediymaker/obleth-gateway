@@ -57,6 +57,8 @@ pub struct UsageQuery {
     #[schema(value_type = Option<String>)]
     pub key_id: Option<Uuid>,
     pub model: Option<String>,
+    /// Only rows of this `request_type`, such as `batch` or `chat`.
+    pub request_type: Option<String>,
     /// Inclusive lower bound, unix epoch millis. Defaults to a day before
     /// `until_ms` (or now).
     pub since_ms: Option<i64>,
@@ -78,6 +80,8 @@ pub struct UsageSeriesQuery {
     pub tenant_id: Option<Uuid>,
     /// Restrict the series to one model. Required by the per-model series.
     pub model: Option<String>,
+    /// Only rows of this `request_type`, such as `batch` or `chat`.
+    pub request_type: Option<String>,
     /// Inclusive lower bound, unix epoch millis. Defaults to a day before
     /// `until_ms` (or now).
     pub since_ms: Option<i64>,
@@ -1467,6 +1471,8 @@ pub struct UsageKeyAgg {
     pub energy_wh: f64,
     pub energy_cost_usd: f64,
     pub co2_g: f64,
+    /// Sum of each request's frozen `cost_usd`.
+    pub cost_usd: f64,
 }
 
 /// Per-model usage aggregate.
@@ -1636,12 +1642,28 @@ pub async fn query_usage_by_key(
         .await
 }
 
+/// When the oldest row of `request_type` still in the ledger was written,
+/// unix epoch millis; `None` when there is none.
+pub async fn first_use_ms(
+    client: &clickhouse::Client,
+    request_type: &str,
+) -> Result<Option<i64>, clickhouse::error::Error> {
+    let first = client
+        .query("select min(ts_ms) from usage where request_type = ?")
+        .bind(request_type)
+        .fetch_one::<i64>()
+        .await?;
+    // `min` over no rows is the column's default, 0.
+    Ok((first > 0).then_some(first))
+}
+
 fn usage_by_key_sql(q: &UsageQuery, filter: &str) -> String {
     format!(
         "select key_id, tenant_id, count() as requests, \
          sum(input_tokens) as in_tok, sum(output_tokens) as out_tok, \
          sum(input_tokens) + sum(output_tokens) as total_tok, \
-         sum(energy_wh) as energy_wh, sum(energy_cost_usd) as energy_cost_usd, sum(co2_g) as co2_g \
+         sum(energy_wh) as energy_wh, sum(energy_cost_usd) as energy_cost_usd, sum(co2_g) as co2_g, \
+         sum(cost_usd) as cost \
          from usage{filter} group by key_id, tenant_id order by total_tok desc limit {}",
         row_limit(q.limit, GROUPED_ROWS_DEFAULT),
     )
@@ -2888,6 +2910,7 @@ fn usage_filter(q: &UsageQuery) -> Filter {
     f.uuid("tenant_id", q.tenant_id)
         .uuid("key_id", q.key_id)
         .text("model", q.model.as_deref())
+        .text("request_type", q.request_type.as_deref())
         .internal(q.include_internal);
     f
 }
@@ -2898,6 +2921,7 @@ fn series_filter(q: &UsageSeriesQuery, since: i64) -> Filter {
     let mut f = Filter::window(since, q.until_ms);
     f.uuid("tenant_id", q.tenant_id)
         .text("model", q.model.as_deref())
+        .text("request_type", q.request_type.as_deref())
         .internal(q.include_internal);
     f
 }
@@ -2909,7 +2933,7 @@ pub const MAX_SERIES_BUCKETS: i64 = 5_000;
 /// Bucket width for a series read: the requested width (default 5 minutes),
 /// raised to `floor_ms`, then widened until `[since, now]` fits in
 /// [`MAX_SERIES_BUCKETS`].
-fn series_bucket_ms(since: i64, requested: Option<i64>, floor_ms: i64, now: i64) -> i64 {
+pub(crate) fn series_bucket_ms(since: i64, requested: Option<i64>, floor_ms: i64, now: i64) -> i64 {
     let span = now.saturating_sub(since).max(0);
     // Buckets are epoch-aligned (`intDiv(ts_ms, b) * b`), so a span covers up
     // to `span / b + 1` of them; size `b` for `MAX - 1` whole widths.
@@ -3068,6 +3092,7 @@ mod internal_filter_tests {
             tenant_id: tenant.then(Uuid::new_v4),
             key_id: key.then(Uuid::new_v4),
             model: model.then(|| "m".to_string()),
+            request_type: model.then(|| "batch".to_string()),
             since_ms: None,
             until_ms: model.then_some(1_750_000_000_000),
             limit: Some(10),
@@ -3107,6 +3132,7 @@ mod internal_filter_tests {
             tenant_id: Some(tenant),
             key_id: Some(key),
             model: Some("m".into()),
+            request_type: Some("batch".into()),
             since_ms: Some(5),
             until_ms: Some(9),
             limit: None,
@@ -3117,7 +3143,8 @@ mod internal_filter_tests {
             f.sql(),
             " where ts >= fromUnixTimestamp64Milli(toInt64(?)) and ts_ms >= ? \
              and ts < fromUnixTimestamp64Milli(toInt64(?)) and ts_ms < ? \
-             and tenant_id = toUUID(?) and key_id = toUUID(?) and model = ?"
+             and tenant_id = toUUID(?) and key_id = toUUID(?) and model = ? \
+             and request_type = ?"
         );
         assert_eq!(
             f.binds,
@@ -3129,6 +3156,7 @@ mod internal_filter_tests {
                 Bind::Text(tenant.to_string()),
                 Bind::Text(key.to_string()),
                 Bind::Text("m".into()),
+                Bind::Text("batch".into()),
             ]
         );
         // `since` defaults to a day before `until`, not before now.
@@ -3892,6 +3920,84 @@ mod clickhouse_tests {
         assert_eq!(rejections[0].count, 3);
         assert_eq!(rejections[0].reason, "ip_not_allowed");
         assert_eq!(rejections[0].sample_user_agent, "bot/1");
+
+        client
+            .query(&format!("DROP DATABASE IF EXISTS {database}"))
+            .execute()
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `request_type` narrows every grouped read to that kind of traffic,
+    /// and `first_use_ms` finds its oldest row.
+    #[tokio::test]
+    async fn request_type_narrows_the_usage_reads() {
+        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+            return;
+        };
+        let database = format!("obleth_test_{}", Uuid::new_v4().simple());
+        let dir = std::env::temp_dir().join(format!("obleth-reqtype-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = obleth_telemetry::TelemetrySink::start(
+            &url,
+            &database,
+            "default",
+            "",
+            dir.join("usage.wal").to_str().unwrap(),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("sink");
+        let (key, now) = (Uuid::new_v4(), now_ms());
+        let row = |kind: &str, ts_ms: i64, cost_usd: f64| {
+            let mut rec = usage(key, ts_ms, "203.0.113.9", "203.0.113.0/24", "DE");
+            rec.request_type = kind.into();
+            rec.cost_usd = cost_usd;
+            rec
+        };
+        sink.record(row("chat", now - 7_200_000, 5.0));
+        sink.record(row("batch", now - 3_600_000, 0.25));
+        sink.record(row("batch", now - 60_000, 0.5));
+        sink.shutdown().await;
+        let client = clickhouse::Client::default()
+            .with_url(&url)
+            .with_database(&database);
+
+        assert_eq!(
+            first_use_ms(&client, "batch").await.unwrap(),
+            Some(now - 3_600_000)
+        );
+        assert_eq!(first_use_ms(&client, "embedding").await.unwrap(), None);
+        let q = || UsageQuery {
+            request_type: Some("batch".into()),
+            since_ms: Some(now - 86_400_000),
+            ..Default::default()
+        };
+        let totals = query_usage_totals(&client, &q()).await.unwrap();
+        assert_eq!((totals.requests, totals.cost_usd), (2, 0.75));
+        let keys = query_usage_by_key(&client, q()).await.unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!((keys[0].requests, keys[0].cost_usd), (2, 0.75));
+        let series = query_usage_series(
+            &client,
+            UsageSeriesQuery {
+                request_type: Some("batch".into()),
+                since_ms: Some(now - 86_400_000),
+                bucket_ms: Some(86_400_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(series.iter().map(|p| p.requests).sum::<u64>(), 2);
+        // Unfiltered, the chat row counts too.
+        let all = UsageQuery {
+            request_type: None,
+            ..q()
+        };
+        assert_eq!(query_usage_totals(&client, &all).await.unwrap().requests, 3);
 
         client
             .query(&format!("DROP DATABASE IF EXISTS {database}"))
