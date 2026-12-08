@@ -1907,6 +1907,15 @@ pub struct KeyRank {
 /// Seconds ClickHouse may spend ranking keys for one page of `GET /keys`.
 const KEY_RANK_MAX_EXECUTION_SECS: u32 = 10;
 
+/// `query` with ClickHouse's `max_execution_time` set to `secs`, sent as a
+/// URL option rather than a `settings` clause: the client marks every read it
+/// sends by POST (any SQL over 8 KiB, such as a long key list) `readonly=1`,
+/// and ClickHouse refuses a `settings` clause under that, while URL options
+/// are checked against the user's own profile.
+fn with_time_cap(query: clickhouse::query::Query, secs: u32) -> clickhouse::query::Query {
+    query.with_option("max_execution_time", secs.to_string())
+}
+
 /// A page of keys ranked by their use in `[since, until)`: highest first,
 /// ties by key id (also descending, compared as text: ClickHouse's own UUID
 /// order differs from the byte order Postgres and the cursor use), starting after `after` (a previous
@@ -1925,7 +1934,7 @@ pub async fn query_key_ranks(
     let mut filter = Filter::window(since, Some(until));
     filter.uuids("usage.key_id", key_ids).internal(None);
     let sql = key_ranks_sql(metric, filter.sql(), after.is_some(), limit);
-    let mut query = filter.bind(client.query(&sql));
+    let mut query = with_time_cap(filter.bind(client.query(&sql)), KEY_RANK_MAX_EXECUTION_SECS);
     if let Some((score, id)) = after {
         query = query.bind(score).bind(id.to_string());
     }
@@ -1941,8 +1950,7 @@ fn key_ranks_sql(metric: KeyRankMetric, filter: &str, after: bool, limit: Option
     let limit = limit.map(|n| format!(" limit {n}")).unwrap_or_default();
     format!(
         "select key_id, {} as score from usage{filter} group by key_id{having} \
-         order by score desc, toString(key_id) desc{limit} \
-         settings max_execution_time = {KEY_RANK_MAX_EXECUTION_SECS}",
+         order by score desc, toString(key_id) desc{limit}",
         metric.sql()
     )
 }
@@ -1968,11 +1976,12 @@ pub async fn query_used_keys(
     filter.internal(None);
     let sql = format!(
         "select key_id, max(ts_ms) as last_used_ms, count() as requests \
-         from usage{} group by key_id \
-         settings max_execution_time = {KEY_RANK_MAX_EXECUTION_SECS}",
+         from usage{} group by key_id",
         filter.sql()
     );
-    filter.bind(client.query(&sql)).fetch_all::<KeyUse>().await
+    with_time_cap(filter.bind(client.query(&sql)), KEY_RANK_MAX_EXECUTION_SECS)
+        .fetch_all::<KeyUse>()
+        .await
 }
 
 /// Longest window `key-sources` and `key-rejections` read, in milliseconds.
@@ -2218,8 +2227,7 @@ fn key_sources_sql(q: &KeyWatchQuery, since: i64, until: i64) -> (String, [Filte
            group by key_id, net \
          ) as n on w.key_id = n.key_id and w.net = n.net \
          order by key_id, requests desc \
-         limit {fetch} \
-         settings max_execution_time = {KEY_WATCH_MAX_EXECUTION_SECS}",
+         limit {fetch}",
         window.sql(),
         country.sql(),
         network.sql(),
@@ -2251,7 +2259,9 @@ pub async fn query_key_sources(
     let query = filters
         .iter()
         .fold(client.query(&sql), |query, f| f.bind(query));
-    let mut rows = query.fetch_all::<KeySourceRow>().await?;
+    let mut rows = with_time_cap(query, KEY_WATCH_MAX_EXECUTION_SECS)
+        .fetch_all::<KeySourceRow>()
+        .await?;
     let truncated = rows.len() > KEY_WATCH_MAX_ROWS as usize;
     rows.truncate(KEY_WATCH_MAX_ROWS as usize);
     let (rows, addresses) = rows.into_iter().map(KeySourceRow::split).unzip();
@@ -2337,8 +2347,7 @@ fn key_rejections_sql(q: &KeyWatchQuery, since: i64, until: i64) -> (String, Fil
          from key_rejections{} \
          group by key_id, reason, client_ip, client_country \
          order by last_ms desc{per_key} \
-         limit {fetch} \
-         settings max_execution_time = {KEY_WATCH_MAX_EXECUTION_SECS}",
+         limit {fetch}",
         filter.sql()
     );
     (sql, filter)
@@ -2362,10 +2371,12 @@ pub async fn query_key_rejections(
     until: i64,
 ) -> Result<KeyRejections, clickhouse::error::Error> {
     let (sql, filter) = key_rejections_sql(q, since, until);
-    let mut rows = filter
-        .bind(client.query(&sql))
-        .fetch_all::<KeyRejectionAggRow>()
-        .await?;
+    let mut rows = with_time_cap(
+        filter.bind(client.query(&sql)),
+        KEY_WATCH_MAX_EXECUTION_SECS,
+    )
+    .fetch_all::<KeyRejectionAggRow>()
+    .await?;
     let limit = q.rejection_limit() as usize;
     let truncated = rows.len() > limit;
     rows.truncate(limit);
@@ -3275,10 +3286,7 @@ mod alias_tests {
                 !sql.contains("from usage where ts >= fromUnixTimestamp64Milli(toInt64(?)) and ts_ms >= ? and client_network"),
                 "first-seen networks come from key_network_seen, not a ledger scan"
             );
-            assert!(
-                sql.ends_with("limit 10001 settings max_execution_time = 10"),
-                "{sql}"
-            );
+            assert!(sql.ends_with("limit 10001"), "{sql}");
             assert!(
                 sql.contains("client_ip != ''"),
                 "old rows without an address are skipped"
@@ -3327,10 +3335,9 @@ mod alias_tests {
         );
         assert_eq!(sql.matches('?').count(), filter.binds.len());
         assert!(
-            sql.contains("order by last_ms desc limit 5 by key_id limit 51 settings"),
+            sql.ends_with("order by last_ms desc limit 5 by key_id limit 51"),
             "{sql}"
         );
-        assert!(sql.ends_with("settings max_execution_time = 10"), "{sql}");
         assert_no_shadowing(&sql);
 
         // key-sources reads the same list from each of its tables.
@@ -3355,19 +3362,16 @@ mod alias_tests {
         let (sql, filter) = key_rejections_sql(&one, 1, 2);
         assert!(sql.contains(" and key_rejections.key_id = toUUID(?)"));
         assert_eq!(filter.texts().len(), 1);
-        assert!(
-            sql.contains("order by last_ms desc limit 10001 settings"),
-            "{sql}"
-        );
+        assert!(sql.ends_with("order by last_ms desc limit 10001"), "{sql}");
         let mut big = watch_query(false, false);
         big.limit = Some(50_000);
         big.per_key = Some(0);
         let (sql, _) = key_rejections_sql(&big, 1, 2);
-        assert!(sql.contains("limit 1 by key_id limit 10001 "), "{sql}");
+        assert!(sql.ends_with("limit 1 by key_id limit 10001"), "{sql}");
         big.limit = Some(0);
         assert!(key_rejections_sql(&big, 1, 2)
             .0
-            .contains("limit 1 by key_id limit 2 "));
+            .ends_with("limit 1 by key_id limit 2"));
 
         // A key_id that is present but names no key is refused, never read
         // as "every key".
