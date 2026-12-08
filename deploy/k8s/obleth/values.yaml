@@ -92,7 +92,9 @@ obleth:
   # anchors). Each entry's `tenant` is the tenant an identity is provisioned
   # into: `{sub}` names it from the token's subject, and any `{claim}`
   # (e.g. `{email}`) from a claim, so a personal tenant can be named by its
-  # owner's email. See the "Identity Tokens" guide.
+  # owner's email. A claim named this way must also be listed in the entry's
+  # `identity_claims`, or the gateway refuses to start. See the "Identity
+  # Tokens" guide.
   jwtIssuers: ""
   # PRODUCTION: reference a pre-created Secret instead of letting the chart
   # build one from the values above (so real secrets never touch values files or

@@ -120,6 +120,20 @@ pub fn parse_jwt_issuers(raw: &str) -> Result<Vec<JwtIssuerConfig>, JwtConfigErr
             )));
         }
         validate_tenant_template(&i.tenant, &i.issuer)?;
+        // Only the claims listed in `identity_claims` are read from a token,
+        // so a template naming any other claim would turn every token away.
+        let mut unlisted = None;
+        for_each_placeholder(&i.tenant, |name| {
+            if name != "sub" && !i.identity_claims.iter().any(|c| c == name) {
+                unlisted.get_or_insert_with(|| name.to_string());
+            }
+        });
+        if let Some(name) = unlisted {
+            return Err(JwtConfigError::Field(format!(
+                "tenant placeholder {{{name}}} must be listed in identity_claims for issuer {:?}",
+                i.issuer
+            )));
+        }
         if let Some(p) = i
             .tenant_defaults
             .as_ref()
@@ -567,7 +581,7 @@ mod tests {
     fn rejects_malformed_and_duplicate_placeholders() {
         let one = |tenant: &str| {
             parse_jwt_issuers(&format!(
-                r#"[{{"issuer":"https://idp.example.com","audience":"a","tenant":{tenant}}}]"#
+                r#"[{{"issuer":"https://idp.example.com","audience":"a","identity_claims":["email"],"tenant":{tenant}}}]"#
             ))
         };
         // Duplicate placeholder (covers the old `u-{sub}-{sub}` rejection).
@@ -596,6 +610,15 @@ mod tests {
         assert!(one(r#""u-{sub}""#).is_ok());
         assert!(one(r#""{email}""#).is_ok());
         assert!(one(r#""u-{sub}-{email}""#).is_ok());
+        // A claim the gateway would never read from a token is refused at boot.
+        let unlisted = parse_jwt_issuers(
+            r#"[{"issuer":"https://idp.example.com","audience":"a","tenant":"{email}"}]"#,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&unlisted, JwtConfigError::Field(m) if m.contains("identity_claims")),
+            "{unlisted:?}"
+        );
     }
 
     #[test]
