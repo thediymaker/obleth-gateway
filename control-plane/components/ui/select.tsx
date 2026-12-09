@@ -2,11 +2,18 @@
 
 import * as React from "react";
 import { Check, ChevronDown, Search } from "lucide-react";
+import { formatNumber } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 
 /** Lists at least this long get a filter box in the popup. */
 const SEARCH_THRESHOLD = 10;
+
+/**
+ * The popup draws this many options at most. A longer list (every key on a
+ * big gateway) is filtered whole, so the filter box reaches the rest.
+ */
+const MAX_SHOWN = 100;
 
 export type SelectOption = {
   value: string;
@@ -81,6 +88,7 @@ export function Select({
   const matches = needle
     ? options.filter((option) => `${option.label} ${option.hint ?? ""}`.toLowerCase().includes(needle))
     : options;
+  const shown = showSearch && matches.length > MAX_SHOWN ? matches.slice(0, MAX_SHOWN) : matches;
 
   // The menu focuses its first option on open; the filter box wants that focus instead.
   React.useEffect(() => {
@@ -202,7 +210,7 @@ export function Select({
             {matches.length === 0 ? (
               <p className="px-3 py-2 text-sm text-muted-foreground">No options match {`"${query.trim()}"`}</p>
             ) : (
-              matches.map((option) => (
+              shown.map((option) => (
                 <DropdownMenuItem
                   key={option.value}
                   onSelect={() => pick(option.value)}
@@ -219,6 +227,11 @@ export function Select({
               ))
             )}
           </div>
+          {shown.length < matches.length && (
+            <p className="border-t border-border px-3 py-2 text-xs text-muted-foreground">
+              First {MAX_SHOWN} of {formatNumber(matches.length)}. {needle ? "Keep typing to narrow it down." : "Type to find the rest."}
+            </p>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     </>

@@ -113,12 +113,12 @@ const RELATIVE_MS = 3_600_000;
  * enough to show a relative time (`now` is passed to those alone), and a
  * keystroke in the search re-renders none.
  */
-const Row = memo(function Row({ row, selected, onOpen, now }: { row: UsageLogEntry; selected: boolean; onOpen: (id: string) => void; now?: number }) {
+const Row = memo(function Row({ row, selected, onOpen, now }: { row: UsageLogEntry; selected: boolean; onOpen: (row: UsageLogEntry) => void; now?: number }) {
   const failed = isFailure(row);
   const t = timeSplit(row);
   const pct = (ms: number) => `${t.total ? (ms / t.total) * 100 : 0}%`;
   return (
-    <tr onClick={() => onOpen(row.request_id)} className={cn("cursor-pointer border-t border-border/70 transition-colors hover:bg-muted/30", selected && "bg-secondary")}>
+    <tr onClick={() => onOpen(row)} className={cn("cursor-pointer border-t border-border/70 transition-colors hover:bg-muted/30", selected && "bg-secondary")}>
       <td className="whitespace-nowrap py-2 pl-[18px] pr-3 font-mono text-[12px] text-muted-foreground" title={fullDateTime(row.ts_ms)}>{whenLogged(row.ts_ms, now ?? Date.now())}</td>
       <td className="max-w-[18rem] py-2 pr-3">
         <span className="flex min-w-0 items-center gap-2">
@@ -175,7 +175,10 @@ export function RequestLogs({
   const [pinnedAt, setPinnedAt] = useState(() => Date.now());
   const [older, setOlder] = useState<UsageLogEntry[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [openId, setOpenId] = useState<string | null>(initialRequestId ?? null);
+  // The open request is the row itself, not a place in the list: the list
+  // moves on, and the panel stays open on a request that has left it.
+  const [open, setOpen] = useState<UsageLogEntry | null>(null);
+  const linked = useRef(initialRequestId);
   const [draft, setDraft] = useState("");
   const [searchNote, setSearchNote] = useState<string | null>(null);
   const [views, setViews] = useState<SavedView[]>([]);
@@ -197,12 +200,22 @@ export function RequestLogs({
   // Live, the window slides with every poll; paused, it stays where it was
   // when paused, so paging back through history stays put.
   const rangeAt = live ? undefined : pinnedAt;
+  // An open request holds the list still: each poll would move its row down
+  // the page, and on a busy gateway off it. Closing the panel resumes.
   const head = useQuery({
     queryKey: ["request-logs", filters, rangeAt],
     queryFn: () => getJson<UsageLogEntry[]>(`/api/live/usage/logs?${logParams(filters, windowRange(filters, rangeAt ?? Date.now()), { limit: PAGE })}`),
-    refetchInterval: live ? LIVE_MS : false,
+    refetchInterval: live && !open ? LIVE_MS : false,
     placeholderData: keepPreviousData,
   });
+  // A link's request opens when its row arrives.
+  useEffect(() => {
+    const row = linked.current && head.data?.find((r) => r.request_id === linked.current);
+    if (row) {
+      linked.current = undefined;
+      setOpen(row);
+    }
+  }, [head.data]);
   const bucketMs = bucketFor(filters, rangeAt ?? now);
   const histogram = useQuery({
     queryKey: ["request-logs-histogram", filters, rangeAt, bucketMs],
@@ -277,24 +290,26 @@ export function RequestLogs({
     if (!notes.length) setDraft("");
   }
 
-  const openIndex = rows.findIndex((r) => r.request_id === openId);
-  const open = openIndex >= 0 ? rows[openIndex] : null;
+  // Where the open request is in the list, or -1 once it has left: the panel
+  // then keeps the row it was opened with, and has no neighbours to step to.
+  const openIndex = open ? rows.findIndex((r) => r.request_id === open.request_id) : -1;
   const step = useCallback((dir: -1 | 1) => {
-    setOpenId((id) => {
-      const i = rows.findIndex((r) => r.request_id === id);
-      const next = rows[i + dir];
-      return next ? next.request_id : id;
+    setOpen((row) => {
+      const i = row ? rows.findIndex((r) => r.request_id === row.request_id) : -1;
+      return (i >= 0 && rows[i + dir]) || row;
     });
   }, [rows]);
 
   const tenantName = useMemo(() => new Map(tenants.map((t) => [t.id, t.name])), [tenants]);
   const teamOptions = useMemo(() => tenants.map((t) => ({ value: t.id, label: t.name })), [tenants]);
   const modelOptions = useMemo(() => models.map((m) => ({ value: m, label: m })), [models]);
-  // Up to 500 keys of the chosen teams, built when the team or the key list changes.
+  // Every key of the chosen teams (every key there is when none is chosen),
+  // built when the team or the key list changes. The menu draws the first
+  // hundred and its filter box searches them all.
   const keyOptions = useMemo(() => {
     const chosen = listOf(filters.tenantId);
     const teamKeys = chosen.length ? keys.filter((k) => chosen.includes(k.tenantId)) : keys;
-    return teamKeys.slice(0, 500).map((k) => ({ value: k.id, label: `${k.name || k.prefix}`, hint: chosen.length === 1 ? k.prefix : `${k.prefix} · ${tenantName.get(k.tenantId) ?? ""}` }));
+    return teamKeys.map((k) => ({ value: k.id, label: `${k.name || k.prefix}`, hint: chosen.length === 1 ? k.prefix : `${k.prefix} · ${tenantName.get(k.tenantId) ?? ""}` }));
   }, [filters.tenantId, keys, tenantName]);
   // A `*` search's list shows in its menu as one choice: the pattern and its count.
   const listOption = (field: "model" | "tenantId" | "keyId", noun: string) => {
@@ -434,7 +449,7 @@ export function RequestLogs({
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => <Row key={r.request_id} row={r} selected={r.request_id === openId} onOpen={setOpenId} now={now - r.ts_ms < RELATIVE_MS ? now : undefined} />)}
+              {rows.map((r) => <Row key={r.request_id} row={r} selected={r.request_id === open?.request_id} onOpen={setOpen} now={now - r.ts_ms < RELATIVE_MS ? now : undefined} />)}
             </tbody>
           </table>
         </div>
@@ -453,11 +468,11 @@ export function RequestLogs({
 
       {open && (
         <RequestPanel
-          row={open}
-          onClose={() => setOpenId(null)}
+          row={rows[openIndex] ?? open}
+          onClose={() => setOpen(null)}
           onStep={step}
-          canStep={{ newer: openIndex > 0, older: openIndex < rows.length - 1 }}
-          onFilter={(p) => { setOpenId(null); patch(p); }}
+          canStep={{ newer: openIndex > 0, older: openIndex >= 0 && openIndex < rows.length - 1 }}
+          onFilter={(p) => { setOpen(null); patch(p); }}
         />
       )}
     </div>
