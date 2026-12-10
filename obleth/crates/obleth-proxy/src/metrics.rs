@@ -24,6 +24,7 @@ pub struct Metrics {
     fairshare_held: IntGauge,
     fairshare_affinity: IntCounterVec,
     capacity_discovery_models: IntGaugeVec,
+    background_backlog: IntGaugeVec,
     telemetry_rows_lost: IntCounterVec,
     cache_lookups: IntCounterVec,
     tokens_saved: IntCounter,
@@ -136,6 +137,19 @@ impl Metrics {
             &["state"],
         )
         .unwrap();
+        // Labelled by upstream model: one series per model with background
+        // work waiting, which autoscalers read per model. Bounded by the
+        // routes, and a model's series goes when its backlog does.
+        let background_backlog = IntGaugeVec::new(
+            Opts::new(
+                "obleth_background_backlog",
+                "Background work waiting at the gateway for an upstream model, across every \
+                 replica: batch requests ready to run that no runner has claimed, plus background \
+                 requests waiting for a slot. The engines' own metrics do not include it",
+            ),
+            &["upstream_model"],
+        )
+        .unwrap();
         let telemetry_rows_lost = IntCounterVec::new(
             Opts::new(
                 "obleth_telemetry_rows_lost_total",
@@ -243,6 +257,9 @@ impl Metrics {
             .register(Box::new(capacity_discovery_models.clone()))
             .unwrap();
         registry
+            .register(Box::new(background_backlog.clone()))
+            .unwrap();
+        registry
             .register(Box::new(telemetry_rows_lost.clone()))
             .unwrap();
         registry.register(Box::new(cache_lookups.clone())).unwrap();
@@ -299,6 +316,7 @@ impl Metrics {
             fairshare_held,
             fairshare_affinity,
             capacity_discovery_models,
+            background_backlog,
             telemetry_rows_lost,
             cache_lookups,
             tokens_saved,
@@ -389,6 +407,28 @@ impl Metrics {
             if total > exported {
                 counter.inc_by(total - exported);
             }
+        }
+    }
+
+    /// Export the background backlog per upstream model. A model missing
+    /// from `backlog` has none: its series is removed rather than left at
+    /// its last value.
+    pub fn set_background_backlog(&self, backlog: &std::collections::HashMap<String, i64>) {
+        use prometheus::core::Collector;
+        for family in self.background_backlog.collect() {
+            for metric in family.get_metric() {
+                let Some(model) = metric.get_label().first().map(|l| l.value()) else {
+                    continue;
+                };
+                if !backlog.contains_key(model) {
+                    let _ = self.background_backlog.remove_label_values(&[model]);
+                }
+            }
+        }
+        for (model, n) in backlog {
+            self.background_backlog
+                .with_label_values(&[model.as_str()])
+                .set(*n);
         }
     }
 
@@ -599,5 +639,19 @@ mod tests {
         let text = m.encode();
         assert!(text.contains("obleth_capacity_discovery_models{state=\"discovered\"} 4"));
         assert!(text.contains("obleth_capacity_discovery_models{state=\"fallback\"} 1"));
+    }
+
+    #[test]
+    fn background_backlog_drops_models_with_none_left() {
+        use std::collections::HashMap;
+        let m = Metrics::new();
+        m.set_background_backlog(&HashMap::from([("a".into(), 7), ("b".into(), 3)]));
+        let text = m.encode();
+        assert!(text.contains("obleth_background_backlog{upstream_model=\"a\"} 7"));
+        assert!(text.contains("obleth_background_backlog{upstream_model=\"b\"} 3"));
+        m.set_background_backlog(&HashMap::from([("b".into(), 1)]));
+        let text = m.encode();
+        assert!(!text.contains("upstream_model=\"a\""));
+        assert!(text.contains("obleth_background_backlog{upstream_model=\"b\"} 1"));
     }
 }

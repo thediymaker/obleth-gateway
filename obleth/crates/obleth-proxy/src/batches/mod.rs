@@ -296,6 +296,14 @@ impl Batches {
         &self.cfg
     }
 
+    /// Items ready to run that no runner has claimed, per batch model name
+    /// (see [`crate::backlog`]).
+    pub(crate) async fn ready_items_by_model(
+        &self,
+    ) -> Result<Vec<(String, i64)>, obleth_store::StoreError> {
+        self.store.ready_batch_items_by_model().await
+    }
+
     fn owner_of(&self, resolved: &ResolvedKey) -> JobOwner {
         match self.cfg.scope {
             JobScope::Key => JobOwner::key(resolved.tenant_id, resolved.key_id),
