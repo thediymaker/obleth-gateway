@@ -26,7 +26,7 @@ const initial = {
     source(),
     source({ network: "198.51.100.0/24", client_country: "BR", requests: 3, distinct_ips: 1, first_seen_ms: now - 3_600_000, network_first_seen_ms: now - 3_600_000 }),
     source({ key_id: "k-3", key_name: "ci", tenant_name: "cs-teaching", network: "10.30.0.0/24", requests: 90 }),
-    source({ key_id: "k-4", key_name: "lab-box", tenant_name: "cs-teaching", network: "10.139.121.0/24", client_country: "", network_name: "Research computing", requests: 7 }),
+    source({ key_id: "k-4", key_name: "lab-box", tenant_name: "cs-teaching", network: "10.30.121.0/24", client_country: "", network_name: "Research computing", requests: 7 }),
     source({ key_id: "k-5", key_name: "vpn-box", tenant_name: "cs-teaching", network: "172.31.20.0/24", client_country: "", requests: 5 }),
   ],
   rejections: [rejection],

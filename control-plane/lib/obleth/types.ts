@@ -1163,7 +1163,7 @@ export interface KeyPrefixView {
  */
 export interface NamedNetwork {
   name: string;
-  /** Canonical ranges (`10.139.0.0/16`), in the order given. */
+  /** Canonical ranges (`10.30.0.0/16`), in the order given. */
   ranges: string[];
   /** The organisation's own network. Changes no check; apps can treat use from here as expected. */
   ours: boolean;

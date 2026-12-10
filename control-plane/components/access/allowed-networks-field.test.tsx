@@ -83,16 +83,16 @@ describe("allowed networks", () => {
   });
 
   it("keeps a chosen network's ranges when it is renamed while the form is open", async () => {
-    const cluster = [{ name: "Cluster", ranges: ["10.139.120.0/24", "10.139.121.0/24"], ours: true }];
+    const cluster = [{ name: "Cluster", ranges: ["10.30.120.0/24", "10.30.121.0/24"], ours: true }];
     await act(async () => root.render(<AllowedNetworksField defaultValue="192.0.2.7" named={cluster} />));
     await act(async () => chip("Cluster").click());
     const renamed = [{ name: "Compute cluster", ranges: cluster[0].ranges, ours: true }];
     await act(async () => root.render(<AllowedNetworksField defaultValue="192.0.2.7" named={renamed} />));
     expect(chip("Compute cluster").getAttribute("aria-pressed")).toBe("true");
-    expect(hidden()).toBe("10.139.120.0/24\n10.139.121.0/24\n192.0.2.7");
+    expect(hidden()).toBe("10.30.120.0/24\n10.30.121.0/24\n192.0.2.7");
     await act(async () => root.render(<AllowedNetworksField defaultValue="192.0.2.7" named={[]} />));
-    expect(area().value).toBe("10.139.120.0/24\n10.139.121.0/24\n192.0.2.7");
-    expect(hidden()).toBe("10.139.120.0/24\n10.139.121.0/24\n192.0.2.7");
+    expect(area().value).toBe("10.30.120.0/24\n10.30.121.0/24\n192.0.2.7");
+    expect(hidden()).toBe("10.30.120.0/24\n10.30.121.0/24\n192.0.2.7");
   });
 
   it("offers our own networks first", async () => {
