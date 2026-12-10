@@ -660,18 +660,24 @@ compressor:
     tag: ""
     # Empty -> image.pullPolicy.
     pullPolicy: ""
-  # Reserve AND bound each replica's cores. Keep cpu == numThreads (small). Do NOT
-  # leave this empty ({}) in production: the scorer would grab node cores uncapped,
-  # starve neighbours, and make CPU-based autoscaling meaningless. The model is
-  # ~900 MB resident, so give memory headroom (and remember tiny pods multiply it).
+  # Bound each replica's cores: keep limits.cpu == numThreads (small). Do NOT
+  # leave this empty ({}) in production: the scorer would grab node cores uncapped
+  # and starve neighbours. requests.cpu is left out on purpose: the chart then
+  # asks for 1 core, so the pod schedules on a small cluster and uses up to the
+  # limit when the node has room, or for the whole limit when autoscaling is on
+  # (the HPA's utilization is measured against the request). The gateway sizes
+  # each call for a pod scoring ~30 sentences/s, which takes the full 4 cores:
+  # with less, more calls time out and their prose is kept whole. On a cluster
+  # with room, set requests.cpu equal to the limit. The model is ~900 MB
+  # resident, so give memory headroom (and remember tiny pods multiply it).
   resources:
     requests:
-      cpu: "4"
       memory: 1536Mi
     limits:
       cpu: "4"
       memory: 2Gi
   # CPU-based HPA is meaningful ONLY because resources.limits.cpu is set above.
+  # With it on, a requests.cpu you set yourself should equal the limit.
   autoscaling:
     enabled: false
     minReplicas: 1
