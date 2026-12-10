@@ -17,7 +17,6 @@ import { formatNumber, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 
-const slots = (n: number) => formatNumber(n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
 
 /** "Below share on chat-large", or "Below share in 3 pools". */
 export function belowShareLabel(models: (string | null)[]): string {
@@ -95,7 +94,7 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
   const myKeys = tenantKeys(keys, tenant.tenant_id);
   const trend = useMemo(() => (series ?? []).filter((r) => r.tenant_id === tenant.tenant_id).sort((a, b) => a.bucket_ms - b.bucket_ms), [series, tenant.tenant_id]);
   const requests = trend.reduce((n, r) => n + Number(r.requests), 0);
-  const moved = preview.filter((p) => Math.abs(p.to - p.from) >= 0.5);
+  const moved = preview.filter((p) => p.to !== p.from);
   const alone = preview.filter((p) => p.groupPeers.length === 0).map((p) => p.model);
   const peers = [...new Set(moved.flatMap((p) => p.groupPeers))];
 
@@ -137,8 +136,8 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
             {preview.map((p) => (
               <div key={p.model} className="grid grid-cols-[minmax(0,1fr)_7rem_3.5rem] gap-2.5 border-t border-border px-3.5 py-2 text-[13px]">
                 <span className="truncate">{p.model} <span className="text-muted-foreground">· {plural(p.cap, "slot")}</span></span>
-                <span className="text-right font-mono text-xs"><span className="text-muted-foreground">{slots(p.from)} →</span> {slots(p.to)}</span>
-                <span className={cn("text-right font-mono text-xs", Math.abs(p.to - p.from) < 0.5 && "text-muted-foreground")}>{p.to - p.from >= 0 ? "+" : "−"}{slots(Math.abs(p.to - p.from))}</span>
+                <span className="text-right font-mono text-xs"><span className="text-muted-foreground">{formatNumber(p.from)} →</span> {formatNumber(p.to)}</span>
+                <span className={cn("text-right font-mono text-xs", p.to === p.from && "text-muted-foreground")}>{p.to - p.from >= 0 ? "+" : "−"}{formatNumber(Math.abs(p.to - p.from))}</span>
               </div>
             ))}
             {preview.length > 0 && (

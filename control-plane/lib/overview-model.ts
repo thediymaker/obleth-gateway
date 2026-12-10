@@ -231,13 +231,13 @@ export function buildAttention(fleet: FleetTile[], fairshare: FairshareLiveView 
   }
   // Background work waits whenever its share of a model is full, by design:
   // the pool page shows it, Needs attention does not.
-  for (const { model, tenant: t } of belowShareInPools(fairshare, { background: false })) {
+  for (const { model, tenant: t, share } of belowShareInPools(fairshare, { background: false })) {
     items.push({
       key: model === null ? `share:${t.tenant_id}` : `share:${model}:${t.tenant_id}`,
       badge: "Below share",
       urgent: false,
       title: `${t.name || "A tenant"} is waiting below its fair share${model === null ? "" : ` on ${model}`}`,
-      detail: `${plural(t.queued, "request")} queued${here} while it holds ${plural(t.in_flight, "slot")} against a fair share of ${formatNumber(Math.floor(t.expected_slots))}`,
+      detail: `${plural(t.queued, "request")} queued${here} while it holds ${plural(t.in_flight, "slot")} against a fair share of ${formatNumber(share)}`,
       actions: model === null
         ? [{ label: "Open Fairshare", href: "/fairshare" }]
         : [{ label: "Open the pool", href: `/fairshare?pool=${encodeURIComponent(model)}`, primary: true }],

@@ -83,13 +83,28 @@ describe("tenants in a pool", () => {
 });
 
 describe("weight previews", () => {
-  it("moves a tenant's share only inside its group, scaled from the gateway's own figure", () => {
+  it("moves a tenant's share only inside its group, in whole slots on both sides", () => {
     const [p] = previewTenantWeight(view(kimi), "cs-teaching", 200);
-    // Teaching's 21.3 slots split 200:50 instead of 100:50.
+    // Teaching's 21.3 slots split 200:50 instead of 100:50: 14.2 becomes
+    // 17.04, library-ai's 7.1 becomes 4.26, and the pool's 64 whole slots
+    // are split again.
     expect(p.model).toBe("kimi");
-    expect(p.from).toBeCloseTo(14.2);
-    expect(p.to).toBeCloseTo(14.2 * (200 / 250) / (100 / 150));
+    expect(p.from).toBe(14);
+    expect(p.to).toBe(17);
     expect(p.groupPeers).toEqual(["library-ai"]);
+  });
+
+  it("reads the share now the same way the pool page does", () => {
+    // Exact share 2.1 shows as 2 on the row, so the preview starts from 2, not 2.1.
+    const pool = [
+      tenant("lab", { fairshare_group: "research", weight: 200, in_flight: 2, queued: 3, expected_slots: 2.1 }),
+      tenant("genomics", { fairshare_group: "research", weight: 200, in_flight: 2, expected_slots: 2.1 }),
+      tenant("docs", { fairshare_group: "services", in_flight: 6, expected_slots: 5.8 }),
+    ];
+    const [p] = previewTenantWeight(view(pool), "lab", 400);
+    const rows = poolTenantRows(pool);
+    expect(rows.find((r) => r.tenant.name === "lab")?.share).toBe(p.from);
+    expect([p.from, p.to]).toEqual([2, 3]);
   });
 
   it("changes nothing where the tenant is its group's only active one", () => {

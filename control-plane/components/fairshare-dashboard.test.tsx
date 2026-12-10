@@ -275,6 +275,23 @@ describe("one pool", () => {
     expect(tip).toContain("number 1 in line");
   });
 
+  it("shows, draws and counts one whole share per tenant", async () => {
+    const tenants = [
+      tenant("research-computing", { in_flight: 3, queued: 0, expected_slots: 2.6 }),
+      tenant("lab", { fairshare_group: "teaching", in_flight: 5, queued: 2, expected_slots: 5.4 }),
+    ];
+    mocks.view = { ...mocks.view!, tenants, pools: [{ model: "llama", cap: 8, in_flight: 8, queued: 2, borrowed: 0, groups: [], tenants, keys: [] }] };
+    await render("llama");
+    const row = [...host.querySelectorAll('[aria-label="Who holds the slots"] li')].find((li) => li.textContent?.includes("research-computing"))!;
+    expect(row.textContent).toContain("3 running · fair share 3");
+    expect(row.textContent).toContain("Within share");
+    // No hatched above-share segment on a tenant holding exactly its share.
+    expect(row.querySelector('[class*="repeating-linear-gradient"]')).toBeNull();
+    const tiles = host.textContent ?? "";
+    expect(tiles).toContain("Above fair share0");
+    expect(tiles).toContain("Below fair share0 tenants");
+  });
+
   it("keeps what you can do behind the Full badge's (?)", async () => {
     mocks.view!.pools![0] = { ...mocks.view!.pools![0], in_flight: 16 };
     mocks.view!.model_in_flight = { llama: 16 };

@@ -479,8 +479,9 @@ function poolScopeNote(raw: FairshareLiveView, shared: boolean): string {
 function TenantRow({ row, rows, scale, onOpen }: { row: PoolTenantRow; rows: PoolTenantRow[]; scale: number; onOpen: (id: string) => void }) {
   const t = row.tenant;
   const pct = (n: number) => `${Math.max(0, Math.min(100, (n / scale) * 100))}%`;
-  const inShare = Math.min(t.in_flight, t.expected_slots);
-  const over = Math.max(0, t.in_flight - t.expected_slots);
+  // Bar, marker, text and badge all read the whole share (see `wholeShares`).
+  const inShare = Math.min(t.in_flight, row.share);
+  const over = row.above;
   const label = row.standing === "next" ? "Next in line" : row.standing === "waiting" ? "At share" : row.standing === "above" ? "Above share" : "Within share";
   return (
     <li className="grid gap-3 border-t border-border px-[18px] py-3.5 md:grid-cols-[minmax(0,12rem)_minmax(0,1fr)_minmax(0,16rem)_8.5rem] md:items-center md:gap-[18px]">
@@ -493,10 +494,10 @@ function TenantRow({ row, rows, scale, onOpen }: { row: PoolTenantRow; rows: Poo
         <span className="absolute inset-y-0 left-0 rounded-[3px] bg-secondary-foreground" style={{ width: pct(inShare) }} />
         {over > 0 && <span className="absolute inset-y-0 rounded-r-[3px] [background:repeating-linear-gradient(135deg,hsl(240_5%_84%)_0_3px,transparent_3px_6px)]" style={{ left: pct(inShare), width: pct(over) }} />}
         {t.queued > 0 && <span className="absolute inset-y-0.5 rounded-sm border-[1.5px] border-dashed border-muted-foreground" style={{ left: `calc(${pct(t.in_flight)} + 3px)`, width: pct(t.queued) }} />}
-        <span className="absolute -inset-y-1 w-0.5 bg-foreground" style={{ left: pct(t.expected_slots) }} />
+        <span className="absolute -inset-y-1 w-0.5 bg-foreground" style={{ left: pct(row.share) }} />
       </span>
       <span className="text-[12.5px] text-secondary-foreground">
-        <span className="font-mono text-xs text-foreground">{t.in_flight}</span> running · fair share <span className="font-mono text-xs text-foreground">{Math.round(t.expected_slots)}</span> · {t.queued > 0 ? <strong className={cn("font-semibold", row.standing === "next" && "text-foreground")}>{t.queued} waiting</strong> : row.above > 0 ? <strong className="font-semibold text-foreground">{row.above} above</strong> : "nothing waiting"}
+        <span className="font-mono text-xs text-foreground">{t.in_flight}</span> running · fair share <span className="font-mono text-xs text-foreground">{row.share}</span> · {t.queued > 0 ? <strong className={cn("font-semibold", row.standing === "next" && "text-foreground")}>{t.queued} waiting</strong> : row.above > 0 ? <strong className="font-semibold text-foreground">{row.above} above</strong> : "nothing waiting"}
       </span>
       <span className="flex items-center gap-1.5 md:justify-self-end">
         <Pill inverted={row.standing === "next"}>{label}</Pill>
