@@ -243,7 +243,7 @@ obleth:
   autoClassifier:
     enabled: false
     model: ""
-    timeoutMs: 250
+    timeoutMs: 1000
   # One S3 or S3-compatible bucket for the bytes the gateway keeps outside
   # Postgres. Each feature uses its own key prefix in it (batches use
   # `batches/`). Features that need it, batches today, are off while this is.

@@ -155,6 +155,7 @@ impl Classifier {
                         (Classified::default(), ClassifierOutcome::TimedOut)
                     }
                 };
+                let outcome = timed_out_if_out_of_time(outcome, started.elapsed(), timeout);
                 CachedRun {
                     classified,
                     run: ClassifierRun {
@@ -407,6 +408,22 @@ const TOPICS: [(&str, &str); 6] = [
 /// The topic that stands for "none of the others". It is always on offer, so
 /// the brain is never made to pick a subject a request does not have.
 const GENERAL_TOPIC: &str = "general";
+
+/// The brain's own request is cut off at the same moment as the wait for it,
+/// and either can be first: a call that only failed once its time was up
+/// timed out. Without this, a timeout read as a failure about one time in
+/// three, on the Router tab and in a trace.
+fn timed_out_if_out_of_time(
+    outcome: ClassifierOutcome,
+    took: Duration,
+    timeout: Duration,
+) -> ClassifierOutcome {
+    if outcome == ClassifierOutcome::Failed && took >= timeout {
+        ClassifierOutcome::TimedOut
+    } else {
+        outcome
+    }
+}
 
 /// Ask the brain its two questions about `prompt`, together, and read the
 /// answers off the first-token label distributions. Thinking and
@@ -1246,6 +1263,26 @@ mod tests {
         assert_eq!(later, a, "the answer stays cached");
         assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
         assert_eq!(slow_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A call that failed when its time was up timed out; one that failed
+    /// sooner, or answered, is what it was.
+    #[test]
+    fn a_failure_at_the_timeout_is_a_timeout() {
+        use ClassifierOutcome::*;
+        let timeout = Duration::from_millis(150);
+        let at = |ms| Duration::from_millis(ms);
+        assert_eq!(timed_out_if_out_of_time(Failed, at(150), timeout), TimedOut);
+        assert_eq!(timed_out_if_out_of_time(Failed, at(152), timeout), TimedOut);
+        assert_eq!(timed_out_if_out_of_time(Failed, at(40), timeout), Failed);
+        assert_eq!(
+            timed_out_if_out_of_time(Answered, at(150), timeout),
+            Answered
+        );
+        assert_eq!(
+            timed_out_if_out_of_time(TimedOut, at(150), timeout),
+            TimedOut
+        );
     }
 
     #[tokio::test]
