@@ -13,6 +13,7 @@ import { SettingsCard } from "@/components/ui/settings-card";
 import { SettingsForm } from "@/components/ui/settings-form";
 import { Switch } from "@/components/ui/switch";
 import { ToggleChip } from "@/components/ui/toggle-chip";
+import { useMounted } from "@/lib/use-mounted";
 
 /** The save call that owns each field; null for fields that never save. */
 export function tenantFieldSection(name: string): TenantSettingsSection | null {
@@ -72,13 +73,14 @@ export const SECTION_CARD: Record<TenantSettingsSection, string> = {
   synthetic: "advanced",
 };
 
-const ZONES: string[] = (() => {
+/** The zones this runtime knows; the server's list and the browser's differ, so the form reads it in the browser only. */
+function knownZones(): string[] {
   try {
     return (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.("timeZone") ?? [];
   } catch {
     return [];
   }
-})();
+}
 
 function WeightField({ tenant, tenants, group }: { tenant: Tenant; tenants: Tenant[]; group: string }) {
   const [weight, setWeight] = useState(String(tenant.weight));
@@ -199,10 +201,12 @@ function ModelsField({ tenant, models }: { tenant: Tenant; models: string[] }) {
 
 function ScheduleFields({ tenant }: { tenant: Tenant }) {
   const [zone, setZone] = useState(tenant.timezone || "UTC");
+  const mounted = useMounted();
   const zones = useMemo(() => {
-    const list = ZONES.length ? ZONES : ["UTC"];
+    const known = mounted ? knownZones() : [];
+    const list = known.length ? known : ["UTC"];
     return [...new Set([tenant.timezone || "UTC", ...list])].map((z) => ({ value: z, label: z }));
-  }, [tenant.timezone]);
+  }, [tenant.timezone, mounted]);
   const valid = isTimeZone(zone) ? zone : "UTC";
   return (
     <>

@@ -243,3 +243,29 @@ it("hydrates the portal's Keys page", async () => {
   const page = () => <PortalKeys keys={keys as never} keyUsage={keyUsage(at)} gatewayBase="https://gateway.example.org" defaultModel="alpha" />;
   expect(await hydrationProblems(page)).toEqual([]);
 });
+
+it("hydrates a tenant's page whose browser knows other time zones than the server", async () => {
+  // Two copies of the page, each loaded while Intl answers with its own list of zones: the
+  // server's and the browser's. A page that reads the list when its module loads would differ (here by one extra zone).
+  const known = vi.spyOn(Intl as unknown as { supportedValuesOf: (k: string) => string[] }, "supportedValuesOf");
+  known.mockReturnValue(["Africa/Abidjan", "America/Phoenix", "UTC"]);
+  vi.resetModules();
+  const server = { page: (await import("./access/tenant-page")).TenantPage, rq: await import("@tanstack/react-query") };
+  known.mockReturnValue(["Africa/Abidjan", "America/Phoenix", "Asia/Tokyo", "UTC"]);
+  vi.resetModules();
+  const browser = { page: (await import("./access/tenant-page")).TenantPage, rq: await import("@tanstack/react-query") };
+  let renders = 0;
+  const page = () => {
+    const { page: Page, rq } = renders++ === 0 ? server : browser;
+    return (
+      <rq.QueryClientProvider client={new rq.QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })}>
+        <Page tenant={tenant("t1", "research")} tenants={[tenant("t1", "research")]} keys={[] as ApiKey[]} people={[] as AdminUser[]} budgets={[]} models={["alpha"]} />
+      </rq.QueryClientProvider>
+    );
+  };
+  try {
+    expect(await hydrationProblems(page)).toEqual([]);
+  } finally {
+    known.mockRestore();
+  }
+});
