@@ -77,7 +77,7 @@ function countryInSentence(code: string): string {
 /**
  * A few words for where a key may be used from. Given the named networks
  * (Settings › Networks), a network whose every range is listed is called by
- * its name: "Only ASU campus, Sol and 2 more", "Only ASU campus or the
+ * its name: "Only Main campus, Cluster and 2 more", "Only Main campus or the
  * United States". Without them, ranges and countries are counted.
  */
 export function networksSummary(

@@ -4974,12 +4974,12 @@ fn deprecating_records_when_and_names_the_canonical_replacement() {
     let mut body = status_body(obleth_config::ModelStatus::Deprecated);
     body.replacement = Some("gemma-alias".into());
     body.retire_at = Some(now + chrono::Duration::days(14));
-    body.note = Some("  Ask rc@asu.edu.  ".into());
+    body.note = Some("  Ask help@example.edu.  ".into());
     let l = lifecycle_from_request(&old, body, Some(&new), now).unwrap();
     assert_eq!(l.status, obleth_config::ModelStatus::Deprecated);
     assert_eq!(l.replacement, "gemma4-31b-it", "canonical, not the alias");
     assert_eq!(l.changed_at, Some(now));
-    assert_eq!(l.note, "Ask rc@asu.edu.");
+    assert_eq!(l.note, "Ask help@example.edu.");
     assert!(!l.redirect);
 }
 

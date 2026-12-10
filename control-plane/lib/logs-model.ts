@@ -176,7 +176,7 @@ export function failuresOnly(f: LogFilters): boolean {
  * Turn `status:error model:glm-5-3 team:cs-teaching 7c1e` into filters.
  * Teams and keys resolve by name (or key prefix), case-insensitively. In
  * `model:`, `team:` and `key:` a `*` stands for any run of characters and
- * picks every match (`key:jlee379*`). `fault:platform` or `fault:caller`
+ * picks every match (`key:jdoe*`). `fault:platform` or `fault:caller`
  * keeps one side's failures, and `class:capacity,network` those classes
  * (lib/failure-classes.ts). A bare word with a `*`, or one that
  * cannot be a request id, is looked up as a key, then a team, then a model;

@@ -940,41 +940,41 @@ mod tests {
     #[test]
     fn the_narrowest_range_across_networks_names_an_address() {
         let named = normalize_named_networks(&[
-            group("ASU campus", &["10.0.0.0/8", "129.219.0.0/16"], true),
+            group("Main campus", &["10.0.0.0/8", "203.0.113.0/24"], true),
             group("Research Computing", &["10.139.0.0/16"], true),
             group(
-                "Sol",
+                "Cluster",
                 &["10.139.120.0/24", "10.139.121.0/24", "10.139.126.0/24"],
                 true,
             ),
         ])
         .unwrap();
         let names = NetworkNames::new(&named);
-        assert_eq!(names.name_of("10.139.121.5"), Some("Sol"));
-        assert_eq!(names.name_of("10.139.121.0/24"), Some("Sol"));
+        assert_eq!(names.name_of("10.139.121.5"), Some("Cluster"));
+        assert_eq!(names.name_of("10.139.121.0/24"), Some("Cluster"));
         assert_eq!(names.name_of("10.139.127.0/24"), Some("Research Computing"));
-        assert_eq!(names.name_of("10.4.58.0/24"), Some("ASU campus"));
-        assert_eq!(names.name_of("129.219.10.1"), Some("ASU campus"));
+        assert_eq!(names.name_of("10.4.58.0/24"), Some("Main campus"));
+        assert_eq!(names.name_of("203.0.113.10"), Some("Main campus"));
     }
 
     #[test]
     fn legacy_rows_merge_by_name() {
         let rows: Vec<NamedNetwork> = serde_json::from_value(serde_json::json!([
-            { "network": "10.218.105.0/24", "name": "SCAI" },
+            { "network": "10.218.105.0/24", "name": "Physics" },
             { "network": "10.0.0.0/8", "name": "Campus" },
-            { "network": "10.218.107.0/24", "name": " scai " },
-            { "network": "10.121.120.0/21", "name": "CreateAI Builder" },
-            { "network": "10.121.128.0/22", "name": "CreateAI Builder" }
+            { "network": "10.218.107.0/24", "name": " physics " },
+            { "network": "10.121.120.0/21", "name": "App Builder" },
+            { "network": "10.121.128.0/22", "name": "App Builder" }
         ]))
         .unwrap();
         let named = normalize_named_networks(&rows).unwrap();
         assert_eq!(
             named,
             vec![
-                group("SCAI", &["10.218.105.0/24", "10.218.107.0/24"], false),
+                group("Physics", &["10.218.105.0/24", "10.218.107.0/24"], false),
                 group("Campus", &["10.0.0.0/8"], false),
                 group(
-                    "CreateAI Builder",
+                    "App Builder",
                     &["10.121.120.0/21", "10.121.128.0/22"],
                     false
                 ),
@@ -987,8 +987,8 @@ mod tests {
     #[test]
     fn legacy_rows_and_groups_mix_and_ours_carries_over() {
         let body: Vec<NamedNetwork> = serde_json::from_value(serde_json::json!([
-            { "network": "10.139.120.0/24", "name": "Sol" },
-            { "name": "sol", "ranges": ["10.139.121.0/24"], "ours": true },
+            { "network": "10.139.120.0/24", "name": "Cluster" },
+            { "name": "cluster", "ranges": ["10.139.121.0/24"], "ours": true },
             { "name": "Lab", "ranges": ["198.51.100.0/24"] }
         ]))
         .unwrap();
@@ -996,7 +996,7 @@ mod tests {
         assert_eq!(
             named,
             vec![
-                group("Sol", &["10.139.120.0/24", "10.139.121.0/24"], true),
+                group("Cluster", &["10.139.120.0/24", "10.139.121.0/24"], true),
                 group("Lab", &["198.51.100.0/24"], false),
             ]
         );

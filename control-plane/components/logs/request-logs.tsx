@@ -283,7 +283,7 @@ export function RequestLogs({
     const { patch: p, unknown, tooBroad } = parseSearch(draft, { tenants, keys, models });
     if (Object.keys(p).length) patch(withPatterns(filters, p));
     const notes = [
-      ...(unknown.length ? [`Didn't recognise ${unknown.join(", ")}. Try model:, team:, key:, status:, fault: (platform or caller), class: (such as capacity), type: or session:, with * for any characters (key:jlee379*).`] : []),
+      ...(unknown.length ? [`Didn't recognise ${unknown.join(", ")}. Try model:, team:, key:, status:, fault: (platform or caller), class: (such as capacity), type: or session:, with * for any characters (key:jdoe*).`] : []),
       ...(tooBroad.length ? [`${tooBroad.join(", ")} matches more than ${MAX_MATCHES}. Narrow it down.`] : []),
     ];
     setSearchNote(notes.length ? notes.join(" ") : null);

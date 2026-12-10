@@ -117,16 +117,16 @@ describe("weight previews", () => {
 
 describe("keyRowLabel", () => {
   const row = (over: Partial<KeyFairshareView> = {}): KeyFairshareView => ({
-    key_id: "0f6c2d8e-0000-4000-8000-000000000000", tenant_id: "t", name: "createai-builder", weight: 100,
+    key_id: "0f6c2d8e-0000-4000-8000-000000000000", tenant_id: "t", name: "app-builder", weight: 100,
     max_in_flight: null, in_flight: 1, queued: 0, served_tokens: 0, share_score: 0, weight_share: 0, expected_slots: 0, ...over,
   });
 
   it("names a key by its name, or its id when it has none", () => {
-    expect(keyRowLabel(row())).toBe("createai-builder");
+    expect(keyRowLabel(row())).toBe("app-builder");
     expect(keyRowLabel(row({ name: "" }))).toBe("0f6c2d8e");
   });
 
   it("names an end user's row after the key and the user the app named", () => {
-    expect(keyRowLabel(row({ end_user: "asurite-jdoe", parent_key_id: "k" }))).toBe("createai-builder · asurite-jdoe");
+    expect(keyRowLabel(row({ end_user: "user-jdoe", parent_key_id: "k" }))).toBe("app-builder · user-jdoe");
   });
 });

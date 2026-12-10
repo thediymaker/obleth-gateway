@@ -267,7 +267,7 @@ export function TenantSettings({
           <TextArea name="description" label="Description" rows={2} defaultValue={tenant.description} placeholder="What this tenant is for" className="font-sans text-[13px]" />
         </Setting>
         <Setting id="set-contact" label="Contact" hint="Who to write to about its use." fields={["contact_email"]} was={{ field: "contact_email" }}>
-          <TextField name="contact_email" label="Contact email" type="email" defaultValue={tenant.contact_email} placeholder="name@asu.edu" className="max-w-sm" />
+          <TextField name="contact_email" label="Contact email" type="email" defaultValue={tenant.contact_email} placeholder="name@example.edu" className="max-w-sm" />
         </Setting>
       </SettingsCard>
 

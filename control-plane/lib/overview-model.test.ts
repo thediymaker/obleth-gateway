@@ -162,10 +162,10 @@ describe("buildAttention", () => {
 });
 
 describe("describeAudit", () => {
-  const entry = (e: Partial<AuditEntry>): AuditEntry => ({ id: 1, ts: "2026-09-27T00:00:00Z", actor: "jlee379@asu.edu", action: "update_model", entity_type: "model", entity_id: "id-kimi", detail: {}, ...e });
+  const entry = (e: Partial<AuditEntry>): AuditEntry => ({ id: 1, ts: "2026-09-27T00:00:00Z", actor: "jdoe@example.edu", action: "update_model", entity_type: "model", entity_id: "id-kimi", detail: {}, ...e });
   it("names the target from the registry, then the detail, then a short id", () => {
     const names = { models: new Map([["id-kimi", "kimi-k2"]]), tenants: new Map([["t1", "cs-teaching"]]) };
-    expect(describeAudit(entry({}), names)).toEqual({ actor: "jlee379@asu.edu", action: "update model", target: "kimi-k2" });
+    expect(describeAudit(entry({}), names)).toEqual({ actor: "jdoe@example.edu", action: "update model", target: "kimi-k2" });
     expect(describeAudit(entry({ action: "set_tenant_budget", entity_type: "tenant", entity_id: "t1" }), names).target).toBe("cs-teaching");
     expect(describeAudit(entry({ entity_type: "key", entity_id: "k", detail: { name: "ci key" } }), names).target).toBe("ci key");
     expect(describeAudit(entry({ entity_type: "settings", entity_id: "0123456789abcdef", actor: "" }), names)).toMatchObject({ actor: "system", target: "settings 01234567" });

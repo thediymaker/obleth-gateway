@@ -546,7 +546,7 @@ mod tests {
     #[test]
     fn an_mcp_call_is_a_request_log_row() {
         let mut key = crate::boons::test_support::test_key();
-        key.key_name = "jlee379-cli".into();
+        key.key_name = "jdoe-cli".into();
         let id = Uuid::new_v4();
         let client = crate::client::ClientInfo {
             ip: Some("203.0.113.9".parse().unwrap()),
@@ -579,7 +579,7 @@ mod tests {
             (row.input_tokens, row.output_tokens, row.cost_usd),
             (0, 0, 0.0)
         );
-        assert_eq!(row.key_name, "jlee379-cli");
+        assert_eq!(row.key_name, "jdoe-cli");
         assert!(!row.streamed);
 
         let row = mcp_usage_record(&key, id, "github", None, "", 502, 3, &client);
