@@ -3336,25 +3336,7 @@ pub(crate) async fn try_resolve_key(
 
 /// Union of routing tags across the candidates the request may actually use.
 /// Restricting the classifier to achievable tags keeps it honest and cheap.
-pub(crate) fn union_candidate_tags(
-    candidates: &[crate::router::Candidate],
-    allowed_models: Option<&[String]>,
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for c in candidates {
-        if let Some(allowed) = allowed_models {
-            if !allowed.iter().any(|m| m == &c.model.model_name) {
-                continue;
-            }
-        }
-        for t in &c.model.tags {
-            if !out.contains(t) {
-                out.push(t.clone());
-            }
-        }
-    }
-    out
-}
+pub(crate) use obleth_config::routing::union_candidate_tags;
 
 /// Routing intent for an `auto` request. An explicit effort header sets the
 /// difficulty. Otherwise the classifier brain is asked (when enabled,

@@ -443,21 +443,10 @@ pub(crate) async fn simulate_route(
                 .await?
                 .unwrap_or_default();
             if settings.classifier_active() {
-                // Same menu the data plane offers: only tags a candidate the
-                // tenant may use actually carries.
-                let mut menu: Vec<String> = Vec::new();
-                for c in &candidates {
-                    if let Some(allowed) = allowed.as_deref() {
-                        if !allowed.iter().any(|m| m == &c.model.model_name) {
-                            continue;
-                        }
-                    }
-                    for t in &c.model.tags {
-                        if !menu.contains(t) {
-                            menu.push(t.clone());
-                        }
-                    }
-                }
+                // Same menu the data plane offers, built by the same function:
+                // only tags a candidate the tenant may use actually carries.
+                let menu =
+                    obleth_config::routing::union_candidate_tags(&candidates, allowed.as_deref());
                 if !menu.is_empty() {
                     if let Some(prompt) = classifier_prompt(&json, body.classify_system) {
                         (classified, classifier_run) = classify(prompt, menu).await;
