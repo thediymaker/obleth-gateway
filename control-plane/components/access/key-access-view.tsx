@@ -26,6 +26,7 @@ import {
 import { ReportsTabs } from "@/components/reports/reports-tabs";
 import { logsHref } from "@/lib/log-links";
 import { ago, compact, formatNumber, fullDateTime, plural } from "@/lib/format";
+import { useNow } from "@/lib/use-mounted";
 import type { KeyRejectionAgg, KeySource } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
 import { Pill } from "@/components/ui/pill";
@@ -87,7 +88,7 @@ function Where({ row }: { row: KeyAccessRow }) {
 
 const GRID = "grid grid-cols-[1.25rem_minmax(0,1.6fr)_4.5rem_4.5rem_minmax(0,1fr)_5.5rem] items-center gap-3";
 
-function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range: KeyAccessRange; now: number; open: boolean; onToggle: () => void }) {
+function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range: KeyAccessRange; now: number | null; open: boolean; onToggle: () => void }) {
   return (
     <li className="border-t border-border">
       <button
@@ -113,7 +114,7 @@ function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range:
           {row.places.length}
         </span>
         <Where row={row} />
-        <span className="text-right text-xs text-muted-foreground" title={row.lastSeenMs ? fullDateTime(row.lastSeenMs) : undefined}>{ago(row.lastSeenMs, now)}</span>
+        <span className="text-right text-xs text-muted-foreground" title={row.lastSeenMs && now !== null ? fullDateTime(row.lastSeenMs) : undefined}>{now === null ? "" : ago(row.lastSeenMs, now)}</span>
       </button>
       {open && (
         <div className="bg-muted/15 px-[18px] pb-3 pt-1">
@@ -160,7 +161,7 @@ function KeyRow({ row, range, now, open, onToggle }: { row: KeyAccessRow; range:
                   </td>
                   <td className="py-1.5 pr-3 text-right font-mono tabular-nums">{formatNumber(p.requests)}</td>
                   <td className="py-1.5 pr-3 text-right font-mono tabular-nums">{formatNumber(p.distinctIps)}</td>
-                  <td className="py-1.5 text-right text-muted-foreground" title={p.lastSeenMs ? fullDateTime(p.lastSeenMs) : undefined}>{ago(p.lastSeenMs, now)}</td>
+                  <td className="py-1.5 text-right text-muted-foreground" title={p.lastSeenMs && now !== null ? fullDateTime(p.lastSeenMs) : undefined}>{now === null ? "" : ago(p.lastSeenMs, now)}</td>
                 </tr>
               ))}
             </tbody>
@@ -201,11 +202,7 @@ export function KeyAccessView({
   const [openKey, setOpenKey] = useState<string | null>(null);
   const [shown, setShown] = useState(PAGE);
   const [refusalsShown, setRefusalsShown] = useState(PAGE);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 30_000);
-    return () => clearInterval(t);
-  }, []);
+  const now = useNow(30_000);
 
   // Keep the URL in step so a filtered view can be shared.
   useEffect(() => {
@@ -377,7 +374,7 @@ export function KeyAccessView({
                     </td>
                     <td className={cn("py-[9px] pr-3", !r.client_country && "text-muted-foreground")}>{placeLabel(r.client_country, r.client_ip)}</td>
                     <td className="py-[9px] pr-3 text-right font-mono text-xs tabular-nums">{formatNumber(r.count)}</td>
-                    <td className="py-[9px] pr-3 text-right text-xs text-muted-foreground" title={`First ${fullDateTime(r.first_seen_ms)}, last ${fullDateTime(r.last_seen_ms)}`}>{ago(r.last_seen_ms, now)}</td>
+                    <td className="py-[9px] pr-3 text-right text-xs text-muted-foreground" title={now === null ? undefined : `First ${fullDateTime(r.first_seen_ms)}, last ${fullDateTime(r.last_seen_ms)}`}>{now === null ? "" : ago(r.last_seen_ms, now)}</td>
                     <td className="max-w-[18rem] truncate py-[9px] pr-[18px] text-xs text-muted-foreground" title={[r.sample_user_agent, r.sample_path].filter(Boolean).join("\n")}>{r.sample_user_agent || "—"}</td>
                   </tr>
                 ))}

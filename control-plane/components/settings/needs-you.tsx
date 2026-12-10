@@ -8,6 +8,7 @@ import { applyAdviceFixAction, restoreAdviceAction, snoozeAdviceAction } from "@
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { useNow } from "@/lib/use-mounted";
 import { adviceLogsHref, adviceSource, fixConfirm, fixLabel, judgeLine, SNOOZE_OPTIONS, snoozedLine, splitAdvice } from "@/lib/advice-model";
 import type { AdviceFindingView, AdviceReportView } from "@/lib/obleth";
 import type { Finding } from "@/lib/settings-model";
@@ -30,6 +31,7 @@ export function NeedsYouSection({ findings, advice, jump }: { findings: Finding[
   const router = useRouter();
   const { confirm, confirmElement } = useConfirm();
   const [pending, start] = useTransition();
+  const now = useNow(15_000);
   const [hidden, setHidden] = useState<string[]>([]);
   const [message, setMessage] = useState<{ key: string; text: string } | null>(null);
   const { needs, notes } = splitAdvice(advice);
@@ -125,14 +127,14 @@ export function NeedsYouSection({ findings, advice, jump }: { findings: Finding[
           <summary className="cursor-pointer list-none px-[18px] py-2.5 text-[12.5px] text-muted-foreground hover:text-foreground">Set aside · {snoozed.length}</summary>
           {snoozed.map((s) => (
             <div key={s.key} className={cn(ROW, "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4")}>
-              <div className="min-w-0"><p className="text-[13px]">{s.title}</p><p className="mt-0.5 text-[12px] text-muted-foreground">{snoozedLine(s)}</p></div>
+              <div className="min-w-0"><p className="text-[13px]">{s.title}</p><p className="mt-0.5 text-[12px] text-muted-foreground">{now === null ? "" : snoozedLine(s)}</p></div>
               <Button type="button" variant="outline" size="sm" className="h-8" disabled={pending} onClick={() => run(s.key, () => restoreAdviceAction(s.key), `restore:${s.key}`)}>Bring back</Button>
             </div>
           ))}
         </details>
       )}
 
-      {advice && <p className="border-t border-border px-[18px] py-2 text-[11.5px] text-muted-foreground">{adviceSource(advice)}</p>}
+      {advice && now !== null && <p className="border-t border-border px-[18px] py-2 text-[11.5px] text-muted-foreground">{adviceSource(advice, now)}</p>}
     </section>
   );
 }

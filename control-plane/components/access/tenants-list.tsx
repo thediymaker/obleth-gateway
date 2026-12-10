@@ -28,6 +28,7 @@ import type { AdminUser } from "@/lib/auth/users";
 import { logsHref } from "@/lib/log-links";
 import type { BudgetUsage, Tenant, UsageAgg } from "@/lib/obleth";
 import { compact, money, plural } from "@/lib/format";
+import { useMounted } from "@/lib/use-mounted";
 import { cn } from "@/lib/utils";
 import { StatusDot } from "@/components/ui/status";
 import { Segmented } from "@/components/ui/segmented";
@@ -139,6 +140,8 @@ export function TenantsList({
   const totalRequests = rows.reduce((n, r) => n + r.requests24h, 0);
   const busiest = [...rows].sort((a, b) => b.requests24h - a.requests24h)[0];
   const spend = Object.values(monthSpend).reduce((n, v) => n + v, 0);
+  // The day of the month is the viewer's: it is printed once the page is in the browser.
+  const mounted = useMounted();
   const dayOfMonth = new Date().getDate();
   const near = rows.filter((r) => nearReason(r));
   const nearBudget = rows.filter((r) => (r.budget?.share ?? 0) >= NEAR_BUDGET).length;
@@ -177,7 +180,7 @@ export function TenantsList({
           href={totalRequests ? logsHref({ window: "24h" }) : undefined}
           detail={busiest && totalRequests ? `${busiest.tenant.name} ${Math.round((busiest.requests24h / totalRequests) * 100)}%` : null}
         />
-        <Tile label="Spend · this month" value={money(spend)} detail={spend ? `${money(spend / dayOfMonth)} a day` : null} />
+        <Tile label="Spend · this month" value={money(spend)} detail={spend && mounted ? `${money(spend / dayOfMonth)} a day` : null} />
         <Tile
           label="Near a limit"
           value={near.length}

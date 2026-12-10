@@ -7,6 +7,7 @@ import { CodeBlock, CopyButton } from "@/components/portal/copy-button";
 import { PortalCard, PortalHeader } from "@/components/portal/ui";
 import type { KeyUsageSummary, UsageAgg, UsageLogEntry } from "@/lib/obleth";
 import { ago, clockOrDate, compact, dateTime, formatMs, formatNumber, money, plural } from "@/lib/format";
+import { useNow } from "@/lib/use-mounted";
 
 /** What the tenant's keys did: totals, each key's last day, and the newest requests. */
 export function PortalUsage({
@@ -27,7 +28,7 @@ export function PortalUsage({
   const failed = recent.filter((row) => row.status_code >= 400).length;
   const spend = keyUsage.reduce((sum, row) => sum + Number(row.cost_usd ?? 0), 0);
   const usedKeys = keyUsage.filter((row) => Number(row.requests ?? 0) > 0).length;
-  const now = Date.now();
+  const now = useNow(30_000);
   const headerSnippet = [
     `curl -i ${gatewayBase}/v1/chat/completions`,
     `  -H "Authorization: Bearer $OBLETH_API_KEY"`,
@@ -63,7 +64,7 @@ export function PortalUsage({
           >
             {keyUsage.slice(0, 8).map((row) => (
               <DataRow key={row.key_id}>
-                <Cell className="max-w-[14rem]"><RowTitle sub={`${row.key_id.slice(0, 8)} · ${ago(row.last_used_ms, now)}`}>{row.last_model || "no recent model"}</RowTitle></Cell>
+                <Cell className="max-w-[14rem]"><RowTitle sub={now === null ? row.key_id.slice(0, 8) : `${row.key_id.slice(0, 8)} · ${ago(row.last_used_ms, now)}`}>{row.last_model || "no recent model"}</RowTitle></Cell>
                 <Cell align="right" mono>{formatNumber(row.requests)}</Cell>
                 <Cell align="right" mono>{compact(row.total_tokens)}</Cell>
                 <Cell align="right" mono>{money(row.cost_usd)}</Cell>
@@ -83,7 +84,7 @@ export function PortalUsage({
       >
         {recent.map((row) => (
           <DataRow key={`${row.request_id}-${row.ts_ms}`}>
-            <Cell className="whitespace-nowrap text-muted-foreground" title={dateTime(row.ts_ms)}>{clockOrDate(row.ts_ms, now)}</Cell>
+            <Cell className="whitespace-nowrap text-muted-foreground" title={now === null ? undefined : dateTime(row.ts_ms)}>{now === null ? "" : clockOrDate(row.ts_ms, now)}</Cell>
             <Cell><Answer code={row.status_code} /></Cell>
             <Cell className="max-w-[16rem] truncate font-mono text-[12px]" title={row.model}>{row.model}</Cell>
             <Cell className="max-w-[12rem] truncate">{row.key_name || row.key_prefix || "—"}</Cell>

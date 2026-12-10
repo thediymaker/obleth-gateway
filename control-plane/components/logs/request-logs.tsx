@@ -16,6 +16,7 @@ import { readFailed, readProblem } from "@/components/ui/read-state";
 import { clock, compact, dateLabel, dateTime, formatMs, formatNumber, fullDateTime, money, plural, whenLogged } from "@/lib/format";
 import { Segmented } from "@/components/ui/segmented";
 import { SearchBox } from "@/components/ui/search-box";
+import { useMounted } from "@/lib/use-mounted";
 
 const PAGE = 50;
 const LIVE_MS = 5_000;
@@ -183,6 +184,7 @@ export function RequestLogs({
   const [searchNote, setSearchNote] = useState<string | null>(null);
   const [views, setViews] = useState<SavedView[]>([]);
   const [naming, setNaming] = useState<string | null>(null);
+  const mounted = useMounted();
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => setViews(loadViews()), []);
@@ -417,7 +419,7 @@ export function RequestLogs({
       </div>
 
       <Strip
-        buckets={buckets}
+        buckets={mounted ? buckets : []}
         bucketMs={histogram.data?.bucket_ms ?? bucketMs}
         split={split}
         loading={histogram.isLoading}
