@@ -30,11 +30,12 @@ const DAY_MS = 86_400_000;
 /** Share of a model's slots background work may fill, unless the gateway sets another. */
 const BACKGROUND_SHARE_PCT = 75;
 
+/** `budget_started_at` rides along as a hidden field the gateway stamps on save: it is never an edit, so it has no section. */
 function keyFieldSection(name: string): "key" | "tracing" | "end_user" | "background" | null {
   if (name === "tracing_enabled") return "tracing";
   if (name === "end_user_fairshare") return "end_user";
   if (name === "background") return "background";
-  if (["name", "description", "weight", "max_in_flight", "budget_tokens", "budget_cost_usd", "budget_period", "budget_started_at", "allowed_networks", "allowed_countries"].includes(name)) return "key";
+  if (["name", "description", "weight", "max_in_flight", "budget_tokens", "budget_cost_usd", "budget_period", "allowed_networks", "allowed_countries"].includes(name)) return "key";
   return null;
 }
 
