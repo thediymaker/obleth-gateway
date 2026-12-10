@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import type { FairshareLiveView, LiveStats, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
@@ -117,7 +117,10 @@ export function OverviewDashboard({
       : `${formatNumber(s.errors)} failed${prev && prevErrorRate ? ` · was ${prevErrorRate.toFixed(prevErrorRate < 1 ? 2 : 1)}%` : ""}`;
   const serving = fleet.filter((t) => t.health === "healthy" || t.health === "unknown").length;
   const pct = (v: number) => `${v.toFixed(v < 1 ? 2 : 1)}%`;
-  const updatedAt = Math.max(windowQuery.dataUpdatedAt, fairshareQuery.dataUpdatedAt);
+  // The server has no browser clock or time zone: the time of the last update appears once the page is in the browser.
+  const [inBrowser, setInBrowser] = useState(false);
+  useEffect(() => setInBrowser(true), []);
+  const updatedAt = inBrowser ? Math.max(windowQuery.dataUpdatedAt, fairshareQuery.dataUpdatedAt) : 0;
   const fetching = windowQuery.isFetching || contextQuery.isFetching;
 
   function refreshAll() {
