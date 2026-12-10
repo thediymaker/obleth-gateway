@@ -843,7 +843,7 @@ export interface KeyRejectionAgg {
   key_name: string;
   tenant_id: string;
   tenant_name: string;
-  /** `disabled` or `ip_not_allowed`. */
+  /** `disabled`, `ip_not_allowed`, `tenant_inactive` or `outside_hours`. */
   reason: string;
   client_ip: string;
   client_country: string;

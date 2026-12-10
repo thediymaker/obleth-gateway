@@ -1537,8 +1537,9 @@ async fn view_matches(
 
 /// Tables that let an account system watch where its keys are used from.
 ///
-/// - `key_rejections`: refused uses of real keys (disabled, or outside the
-///   key's allowed networks), one row per key, address and reason per
+/// - `key_rejections`: refused uses of real keys (disabled, outside the
+///   key's allowed networks, or its tenant suspended or outside its access
+///   hours), one row per key, address and reason per
 ///   [`REJECTION_WINDOW`], with a count.
 /// - `key_country_seen`: the first and last time each key was seen from each
 ///   country, kept forever (the raw ledger is pruned, this is not), fed by a

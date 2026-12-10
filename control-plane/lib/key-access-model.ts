@@ -190,6 +190,8 @@ export function refusalRows(rejections: KeyRejectionAgg[]): KeyRejectionAgg[] {
 export const REFUSAL_REASON: Record<string, string> = {
   disabled: "Key turned off",
   ip_not_allowed: "Outside allowed networks",
+  tenant_inactive: "Tenant suspended or archived",
+  outside_hours: "Outside access hours",
 };
 
 /**

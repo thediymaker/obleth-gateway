@@ -340,7 +340,7 @@ export function KeyAccessView({
         )}
       </Panel>
 
-      <Panel title="Refused" subtitle="Requests with a turned-off key, or from outside a key's allowed networks" className={cn(query.isPlaceholderData && "opacity-60")}>
+      <Panel title="Refused" subtitle="Requests with a turned-off key, from outside a key's allowed networks, or for a tenant that is suspended or outside its access hours" className={cn(query.isPlaceholderData && "opacity-60")}>
         {refusals.length === 0 ? (
           <p className="mt-3 border-t border-border px-[18px] py-6 text-center text-sm text-muted-foreground">
             {data ? `No request was refused in ${words}.` : query.isLoading ? <span className="skeleton mx-auto block h-4 w-40 rounded" /> : "Refusals could not be read."}

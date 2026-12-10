@@ -4613,9 +4613,9 @@ pub(crate) async fn admit(
 /// the near-expiry operator alert. Internal probe keys bypass tenant lifecycle
 /// gating. Every data-plane surface that authenticates a credential calls
 /// this right after `authenticate_credential`, with the client the request
-/// came from; a refusal of a real key for being disabled or used from outside
-/// its networks is recorded in the `key_rejections` ledger (folded per key,
-/// address and reason, so a hammering client costs nothing extra).
+/// came from; every refusal of a real key is recorded in the `key_rejections`
+/// ledger (folded per key, address and reason, so a hammering client costs
+/// nothing extra).
 // The error is the finished response every caller returns as-is
 // (`return resp`); boxing it would push a deref into each call site for a
 // rejection path that is cold anyway.
@@ -4625,23 +4625,12 @@ pub(crate) fn gate_resolved_key(
     resolved: &ResolvedKey,
     client: &crate::client::ClientInfo,
 ) -> Result<(), Response<Body>> {
-    if resolved.disabled {
-        record_key_rejection(state, resolved, client, KeyRejectionReason::Disabled);
-        return Err(error_json(StatusCode::FORBIDDEN, "api key disabled"));
+    let now = chrono::Utc::now();
+    if let Some(refusal) = gate_refusal(resolved, client, now) {
+        record_key_rejection(state, resolved, client, refusal.ledger);
+        return Err(refusal.response);
     }
-    if !client_network_allowed(resolved, client) {
-        record_key_rejection(state, resolved, client, KeyRejectionReason::IpNotAllowed);
-        return Err(ip_not_allowed_response(resolved, client));
-    }
-    if !resolved.internal && resolved.status != "active" {
-        return Err(error_json(StatusCode::FORBIDDEN, "tenant is not active"));
-    }
-    // Schedule gate: activation start, expiry cutoff, and recurring weekly windows.
     if !resolved.internal {
-        let now = chrono::Utc::now();
-        if let Err(reason) = tenant_active_now(resolved, now) {
-            return Err(error_json(StatusCode::FORBIDDEN, reason));
-        }
         // Phase 5: warn operators when a tenant is within 72h of expiry. This
         // runs on every request in that window, so the alert text is only
         // formatted when a channel could deliver it; repeats are then
@@ -4663,6 +4652,51 @@ pub(crate) fn gate_resolved_key(
         }
     }
     Ok(())
+}
+
+/// A refusal by the post-auth gates: the answer, and the reason the
+/// `key_rejections` ledger records it under.
+pub(crate) struct GateRefusal {
+    pub(crate) response: Response<Body>,
+    pub(crate) ledger: KeyRejectionReason,
+}
+
+/// Which post-auth gate, if any, refuses this key at `now`, in the order
+/// [`gate_resolved_key`] applies them.
+pub(crate) fn gate_refusal(
+    resolved: &ResolvedKey,
+    client: &crate::client::ClientInfo,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<GateRefusal> {
+    if resolved.disabled {
+        return Some(GateRefusal {
+            response: error_json(StatusCode::FORBIDDEN, "api key disabled"),
+            ledger: KeyRejectionReason::Disabled,
+        });
+    }
+    if !client_network_allowed(resolved, client) {
+        return Some(GateRefusal {
+            response: ip_not_allowed_response(resolved, client),
+            ledger: KeyRejectionReason::IpNotAllowed,
+        });
+    }
+    if resolved.internal {
+        return None;
+    }
+    if resolved.status != "active" {
+        return Some(GateRefusal {
+            response: error_json(StatusCode::FORBIDDEN, "tenant is not active"),
+            ledger: KeyRejectionReason::TenantInactive,
+        });
+    }
+    // Schedule gate: activation start, expiry cutoff, and recurring weekly windows.
+    if let Err(reason) = tenant_active_now(resolved, now) {
+        return Some(GateRefusal {
+            response: error_json(StatusCode::FORBIDDEN, reason),
+            ledger: KeyRejectionReason::OutsideHours,
+        });
+    }
+    None
 }
 
 /// Whether the key's network and country limits admit this client (see
@@ -4807,13 +4841,15 @@ mod tests {
         response_cache_name, route_keeps_sessions, strip_tool_strict, sure_overflow,
         tenant_active_now, RequestMeta, END_USER_HEADER, SEED_CAP,
     };
-    use super::{model_permitted, variant_called};
+    use super::{gate_refusal, model_permitted, variant_called};
     use crate::router::{BoonGrants, Candidate, Intent, RequestFeatures, RouterWeights};
 
     use axum::http::{HeaderMap, Method, StatusCode};
     use chrono::{DateTime, TimeZone, Utc};
     use obleth_admin::{session_hash_order, weighted_order};
-    use obleth_config::{ResolvedEndpoint, ResolvedKey, ResolvedModel, WeeklyWindow};
+    use obleth_config::{
+        KeyRejectionReason, ResolvedEndpoint, ResolvedKey, ResolvedModel, WeeklyWindow,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -5259,6 +5295,56 @@ mod tests {
             }]),
         );
         assert!(tenant_active_now(&key, now).is_err());
+    }
+
+    /// Every refusal of a real key by the post-auth gates is recorded in the
+    /// `key_rejections` ledger: a closed access-hours window and a tenant
+    /// that is not active, as well as a turned-off key and an outside network.
+    #[test]
+    fn every_gate_refusal_has_a_ledger_reason() {
+        let thursday_night = Utc.with_ymd_and_hms(2026, 1, 1, 20, 0, 0).unwrap();
+        let client = crate::client::ClientInfo::default();
+        let refused = |key: &ResolvedKey| {
+            let refusal = gate_refusal(key, &client, thursday_night).expect("refused");
+            assert_eq!(refusal.response.status(), StatusCode::FORBIDDEN);
+            refusal.ledger
+        };
+        let open = key_with_schedule("UTC", None, None, None);
+        assert!(gate_refusal(&open, &client, thursday_night).is_none());
+
+        let mut disabled = open.clone();
+        disabled.disabled = true;
+        assert_eq!(refused(&disabled), KeyRejectionReason::Disabled);
+
+        let mut fenced = open.clone();
+        fenced.allowed_networks = vec!["192.0.2.0/24".into()];
+        assert_eq!(refused(&fenced), KeyRejectionReason::IpNotAllowed);
+
+        let mut suspended = open.clone();
+        suspended.status = "suspended".into();
+        assert_eq!(refused(&suspended), KeyRejectionReason::TenantInactive);
+
+        let window = WeeklyWindow {
+            day: 4,
+            start_min: 9 * 60,
+            end_min: 17 * 60,
+        };
+        let closed = key_with_schedule("UTC", None, None, Some(vec![window]));
+        assert_eq!(refused(&closed), KeyRejectionReason::OutsideHours);
+        let expired = key_with_schedule("UTC", None, Some(thursday_night), None);
+        assert_eq!(refused(&expired), KeyRejectionReason::OutsideHours);
+        let early = key_with_schedule(
+            "UTC",
+            Some(thursday_night + chrono::Duration::days(1)),
+            None,
+            None,
+        );
+        assert_eq!(refused(&early), KeyRejectionReason::OutsideHours);
+
+        // A gateway-owned probe key is never refused for its tenant's hours.
+        let mut internal = closed.clone();
+        internal.internal = true;
+        assert!(gate_refusal(&internal, &client, thursday_night).is_none());
     }
 
     #[test]

@@ -163,6 +163,11 @@ pub enum KeyRejectionReason {
     /// The request came from outside the key's `allowed_networks` and
     /// `allowed_countries`.
     IpNotAllowed,
+    /// The key's tenant is suspended or archived.
+    TenantInactive,
+    /// The key's tenant is outside its access hours: not open yet, expired,
+    /// or outside its weekly windows.
+    OutsideHours,
 }
 
 impl KeyRejectionReason {
@@ -170,6 +175,8 @@ impl KeyRejectionReason {
         match self {
             KeyRejectionReason::Disabled => "disabled",
             KeyRejectionReason::IpNotAllowed => "ip_not_allowed",
+            KeyRejectionReason::TenantInactive => "tenant_inactive",
+            KeyRejectionReason::OutsideHours => "outside_hours",
         }
     }
 }
