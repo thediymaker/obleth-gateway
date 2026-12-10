@@ -241,6 +241,12 @@ describe("what happened", () => {
     );
   });
 
+  it("leaves out the time when the request recorded none", () => {
+    expect(describeRequest(row({ status_code: 429, admission: "rejected", cost_usd: 0, total_ms: 0 }))).toBe(
+      "Turned away at admission. The gateway answered 429 (Too many requests). Nothing was billed.",
+    );
+  });
+
   it("says when the cache answered, and which model auto picked", () => {
     const spans = [span("auto_route", { chosen: "kimi-k2-7-code" })];
     expect(describeRequest(row({ cache_status: "hit", total_ms: 12 }), spans)).toBe(

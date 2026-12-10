@@ -466,7 +466,7 @@ export function describeRequest(row: UsageLogEntry, spans: SpanEntry[] = []): st
     const tried = targets > 1 ? `, with ${targets} endpoints to try` : "";
     if (isFailure(row)) {
       const who = up ? "The upstream" : "The gateway";
-      parts.push(`${who} answered ${row.status_code}${HTTP_REASONS[row.status_code] ? ` (${HTTP_REASONS[row.status_code]})` : ""} after ${formatMs(row.total_ms)}${tried}.`);
+      parts.push(`${who} answered ${row.status_code}${HTTP_REASONS[row.status_code] ? ` (${HTTP_REASONS[row.status_code]})` : ""}${formatMs(row.total_ms) === "—" ? "" : ` after ${formatMs(row.total_ms)}`}${tried}.`);
     } else if (row.output_tokens > 0 && row.ttft_ms > 0 && row.total_ms - row.ttft_ms > 50) {
       parts.push(`First token after ${formatMs(row.ttft_ms)}, finished at ${formatMs(row.total_ms)}${tried}.`);
     } else {
