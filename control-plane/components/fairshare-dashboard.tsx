@@ -99,6 +99,9 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
   const pool = inPool ? raw?.pools?.find((p) => p.model === scope) : undefined;
   const poolRow = pools.find((p) => p.model === scope);
   const shared = raw?.mode === "shared";
+  // Pools come from the model list: until it has loaded the page has nothing
+  // to count them by, so it keeps loading rather than read "0 model pools".
+  const loading = !raw || routes.isPending;
 
   const setScope = (next: string) => {
     setScopeState(next);
@@ -126,7 +129,7 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
             <h1 className="truncate text-[26px] font-semibold tracking-tight">{scoped ? scope : "Fairshare"}</h1>
             {!scoped && <HowItDecides />}
           </div>
-          <StatusLine view={view} raw={raw} pool={poolRow} inPool={inPool} loading={!raw} poolCount={pools.length} />
+          <StatusLine view={view} raw={raw} pool={poolRow} inPool={inPool} loading={loading} poolCount={pools.length} />
           <ReadNotice query={live} what="the scheduler state" />
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -146,8 +149,8 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
         </div>
       </div>
 
-      {!raw ? (
-        live.isError
+      {!raw || loading ? (
+        !raw && live.isError
           ? <p className="rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">The scheduler did not answer.</p>
           : <div aria-hidden="true" className="flex flex-col gap-5"><div className="grid grid-cols-2 gap-3 xl:grid-cols-4">{Array.from({ length: 4 }, (_, i) => <Skeleton key={i} className="h-[104px] rounded-xl" />)}</div><Skeleton className="h-[420px] rounded-xl" /></div>
       ) : inPool && pool && view ? (

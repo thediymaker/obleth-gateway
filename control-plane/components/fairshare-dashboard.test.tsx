@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
   history: undefined as FairshareHistoryView | undefined,
   tail: undefined as FairshareHistoryView | undefined,
   queryKeys: [] as string[][],
-  routes: [] as Array<{ id: string; model_name: string; upstream_model: string; api_base: string; enabled: boolean; max_in_flight: number | null }>,
+  routes: [] as Array<{ id: string; model_name: string; upstream_model: string; api_base: string; enabled: boolean; max_in_flight: number | null }> | undefined,
   isError: false,
   save: vi.fn(),
   cap: vi.fn(),
@@ -42,7 +42,7 @@ vi.mock("@tanstack/react-query", () => ({
       : queryKey[0] === "fairshare-history-tail" ? mocks.tail
       : queryKey[0] === "model-routes" ? mocks.routes
       : undefined;
-    return { data, isError: mocks.isError, isFetching: false, isPending: false, isSuccess: data !== undefined, dataUpdatedAt: 1_700_000_000_000 };
+    return { data, isError: mocks.isError, isFetching: false, isPending: data === undefined && !mocks.isError, isSuccess: data !== undefined, dataUpdatedAt: 1_700_000_000_000 };
   },
 }));
 vi.mock("recharts", async (original) => ({
@@ -155,6 +155,17 @@ describe("all pools", () => {
     mocks.isError = true;
     await render();
     expect(host.querySelector('[role="alert"]')!.textContent).toContain("Can't refresh the scheduler state. Last updated");
+  });
+
+  it("keeps loading until the model pools are known, instead of reading zero pools", async () => {
+    mocks.routes = undefined;
+    await render();
+    expect(host.textContent).toContain("Loading scheduler");
+    expect(host.textContent).not.toContain("0 model pools");
+    expect(host.querySelector('[aria-label="Model pools"]')).toBeNull();
+    mocks.routes = [route("llama")];
+    await render();
+    expect(host.textContent).toMatch(/across 1 model pool/);
   });
 });
 
