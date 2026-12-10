@@ -16,7 +16,7 @@ import { COUNTRIES_HINT, countriesText, countryName, NETWORKS_HINT, networksSumm
 import { lastUsed, tenantHref, type KeyRow } from "@/lib/access-model";
 import { logsHref } from "@/lib/log-links";
 import type { ApiKey, NamedNetwork, Tenant, UsageDailyRow } from "@/lib/obleth";
-import { compact, dateLabel, money } from "@/lib/format";
+import { compact, dateLabel, money, plural } from "@/lib/format";
 import { cn, getJson } from "@/lib/utils";
 import { StatusDot } from "@/components/ui/status";
 import { Pill } from "@/components/ui/pill";
@@ -98,7 +98,7 @@ function Use({ row }: { row: KeyRow }) {
       </div>
       <div className="flex h-12 items-end gap-[2px]" aria-hidden="true">
         {days.map((d) => (
-          <span key={d.day} title={`${d.day}: ${d.requests} requests${d.failed ? `, ${d.failed} failed` : ""}`} className="flex h-full flex-1 flex-col justify-end">
+          <span key={d.day} title={`${d.day}: ${plural(d.requests, "request")}${d.failed ? `, ${d.failed} failed` : ""}`} className="flex h-full flex-1 flex-col justify-end">
             {d.failed > 0 && <span className="block rounded-t-[2px] bg-foreground" style={{ height: `${(d.failed / max) * 100}%` }} />}
             <span className={cn("block bg-muted-foreground/70", !d.failed && "rounded-t-[2px]")} style={{ height: `${(Math.max(0, d.requests - d.failed) / max) * 100}%` }} />
           </span>

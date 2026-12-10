@@ -2,7 +2,7 @@ import type { DeploymentData } from "@/lib/deployments-data";
 import type { CapacityDiscoveryModelView, ClusterResources, ManagedModelSpec, ModelReplica, ModelRoute, SlurmSettingsView } from "@/lib/obleth";
 import { STATUS_LABELS } from "@/lib/models-model";
 import { type StatusGlyph } from "@/components/ui/status";
-import { clockOrDate } from "@/lib/format";
+import { clockOrDate, plural } from "@/lib/format";
 
 /**
  * The Deployments pages' pure logic: which models are deployments, what state
@@ -180,7 +180,7 @@ export function managedState(spec: SpecForState, replicas: Pick<ModelReplica, "s
     return { state: "stopped", why: `launches paused, ${when}${c.healthy ? ` · ${c.healthy} still serving` : ""}`, attention: true };
   }
   if (!pausesOnFailures(spec) && spec.max_job_failures > 0 && c.lost >= spec.max_job_failures) {
-    return { state: "stopped", why: `${c.lost} jobs ended${c.healthy ? ` · ${c.healthy} still serving` : ""}`, attention: true };
+    return { state: "stopped", why: `${plural(c.lost, "job")} ended${c.healthy ? ` · ${c.healthy} still serving` : ""}`, attention: true };
   }
   const queued = replicas.filter((r) => replicaPhase(r) === "queued");
   const blocked = queued.map((r) => slurmStatus(r.last_message).reason).filter((x): x is string => !!x && !!pendingReason(x)?.blocks);
@@ -400,7 +400,7 @@ export function deploymentsLine(rows: DeploymentRow[]): string {
   const starting = slurm.filter((r) => r.view.state === "starting").length;
   const attention = rows.filter((r) => r.view.attention).length;
   return [
-    k8s.length ? `${k8s.length} on Kubernetes, ${k8s.reduce((n, r) => n + r.ready, 0)} replicas ready` : null,
+    k8s.length ? `${k8s.length} on Kubernetes, ${plural(k8s.reduce((n, r) => n + r.ready, 0), "replica")} ready` : null,
     slurm.length ? `${slurm.length} on Slurm${starting ? `, ${starting} starting` : ""}` : null,
     attention ? `${attention} need${attention === 1 ? "s" : ""} you` : null,
   ].filter(Boolean).join(" · ") || "Nothing deployed yet";

@@ -10,7 +10,7 @@ import type {
 import { belowShareInPools, countsScope } from "@/lib/fairshare";
 import { modelHref } from "@/lib/model-links";
 import { poolOccupancy } from "@/lib/occupancy";
-import { ago, clock, formatNumber } from "@/lib/format";
+import { ago, clock, formatNumber, plural } from "@/lib/format";
 
 /** The Overview's one time control. Every tile, chart and table follows it. */
 export type OverviewRange = "1h" | "24h" | "7d";
@@ -179,8 +179,6 @@ export interface AttentionItem {
   actions: { label: string; href: string; primary?: boolean }[];
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
-
 /**
  * What the Overview says needs a person, most urgent first: failing models,
  * full pools that are queuing, then tenants waiting below their fair share,
@@ -212,7 +210,7 @@ export function buildAttention(fleet: FleetTile[], fairshare: FairshareLiveView 
       badge: "Full",
       urgent: true,
       title: `${t.name} is at capacity and queuing`,
-      detail: `${formatNumber(t.inFlight)} of ${formatNumber(t.cap)} slots in use · ${formatNumber(t.queued)} queued`,
+      detail: `${formatNumber(t.inFlight)} of ${plural(t.cap, "slot")} in use · ${formatNumber(t.queued)} queued`,
       actions: [{ label: "Open the pool", href: `/fairshare?pool=${encodeURIComponent(t.name)}`, primary: true }, { label: "Capacity", href: modelHref(t.name, "capacity") }],
     });
   }

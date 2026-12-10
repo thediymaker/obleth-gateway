@@ -214,7 +214,7 @@ describe("keys", () => {
     mocks.setDisabled.mockResolvedValue({ done: 1234, failed: [] });
     await render([keyNamed("a")], "c1");
     answer = (url) => (url.pathname === "/api/live/keys/count" ? { keys: 1234, tenants: 2 } : page([keyNamed("a")], "c1"));
-    await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="Select the 1 keys shown"]')!.click());
+    await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="Select the 1 key shown"]')!.click());
     expect(host.querySelector('[aria-label="Selected keys"]')!.textContent).toContain("1 selected");
     await click("Select every matching key");
     await settle();

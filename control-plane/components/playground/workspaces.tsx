@@ -16,7 +16,7 @@ import type { PendingAction, PlaygroundSession } from "./playground";
 import { conversationRows } from "./conversation-rows";
 import { MAX_LANES, ModelPicker } from "./model-picker";
 import { ModelAvatar, SettingsPanel, SliderField, capabilities, modelLabel } from "./ui";
-import { compact, formatMs, formatNumber, money, perMillion } from "@/lib/format";
+import { compact, formatMs, formatNumber, money, perMillion, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 
@@ -241,7 +241,7 @@ export function UnifiedWorkspace({ storageKey, session, update, models, loading,
                   {row.prompt && (
                     asCards ? (
                       <div className="flex flex-col items-center gap-1.5">
-                        <span className="text-[11.5px] text-muted-foreground">You · sent to {entries.length} models</span>
+                        <span className="text-[11.5px] text-muted-foreground">You · sent to {plural(entries.length, "model")}</span>
                         <PromptBubble turn={row.prompt} centered />
                       </div>
                     ) : <div className="flex justify-end"><PromptBubble turn={row.prompt} /></div>

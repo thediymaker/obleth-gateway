@@ -6,7 +6,7 @@ import { Cell, DataRow, DataTable, RowTitle } from "@/components/ui/data-table";
 import { CodeBlock, CopyButton } from "@/components/portal/copy-button";
 import { PortalCard, PortalHeader } from "@/components/portal/ui";
 import type { KeyUsageSummary, UsageAgg, UsageLogEntry } from "@/lib/obleth";
-import { ago, clockOrDate, compact, dateTime, formatMs, formatNumber, money } from "@/lib/format";
+import { ago, clockOrDate, compact, dateTime, formatMs, formatNumber, money, plural } from "@/lib/format";
 
 /** What the tenant's keys did: totals, each key's last day, and the newest requests. */
 export function PortalUsage({
@@ -44,7 +44,7 @@ export function PortalUsage({
         <Tile label="Requests" value={compact(total.requests)} detail={`from ${formatNumber(usedKeys)} key${usedKeys === 1 ? "" : "s"} in the last 24 h`} />
         <Tile label="Tokens" value={compact(total.tokens)} detail={`${compact(total.input)} in · ${compact(total.output)} out`} />
         <Tile label="Spend · 24h" value={money(spend)} detail="estimated" />
-        <Tile label="Failed" value={formatNumber(failed)} emphasis={failed > 0} detail={`of the newest ${formatNumber(recent.length)} requests`} />
+        <Tile label="Failed" value={formatNumber(failed)} emphasis={failed > 0} detail={`of the newest ${plural(recent.length, "request")}`} />
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">

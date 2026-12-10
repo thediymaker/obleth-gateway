@@ -8,7 +8,7 @@ import type { ApiKey } from "@/lib/obleth";
 import { requireAdmin } from "@/lib/auth/roles";
 import { countryCodes, networkLines } from "@/lib/key-networks";
 import { actionError, type ActionResult } from "@/lib/action-result";
-import { formatNumber } from "@/lib/format";
+import { formatNumber, plural } from "@/lib/format";
 import { trimmed } from "@/lib/form-helpers";
 import { deleteAndRevalidate, firstIssue, keyCreateSchema, keyUpdateSchema, SettingsSaveResult } from "./shared";
 
@@ -174,7 +174,7 @@ async function targetIds(target: KeyTarget): Promise<string[]> {
     cursor = page.next ?? undefined;
   } while (cursor);
   if (ids.length !== target.expected) {
-    throw new Error(`${formatNumber(ids.length)} keys match now, not the ${formatNumber(target.expected)} you were shown. Nothing was changed; look again and retry.`);
+    throw new Error(`${plural(ids.length, "key")} ${ids.length === 1 ? "matches" : "match"} now, not the ${formatNumber(target.expected)} you were shown. Nothing was changed; look again and retry.`);
   }
   return ids;
 }

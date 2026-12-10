@@ -11,7 +11,7 @@ import { KEY_PREFIX_MAX, keyPrefixExample, keyPrefixProblem } from "@/lib/key-pr
 import { describeEnergyTest, describeResync } from "@/lib/settings-model";
 import { cn } from "@/lib/utils";
 import { StatusPill } from "@/components/ui/status";
-import { dateLabel } from "@/lib/format";
+import { dateLabel, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { Notice } from "@/components/ui/notice";
 import { SettingsCard } from "@/components/ui/settings-card";
@@ -175,7 +175,7 @@ export function DataSection({ retention }: { retention: UsageRetentionView | nul
 
   function dropOld() {
     start(async () => {
-      const ok = await confirm({ tone: "destructive", title: `Drop history older than ${retention?.days ?? days} days?`, description: "Request logs, reports and traces for those days are deleted now. This cannot be undone.", confirmLabel: "Drop it" });
+      const ok = await confirm({ tone: "destructive", title: `Drop history older than ${plural(retention?.days ?? days, "day")}?`, description: "Request logs, reports and traces for those days are deleted now. This cannot be undone.", confirmLabel: "Drop it" });
       if (!ok) return;
       const res = await compactUsageAction();
       setNotice(res.ok ? { text: `Dropped ${res.partitionsDropped ?? 0} day${res.partitionsDropped === 1 ? "" : "s"} of history.` } : { text: res.error, strong: true });
@@ -201,17 +201,17 @@ export function DataSection({ retention }: { retention: UsageRetentionView | nul
           <div className="flex flex-wrap gap-1.5">
             {choices.map((d) => (
               <button key={d} type="button" aria-pressed={days === d} onClick={() => setDays(d)} className={cn("inline-flex h-8 items-center rounded-full border px-3 text-[12.5px]", days === d ? "border-foreground bg-secondary text-foreground" : "border-border text-muted-foreground hover:text-foreground")}>
-                {d} days{d === retention.days ? " · now" : ""}
+                {plural(d, "day")}{d === retention.days ? " · now" : ""}
               </button>
             ))}
           </div>
-          {days < retention.days && <span className="text-xs font-medium">Saving asks first: history older than {days} days is dropped.</span>}
+          {days < retention.days && <span className="text-xs font-medium">Saving asks first: history older than {plural(days, "day")} is dropped.</span>}
         </Setting>
       ) : (
         <p className="px-[18px] py-3 text-[12.5px] text-muted-foreground">The retention setting couldn&apos;t be read.</p>
       )}
       <Setting label="Drop old history now" hint="Drops the days past the window straight away. Asks first.">
-        <Button type="button" variant="outline" size="sm" className="self-start" disabled={pending || !retention} onClick={dropOld}>Drop what&apos;s past {retention?.days ?? days} days…</Button>
+        <Button type="button" variant="outline" size="sm" className="self-start" disabled={pending || !retention} onClick={dropOld}>Drop what&apos;s past {plural(retention?.days ?? days, "day")}…</Button>
       </Setting>
       <Setting label="Backup" hint="Your models, tenants, keys, MCP servers and settings as one file. Provider secrets stay encrypted, so restoring needs the same OBLETH_ENCRYPTION_KEY; alert credentials are included as stored.">
         <BackupRestore />

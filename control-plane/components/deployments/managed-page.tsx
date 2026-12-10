@@ -56,7 +56,7 @@ import { logsHref } from "@/lib/log-links";
 import { modelHref } from "@/lib/models-model";
 import type { AuditEntry, ManagedModelSpec, ModelReplica } from "@/lib/obleth";
 import { PORT_WINDOW } from "@/lib/managed-model-schema";
-import { clock, clockOrDate, compact, duration } from "@/lib/format";
+import { clock, clockOrDate, compact, duration, plural } from "@/lib/format";
 import { sbatchLines, stripSbatchDirectives, type PlacementKey, type SbatchLine } from "@/lib/sbatch-directives";
 import { useClusterResources } from "@/lib/use-cluster-resources";
 import { useLatestCallback } from "@/lib/use-latest-callback";
@@ -299,7 +299,7 @@ function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: 
           ) : (
             <TextField name="slurm_partition" label="Partition" value={partition} onChange={(e) => set("partition", e.target.value)} mono className="w-56" />
           )}
-          {fit && <span className={cn("text-xs", fit.fits ? "text-muted-foreground" : "font-medium text-foreground")}>{!fit.known ? "obleth couldn't read this partition's nodes, so it can't check that a replica fits." : fit.fits ? `Nodes have ${fit.shape.replace(/ · /g, ", ").replace(/ per node$/, "")}. ${fit.nodes.length} nodes${fit.idleFitting != null ? `, ${fit.idleFitting} of them free or asleep and big enough` : ""}.${fit.maxMinutes ? ` The longest walltime is ${walltimeLabel(fit.maxMinutes)}.` : ""}` : `One replica won't fit: ${fit.reason}.`}</span>}
+          {fit && <span className={cn("text-xs", fit.fits ? "text-muted-foreground" : "font-medium text-foreground")}>{!fit.known ? "obleth couldn't read this partition's nodes, so it can't check that a replica fits." : fit.fits ? `Nodes have ${fit.shape.replace(/ · /g, ", ").replace(/ per node$/, "")}. ${plural(fit.nodes.length, "node")}${fit.idleFitting != null ? `, ${fit.idleFitting} of them free or asleep and big enough` : ""}.${fit.maxMinutes ? ` The longest walltime is ${walltimeLabel(fit.maxMinutes)}.` : ""}` : `One replica won't fit: ${fit.reason}.`}</span>}
           {!partition && <span className="text-xs text-muted-foreground">Blank uses the cluster&apos;s default partition.</span>}
         </div>
       </Setting>
@@ -564,7 +564,7 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
 
   function restartAll() {
     start(async () => {
-      const ok = await confirm({ title: `Restart all ${current.length} replicas at once?`, description: "Each job is cancelled now and a new one submitted with the saved settings. Nothing serves until the new ones are healthy.", confirmLabel: "Restart all" });
+      const ok = await confirm({ title: `Restart all ${plural(current.length, "replica")} at once?`, description: "Each job is cancelled now and a new one submitted with the saved settings. Nothing serves until the new ones are healthy.", confirmLabel: "Restart all" });
       if (!ok) return;
       for (const r of current) await restartReplicaAction(r.id);
       setNotice({ text: `Restarting ${current.length} replica${current.length === 1 ? "" : "s"}.` });

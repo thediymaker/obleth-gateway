@@ -13,7 +13,7 @@ import { checkStatusLabel, fieldLabel, fieldSection, type FormSnapshot, type Set
 import type { McpServer, ModelHealthCheck, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
 import { upstreamHeadersText } from "@/lib/upstream-headers";
 import { cn } from "@/lib/utils";
-import { dateTime } from "@/lib/format";
+import { dateTime, plural } from "@/lib/format";
 import { Switch } from "@/components/ui/switch";
 
 /**
@@ -387,7 +387,7 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
 function CapacityNow({ model }: { model: ModelRoute }) {
   const { load } = usePoolLoad(model);
   if (!model.enabled) return <>Off: takes no requests.</>;
-  return <>{load.cap > 0 ? `${load.inFlight} of ${load.cap} slots in use${load.queued ? `, ${load.queued} waiting` : ""} right now.` : `${load.inFlight} in flight, no cap.`}</>;
+  return <>{load.cap > 0 ? `${load.inFlight} of ${plural(load.cap, "slot")} in use${load.queued ? `, ${load.queued} waiting` : ""} right now.` : `${load.inFlight} in flight, no cap.`}</>;
 }
 
 function RecentChecks({ checks }: { checks: ModelHealthCheck[] }) {

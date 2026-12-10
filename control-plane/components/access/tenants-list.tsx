@@ -27,7 +27,7 @@ import {
 import type { AdminUser } from "@/lib/auth/users";
 import { logsHref } from "@/lib/log-links";
 import type { BudgetUsage, Tenant, UsageAgg } from "@/lib/obleth";
-import { compact, money } from "@/lib/format";
+import { compact, money, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { StatusDot } from "@/components/ui/status";
 import { Segmented } from "@/components/ui/segmented";
@@ -186,7 +186,7 @@ export function TenantsList({
           pressed={has === "near-limit"}
           detail={near.length ? near.map(nearReason).join(" · ") : "None near a budget or waiting"}
         />
-        <Tile label="Keys · users" value={`${keyTotals.keys} · ${users.length}`} detail={`${keyTotals.off} keys off · ${pendingUsers} users pending`} />
+        <Tile label="Keys · users" value={`${keyTotals.keys} · ${users.length}`} detail={`${plural(keyTotals.off, "key")} off · ${plural(pendingUsers, "user")} pending`} />
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -221,7 +221,7 @@ export function TenantsList({
         </div>
         <ListFooter shown={visible.length} total={shown.length} noun="tenants" more={more} onMore={showMore} action="Show more" />
         <div className="flex flex-wrap justify-between gap-2 border-t border-border px-[18px] py-3 text-[12.5px] text-muted-foreground">
-          <span>{shown.length === tenants.length ? `${tenants.length} tenants` : `${shown.length} of ${tenants.length} tenants`} · click one for its page</span>
+          <span>{shown.length === tenants.length ? plural(tenants.length, "tenant") : `${shown.length} of ${plural(tenants.length, "tenant")}`} · click one for its page</span>
           <span>Policies set: guardrails {policies.guardrails} · compression {policies.compression} · tracing {policies.tracing}</span>
         </div>
       </section>

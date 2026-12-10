@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 import type { PlaygroundSession } from "./playground";
 import { ModelAvatar, RunError, SettingsPanel } from "./ui";
 import { useStoppable } from "./use-stoppable";
-import { money } from "@/lib/format";
+import { money, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 import { Segmented } from "@/components/ui/segmented";
@@ -237,7 +237,7 @@ export function ImageWorkspace({
                       <span>{run.size.replace("x", "×")}</span>
                       <span>{run.count === 1 ? "1 image" : `${run.count} images`}</span>
                       <span>seed {run.seed ?? "random"}</span>
-                      {run.steps !== undefined && <span>{run.steps} steps</span>}
+                      {run.steps !== undefined && <span>{plural(run.steps, "step")}</span>}
                       {run.status === "done" && <span>{run.images[0]?.latencyMs} ms</span>}
                       {run.status === "done" && <span>${run.images.reduce((total, i) => total + i.costUsd, 0).toFixed(4)}</span>}
                     </div>

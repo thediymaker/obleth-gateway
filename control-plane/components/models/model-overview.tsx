@@ -11,7 +11,7 @@ import { MODEL_SERIES_BUCKET_MS, priceLabel, RUNS_LABELS, tagLabels, type ModelO
 import type { ModelCapacityStatus, ModelHealthCheck, ModelHealthSummary, ModelRoute, UsageLogHistogram } from "@/lib/obleth";
 import { logsHref } from "@/lib/log-links";
 import { changeLabel, describeAudit } from "@/lib/overview-model";
-import { ago, clock, compact, formatMs, formatNumber, fullDateTime } from "@/lib/format";
+import { ago, clock, compact, formatMs, formatNumber, fullDateTime, plural } from "@/lib/format";
 import { cn, getJson } from "@/lib/utils";
 import { auditHref } from "@/lib/audit-model";
 import { boonsWaitingOnFunctionCalling } from "@/lib/boon-availability";
@@ -168,7 +168,7 @@ function WhereItRuns({ model, runs, capacity, endpoints }: { model: ModelRoute; 
         </>
       ) : (
         <p className="text-xs text-muted-foreground">
-          {model.capacity_mode === "discovered" ? "Waiting for discovery" : model.max_in_flight ? `${model.max_in_flight} slots, set by hand` : "No slot cap"}
+          {model.capacity_mode === "discovered" ? "Waiting for discovery" : model.max_in_flight ? `${plural(model.max_in_flight, "slot")}, set by hand` : "No slot cap"}
           {endpoints > 0 ? ` · ${endpoints} extra endpoint${endpoints === 1 ? "" : "s"}` : ""}
         </p>
       )}
@@ -274,7 +274,7 @@ export function ModelOverview({
           emphasis={!!failed && failed.requests > 0 && failed.errors / failed.requests >= 0.05}
         />
         <Tile label="First token · p50" value={u?.p50_ttft_ms ? formatMs(u.p50_ttft_ms) : "—"} detail={u?.avg_ttft_ms ? `avg ${formatMs(u.avg_ttft_ms)}` : null} />
-        <Tile label="Tokens · 24h" value={u ? compact(u.total_tokens) : "—"} detail={u ? `${compact(u.input_tokens)} in · ${compact(u.output_tokens)} out · ${compact(u.users)} users` : null} />
+        <Tile label="Tokens · 24h" value={u ? compact(u.total_tokens) : "—"} detail={u ? `${compact(u.input_tokens)} in · ${compact(u.output_tokens)} out · ${compact(u.users)} user${u.users === 1 ? "" : "s"}` : null} />
       </div>
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_340px]">

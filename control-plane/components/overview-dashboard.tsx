@@ -6,7 +6,7 @@ import { RefreshCw } from "lucide-react";
 import type { FairshareLiveView, LiveStats, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
 import type { OverviewContext, OverviewWindow } from "@/lib/overview-data";
 import { PREVIOUS_LABEL, buildAttention, buildFleet, buildSeries, changeLabel, type OverviewRange } from "@/lib/overview-model";
-import { clockSeconds, compact, formatMs, formatNumber, money } from "@/lib/format";
+import { clockSeconds, compact, formatMs, formatNumber, money, plural } from "@/lib/format";
 import { countsScope, tenantsBelowShare } from "@/lib/fairshare";
 import { logsHref } from "@/lib/log-links";
 import { cn, getJson } from "@/lib/utils";
@@ -113,7 +113,7 @@ export function OverviewDashboard({
   const errorDetail = !hasErrors
     ? "Needs a newer gateway"
     : split
-      ? `${formatNumber(s.platformErrors)} of ${formatNumber(s.requests)} requests · ${callerErrors ? `${formatNumber(callerErrors)} caller failure${callerErrors === 1 ? "" : "s"}` : "no caller failures"}`
+      ? `${formatNumber(s.platformErrors)} of ${plural(s.requests, "request")} · ${callerErrors ? `${formatNumber(callerErrors)} caller failure${callerErrors === 1 ? "" : "s"}` : "no caller failures"}`
       : `${formatNumber(s.errors)} failed${prev && prevErrorRate ? ` · was ${prevErrorRate.toFixed(prevErrorRate < 1 ? 2 : 1)}%` : ""}`;
   const serving = fleet.filter((t) => t.health === "healthy" || t.health === "unknown").length;
   const pct = (v: number) => `${v.toFixed(v < 1 ? 2 : 1)}%`;
@@ -160,7 +160,7 @@ export function OverviewDashboard({
           <Kpi
             label={`Platform failures · ${win.range}`}
             value={pct(errorRate)}
-            valueTitle={`${formatNumber(s.platformErrors)} of ${formatNumber(s.requests)} requests failed on the platform's side`}
+            valueTitle={`${formatNumber(s.platformErrors)} of ${plural(s.requests, "request")} failed on the platform's side`}
             valueHref={logsHref({ fault: "platform", window: win.range })}
             detail={errorDetail}
             trend={series.map((p) => p.platformErrors)}

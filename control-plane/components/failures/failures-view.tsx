@@ -18,7 +18,7 @@ import {
   type FailureRange,
 } from "@/lib/failures-model";
 import { logsHref } from "@/lib/log-links";
-import { ago, compact, formatNumber } from "@/lib/format";
+import { ago, compact, formatNumber, plural } from "@/lib/format";
 import type { UsageFailureGroup, UsageFailureGroups, UsageLogHistogram } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
 import { Segmented } from "@/components/ui/segmented";
@@ -80,7 +80,7 @@ function SidePanel({ title, subtitle, href, groups, range, now, empty, loading }
             </ul>
             {rest.length > 0 && (
               <Link href={href} className="block border-t border-border px-[18px] py-[9px] text-[13px] text-muted-foreground hover:text-foreground">
-                {rest.length} more kind{rest.length === 1 ? "" : "s"} of failure · {compact(rest.reduce((n, g) => n + g.requests, 0))} requests
+                {rest.length} more kind{rest.length === 1 ? "" : "s"} of failure · {compact(rest.reduce((n, g) => n + g.requests, 0))} request{rest.reduce((n, g) => n + g.requests, 0) === 1 ? "" : "s"}
               </Link>
             )}
           </>
@@ -148,7 +148,7 @@ export function FailuresView({ initialRange, initial }: { initialRange: FailureR
           <Kpi
             label={`Platform failures · ${range}`}
             value={pct(data.platform_failures, data.requests)}
-            detail={`${formatNumber(data.platform_failures)} of ${formatNumber(data.requests)} requests`}
+            detail={`${formatNumber(data.platform_failures)} of ${plural(data.requests, "request")}`}
             trend={trend((b) => b.platform_errors ?? 0)}
             href={logsHref({ fault: "platform", window: range })}
             emphasis={data.platform_failures > 0}
@@ -156,7 +156,7 @@ export function FailuresView({ initialRange, initial }: { initialRange: FailureR
           <Kpi
             label={`Caller failures · ${range}`}
             value={pct(callers, data.requests)}
-            detail={`${formatNumber(callers)} of ${formatNumber(data.requests)} requests`}
+            detail={`${formatNumber(callers)} of ${plural(data.requests, "request")}`}
             trend={trend((b) => b.errors - (b.platform_errors ?? 0))}
             href={logsHref({ fault: "client", window: range })}
           />

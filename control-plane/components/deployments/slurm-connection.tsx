@@ -9,7 +9,7 @@ import { MINT_TOKEN, START_PROVISIONER, tokenExpiry } from "@/lib/deployments-mo
 import { cn } from "@/lib/utils";
 import type { NodeAlias, SlurmHealthView, SlurmSettingsView, UpdateSlurmSettings } from "@/lib/obleth";
 import { StatusDot } from "@/components/ui/status";
-import { dateTime, secsAgo } from "@/lib/format";
+import { dateTime, plural, secsAgo } from "@/lib/format";
 import { Notice } from "@/components/ui/notice";
 import { Sheet } from "@/components/ui/sheet";
 import { type SaveResult, SettingsForm } from "@/components/ui/settings-form";
@@ -110,7 +110,7 @@ export function SlurmConnection({ settings, replicas, onClose, onSaved }: { sett
     if (settings.enabled && data.get("enabled") !== "on") {
       return confirm({
         title: "Turn Slurm off?",
-        description: `obleth stops launching and replacing jobs.${replicas ? ` The ${replicas} jobs running now keep their nodes and keep using the account until their walltime ends, and their state on Deployments stops updating. To release them, pause those deployments first and wait for their jobs to stop.` : ""}`,
+        description: `obleth stops launching and replacing jobs.${replicas ? ` ${replicas === 1 ? "The job running now keeps its node and keeps using the account until its walltime ends, and its state on Deployments stops updating. To release it, pause its deployment first and wait for the job to stop." : `The ${replicas} jobs running now keep their nodes and keep using the account until their walltime ends, and their state on Deployments stops updating. To release them, pause those deployments first and wait for their jobs to stop.`}` : ""}`,
         confirmLabel: "Turn off",
       });
     }

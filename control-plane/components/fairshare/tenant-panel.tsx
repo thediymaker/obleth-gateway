@@ -13,7 +13,7 @@ import { keyRowLabel, previewTenantWeight, tenantKeys, tenantPools } from "@/lib
 import { Sparkline } from "@/components/overview/ui";
 import { cn } from "@/lib/utils";
 import type { TenantSeriesRow } from "./hooks";
-import { formatNumber } from "@/lib/format";
+import { formatNumber, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 
@@ -23,7 +23,7 @@ const slots = (n: number) => formatNumber(n >= 10 ? Math.round(n) : Math.round(n
 export function belowShareLabel(models: (string | null)[]): string {
   const named = models.filter((m): m is string => !!m);
   if (named.length === 0) return "Below share";
-  return named.length === 1 ? `Below share on ${named[0]}` : `Below share in ${named.length} pools`;
+  return named.length === 1 ? `Below share on ${named[0]}` : `Below share in ${plural(named.length, "pool")}`;
 }
 
 /**
@@ -130,7 +130,7 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
             {preview.length === 0 && <div className="border-t border-border px-3.5 py-2.5 text-[12.5px] text-muted-foreground">Not active in any pool right now, so nothing moves until it is.</div>}
             {preview.map((p) => (
               <div key={p.model} className="grid grid-cols-[minmax(0,1fr)_7rem_3.5rem] gap-2.5 border-t border-border px-3.5 py-2 text-[13px]">
-                <span className="truncate">{p.model} <span className="text-muted-foreground">· {formatNumber(p.cap)} slots</span></span>
+                <span className="truncate">{p.model} <span className="text-muted-foreground">· {plural(p.cap, "slot")}</span></span>
                 <span className="text-right font-mono text-xs"><span className="text-muted-foreground">{slots(p.from)} →</span> {slots(p.to)}</span>
                 <span className={cn("text-right font-mono text-xs", Math.abs(p.to - p.from) < 0.5 && "text-muted-foreground")}>{p.to - p.from >= 0 ? "+" : "−"}{slots(Math.abs(p.to - p.from))}</span>
               </div>

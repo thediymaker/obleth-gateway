@@ -25,7 +25,7 @@ import {
 } from "@/lib/key-access-model";
 import { ReportsTabs } from "@/components/reports/reports-tabs";
 import { logsHref } from "@/lib/log-links";
-import { ago, compact, formatNumber, fullDateTime } from "@/lib/format";
+import { ago, compact, formatNumber, fullDateTime, plural } from "@/lib/format";
 import type { KeyRejectionAgg, KeySource } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
 import { Pill } from "@/components/ui/pill";
@@ -241,7 +241,7 @@ export function KeyAccessView({
           <h1 className="text-[26px] font-semibold tracking-tight">Reports</h1>
           <p className="mt-1 text-[13px] text-muted-foreground" role="status">
             {summary
-              ? `${formatNumber(summary.keys)} keys were used from ${formatNumber(summary.networks)} networks in ${words}.`
+              ? `${plural(summary.keys, "key")} ${summary.keys === 1 ? "was" : "were"} used from ${plural(summary.networks, "network")} in ${words}.`
               : query.isLoading
                 ? "Reading…"
                 : "Where keys were used from could not be read."}

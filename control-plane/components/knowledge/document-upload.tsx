@@ -2,7 +2,7 @@
 
 import { useRef, useState } from "react";
 import { UploadCloud } from "lucide-react";
-import { formatBytes } from "@/lib/format";
+import { formatBytes, plural } from "@/lib/format";
 import type { KnowledgeDocument } from "@/lib/obleth";
 import { cn } from "@/lib/utils";
 
@@ -148,7 +148,7 @@ export function DocumentUpload({
       {errors.length > 0 && (
         <div role="alert" className="mt-2 space-y-1 rounded-lg border border-foreground px-3 py-2 text-xs">
           {errors.length > 1 && (
-            <p className="font-medium">{errors.length} files were not uploaded</p>
+            <p className="font-medium">{errors.length === 1 ? "1 file was" : `${errors.length} files were`} not uploaded</p>
           )}
           {errors.map((err, i) => (
             <p key={i} className="leading-relaxed">

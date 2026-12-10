@@ -17,7 +17,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { buildModelRows, contextLabel, EMPTY_FILTERS, filterRows, groupCounts, LIFECYCLE_BADGES, lifecycleLabel, lifecycleStatus, MODEL_TYPE_NAMES, type ModelFilters, modelHref, type ModelRow, type ModelSort, RUNS_LABELS, type RunsOn, SORT_LABELS, sortRows, STATUS_LABELS, type StatusFilter, statusLine, tagLabels, TYPE_GROUPS, type TypeGroup } from "@/lib/models-model";
 import type { CacheStats, ModelFamily, ModelHealthSummary, ModelRoute, UsageModelAgg } from "@/lib/obleth";
 import { isBenchmarkRoute } from "@/lib/overview-model";
-import { compact, formatMs } from "@/lib/format";
+import { compact, formatMs, plural } from "@/lib/format";
 import { logsHref } from "@/lib/log-links";
 import { cn, getJson } from "@/lib/utils";
 import { ReadNotice, readFailed } from "@/components/ui/read-state";
@@ -273,7 +273,7 @@ export function ModelsList({
             )}
           </div>
         }
-        footer={shown.length > 0 && <span>{shown.length === rows.length ? `${shown.length} models` : `${shown.length} of ${filters.benchmarks ? rows.length : real.length} models`}</span>}
+        footer={shown.length > 0 && <span>{shown.length === rows.length ? plural(shown.length, "model") : `${shown.length} of ${plural(filters.benchmarks ? rows.length : real.length, "model")}`}</span>}
       >
         {shown.map((row) => (
           <Row key={row.id} model={row.model} status={row.status} requests={row.requests} p50TtftMs={row.p50TtftMs} price={row.price} requestsUnread={requestsUnread} selected={selected.has(row.id)} onToggle={toggle} />

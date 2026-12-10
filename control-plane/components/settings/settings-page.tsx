@@ -30,6 +30,7 @@ import { BOONS, needsYou, sectionOfField } from "@/lib/settings-model";
 import { SettingsCard } from "@/components/ui/settings-card";
 import { SettingsForm } from "@/components/ui/settings-form";
 import { jumpTo, SettingsNav, type FindItem, type NavItem } from "@/components/ui/settings-nav";
+import { plural } from "@/lib/format";
 
 export interface SettingsData {
   /** What the last day of requests says to change; null when it could not be read. */
@@ -103,7 +104,7 @@ export function SettingsPage({ data, anchor }: { data: SettingsData; anchor?: st
   const confirmSave = useCallback(async (form: FormData, sections: string[]) => {
     if (sections.includes("retention") && data.retention) {
       const days = Number(form.get("retention.days"));
-      if (days < data.retention.days && !(await confirm({ tone: "destructive", title: `Keep history for ${days} days?`, description: `Request logs, reports and traces older than ${days} days are dropped. This cannot be undone.`, confirmLabel: "Keep less" }))) return false;
+      if (days < data.retention.days && !(await confirm({ tone: "destructive", title: `Keep history for ${plural(days, "day")}?`, description: `Request logs, reports and traces older than ${plural(days, "day")} are dropped. This cannot be undone.`, confirmLabel: "Keep less" }))) return false;
     }
     if (sections.includes("alerts") && data.alerts?.email && form.get("alerts.email_enabled") !== "on") {
       if (!(await confirm({ tone: "destructive", title: "Turn off email alerts?", description: "Its server, sign-in and recipients are deleted, so turning it on again means entering them again.", confirmLabel: "Turn off" }))) return false;
@@ -123,7 +124,7 @@ export function SettingsPage({ data, anchor }: { data: SettingsData; anchor?: st
     { id: "assistant", label: "Assistant", count: data.charo ? (data.charo.enabled ? "on" : "off") : undefined },
     { id: "keys", label: "Keys", count: data.keyPrefix ? `${data.keyPrefix.prefix}_` : undefined },
     { id: "networks", label: "Networks", count: data.networks ? (data.networks.networks.length ? `${data.networks.networks.length} named` : "none named") : undefined },
-    { id: "data", label: "Data and backups", count: data.retention ? `${data.retention.days} days` : undefined },
+    { id: "data", label: "Data and backups", count: data.retention ? plural(data.retention.days, "day") : undefined },
     { id: "about", label: "About", count: data.version.gateway?.version },
   ];
   const sectionOf = useCallback((n: string) => sectionOfField(n), []);

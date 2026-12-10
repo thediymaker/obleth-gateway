@@ -45,7 +45,7 @@ export {
   thinHistory,
 } from "@/lib/fairshare-model";
 import { modelHref } from "@/lib/model-links";
-import { formatNumber } from "@/lib/format";
+import { formatNumber, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { Tile } from "@/components/ui/tile";
 import { Cell, DataRow, DataTable } from "@/components/ui/data-table";
@@ -143,7 +143,7 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
         <PoolView view={view} raw={raw} poolRow={poolRow} shared={shared} onOpen={setSelected} />
       ) : scoped ? (
         <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-          <Tile label="Running" value={<>{formatNumber(poolRow?.inFlight ?? 0)} <span className="text-sm font-normal text-muted-foreground">of {poolRow?.cap ? formatNumber(poolRow.cap) : "—"} slots</span></>} meter={[poolRow?.inFlight ?? 0, poolRow?.cap ?? 0]} detail={shared ? "Cluster-wide" : "This gateway"} />
+          <Tile label="Running" value={<>{formatNumber(poolRow?.inFlight ?? 0)} <span className="text-sm font-normal text-muted-foreground">of {poolRow?.cap ? plural(poolRow.cap, "slot") : "— slots"}</span></>} meter={[poolRow?.inFlight ?? 0, poolRow?.cap ?? 0]} detail={shared ? "Cluster-wide" : "This gateway"} />
           <div className="col-span-1 flex items-center rounded-xl border border-dashed border-border px-4 py-3.5 text-[13px] text-muted-foreground xl:col-span-3">
             {countsScope(raw) === "cluster"
               ? "Nothing is running or waiting in this pool on any gateway right now, so there are no tenants to show."
@@ -178,8 +178,8 @@ function StatusLine({ view, raw, pool, inPool, loading, poolCount }: { view?: Fa
       <span>
         {queued > 0 && below > 0 ? `${below} tenant${below === 1 ? " is" : "s are"} waiting below their fair share · ` : ""}
         {inPool
-          ? `${formatNumber(running)} of ${formatNumber(pool?.cap ?? view.max_in_flight)} slots in use`
-          : `${formatNumber(running)} requests running across ${formatNumber(poolCount)} model pools${gateways > 1 ? ` · ${gateways} gateways` : ""}`}
+          ? `${formatNumber(running)} of ${plural(pool?.cap ?? view.max_in_flight, "slot")} in use`
+          : `${plural(running, "request")} running across ${plural(poolCount, "model pool")}${gateways > 1 ? ` · ${gateways} gateways` : ""}`}
       </span>
     </div>
   );
@@ -213,7 +213,7 @@ function runningDetail(running: number, slots: number, models: number | undefine
 /** The global ceiling across every pool and where it comes from, or null when the gateway does not say. */
 export function ceilingNote(raw: Pick<FairshareLiveView, "configured_hard_ceiling" | "hard_ceiling_source">): string | null {
   if (raw.configured_hard_ceiling === undefined || raw.hard_ceiling_source === undefined) return null;
-  const ceiling = `Global ceiling: ${formatNumber(raw.configured_hard_ceiling)} requests in flight across every pool`;
+  const ceiling = `Global ceiling: ${plural(raw.configured_hard_ceiling, "request")} in flight across every pool`;
   return raw.hard_ceiling_source === "saved"
     ? `${ceiling}, saved through the API. It is used instead of OBLETH_GLOBAL_MAX_IN_FLIGHT until it is cleared.`
     : `${ceiling}, from OBLETH_GLOBAL_MAX_IN_FLIGHT.`;
@@ -235,10 +235,10 @@ function AllPools({ raw, pools, expanded, onExpand, onScope, onOpen, tenantTotal
   return (
     <>
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label="Running" value={<>{formatNumber(running)} <span className="text-sm font-normal text-muted-foreground">of {formatNumber(slots)} slots</span></>} meter={[running, slots]} detail={slots ? runningDetail(running, slots, raw.models_with_servers) : "No pool sizes known"} />
+        <Tile label="Running" value={<>{formatNumber(running)} <span className="text-sm font-normal text-muted-foreground">of {plural(slots, "slot")}</span></>} meter={[running, slots]} detail={slots ? runningDetail(running, slots, raw.models_with_servers) : "No pool sizes known"} />
         <Tile label="Waiting" value={formatNumber(raw.global_queued)} emphasis={raw.global_queued > 0} detail={raw.global_queued ? `From ${waitingTenants.length} tenant${waitingTenants.length === 1 ? "" : "s"}` : "Nothing queued in any pool"} />
         <Tile label="Tenants active" value={<>{formatNumber(active.length)} {tenantTotal > 0 && <span className="text-sm font-normal text-muted-foreground">of {formatNumber(tenantTotal)}</span>}</>} detail={borrowing ? `${borrowing} using idle capacity beyond their share` : "Everyone within their share"} />
-        <Tile label="Busiest pool" value={busiest ? `${Math.round((busiest.inFlight / busiest.cap) * 100)}%` : "—"} detail={busiest ? `${busiest.model} · ${busiest.inFlight} of ${busiest.cap} slots` : "Every pool is idle"} />
+        <Tile label="Busiest pool" value={busiest ? `${Math.round((busiest.inFlight / busiest.cap) * 100)}%` : "—"} detail={busiest ? `${busiest.model} · ${busiest.inFlight} of ${plural(busiest.cap, "slot")}` : "Every pool is idle"} />
       </div>
       {ceiling && <p className="text-xs text-muted-foreground" data-testid="global-ceiling">{ceiling}</p>}
 
@@ -398,7 +398,7 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
 
       <Panel
         label="Who holds the slots"
-        title={`Who holds this pool's ${formatNumber(cap)} slots`}
+        title={`Who holds this pool's ${plural(cap, "slot")}`}
         subtitle="Waiting tenants below their share first. Open a tenant to change its weight or cap it on this model."
         action={
           <span className="flex flex-wrap items-center gap-3.5 text-[11.5px] text-muted-foreground">

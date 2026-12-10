@@ -7,7 +7,7 @@ import { BudgetBar } from "@/components/access/ui";
 import { WeekGrid } from "@/components/access/week-grid";
 import { SelectField, Setting, TextArea, TextField } from "@/components/models/fields";
 import { clockIn, groupShare, isTimeZone, PERIOD_OPTIONS, utcToZoned, zonedToUtc, type BudgetView } from "@/lib/access-model";
-import { dateLabel, money } from "@/lib/format";
+import { dateLabel, money, plural } from "@/lib/format";
 import type { Tenant } from "@/lib/obleth";
 import { SettingsCard } from "@/components/ui/settings-card";
 import { SettingsForm } from "@/components/ui/settings-form";
@@ -118,7 +118,7 @@ function DateRange({ tenant, zone }: { tenant: Tenant; zone: string }) {
         <TextField name="active_from_local" label="Open from" type="datetime-local" value={shownFrom} onChange={(e) => setFrom(e.target.value)} className="w-[200px]" />
         <span className="text-muted-foreground">to</span>
         <TextField name="active_until_local" label="Open until" type="datetime-local" value={shownUntil} onChange={(e) => setUntil(e.target.value)} className="w-[200px]" />
-        {daysLeft !== null && <span className="text-xs text-muted-foreground">{daysLeft > 0 ? `${daysLeft} days left` : "ended"}</span>}
+        {daysLeft !== null && <span className="text-xs text-muted-foreground">{daysLeft > 0 ? `${plural(daysLeft, "day")} left` : "ended"}</span>}
       </div>
     </Setting>
   );
@@ -277,7 +277,7 @@ export function TenantSettings({
             <TextField name="fairshare_group" label="Fairshare group" required maxLength={64} list="fairshare-groups" value={group} onChange={(e) => setGroup(e.target.value.trim() || e.target.value)} mono className="w-56" />
             <datalist id="fairshare-groups">{groups.map((g) => <option key={g} value={g} />)}</datalist>
             <span className="text-xs text-muted-foreground">
-              {groups.includes(group) ? `${tenants.filter((t) => t.fairshare_group === group).length} tenants · type a new name to start a group` : "a new group, made at weight 100 when you save"}
+              {groups.includes(group) ? `${plural(tenants.filter((t) => t.fairshare_group === group).length, "tenant")} · type a new name to start a group` : "a new group, made at weight 100 when you save"}
             </span>
           </div>
         </Setting>

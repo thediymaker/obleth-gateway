@@ -13,7 +13,7 @@ import { classLabel, classSide, failureReason, SIDE_PHRASE } from "@/lib/failure
 import type { UsageLogEntry, UsageLogFacets, UsageLogHistogram } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
 import { readFailed, readProblem } from "@/components/ui/read-state";
-import { clock, compact, dateLabel, dateTime, formatMs, formatNumber, fullDateTime, money, whenLogged } from "@/lib/format";
+import { clock, compact, dateLabel, dateTime, formatMs, formatNumber, fullDateTime, money, plural, whenLogged } from "@/lib/format";
 import { Segmented } from "@/components/ui/segmented";
 import { SearchBox } from "@/components/ui/search-box";
 
@@ -74,7 +74,7 @@ function Strip({ buckets, bucketMs, split, loading, onZoom }: { buckets: Histogr
       <div
         ref={box}
         role="img"
-        aria-label={`${buckets.reduce((n, b) => n + b.requests, 0)} requests, ${buckets.reduce((n, b) => n + b.errors, 0)} failed`}
+        aria-label={`${plural(buckets.reduce((n, b) => n + b.requests, 0), "request")}, ${buckets.reduce((n, b) => n + b.errors, 0)} failed`}
         className="relative flex h-16 cursor-crosshair select-none items-end gap-px"
         onPointerDown={(e) => { if (buckets.length) { (e.target as HTMLElement).setPointerCapture?.(e.pointerId); const i = indexAt(e.clientX); setDrag({ a: i, b: i }); } }}
         onPointerMove={(e) => { if (drag) setDrag({ ...drag, b: indexAt(e.clientX) }); }}
@@ -89,7 +89,7 @@ function Strip({ buckets, bucketMs, split, loading, onZoom }: { buckets: Histogr
           const caller = b.errors - platform;
           const failed = !b.errors ? "" : split ? `, ${b.errors} failed (${platform} on the platform, ${caller} from callers)` : `, ${b.errors} failed`;
           return (
-            <div key={b.bucket_ms} title={`${fullDateTime(b.bucket_ms)} · ${b.requests} requests${failed}`} className={cn("flex h-full flex-1 flex-col justify-end", i >= lo && i <= hi && "bg-muted/60")}>
+            <div key={b.bucket_ms} title={`${fullDateTime(b.bucket_ms)} · ${plural(b.requests, "request")}${failed}`} className={cn("flex h-full flex-1 flex-col justify-end", i >= lo && i <= hi && "bg-muted/60")}>
               <span className="block rounded-t-[1px] bg-foreground" style={{ height: `${(platform / max) * 100}%` }} />
               <span className="block bg-muted-foreground" style={{ height: `${(caller / max) * 100}%` }} />
               <span className={cn("block", split ? "bg-muted-foreground/35" : "bg-muted-foreground/60")} style={{ height: `${((b.requests - b.errors) / max) * 100}%` }} />
@@ -333,7 +333,7 @@ export function RequestLogs({
         <div className="min-w-0">
           <h1 className="text-[26px] font-semibold tracking-tight">Request logs</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            {readFailed(histogram) ? readProblem(histogram, "the request count") : histogram.isLoading ? "Counting…" : `${formatNumber(total)} requests ${winLabel}${total ? ` · ${((failedCount / total) * 100).toFixed(1)}% failed` : ""}${total && failedCount && split ? `, ${((platformCount / total) * 100).toFixed(1)}% ${SIDE_PHRASE.platform}` : ""}`}
+            {readFailed(histogram) ? readProblem(histogram, "the request count") : histogram.isLoading ? "Counting…" : `${plural(total, "request")} ${winLabel}${total ? ` · ${((failedCount / total) * 100).toFixed(1)}% failed` : ""}${total && failedCount && split ? `, ${((platformCount / total) * 100).toFixed(1)}% ${SIDE_PHRASE.platform}` : ""}`}
           </p>
         </div>
         <div className="flex items-center gap-2">
