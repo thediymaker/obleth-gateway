@@ -703,6 +703,11 @@ controlPlane:
   databaseUrl: ""   # e.g. postgres://obleth:pass@my-pg:5432/obleth
   # External base URL of the dashboard (used for OIDC redirect URIs).
   betterAuthUrl: ""   # e.g. https://dashboard.example.com
+  # The gateway address callers use, shown in the code snippets of the portal
+  # and the Playground's Get code. Empty: https://<ingress.host> when the
+  # ingress is on (http without ingress.tls), else the address the person's
+  # browser used to open the page.
+  publicBaseUrl: ""   # e.g. https://ai.example.edu
   # Comma-separated extra origins better-auth trusts for login, on top of
   # betterAuthUrl (e.g. an alternate hostname). "*" trusts all — private nets only.
   trustedOrigins: ""   # e.g. https://dash.internal,https://10.0.0.5

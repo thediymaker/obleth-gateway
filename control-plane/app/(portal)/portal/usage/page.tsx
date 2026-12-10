@@ -1,4 +1,5 @@
 import { PortalUsage } from "@/components/portal/portal-usage";
+import { snippetGatewayBase } from "@/lib/public-base";
 import { requireTenant } from "@/lib/auth/roles";
 import { obleth, type KeyUsageSummary, type UsageAgg, type UsageLogEntry } from "@/lib/obleth";
 import { safe } from "@/lib/safe";
@@ -18,7 +19,7 @@ export default async function PortalUsagePage() {
       usage={usage}
       keyUsage={keyUsage}
       recent={recent}
-      gatewayBase={process.env.OBLETH_PROXY_BASE_URL ?? "http://localhost:8080"}
+      gatewayBase={await snippetGatewayBase()}
     />
   );
 }

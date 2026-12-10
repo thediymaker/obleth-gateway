@@ -55,6 +55,14 @@ spec:
             - { name: HOSTNAME, value: "0.0.0.0" }
             - { name: OBLETH_ADMIN_BASE_URL, value: "http://{{ include "obleth.fullname" . }}:9180" }
             - { name: OBLETH_PROXY_BASE_URL, value: "http://{{ include "obleth.fullname" . }}:8080" }
+            {{- /* The address code snippets show callers: the setting, else the ingress host. */}}
+            {{- $publicBase := .Values.controlPlane.publicBaseUrl }}
+            {{- if and (not $publicBase) .Values.ingress.enabled .Values.ingress.host }}
+            {{- $publicBase = printf "%s://%s" (ternary "https" "http" (not (empty .Values.ingress.tls))) .Values.ingress.host }}
+            {{- end }}
+            {{- with $publicBase }}
+            - { name: OBLETH_PUBLIC_BASE_URL, value: {{ . | quote }} }
+            {{- end }}
             - name: OBLETH_ADMIN_TOKEN
               valueFrom:
                 secretKeyRef:

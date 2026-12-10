@@ -1,4 +1,5 @@
 import { PortalModels } from "@/components/portal/portal-models";
+import { snippetGatewayBase } from "@/lib/public-base";
 import { toPortalModelSummary } from "@/components/portal/portal-model-summary";
 import { requireUser } from "@/lib/auth/roles";
 import { lifecycleStatus } from "@/lib/models-model";
@@ -28,7 +29,7 @@ export default async function PortalModelsPage() {
     <PortalModels
       models={visible}
       tenant={tenant}
-      gatewayBase={process.env.OBLETH_PROXY_BASE_URL ?? "http://localhost:8080"}
+      gatewayBase={await snippetGatewayBase()}
     />
   );
 }

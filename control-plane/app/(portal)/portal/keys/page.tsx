@@ -1,4 +1,5 @@
 import { requireTenant } from "@/lib/auth/roles";
+import { snippetGatewayBase } from "@/lib/public-base";
 import { obleth, type ApiKey, type KeyUsageSummary, type ModelRoute, type Tenant } from "@/lib/obleth";
 import { safe } from "@/lib/safe";
 import { PortalKeys } from "@/components/portal/portal-keys";
@@ -26,7 +27,7 @@ export default async function PortalKeysPage() {
     <PortalKeys
       keys={keys}
       keyUsage={keyUsage}
-      gatewayBase={process.env.OBLETH_PROXY_BASE_URL ?? "http://localhost:8080"}
+      gatewayBase={await snippetGatewayBase()}
       defaultModel={defaultModel}
     />
   );
