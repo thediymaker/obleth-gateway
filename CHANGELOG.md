@@ -6,7 +6,7 @@ workflow falls back to auto-generated notes.
 
 ## v2.15.0
 
-A release of fixes from a pass over the whole product: the Fairshare pages show one whole-slot share everywhere and hold still under the pointer, Auto routing says when its classifier timed out and no longer caches that for five minutes, Verdicts answer on Qwen3-style thinking models, and a boon's prompt section joins the request's system message instead of adding a second one. Refusals for access hours, tenant status and the model list are recorded under Reports › Key access › Refused. Code snippets show the gateway's public address, Add tenant starts a new group, the chart's compressor schedules on a small cluster, and dashboard pages no longer fail to hydrate for a viewer outside UTC. Batches gains a Usage tab.
+A release of fixes from a pass over the whole product: requests in parallel can no longer pass a budget together, the Fairshare pages show one whole-slot share everywhere and hold still under the pointer, Auto routing says when its classifier timed out and no longer caches that for five minutes, Verdicts answer on Qwen3-style thinking models, and a boon's prompt section joins the request's system message instead of adding a second one. Refusals for access hours, tenant status and the model list are recorded under Reports › Key access › Refused. Code snippets show the gateway's public address, Add tenant starts a new group, the chart's compressor schedules on a small cluster, and dashboard pages no longer fail to hydrate for a viewer outside UTC. Batches gains a Usage tab.
 
 > **Upgrade notes.**
 >
@@ -16,7 +16,23 @@ A release of fixes from a pass over the whole product: the Fairshare pages show 
 > - **`POST /api/v1/tenants` with an unknown `fairshare_group` starts the group** at weight 100, where it failed on a foreign key before.
 > - **The tool loop's markers changed wording** and never carry raw arguments; a client that matched ``Searching `name`: {…}`` needs the new text.
 > - **Models with "benchmark" in their name, upstream or address are no longer hidden** on Overview, Fairshare and Models.
+> - **A budget holds more for a request without `max_tokens`:** its input plus 8,192 tokens while it runs, where it held the input plus as little as 512. Requests in flight together can no longer pass a cap together. A small budget lets fewer such requests run at once (about 12 on a 100,000-token budget), and the others get `429 … term budget is held by requests in flight; retry shortly` until one finishes. Requests that set `max_tokens`, the token rate, and tenants and keys without a budget are unaffected.
+> - **A budget held by requests in flight answers 429, not 403,** and no longer raises the exhausted alert.
+> - **A new install seeds the classifier timeout at 1,000 ms** (`OBLETH_AUTO_CLASSIFIER_TIMEOUT_MS`, `obleth.autoClassifier.timeoutMs`), where it was 250. An existing install keeps its saved value.
+> - Redis holds a small marker per usage commit for five minutes (`obleth:term_commit:*`), for tenants and keys that have a budget.
 > - No Postgres or ClickHouse schema changes.
+
+- **Requests in parallel cannot pass a budget together.** A request without `max_tokens` reserved its input plus as little as 512 output tokens against a budget and then wrote as much as it liked, so many at once were all let in: 32 in parallel took a key capped at 5,000 tokens to 379%. Such a request now holds its input plus 8,192, what a request naming the largest `max_tokens` holds, until it ends and gives back what it did not use. Only the budget's hold changed: the token rate takes the same estimate as before, so it lets as many requests run at once as it did. One request can still finish above a cap, by its own tokens.
+
+- **A budget that is held, not spent, answers 429.** When the budget's rest was reserved by requests still running, a new request got `403 … term budget exhausted` and the exhausted alert fired, although the budget freed up seconds later. It now gets `429 … term budget is held by requests in flight; retry shortly`, with no alert. A spent budget still answers 403.
+
+- **A usage commit Redis does not answer is sent again, and counted once.** When Redis did not answer the commit at the end of a request, the request's tokens were missing from its tenant and key budgets for good. The gateway now sends the commit again for about a minute. Each commit has an id that Redis keeps for five minutes, so one that Redis did run, but answered too late, is not counted twice. A commit given up on raises `redis_term_usage_lost:tenant` or `:key`.
+
+- **Two counters for a Redis that is not answering.** `obleth_unchecked_admissions_total{scope}` counts requests admitted with no token rate and no budget checked because the gateway fails open, where there was one alert per key every five minutes and no number. `obleth_budget_commits_total{scope,outcome}` counts commits that needed a second try (`retried`) or never landed (`lost`).
+
+- **A new install gives the classifier a second.** The classifier asks the default model for verdicts unless another is set, and a general model takes 0.3 to 1 s for its two questions, so with the 250 ms default nearly every classification timed out and Auto routed by rule. The default is 1,000 ms for new installs, in the product, the chart and Compose; a saved value is kept.
+
+- **A classifier that timed out is reported as timed out.** The classifier's own request and the wait for it ended at the same moment, and when the request ended first the run read `failed` instead of `timed_out`, about one time in three. A call that fails only when its time is up now reads as timed out.
 
 - **Request logs: an open request stays open, and the Key menu finds every key.** The side panel looked its request up in the list on every render, and the live list re-reads its newest 50 rows every 5 seconds, so on a busy gateway the row left the list within one poll and the panel closed by itself. The panel now keeps the request it was opened with, and the list holds still while one is open (so the row stays put and the up and down arrows keep stepping through its neighbours) and resumes when the panel closes. The Key menu was given the first 500 keys by name, so on a gateway with more its filter box answered "No options match" for any key past those. It now gets every key: a menu with more than 100 options draws the first 100, says how many there are, and its filter box searches them all. The same holds for every other menu in the dashboard. Dashboard only; no API change, no migration.
 
