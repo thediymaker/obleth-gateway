@@ -2,7 +2,8 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { fairshareLiveQuery } from "@/lib/live-queries";
 import { Plus } from "lucide-react";
 import { deleteKeysAction, setKeysDisabledAction, type KeyTarget } from "@/app/actions";
 import { BudgetDialog, bulkFailures, MoveDialog, NewKeySheet, type KeysByFilter } from "@/components/access/key-dialogs";
@@ -213,10 +214,14 @@ export function KeysList({
     window.history.replaceState(null, "", q ? `${pathname}?${q}` : pathname);
   }, [filters.tenantId, open, pathname]);
 
+  const queryClient = useQueryClient();
   const refresh = useCallback(() => {
     void live.refetch();
+    // A key's weight, cap or per-user fairshare changes the rows the
+    // scheduler's live view lists for it.
+    void queryClient.invalidateQueries({ queryKey: fairshareLiveQuery.queryKey });
     router.refresh();
-  }, [live, router]);
+  }, [live, router, queryClient]);
 
   const total = stats?.keys ?? null;
   const busiest = stats?.busiest;

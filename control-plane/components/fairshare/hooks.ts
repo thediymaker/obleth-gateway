@@ -1,11 +1,12 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FocusEvent } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { CapacityDiscoveryView, FairshareHistoryPoint, FairshareLiveView, ModelRoute } from "@/lib/obleth";
 import { appendHistoryTail, buildHistoryChart, fetchHistory } from "@/lib/fairshare-model";
 import { discoveredPool, occupancyOf, type Occupancy } from "@/lib/occupancy";
 import { capacityDiscoveryQuery, fairshareLiveQuery, modelRoutesQuery } from "@/lib/live-queries";
+import { holdOrder } from "@/lib/steady";
 
 /** How often the Fairshare pages poll the scheduler: the gateway samples every 2 s. */
 export const FAIRSHARE_POLL_MS = 2000;
@@ -144,4 +145,30 @@ export function useFairshareHistory(scope: string) {
 
   const chart = useMemo(() => buildHistoryChart(points), [points]);
   return { ...chart, oldestTs: displayOldestTs, retentionMs };
+}
+
+/**
+ * `items` in a fixed order while the pointer is over the list or focus is in
+ * it (an explainer opened from a row keeps focus there), so rows do not move
+ * under someone reading or about to click them; the numbers in them still
+ * update. Spread `bind` on the list's element.
+ */
+export function useHeldOrder<T>(items: T[], keyOf: (item: T) => string) {
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const order = useRef<string[] | null>(null);
+  const held = hovered || focused;
+  const shown = held && order.current ? holdOrder(order.current, items, keyOf) : items;
+  useEffect(() => {
+    order.current = shown.map(keyOf);
+  });
+  const bind = {
+    onMouseEnter: () => setHovered(true),
+    onMouseLeave: () => setHovered(false),
+    onFocus: () => setFocused(true),
+    onBlur: (e: FocusEvent<HTMLElement>) => {
+      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFocused(false);
+    },
+  };
+  return { items: shown, held, bind };
 }

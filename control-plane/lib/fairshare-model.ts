@@ -416,7 +416,6 @@ export function groupShares(groups: { name: string; weight: number; active: bool
   return groups.map((g) => ({ ...g, share: counted.includes(g) && total > 0 ? g.weight / total : 0 }));
 }
 
-/** The keys to show under a tenant: that tenant's, least served against weight first. */
 /**
  * How a key row is named. An end user of a key with per-end-user fairshare
  * reads as the key's name and the user the app named, since their row's id
@@ -427,8 +426,11 @@ export function keyRowLabel(k: KeyFairshareView): string {
   return k.end_user ? `${name} · ${k.end_user}` : name;
 }
 
+/** The keys to show under a tenant: that tenant's active ones, least served against weight first. */
 export function tenantKeys(keys: KeyFairshareView[] | undefined, tenantId: string): KeyFairshareView[] {
-  return (keys ?? []).filter((k) => k.tenant_id === tenantId).sort((a, b) => a.share_score - b.share_score);
+  // The scheduler keeps a key's row a while after its last request ends;
+  // only keys with requests running or waiting are active.
+  return (keys ?? []).filter((k) => k.tenant_id === tenantId && (k.in_flight > 0 || k.queued > 0)).sort((a, b) => a.share_score - b.share_score);
 }
 
 /** Across pools: how many a tenant has work in, and the one it uses most. */

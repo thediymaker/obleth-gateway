@@ -30,7 +30,7 @@ import { HealthGlyph, Meter, Panel, PanelLink } from "@/components/overview/ui";
 import { HelpTip } from "@/components/fairshare/help";
 import { RunningHistory } from "@/components/fairshare/history";
 import { TenantPanel } from "@/components/fairshare/tenant-panel";
-import { FAIRSHARE_POLL_MS, useCapacityDiscovery, useFairshareHistory, useFairshareLive, useModelRoutes, useTenantSeries } from "@/components/fairshare/hooks";
+import { FAIRSHARE_POLL_MS, useCapacityDiscovery, useFairshareHistory, useFairshareLive, useHeldOrder, useModelRoutes, useTenantSeries } from "@/components/fairshare/hooks";
 import { ReadNotice } from "@/components/ui/read-state";
 
 export {
@@ -313,10 +313,11 @@ function TenantsNow({ raw, onOpen }: { raw: FairshareLiveView; onOpen: (id: stri
   const isShort = (t: { tenant_id: string }) => short.has(t.tenant_id);
   const active = raw.tenants.filter((t) => t.in_flight > 0 || t.queued > 0).sort((a, b) => Number(isShort(b)) - Number(isShort(a)) || b.in_flight - a.in_flight || b.queued - a.queued);
   const top = active[0]?.in_flight ?? 0;
-  const rows = all ? active : active.slice(0, 8);
+  const held = useHeldOrder(active, (t) => t.tenant_id);
+  const rows = all ? held.items : held.items.slice(0, 8);
   return (
     <Panel title="Tenants right now" subtitle="Across every pool. Open a tenant to change its weight, see its keys, or set a cap." action={active.length > 8 ? <button type="button" onClick={() => setAll(!all)} className="text-[12.5px] text-secondary-foreground hover:text-foreground">{all ? "Show fewer" : `Show all ${active.length}`}</button> : undefined}>
-      <div className="mt-3 border-t border-border pb-2">
+      <div className="mt-3 border-t border-border pb-2" {...held.bind}>
         <DataTable
           framed={false}
           label="Tenants right now"
@@ -386,6 +387,9 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
   const scale = Math.max(cap, ...rows.map((r) => r.tenant.in_flight + r.tenant.queued), 1);
   const names = new Map(view.tenants.map((t) => [t.tenant_id, t.name]));
   const keys = [...(view.keys ?? [])].filter((k) => k.in_flight > 0 || k.queued > 0).sort((a, b) => b.queued - a.queued || b.in_flight - a.in_flight);
+  // Rows keep their places while the pointer or focus is on them.
+  const heldRows = useHeldOrder(rows, (r) => r.tenant.tenant_id);
+  const heldKeys = useHeldOrder(keys, (k) => k.key_id);
   const groupWeights = view.groups.map((g) => `${g.name} ${g.weight}`).join(", ");
 
   return (
@@ -410,9 +414,9 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
           </span>
         }
       >
-        <ul className="mt-3.5">
+        <ul className="mt-3.5" {...heldRows.bind}>
           {rows.length === 0 && <li className="border-t border-border px-[18px] py-6 text-center text-sm text-muted-foreground">Nothing is running or waiting in this pool.</li>}
-          {rows.map((r) => <TenantRow key={r.tenant.tenant_id} row={r} rows={rows} scale={scale} onOpen={onOpen} />)}
+          {heldRows.items.map((r) => <TenantRow key={r.tenant.tenant_id} row={r} rows={rows} scale={scale} onOpen={onOpen} />)}
         </ul>
         <p className="px-[18px] pb-4 pt-1 text-xs text-muted-foreground">
           Bars are drawn against the pool&apos;s {formatNumber(cap)} slots.{groupWeights ? ` Fair shares split the pool by group weight (${groupWeights}), then by tenant weight inside each group.` : ""}
@@ -423,14 +427,14 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
 
       {keys.length > 0 && (
         <Panel title="Keys in this pool" subtitle="Inside a tenant, slots are split between its keys by key weight">
-          <div className="mt-3 border-t border-border pb-2">
+          <div className="mt-3 border-t border-border pb-2" {...heldKeys.bind}>
             <DataTable
               framed={false}
               label="Keys in this pool"
               minWidth="min-w-[40rem]"
               columns={[{ label: "Key" }, { label: "Tenant" }, { label: "Weight", align: "right" }, { label: "Cap", align: "right" }, { label: "Running", align: "right" }, { label: "Waiting", align: "right" }]}
             >
-              {keys.slice(0, 12).map((k) => (
+              {heldKeys.items.slice(0, 12).map((k) => (
                 <DataRow key={k.key_id} onOpen={() => onOpen(k.tenant_id)} label={`Open ${names.get(k.tenant_id) ?? "its tenant"}`}>
                   <Cell className="max-w-[16rem] truncate" title={keyRowLabel(k)}>{keyRowLabel(k)}</Cell>
                   <Cell className="max-w-[10rem] truncate text-muted-foreground">{names.get(k.tenant_id) ?? "—"}</Cell>

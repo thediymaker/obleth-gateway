@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import type { FairshareLiveView, LiveStats, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
 import type { OverviewContext, OverviewWindow } from "@/lib/overview-data";
-import { PREVIOUS_LABEL, buildAttention, buildFleet, buildSeries, changeLabel, type OverviewRange } from "@/lib/overview-model";
+import { PREVIOUS_LABEL, buildAttention, buildFleet, buildSeries, changeLabel, type AttentionItem, type OverviewRange } from "@/lib/overview-model";
+import { nextExpiry, steadyItems, type Sighting } from "@/lib/steady";
 import { clockSeconds, compact, formatMs, formatNumber, money, plural } from "@/lib/format";
 import { countsScope, tenantsBelowShare } from "@/lib/fairshare";
 import { logsHref } from "@/lib/log-links";
@@ -23,6 +24,27 @@ const FAST_POLL_MS = 2_000;
 const STATS_POLL_MS = 5_000;
 const HEALTH_POLL_MS = 30_000;
 const SLOW_POLL_MS = 60_000;
+/** A tenant below its share stays in Needs attention until it has not been for this long, so a full pool's row does not blink with every poll. */
+const BELOW_SHARE_HOLD_MS = 10_000;
+
+/** Needs attention with its below-share rows damped (see `steadyItems`). */
+function useSteadyAttention(items: AttentionItem[]): AttentionItem[] {
+  const memory = useRef(new Map<string, Sighting<AttentionItem>>());
+  const [tick, setTick] = useState(0);
+  const shown = useMemo(
+    () => steadyItems(memory.current, items, Date.now(), { keyOf: (i) => i.key, damped: (i) => i.key.startsWith("share:"), showAfterMs: 0, holdMs: BELOW_SHARE_HOLD_MS }),
+    // `tick` re-reads the held rows when one runs out between polls.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [items, tick],
+  );
+  useEffect(() => {
+    const at = nextExpiry(memory.current, BELOW_SHARE_HOLD_MS);
+    if (at === null) return;
+    const timer = setTimeout(() => setTick((n) => n + 1), Math.max(0, at - Date.now()));
+    return () => clearTimeout(timer);
+  }, [shown]);
+  return shown;
+}
 const WINDOW_POLL_MS: Record<OverviewRange, number> = { "1h": 15_000, "24h": 30_000, "7d": 120_000 };
 
 /**
@@ -91,7 +113,9 @@ export function OverviewDashboard({
   const series = useMemo(() => buildSeries(win.series, win.range, win.now), [win]);
   const discovery = discoveryQuery.data;
   const fleet = useMemo(() => buildFleet(models, health, fairshare, win.models, Date.now(), discovery), [models, health, fairshare, win.models, discovery]);
-  const { items, watching } = useMemo(() => buildAttention(fleet, fairshare), [fleet, fairshare]);
+  const attention = useMemo(() => buildAttention(fleet, fairshare), [fleet, fairshare]);
+  const items = useSteadyAttention(attention.items);
+  const { watching } = attention;
   const capacity = useMemo(() => liveCapacity(fairshare, statsQuery.data), [fairshare, statsQuery.data]);
   const liveTenants = useMemo(() => new Map((fairshare?.tenants ?? []).map((t) => [t.tenant_id, t])), [fairshare]);
   const modelNames = useMemo(() => new Map(models.map((m) => [m.id, m.model_name])), [models]);

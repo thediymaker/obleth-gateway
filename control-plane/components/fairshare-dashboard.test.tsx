@@ -292,6 +292,25 @@ describe("one pool", () => {
     expect(tiles).toContain("Below fair share0 tenants");
   });
 
+  it("keeps the rows in place while the pointer is over them, and re-sorts when it leaves", async () => {
+    await render("llama");
+    const list = () => host.querySelector('[aria-label="Who holds the slots"] ul')!;
+    const names = () => [...list().querySelectorAll("li")].map((li) => li.querySelector("button")?.textContent ?? "");
+    expect(names()[0]).toContain("below-share");
+    await act(async () => list().dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+    // The next poll swaps who is short and who borrows.
+    const swapped = [
+      tenant("below-share", { in_flight: 12, queued: 0, expected_slots: 6, share_score: 2 }),
+      tenant("over-share", { in_flight: 1, queued: 3, expected_slots: 6, share_score: 0.1 }),
+    ];
+    mocks.view = { ...mocks.view!, tenants: swapped, pools: [{ ...mocks.view!.pools![0], tenants: swapped }] };
+    await render("llama");
+    expect(names()[0]).toContain("below-share");
+    expect(list().textContent).toContain("12 running");
+    await act(async () => list().dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
+    expect(names()[0]).toContain("over-share");
+  });
+
   it("keeps what you can do behind the Full badge's (?)", async () => {
     mocks.view!.pools![0] = { ...mocks.view!.pools![0], in_flight: 16 };
     mocks.view!.model_in_flight = { llama: 16 };
@@ -355,6 +374,19 @@ describe("tenant panel", () => {
     await type("Fairshare weight", "300");
     const preview = panel()!.querySelector('[data-testid="weight-preview"]')!;
     expect(save.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("lists only the keys with requests running or waiting, so a finished key's row does not linger", async () => {
+    mocks.view = { ...mocks.view!, keys: [
+      ...mocks.view!.keys!,
+      // The key's whole-key row once per-user fairshare is on: its last requests have finished.
+      { key_id: "k3", tenant_id: "below-share", name: "docs-search", weight: 100, max_in_flight: null, in_flight: 0, queued: 0, served_tokens: 90, share_score: 0.9, weight_share: 0, expected_slots: 0 },
+    ] };
+    await render();
+    await act(async () => button("below-share", host.querySelector('[aria-label="Tenants right now"]')!).click());
+    expect(panel()!.textContent).toContain("alice");
+    expect(panel()!.textContent).not.toContain("docs-search");
+    expect(panel()!.textContent).toContain("2 keys active");
   });
 
   it("sets and clears the per-model cap", async () => {
