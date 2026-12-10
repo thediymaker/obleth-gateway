@@ -254,15 +254,23 @@ impl AdminState {
 }
 
 /// A boxed call into the data plane's classifier: `(prompt, available_tags)`
-/// to what it said ([`obleth_config::routing::Classified`]). Timeout and
-/// caching live behind the closure, in the classifier itself; an unanswered
-/// question comes back as no answer, for the heuristics to settle.
+/// to what it said ([`obleth_config::routing::Classified`]) and how the call
+/// went (`None` when the classifier was not asked). Timeout and caching live
+/// behind the closure, in the classifier itself; an unanswered question comes
+/// back as no answer, for the heuristics to settle.
 pub type ClassifyFn = std::sync::Arc<
     dyn Fn(
             String,
             Vec<String>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = obleth_config::routing::Classified> + Send>,
+            Box<
+                dyn std::future::Future<
+                        Output = (
+                            obleth_config::routing::Classified,
+                            Option<obleth_config::routing::route_explain::ClassifierRun>,
+                        ),
+                    > + Send,
+            >,
         > + Send
         + Sync,
 >;

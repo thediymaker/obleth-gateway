@@ -1881,6 +1881,16 @@ export interface RouteWeightsView {
   right_size?: boolean;
 }
 
+/// One intent-classifier call: answered, timed out (the keyword heuristic
+/// decided) or failed, how long it took, and the timeout it ran under.
+/// `cached`: from the classifier's cache (answers 5 minutes, failures 30 s).
+export interface ClassifierRunView {
+  outcome: "answered" | "timed_out" | "failed";
+  ms: number;
+  timeout_ms: number;
+  cached: boolean;
+}
+
 /// One `auto` routing decision, explained. The same shape is returned by
 /// `simulateRoute` and recorded in the `auto_route` span, so one component
 /// renders a hypothetical and a real decision alike.
@@ -1890,8 +1900,10 @@ export interface RouteExplainView {
   difficulty_source: IntentSource;
   tags: string[];
   tag_source: IntentSource;
-  /** Always 0 from a simulation: no classifier ran, so there is no timing. */
+  /** Milliseconds in the classifier; 0 when it was not asked. */
   classifier_ms: number;
+  /** How the classifier call went; absent when the classifier was not asked. */
+  classifier?: ClassifierRunView;
   tier_domains: string[];
   tier_floor: number;
   tier_floor_clamped: boolean;

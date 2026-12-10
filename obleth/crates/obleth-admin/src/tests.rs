@@ -1871,6 +1871,72 @@ async fn simulate_returns_an_explanation_without_dispatching() {
         .contains(&serde_json::json!("coding")));
 }
 
+/// A dry run whose classifier timed out says so, with the time it waited
+/// and the timeout it ran under, instead of quietly showing the heuristics'
+/// reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn simulate_says_when_the_classifier_timed_out() {
+    use obleth_config::routing::route_explain::{ClassifierOutcome, ClassifierRun};
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let saved = t
+        .store
+        .get_auto_router_settings()
+        .await
+        .expect("read settings");
+    let mut on = saved.clone().unwrap_or_default();
+    on.classifier_enabled = true;
+    on.classifier_model = Some("brain-test".into());
+    on.classifier_timeout_ms = 600;
+    t.store
+        .put_auto_router_settings(&on)
+        .await
+        .expect("turn the classifier on");
+    let name = format!("m-{}", Uuid::new_v4());
+    let model = fixture_model(&t.store, &name, 0.0).await;
+
+    let mut state = t.replica();
+    state.classify = Some(std::sync::Arc::new(|_prompt, _tags| {
+        Box::pin(async {
+            (
+                obleth_config::routing::Classified::default(),
+                Some(ClassifierRun {
+                    outcome: ClassifierOutcome::TimedOut,
+                    ms: 601,
+                    timeout_ms: 600,
+                    cached: false,
+                }),
+            )
+        })
+    }));
+    let app = router(state);
+    let (status, body) = send(
+        &app,
+        simulate_request(
+            Some(TEST_ADMIN_TOKEN),
+            serde_json::json!({ "prompt": "write a python function", "classify": true }),
+        ),
+    )
+    .await;
+
+    let _ = t.store.delete_model(model.id).await;
+    match saved {
+        Some(saved) => t.store.put_auto_router_settings(&saved).await,
+        None => t.store.put_auto_router_settings(&Default::default()).await,
+    }
+    .expect("restore settings");
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["tag_source"], serde_json::json!("heuristic"));
+    assert_eq!(
+        body["classifier"],
+        serde_json::json!({ "outcome": "timed_out", "ms": 601, "timeout_ms": 600, "cached": false })
+    );
+    assert_eq!(body["classifier_ms"], serde_json::json!(601));
+}
+
 /// Weight overrides must be clamped exactly as a settings write would be,
 /// and unset fields must fall through to the persisted values — otherwise
 /// the tuner shows a ranking no saved configuration could produce.

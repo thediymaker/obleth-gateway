@@ -1109,6 +1109,7 @@ fn narrate(
         tags: desired_tags.to_vec(),
         tag_source: intent.source,
         classifier_ms: 0,
+        classifier: None,
         tier_domains: ev.tier_domains,
         tier_floor: ev.tier_floor,
         tier_floor_clamped: ev.tier_floor_clamped,

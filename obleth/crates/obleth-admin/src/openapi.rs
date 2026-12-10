@@ -412,6 +412,8 @@ use obleth_config::{
         obleth_config::routing::route_explain::ScoredCandidate,
         obleth_config::routing::route_explain::Rejection,
         obleth_config::routing::route_explain::WeightsView,
+        obleth_config::routing::route_explain::ClassifierRun,
+        obleth_config::routing::route_explain::ClassifierOutcome,
         obleth_config::routing::IntentSource,
         BoonSettingsView,
         UpdateBoonSettings,

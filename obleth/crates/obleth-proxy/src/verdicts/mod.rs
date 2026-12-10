@@ -904,7 +904,7 @@ async fn handler_inner(
         let available_tags = union_candidate_tags(&candidates, allowed);
         let effort_header = headers.get("x-obleth-effort").and_then(|v| v.to_str().ok());
         let auto_start = crate::tracer::now_ms();
-        let intent = derive_intent(
+        let (intent, _) = derive_intent(
             &state,
             &pseudo,
             est.input_tokens as u64,

@@ -791,7 +791,7 @@ async fn run_pipeline(
         // derived before the tenant input guardrails run: under an input
         // policy, route on the header and heuristics instead.
         let skip_classifier = has_input_guardrails(&resolved);
-        let (intent, complaint) = tokio::join!(
+        let ((intent, classifier_run), complaint) = tokio::join!(
             derive_intent(
                 &state,
                 &json,
@@ -897,6 +897,7 @@ async fn run_pipeline(
                 &intent,
             );
             explain.classifier_ms = classifier_ms;
+            explain.classifier = classifier_run;
             let among = explain.among();
             let mut span = serde_json::to_value(&explain).unwrap_or_else(|_| {
                 serde_json::json!({
@@ -3372,17 +3373,23 @@ pub(crate) async fn derive_intent(
     effort_header: Option<&str>,
     classify_system: Option<usize>,
     skip_classifier: bool,
-) -> crate::router::Intent {
+) -> (
+    crate::router::Intent,
+    Option<crate::router::route_explain::ClassifierRun>,
+) {
     let mut classified = crate::router::Classified::default();
+    let mut run = None;
     if !skip_classifier && settings.classifier_active() && !available_tags.is_empty() {
         if let Some(name) = settings.classifier_brain() {
             if name != crate::router::AUTO_MODEL_NAME {
                 if let Some(prompt) = crate::router::classifier_prompt(json, classify_system) {
                     if let Some(brain) = resolve_model(state, name).await {
-                        classified = state
+                        let (answer, how) = state
                             .classifier
-                            .classify(&state.http, &brain, &prompt, available_tags)
+                            .classify_run(&state.http, &brain, &prompt, available_tags)
                             .await;
+                        classified = answer;
+                        run = Some(how);
                     }
                 }
             }
@@ -3394,7 +3401,7 @@ pub(crate) async fn derive_intent(
         intent.difficulty = d;
         intent.source = crate::router::IntentSource::Header;
     }
-    intent
+    (intent, run)
 }
 
 fn message_text(content: Option<&serde_json::Value>) -> String {
@@ -3416,16 +3423,20 @@ fn message_text(content: Option<&serde_json::Value>) -> String {
 
 /// Bridge for the admin simulate endpoint: run the live intent classifier
 /// exactly as `derive_intent` would — same brain resolution, same shared
-/// cache, same timeout — on an already-built prompt and tag menu. Returns no
-/// answer when the classifier is off, unconfigured, or unresolvable, which is
-/// what the data plane settles from the heuristics.
+/// cache, same timeout — on an already-built prompt and tag menu, and say how
+/// the call went. Returns no answer and no call when the classifier is off,
+/// unconfigured, or unresolvable, which is what the data plane settles from
+/// the heuristics.
 pub async fn classify_for_simulate(
     state: &AppState,
     prompt: String,
     available_tags: Vec<String>,
-) -> crate::router::Classified {
+) -> (
+    crate::router::Classified,
+    Option<crate::router::route_explain::ClassifierRun>,
+) {
     let settings = state.classifier.settings();
-    let none = crate::router::Classified::default();
+    let none = (crate::router::Classified::default(), None);
     if !settings.classifier_active() || available_tags.is_empty() {
         return none;
     }
@@ -3438,10 +3449,11 @@ pub async fn classify_for_simulate(
     let Some(brain) = resolve_model(state, name).await else {
         return none;
     };
-    state
+    let (classified, run) = state
         .classifier
-        .classify(&state.http, &brain, &prompt, &available_tags)
-        .await
+        .classify_run(&state.http, &brain, &prompt, &available_tags)
+        .await;
+    (classified, Some(run))
 }
 
 /// A model by name, or `None` when it is not registered or Redis could not
