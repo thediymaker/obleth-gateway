@@ -687,6 +687,10 @@ async fn all_endpoints_are_read_at_once() {
         .body(axum::body::Body::empty())
         .unwrap();
     let (status, body) = send(&t.app, req).await;
+    // Removed before any assertion, so a failed one leaves no models behind
+    // in the shared test database (due health checks would pile up there).
+    t.store.delete_model(a.id).await.ok();
+    t.store.delete_model(b.id).await.ok();
     assert_eq!(status, StatusCode::OK, "{body}");
     let names_of = |m: Uuid| {
         let mut names: Vec<String> = body
