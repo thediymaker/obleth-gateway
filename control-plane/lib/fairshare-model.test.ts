@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { FairshareLiveView, KeyFairshareView, ModelRoute, TenantFairshareView } from "@/lib/obleth";
+import type { FairshareLiveView, GroupFairshareView, KeyFairshareView, ModelRoute, TenantFairshareView } from "@/lib/obleth";
 import { buildPoolRows, groupShares, keyRowLabel, nextInLine, poolState, poolTenantRows, previewTenantWeight, tenantPools, whyWaiting } from "./fairshare-model";
 
 const tenant = (id: string, o: Partial<TenantFairshareView> = {}): TenantFairshareView => ({
@@ -64,6 +64,35 @@ describe("tenants in a pool", () => {
     ]);
     expect(rows.find((r) => r.tenant.name === "research-computing")?.above).toBe(17);
     expect(nextInLine(kimi).map((t) => t.name)).toEqual(["cs-teaching", "library-ai", "openresearch"]);
+  });
+
+  it("numbers the line in the order the scheduler hands out freed slots", () => {
+    // 18 slots, three groups. teaching borrows 7 slots; research and services
+    // are both under their share, and services has had less for its weight,
+    // so its tenant goes first although research's tenants have lower scores.
+    const group = (name: string, share_score: number): GroupFairshareView => ({
+      name, weight: 100, in_flight: 0, queued: 0, slot_cap: 0, served_tokens: 0, share_score, weight_share: 0, expected_slots: 0,
+    });
+    const groups = [group("research", 9), group("services", 1), group("teaching", 4)];
+    const pool = [
+      tenant("archive", { fairshare_group: "research", in_flight: 0, queued: 2, expected_slots: 4, share_score: 0.1 }),
+      tenant("docs-search", { fairshare_group: "services", in_flight: 1, queued: 2, expected_slots: 4, share_score: 5 }),
+      tenant("genomics", { fairshare_group: "research", in_flight: 4, queued: 2, expected_slots: 4, share_score: 0.05 }),
+      tenant("course", { fairshare_group: "teaching", in_flight: 11, expected_slots: 4, share_score: 3 }),
+      // At its own cap: it cannot take a freed slot until one of its own requests finishes.
+      tenant("capped", { fairshare_group: "services", in_flight: 2, queued: 3, expected_slots: 2, share_score: 0, max_in_flight: 2 }),
+    ];
+    expect(nextInLine(pool, groups).map((t) => t.name)).toEqual(["docs-search", "archive", "genomics"]);
+    const rows = poolTenantRows(pool, groups);
+    expect(rows.map((r) => [r.tenant.name, r.standing, r.place])).toEqual([
+      ["docs-search", "next", 1],
+      ["archive", "next", 2],
+      ["genomics", "waiting", 3],
+      ["capped", "waiting", null],
+      ["course", "above", null],
+    ]);
+    // Tenant only: every tenant competes on its own score.
+    expect(nextInLine(pool, groups, "weighted").map((t) => t.name)).toEqual(["genomics", "archive", "docs-search"]);
   });
 
   it("explains a wait by who holds slots above their share", () => {

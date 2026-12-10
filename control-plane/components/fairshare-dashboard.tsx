@@ -13,7 +13,7 @@ import {
   groupShares,
   keyRowLabel,
   limitsNote,
-  nextInLine,
+  heldAtCap,
   poolTenantRows,
   scopedView,
   slotModeBadge,
@@ -60,7 +60,7 @@ function HowItDecides() {
     <HelpTip label="How fairshare decides">
       <span className="block"><strong className="font-medium text-foreground">How fairshare decides.</strong> Each request holds one slot in its model&apos;s pool while it runs.</span>
       <span className="block">While a pool has free slots, anyone can use them, even beyond their share. That is borrowing, and it is normal.</span>
-      <span className="block">When a pool is full, new requests wait, and the next free slot goes to whoever has had the least compared with their weight.</span>
+      <span className="block">When a pool is full, new requests wait. A freed slot goes first to a tenant under its share whose group is under its share too: the group that has had the least for its weight, then its tenant that has had the least for its own.</span>
       <span className="block">A tenant&apos;s fair share is its weight against everyone active in that pool, split by group first.</span>
     </HelpTip>
   );
@@ -187,7 +187,7 @@ function StatusLine({ view, raw, pool, inPool, loading, poolCount }: { view?: Fa
 
 /** Ways out of a full pool, one hover away. */
 function WhatYouCanDo({ pool, view }: { pool?: PoolRow; view: FairshareLiveView }) {
-  const rows = poolTenantRows(view.tenants);
+  const rows = poolTenantRows(view.tenants, view.groups, view.algorithm);
   const holder = rows.filter((r) => r.above > 0).sort((a, b) => b.above - a.above)[0];
   const waiting = rows.find((r) => r.standing === "next");
   return (
@@ -345,13 +345,14 @@ function TenantsNow({ raw, onOpen }: { raw: FairshareLiveView; onOpen: (id: stri
 }
 
 function WaitingNow({ raw, onOpen }: { raw: FairshareLiveView; onOpen: (id: string) => void }) {
-  const line = nextInLine(raw.tenants);
   const short = tenantsBelowShare(raw);
   const isShort = (t: { tenant_id: string }) => short.has(t.tenant_id);
+  // The order freed slots go in is each pool's own; open a pool for its line.
+  const waiting = raw.tenants.filter((t) => t.queued > 0).sort((a, b) => Number(isShort(b)) - Number(isShort(a)) || b.queued - a.queued || a.name.localeCompare(b.name));
   return (
-    <Panel title="Waiting now" subtitle="Tenants waiting below their fair share in a pool first, then everyone else in the order freed slots reach them">
+    <Panel title="Waiting now" subtitle="Tenants waiting below their fair share in a pool first, then the most waiting. Open a pool for the order its freed slots go in">
       <ul className="mt-3 pb-2">
-        {[...line].sort((a, b) => Number(isShort(b)) - Number(isShort(a))).map((t) => (
+        {waiting.map((t) => (
           <li key={t.tenant_id}>
             <button type="button" onClick={() => onOpen(t.tenant_id)} className="grid w-full grid-cols-[minmax(0,1fr)_auto_5rem] items-center gap-3 border-t border-border px-[18px] py-[9px] text-left text-[13px] hover:bg-accent/40">
               <span className="truncate">{t.name || "Unnamed tenant"}</span>
@@ -370,7 +371,7 @@ function WaitingNow({ raw, onOpen }: { raw: FairshareLiveView; onOpen: (id: stri
 // ---------------------------------------------------------------------------
 
 function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveView; raw: FairshareLiveView; poolRow?: PoolRow; shared: boolean; onOpen: (id: string) => void }) {
-  const rows = poolTenantRows(view.tenants);
+  const rows = poolTenantRows(view.tenants, view.groups, view.algorithm);
   const cap = poolRow?.cap || view.max_in_flight;
   const running = poolRow?.inFlight ?? view.global_in_flight;
   // Background work runs on the same servers: one slot per request.
@@ -517,7 +518,7 @@ function WhyTip({ row, rows }: { row: PoolTenantRow; rows: PoolTenantRow[] }) {
           ? `${holders.map((h) => `${h.tenant.name} holds ${h.above} above its share`).join("; ")}, taken while the pool still had room. Running requests are never cut off, so those slots come back as its requests finish.`
           : "Every slot is held at or under its share: the pool is simply full."}
       </span>
-      <span className="block">Each freed slot goes to whoever has had the least compared with their weight.{place ? ` ${name} is number ${place} in line.` : ""}</span>
+      <span className="block">Each freed slot goes first to a tenant under its share whose group is under its share too, then by what each group and tenant has had for its weight.{place ? ` ${name} is number ${place} in line.` : heldAtCap(row.tenant) ? ` ${name} is at its own cap of ${row.tenant.max_in_flight} on this model, so it waits for one of its own requests to finish.` : ""}</span>
       {line.length > 1 && <span className="block">Next in line: {line.slice(0, 4).map((r) => `${r.place} ${r.tenant.name} (${r.tenant.queued})`).join(", ")}.</span>}
     </HelpTip>
   );

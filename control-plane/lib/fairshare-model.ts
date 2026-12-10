@@ -3,6 +3,7 @@ import type {
   FairshareHistoryPoint,
   FairshareHistoryView,
   FairshareLiveView,
+  GroupFairshareView,
   KeyFairshareView,
   ModelRoute,
   TenantFairshareView,
@@ -282,13 +283,46 @@ export interface PoolTenantRow {
   place: number | null;
 }
 
-/** Waiting tenants in the order freed slots reach them: least served against weight first. */
-export function nextInLine(tenants: TenantFairshareView[]): TenantFairshareView[] {
-  return tenants.filter((t) => t.queued > 0).sort((a, b) => a.share_score - b.share_score || b.queued - a.queued);
+/** Whether a tenant is held at its own per-model cap, so no freed slot can go to it. */
+export function heldAtCap(t: Pick<TenantFairshareView, "in_flight" | "max_in_flight">): boolean {
+  return t.max_in_flight != null && t.max_in_flight > 0 && t.in_flight >= t.max_in_flight;
 }
 
-export function poolTenantRows(tenants: TenantFairshareView[]): PoolTenantRow[] {
-  const line = nextInLine(tenants);
+/**
+ * One pool's waiting tenants in the order its scheduler hands them freed
+ * slots, read from the live view the way the gateway picks (`pick_tenant` in
+ * obleth-fairshare). Group, then tenant (the default): first the tenants
+ * under their share whose group is also under its share (whole slots, see
+ * {@link wholeShares}), then the rest, who only get slots no one under their
+ * share can take; within each, the group that has had the least for its
+ * weight (its `share_score`), then that group's tenant that has had the least
+ * for its own. Tenant only (`weighted`): the tenant's `share_score` alone. A
+ * tenant held at its own cap is left out, since no slot can go to it until
+ * one of its own requests finishes. Each grant moves the scores, so this is
+ * the order as of this moment, and with several gateways each orders its own
+ * queue.
+ */
+export function nextInLine(tenants: TenantFairshareView[], groups: GroupFairshareView[] = [], algorithm?: string): TenantFairshareView[] {
+  const waiting = tenants.filter((t) => t.queued > 0 && !heldAtCap(t));
+  const byScore = (a: TenantFairshareView, b: TenantFairshareView) => a.share_score - b.share_score || a.tenant_id.localeCompare(b.tenant_id);
+  if (algorithm === "weighted") return waiting.sort(byScore);
+  const shares = wholeShares(tenants);
+  const share = (t: TenantFairshareView) => shares.get(t.tenant_id) ?? 0;
+  const groupOf = (t: TenantFairshareView) => t.fairshare_group || "default";
+  const groupShare = new Map<string, number>();
+  const groupRunning = new Map<string, number>();
+  for (const t of tenants) {
+    groupShare.set(groupOf(t), (groupShare.get(groupOf(t)) ?? 0) + share(t));
+    groupRunning.set(groupOf(t), (groupRunning.get(groupOf(t)) ?? 0) + t.in_flight);
+  }
+  const under = (t: TenantFairshareView) => t.in_flight < share(t) && (groupRunning.get(groupOf(t)) ?? 0) < (groupShare.get(groupOf(t)) ?? 0);
+  const groupScore = new Map(groups.map((g) => [g.name, g.share_score]));
+  const scoreOf = (t: TenantFairshareView) => groupScore.get(groupOf(t)) ?? 0;
+  return waiting.sort((a, b) => Number(under(b)) - Number(under(a)) || scoreOf(a) - scoreOf(b) || byScore(a, b));
+}
+
+export function poolTenantRows(tenants: TenantFairshareView[], groups: GroupFairshareView[] = [], algorithm?: string): PoolTenantRow[] {
+  const line = nextInLine(tenants, groups, algorithm);
   const place = new Map(line.map((t, i) => [t.tenant_id, i + 1]));
   const standingOf = (t: TenantFairshareView): Standing =>
     isWaitingBelowShare(t, tenants) ? "next" : t.queued > 0 ? "waiting" : isAboveShare(t, tenants) ? "above" : "within";
