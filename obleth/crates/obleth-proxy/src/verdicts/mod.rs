@@ -656,6 +656,7 @@ fn estimate(
     CostEstimate {
         input_tokens,
         estimated_output_tokens: users.len() as u32,
+        open_ended: false,
     }
 }
 
@@ -1102,10 +1103,8 @@ async fn handler_inner(
     // Reserve-then-reconcile, through the pipeline's own helper: an admitted
     // request holds its estimate against each term cap until settlement.
     let est_cost = proxy::estimated_cost(est, in_cost_rate, out_cost_rate, 0.0);
-    let reserved = match Box::pin(proxy::reserve_budget(
-        &state, &resolved, &model, est, est_cost,
-    ))
-    .await
+    let hold = proxy::TermHold::of(est, est_cost, out_cost_rate);
+    let reserved = match Box::pin(proxy::reserve_budget(&state, &resolved, &model, est, hold)).await
     {
         Ok(reserved) => reserved,
         Err(refusal) => {
@@ -2172,7 +2171,7 @@ mod settlement_tests {
         // The reservation is the pipeline's own, so the two cannot drift. (The
         // call is boxed and may carry rustfmt's trailing comma.)
         let reserve = h
-            .find("proxy::reserve_budget(&state,&resolved,&model,est,est_cost")
+            .find("proxy::reserve_budget(&state,&resolved,&model,est,hold")
             .expect("shared reserve");
         let guard = h
             .find("letmutsettle_guard=accounting.unbilled_guard();")

@@ -1610,10 +1610,11 @@ async fn run_pipeline(
     // settled exactly once, through `term_reconcile` at settlement or
     // `release_term_hold` on a rejection between the two scopes.
     let est_cost = estimated_cost(est, in_cost_rate, out_cost_rate, modality_cost);
+    let hold = TermHold::of(est, est_cost, out_cost_rate);
     // Boxed: the reservation's state would otherwise sit inline in this
     // function's already large future, which a 2 MB worker stack cannot hold
     // in debug builds.
-    let reserved = match Box::pin(reserve_budget(&state, &resolved, &model, est, est_cost)).await {
+    let reserved = match Box::pin(reserve_budget(&state, &resolved, &model, est, hold)).await {
         Ok(reserved) => reserved,
         Err(refusal) => {
             drop(permit);
@@ -3066,9 +3067,11 @@ pub(crate) struct BudgetRefusal {
     pub(crate) ledger: bool,
 }
 
-/// Reserve an admitted request's estimate against the key's term cap, then
-/// the tenant's per-minute bucket and term cap, in one Redis round trip per
-/// scope. The term gate runs first inside the script, so a term-exhausted
+/// Reserve an admitted request's hold against the key's term cap, then its
+/// estimate from the tenant's per-minute bucket and its hold against the
+/// tenant's term cap, in one Redis round trip per scope. A budget that is not
+/// spent but held by requests in flight answers 429, not 403: it frees up as
+/// they finish. The term gate runs first inside the script, so a term-exhausted
 /// request never reserves per-minute tokens it has no completion path to
 /// refund; a key reservation is released when the tenant scope refuses, and
 /// handed to settlement otherwise. A Redis failure admits the request without
@@ -3080,7 +3083,7 @@ pub(crate) async fn reserve_budget(
     resolved: &ResolvedKey,
     model: &str,
     est: CostEstimate,
-    est_cost: f64,
+    hold: TermHold,
 ) -> Result<Reserved, BudgetRefusal> {
     let capacity = resolved.tokens_per_minute.max(0);
     let now = chrono::Utc::now();
@@ -3111,15 +3114,15 @@ pub(crate) async fn reserve_budget(
     if let Some(gate) = key_term_gate {
         match state
             .redis
-            .reserve_with_term(&resolved.key_id, 0, 0, est.total(), Some(gate), est_cost)
+            .reserve_with_term(&resolved.key_id, 0, 0, hold.tokens, Some(gate), hold.cost)
             .instrument(tracing::info_span!("reserve_key_budget"))
             .await
         {
             Ok(obleth_redis::ReserveOutcome::Reserved { .. }) => {
                 key_term_held = true;
-                key_hold = key_term_period.clone().map(|period| {
-                    PendingTermHold::new(state, resolved.key_id, period, est, est_cost)
-                });
+                key_hold = key_term_period
+                    .clone()
+                    .map(|period| PendingTermHold::new(state, resolved.key_id, period, hold));
             }
             // Capacity 0 has no per-minute bucket; nothing was reserved.
             Ok(obleth_redis::ReserveOutcome::RateLimited { .. }) => {}
@@ -3144,6 +3147,13 @@ pub(crate) async fn reserve_budget(
                     ledger: true,
                 });
             }
+            Ok(obleth_redis::ReserveOutcome::TermHeld { .. }) => {
+                return Err(BudgetRefusal {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    message: "api key term budget is held by requests in flight; retry shortly",
+                    ledger: true,
+                });
+            }
             Err(e) => {
                 if !state.fail_open {
                     state.alerts.issue(
@@ -3162,6 +3172,7 @@ pub(crate) async fn reserve_budget(
                     });
                 }
                 tracing::warn!(error = %e, "key budget reserve failed; failing open");
+                state.metrics.record_unchecked_admission("key");
                 state.alerts.issue(
                     "redis_key_budget_reserve_failed_open",
                     "Redis key-budget reserve failed",
@@ -3178,13 +3189,14 @@ pub(crate) async fn reserve_budget(
     if capacity > 0 || tenant_gate_armed {
         match state
             .redis
-            .reserve_with_term(
+            .reserve_holding(
                 &resolved.tenant_id,
                 capacity,
                 resolved.tokens_per_minute,
                 est.total(),
                 term_gate,
-                est_cost,
+                hold.tokens,
+                hold.cost,
             )
             .instrument(tracing::info_span!("reserve_budget"))
             .await
@@ -3225,6 +3237,16 @@ pub(crate) async fn reserve_budget(
                     ledger: true,
                 });
             }
+            Ok(obleth_redis::ReserveOutcome::TermHeld { .. }) => {
+                if let Some(hold) = key_hold.take() {
+                    hold.release().await;
+                }
+                return Err(BudgetRefusal {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    message: "tenant term budget is held by requests in flight; retry shortly",
+                    ledger: true,
+                });
+            }
             Err(e) => {
                 if !state.fail_open {
                     if let Some(hold) = key_hold.take() {
@@ -3245,6 +3267,7 @@ pub(crate) async fn reserve_budget(
                     });
                 }
                 tracing::warn!(error = %e, "budget reserve failed; failing open");
+                state.metrics.record_unchecked_admission("tenant");
                 state.alerts.issue(
                     "redis_budget_reserve_failed_open",
                     "Redis budget reserve failed",
@@ -3266,18 +3289,45 @@ pub(crate) async fn reserve_budget(
         holds: TermHolds {
             tenant: tenant_term_held,
             key: key_term_held,
-            est_cost,
+            est_tokens: i64::from(hold.tokens),
+            est_cost: hold.cost,
         },
     })
 }
 
-/// Which term reservations a request holds, and the cost estimate they were
-/// made with; settlement must release exactly these.
+/// Which term reservations a request holds, and the tokens and cost they
+/// were made with (its `TermHold`); settlement must release exactly these.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TermHolds {
     pub(crate) tenant: bool,
     pub(crate) key: bool,
+    pub(crate) est_tokens: i64,
     pub(crate) est_cost: f64,
+}
+
+/// What a request holds against a term budget while it runs, in tokens and
+/// USD: its admission estimate, or, when it named no output cap, its input
+/// and the largest output an estimate assumes (`CostEstimate::budget_hold`).
+/// Requests in parallel cannot then pass a cap together on a guess that was
+/// too small. The per-minute bucket still takes the estimate itself, so a
+/// token rate admits as many requests at once as before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TermHold {
+    pub(crate) tokens: u32,
+    pub(crate) cost: f64,
+}
+
+impl TermHold {
+    /// `est_cost` is the estimate priced by `estimated_cost`; the tokens held
+    /// beyond the estimate are output, priced at `out_rate`.
+    pub(crate) fn of(est: CostEstimate, est_cost: f64, out_rate: f64) -> Self {
+        let tokens = est.budget_hold();
+        let beyond = tokens.saturating_sub(est.total());
+        Self {
+            tokens,
+            cost: est_cost + f64::from(beyond) * out_rate,
+        }
+    }
 }
 
 /// Admission-time cost estimate, priced the same way settlement prices
@@ -6907,18 +6957,18 @@ mod lifecycle_tests {
             .find(".reserve_with_term(&resolved.key_id,")
             .expect("key reserve");
         let tenant = flat
-            .find(".reserve_with_term(&resolved.tenant_id,")
+            .find(".reserve_holding(&resolved.tenant_id,")
             .expect("tenant reserve");
         assert!(key < tenant);
         let releases = flat[tenant..].matches("hold.release().await").count();
-        // Rate limited, term exhausted, and fail-closed error.
-        assert_eq!(releases, 3);
+        // Rate limited, term exhausted, term held, and fail-closed error.
+        assert_eq!(releases, 4);
         // Success hands the hold to settlement before the guard exists.
         assert!(flat[tenant..].contains("hold.hand_off()"));
         // The pipeline takes the helper's answer and records a refusal once.
         let h = squash(handler());
         let reserve = h
-            .find("reserve_budget(&state,&resolved,&model,est,est_cost)")
+            .find("reserve_budget(&state,&resolved,&model,est,hold)")
             .expect("pipeline reserve");
         let guard = h
             .find("letmutsettle_guard=accounting.unbilled_guard();")
@@ -6932,9 +6982,65 @@ mod lifecycle_tests {
         let est = CostEstimate {
             input_tokens: 100,
             estimated_output_tokens: 50,
+            open_ended: false,
         };
         let cost = estimated_cost(est, 0.01, 0.02, 0.5);
         assert!((cost - (1.0 + 1.0 + 0.5)).abs() < 1e-9);
+    }
+
+    /// A request that named an output cap holds its estimate against a term
+    /// budget. One that named none holds its input and the largest output an
+    /// estimate assumes, priced as output, while its per-minute estimate
+    /// stays what it was: a token rate admits as many at once as before.
+    #[test]
+    fn a_request_without_an_output_cap_holds_more_against_a_term_budget() {
+        let capped = CostEstimate {
+            input_tokens: 100,
+            estimated_output_tokens: 300,
+            open_ended: false,
+        };
+        let cost = estimated_cost(capped, 0.01, 0.02, 0.0);
+        assert_eq!(
+            TermHold::of(capped, cost, 0.02),
+            TermHold { tokens: 400, cost }
+        );
+        let open = CostEstimate {
+            input_tokens: 100,
+            estimated_output_tokens: 512,
+            open_ended: true,
+        };
+        let cost = estimated_cost(open, 0.01, 0.02, 0.0);
+        let hold = TermHold::of(open, cost, 0.02);
+        assert_eq!(open.total(), 612);
+        assert_eq!(hold.tokens, 100 + 8192);
+        assert!((hold.cost - (1.0 + 8192.0 * 0.02)).abs() < 1e-9);
+    }
+
+    /// The per-minute bucket takes the estimate and the term caps the hold,
+    /// in both scopes, and settlement releases the hold it was told of.
+    #[test]
+    fn the_bucket_takes_the_estimate_and_the_term_caps_take_the_hold() {
+        let src = squash(include_str!("proxy.rs"));
+        let start = src
+            .find("pub(crate)asyncfnreserve_budget(")
+            .expect("reserve_budget");
+        let flat = &src[start..];
+        let flat = &flat[..flat.find("pub(crate)structTermHolds").expect("end")];
+        assert!(flat
+            .contains(".reserve_with_term(&resolved.key_id,0,0,hold.tokens,Some(gate),hold.cost)"));
+        assert!(flat.contains(
+            ".reserve_holding(&resolved.tenant_id,capacity,resolved.tokens_per_minute,est.total(),term_gate,hold.tokens,hold.cost,)"
+        ));
+        assert!(flat.contains("est_tokens:i64::from(hold.tokens),est_cost:hold.cost,"));
+        let settle = squash(include_str!("proxy/settle.rs"));
+        for scope in ["tenant", "key"] {
+            assert!(settle.contains(&format!(
+                "holds.{scope}.then_some((holds.est_tokens,holds.est_cost)),(added,cost_usd),"
+            )));
+        }
+        // A held budget is a refusal to retry, not an exhausted one.
+        assert_eq!(flat.matches("ReserveOutcome::TermHeld{..})=>{").count(), 2);
+        assert_eq!(flat.matches("requestsinflight;retryshortly").count(), 2);
     }
 
     pub(super) fn sse(v: serde_json::Value) -> String {

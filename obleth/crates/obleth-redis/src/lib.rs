@@ -70,6 +70,9 @@ const TERM_USAGE_PREFIX: &str = "obleth:term_usage:";
 /// never-settled request can only leak for the key's short TTL (see
 /// `scripts::RESERVE_WITH_TERM`).
 const TERM_RESERVED_PREFIX: &str = "obleth:term_reserved:";
+/// Markers of term commits that were applied, kept five minutes, so a commit
+/// sent again after an answer that never came is not counted twice.
+const TERM_COMMIT_PREFIX: &str = "obleth:term_commit:";
 const CACHE_PREFIX: &str = "obleth:cache:";
 /// Namespace for compression-boon originals stashed for reversibility. Distinct
 /// from the response cache so the two never collide.
@@ -147,6 +150,10 @@ pub enum ReserveOutcome {
     /// Cumulative term budget exhausted; nothing reserved. Carries the term
     /// usage observed by the gate, for alerting.
     TermExhausted { used_tokens: i64, used_cost: f64 },
+    /// The budget is not spent, but requests in flight hold what is left of
+    /// it; nothing reserved. They give back what they do not use when they
+    /// finish, so the caller can try again.
+    TermHeld { used_tokens: i64, used_cost: f64 },
 }
 
 /// Cloneable handle to Redis. Holds a multiplexed connection manager (auto
@@ -194,6 +201,10 @@ impl RedisStore {
     fn term_usage_key(tenant: &Uuid) -> String {
         format!("{TERM_USAGE_PREFIX}{tenant}")
     }
+    fn term_commit_key(scope: &Uuid, commit: &Uuid) -> String {
+        format!("{TERM_COMMIT_PREFIX}{}:{}", scope.simple(), commit.simple())
+    }
+
     fn term_reserved_key(scope: &Uuid) -> String {
         format!("{TERM_RESERVED_PREFIX}{scope}")
     }
@@ -720,7 +731,9 @@ impl RedisStore {
     /// reserved for the scope in `obleth:term_reserved:<scope>` (`tokens` /
     /// `cost`, 10-minute TTL set on creation, never refreshed) and count toward the cap until released by
     /// [`Self::term_reconcile`] with the same estimates. `scope` is the tenant
-    /// or API-key id; the gate rejects when `committed + reserved >= cap`.
+    /// or API-key id; the gate rejects when `committed + reserved >= cap`:
+    /// as exhausted when the committed usage alone is at the cap, and as held
+    /// when only the reservations of requests in flight take it there.
     ///
     /// Caller obligation: every `Reserved` outcome must eventually be settled
     /// with [`Self::term_reconcile`], or the reservation blocks budget headroom
@@ -737,6 +750,34 @@ impl RedisStore {
         term: Option<TermGate<'_>>,
         est_cost: f64,
     ) -> Result<ReserveOutcome> {
+        self.reserve_holding(
+            scope,
+            capacity,
+            tokens_per_minute,
+            requested,
+            term,
+            requested,
+            est_cost,
+        )
+        .await
+    }
+
+    /// [`Self::reserve_with_term`] for a request that holds more against the
+    /// term cap than it takes from the per-minute bucket: `requested` tokens
+    /// leave the bucket, and `hold_tokens` and `hold_cost` are reserved under
+    /// the term gate. Release with [`Self::term_reconcile`] and the hold.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reserve_holding(
+        &self,
+        scope: &Uuid,
+        capacity: i64,
+        tokens_per_minute: i64,
+        requested: u32,
+        term: Option<TermGate<'_>>,
+        hold_tokens: u32,
+        hold_cost: f64,
+    ) -> Result<ReserveOutcome> {
+        let est_cost = hold_cost;
         let mut conn = self.conn.clone();
         let refill_per_ms = tokens_per_minute as f64 / 60_000.0;
         let (check_term, period_key, cap_tokens, cap_cost) = match &term {
@@ -765,11 +806,16 @@ impl RedisStore {
                 .arg(cap_tokens)
                 .arg(cap_cost)
                 .arg(est_cost)
+                .arg(hold_tokens)
                 .invoke_async(&mut conn)
                 .await?;
         Ok(match status {
             1 => ReserveOutcome::Reserved { remaining },
             -1 => ReserveOutcome::TermExhausted {
+                used_tokens: term_tokens,
+                used_cost: term_cost.parse().unwrap_or(0.0),
+            },
+            -2 => ReserveOutcome::TermHeld {
                 used_tokens: term_tokens,
                 used_cost: term_cost.parse().unwrap_or(0.0),
             },
@@ -813,10 +859,43 @@ impl RedisStore {
         actual_tokens: i64,
         actual_cost: f64,
     ) -> Result<(i64, f64)> {
+        self.term_reconcile_once(
+            scope,
+            period,
+            est_tokens,
+            est_cost,
+            actual_tokens,
+            actual_cost,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::term_reconcile`], applied once however often it is sent with
+    /// the same `commit` id within five minutes. An answer that never came
+    /// does not say whether Redis ran the command, so a caller that sends a
+    /// failed commit again names it: a second arrival releases and adds
+    /// nothing, and returns the totals as they are.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn term_reconcile_once(
+        &self,
+        scope: &Uuid,
+        period: &str,
+        est_tokens: i64,
+        est_cost: f64,
+        actual_tokens: i64,
+        actual_cost: f64,
+        commit: Option<&Uuid>,
+    ) -> Result<(i64, f64)> {
         let mut conn = self.conn.clone();
-        let (tokens, cost): (i64, String) = term_reconcile_script()
+        let mut script = term_reconcile_script().prepare_invoke();
+        script
             .key(Self::term_usage_key(scope))
-            .key(Self::term_reserved_key(scope))
+            .key(Self::term_reserved_key(scope));
+        if let Some(commit) = commit {
+            script.key(Self::term_commit_key(scope, commit));
+        }
+        let (tokens, cost): (i64, String) = script
             .arg(period)
             .arg(est_tokens)
             .arg(est_cost)
@@ -946,9 +1025,28 @@ impl RedisStore {
         add_tokens: i64,
         add_cost: f64,
     ) -> Result<(i64, f64)> {
+        self.term_usage_add_once(tenant, period_key, add_tokens, add_cost, None)
+            .await
+    }
+
+    /// [`Self::term_usage_add`], applied once however often it is sent with
+    /// the same `commit` id within five minutes (see
+    /// [`Self::term_reconcile_once`]).
+    pub async fn term_usage_add_once(
+        &self,
+        tenant: &Uuid,
+        period_key: &str,
+        add_tokens: i64,
+        add_cost: f64,
+        commit: Option<&Uuid>,
+    ) -> Result<(i64, f64)> {
         let mut conn = self.conn.clone();
-        let (tokens, cost): (i64, String) = term_usage_add_script()
-            .key(Self::term_usage_key(tenant))
+        let mut script = term_usage_add_script().prepare_invoke();
+        script.key(Self::term_usage_key(tenant));
+        if let Some(commit) = commit {
+            script.key(Self::term_commit_key(tenant, commit));
+        }
+        let (tokens, cost): (i64, String) = script
             .arg(period_key)
             .arg(add_tokens)
             .arg(add_cost)

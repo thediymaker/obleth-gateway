@@ -252,6 +252,7 @@ async fn handle(
     let est = CostEstimate {
         input_tokens: 0,
         estimated_output_tokens: 0,
+        open_ended: false,
     };
     let weight = effective_admission_weight(resolved.weight, Some(&route));
     let admitted = match Box::pin(proxy::admit(

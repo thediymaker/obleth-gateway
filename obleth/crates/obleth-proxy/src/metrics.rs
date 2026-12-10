@@ -35,6 +35,8 @@ pub struct Metrics {
     jwks_refresh: IntCounterVec,
     knowledge_retrievals: IntCounterVec,
     auto_routes: IntCounterVec,
+    unchecked_admissions: IntCounterVec,
+    budget_commits: IntCounterVec,
 }
 
 impl Metrics {
@@ -261,6 +263,26 @@ impl Metrics {
             .register(Box::new(knowledge_retrievals.clone()))
             .unwrap();
         registry.register(Box::new(auto_routes.clone())).unwrap();
+        let unchecked_admissions = IntCounterVec::new(
+            Opts::new(
+                "obleth_unchecked_admissions_total",
+                "Requests admitted without their token rate and budget being checked, because Redis did not answer and the gateway fails open, by scope: tenant or key",
+            ),
+            &["scope"],
+        )
+        .unwrap();
+        registry
+            .register(Box::new(unchecked_admissions.clone()))
+            .unwrap();
+        let budget_commits = IntCounterVec::new(
+            Opts::new(
+                "obleth_budget_commits_total",
+                "Usage commits to a term budget that Redis did not answer, by scope (tenant or key) and outcome: retried (applied on a later try) or lost (given up; the budget is short of that request's usage)",
+            ),
+            &["scope", "outcome"],
+        )
+        .unwrap();
+        registry.register(Box::new(budget_commits.clone())).unwrap();
 
         Metrics {
             registry,
@@ -288,7 +310,24 @@ impl Metrics {
             jwks_refresh,
             knowledge_retrievals,
             auto_routes,
+            unchecked_admissions,
+            budget_commits,
         }
+    }
+
+    /// A request admitted with its token rate and budget unchecked, because
+    /// Redis did not answer and the gateway fails open. `scope` is `tenant`
+    /// or `key`.
+    pub fn record_unchecked_admission(&self, scope: &str) {
+        self.unchecked_admissions.with_label_values(&[scope]).inc();
+    }
+
+    /// A usage commit Redis did not answer, once it is settled: `retried`
+    /// when a later try applied it, `lost` when the gateway gave up.
+    pub fn record_budget_commit(&self, scope: &str, outcome: &str) {
+        self.budget_commits
+            .with_label_values(&[scope, outcome])
+            .inc();
     }
 
     /// Record one upstream dispatch attempt outcome. `outcome` is one of
