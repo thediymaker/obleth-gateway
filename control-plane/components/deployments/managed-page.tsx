@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useState, useTransition } from "react";
+import { useMounted } from "@/lib/use-mounted";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -122,16 +123,18 @@ function ReplicaCard({ r, letter, spec, onRestart, pending, stale }: { r: ModelR
   const phase = replicaPhase(r);
   const at = STEPS.findIndex((s) => s.phase === phase);
   const slurm = slurmStatus(r.last_message);
-  const now = Date.now();
+  // How long it has been serving and when its job ends read the clock and the viewer's zone: only in the browser.
+  const mounted = useMounted();
+  const now = mounted ? Date.now() : null;
   const requeued = wasRequeued(r);
   // Loading counts from when Slurm started the job, not from the submit.
   const loadingFrom = r.job_started_at ?? null;
-  const since = now - new Date(phase === "serving" ? r.job_started_at ?? r.updated_at : phase === "running" ? loadingFrom ?? r.created_at : r.created_at).getTime();
+  const since = now === null ? 0 : now - new Date(phase === "serving" ? r.job_started_at ?? r.updated_at : phase === "running" ? loadingFrom ?? r.created_at : r.created_at).getTime();
   const why = phase === "queued" && !requeued ? pendingReason(slurm.reason) : null;
   const blocked = !!why?.blocks;
   const giveUp = spec.startup_timeout_mins;
-  const slow = phase === "running" && since > (giveUp && giveUp > 0 ? Math.min(giveUp, SLOW_LOAD_MINS) : SLOW_LOAD_MINS) * 60_000;
-  const end = phase === "serving" ? jobEndLine(r.job_ends_at, spec.handoff_mins, now) : null;
+  const slow = now !== null && phase === "running" && since > (giveUp && giveUp > 0 ? Math.min(giveUp, SLOW_LOAD_MINS) : SLOW_LOAD_MINS) * 60_000;
+  const end = now !== null && phase === "serving" ? jobEndLine(r.job_ends_at, spec.handoff_mins, now) : null;
   const label = phase === "serving" ? "Serving" : phase === "draining" ? "Stopping" : phase === "queued" ? (blocked ? "Can't start" : "Queued") : "Loading";
   return (
     <section aria-label={`Replica ${letter}`} className={cn("flex flex-col gap-2.5 rounded-xl border bg-card px-4 py-3.5", blocked ? "border-[1.5px] border-foreground" : phase === "queued" ? "border-muted-foreground/60" : "border-border")}>
@@ -139,8 +142,12 @@ function ReplicaCard({ r, letter, spec, onRestart, pending, stale }: { r: ModelR
         <div className="min-w-0">
           <p className="text-sm font-semibold">Replica {letter} <span className="font-mono text-[12px] font-normal text-muted-foreground">job {r.slurm_job_id || "—"} · {r.nodes || "no node yet"}{r.port ? ` · port ${r.port}` : ""}</span></p>
           <p className="mt-0.5 text-[12.5px] text-secondary-foreground">
-            {phase === "serving" ? `Serving for ${duration(since)}` : phase === "draining" ? "Stopping. It is out of rotation, and its job is cancelled once its requests finish." : phase === "queued" ? `Waiting in the queue for ${duration(since)}` : loadingFrom ? `Loading for ${duration(since)}` : `Submitted ${duration(since)} ago, now loading`}
-            {stale ? ` (last confirmed ${duration(now - new Date(r.updated_at).getTime())} ago)` : ""}
+            {now === null ? null : (
+              <>
+                {phase === "serving" ? `Serving for ${duration(since)}` : phase === "draining" ? "Stopping. It is out of rotation, and its job is cancelled once its requests finish." : phase === "queued" ? `Waiting in the queue for ${duration(since)}` : loadingFrom ? `Loading for ${duration(since)}` : `Submitted ${duration(since)} ago, now loading`}
+                {stale ? ` (last confirmed ${duration(now - new Date(r.updated_at).getTime())} ago)` : ""}
+              </>
+            )}
           </p>
         </div>
         {blocked ? (

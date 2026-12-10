@@ -179,6 +179,55 @@ const route = (over: object = {}) => ({
   description: "", quantization: "", context_window: 32768, ...over,
 }) as unknown as ModelRoute;
 
+it("hydrates a model's page", async () => {
+  const at = SERVER_MOMENT;
+  const summary = {
+    model_id: "m1", model_name: "alpha", checks_enabled: true, alerts_enabled: true, check_interval_secs: 900, failure_threshold: 2, maintenance_until: null, maintenance_note: null,
+    status: "healthy", consecutive_failures: 0, alert_state: "ok", next_check_at: new Date(at + 600_000).toISOString(), last_checked_at: new Date(at - 52_000).toISOString(),
+    last_latency_ms: 80, last_http_status: 200, last_message: null, updated_at: new Date(at).toISOString(),
+  } as unknown as ModelHealthSummary;
+  const page = () => (
+    <QueryClientProvider client={queries()}>
+      <ModelPage model={route({ retire_at: new Date(at + 86_400_000 * 30).toISOString(), lifecycle_status: "deprecated" })} summary={summary} managed={false} mcpServers={[]} modelNames={["alpha"]} boonBlockers={{} as never}
+        callers={[{ value: "k1", label: "nightly", requests: 4, errors: 0 }] as never} />
+    </QueryClientProvider>
+  );
+  expect(await hydrationProblems(page)).toEqual([]);
+});
+
+it("hydrates a Slurm deployment's page", async () => {
+  const at = SERVER_MOMENT;
+  const spec = {
+    model_id: "m1", enabled: true, partition: "gpu", gres: "gpu:1", nodes: 1, constraints: null, exclude: null, account: null, qos: null,
+    time_limit: "1-00:00:00", cpus_per_task: 8, mem: "64G", image: "", preamble: "", log_output_dir: "logs", launch_command: "", script_body: "serve",
+    serving_port: 8000, health_path: "/health", min_replicas: 1, target_replicas: 1, max_job_failures: 3, handoff_mins: 15, launcher_spec: { name: "Serve" }, created_at: "", updated_at: "",
+  } as unknown as ManagedModelSpec;
+  const replica = {
+    id: "r1", model_id: "m1", slurm_job_id: "42", nodes: "node-a", endpoint_id: null, state: "healthy", last_message: "RUNNING", port: 8000,
+    created_at: new Date(at - 3_600_000).toISOString(), updated_at: new Date(at - 5_000).toISOString(), job_started_at: new Date(at - 1_800_000).toISOString(), job_ends_at: new Date(at + 3 * 3_600_000).toISOString(),
+  } as unknown as ModelReplica;
+  const initial = { model: route(), spec, replicas: [replica], discovery: { enabled: false, interval_secs: 15, namespaces: [], default_service: "", replicas: 0, models: [] }, slurm: { enabled: true, provisioner_running: true, provisioner_last_seen_secs: 4 }, failed: [] };
+  const page = () => (
+    <QueryClientProvider client={queries()}>
+      <ManagedPage modelId="m1" initial={initial as never} changes={[]} />
+    </QueryClientProvider>
+  );
+  expect(await hydrationProblems(page)).toEqual([]);
+});
+
+it("hydrates a tenant's page, with its budget", async () => {
+  const budget = {
+    scope: "tenant", id: "t1", tenant_id: "t1", period: "monthly", budget_tokens: null, budget_cost_usd: 20, used_tokens: 1000, used_cost_usd: 6.5,
+    period_start: "2026-12-01T00:00:00Z", resets_at: "2027-01-01T00:00:00Z",
+  } as unknown as BudgetUsage;
+  const page = () => (
+    <QueryClientProvider client={queries()}>
+      <TenantPage tenant={tenant("t1", "research", { budget_cost_usd: 20, budget_period: "monthly" })} tenants={[tenant("t1", "research")]} keys={[] as ApiKey[]} people={[] as AdminUser[]} budgets={[budget]} models={["alpha"]} />
+    </QueryClientProvider>
+  );
+  expect(await hydrationProblems(page)).toEqual([]);
+});
+
 const keyUsage = (at: number) => [{ key_id: "11111111-aaaa-bbbb-cccc-000000000001", tenant_id: "t1", last_used_ms: at - 52_000, last_model: "alpha", last_status_code: 200, requests: 10, input_tokens: 1, output_tokens: 1, total_tokens: 2, cost_usd: 0.1, energy_wh: 0, energy_cost_usd: 0, co2_g: 0 }];
 
 it("hydrates the portal's Usage page", async () => {
