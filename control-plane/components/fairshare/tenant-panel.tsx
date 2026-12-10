@@ -29,7 +29,7 @@ export function belowShareLabel(models: (string | null)[]): string {
  * One tenant's fairshare: its weight (with what a change would do in every
  * pool it is active in), its per-model cap, and its keys.
  */
-export function TenantPanel({ tenant, view, keys, series, onClose }: {
+export function TenantPanel({ tenant, view, keys, series, onClose, onWeightSaved }: {
   tenant: TenantFairshareView | undefined;
   /** The whole snapshot, so the weight preview can see every pool. */
   view: FairshareLiveView | undefined;
@@ -37,6 +37,8 @@ export function TenantPanel({ tenant, view, keys, series, onClose }: {
   keys: KeyFairshareView[] | undefined;
   series: TenantSeriesRow[] | undefined;
   onClose: () => void;
+  /** A weight was saved: the page shows it until the scheduler reports it. */
+  onWeightSaved?: (tenantId: string, weight: number) => void;
 }) {
   return (
     <Sheet
@@ -46,7 +48,7 @@ export function TenantPanel({ tenant, view, keys, series, onClose }: {
       width="w-[min(520px,100vw)]"
       header={tenant && <Header tenant={tenant} view={view} keys={keys} />}
     >
-      {tenant && <Body key={tenant.tenant_id} tenant={tenant} view={view} keys={keys} series={series} />}
+      {tenant && <Body key={tenant.tenant_id} tenant={tenant} view={view} keys={keys} series={series} onWeightSaved={onWeightSaved} />}
     </Sheet>
   );
 }
@@ -79,7 +81,7 @@ function Header({ tenant, view, keys }: { tenant: TenantFairshareView; view: Fai
   );
 }
 
-function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; view: FairshareLiveView | undefined; keys: KeyFairshareView[] | undefined; series: TenantSeriesRow[] | undefined }) {
+function Body({ tenant, view, keys, series, onWeightSaved }: { tenant: TenantFairshareView; view: FairshareLiveView | undefined; keys: KeyFairshareView[] | undefined; series: TenantSeriesRow[] | undefined; onWeightSaved?: (tenantId: string, weight: number) => void }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(String(tenant.weight));
   const [capDraft, setCapDraft] = useState(tenant.max_in_flight == null ? "" : String(tenant.max_in_flight));
@@ -101,7 +103,9 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
   const saveWeight = () => start(async () => {
     const result = await setWeightAction(tenant.tenant_id, weight);
     setStatus(result.ok ? { kind: "weight", ok: true, text: `Weight saved: ${weight}.` } : { kind: "weight", ok: false, text: `Could not save weight: ${result.error}` });
-    if (result.ok) await queryClient.invalidateQueries({ queryKey: ["fairshare-live"] });
+    if (!result.ok) return;
+    onWeightSaved?.(tenant.tenant_id, weight);
+    await queryClient.invalidateQueries({ queryKey: ["fairshare-live"] });
   });
   const capValue = capDraft.trim() === "" ? null : Number(capDraft);
   const validCap = capValue === null || (Number.isInteger(capValue) && capValue >= 1);

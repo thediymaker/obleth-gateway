@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, RefreshCw } from "lucide-react";
@@ -13,12 +13,14 @@ import {
   groupShares,
   keyRowLabel,
   limitsNote,
+  pendingWeights,
   heldAtCap,
   poolTenantRows,
   scopedView,
   slotModeBadge,
   tenantPools,
   whyWaiting,
+  withSavedWeights,
   GROUP_TONES,
   OTHER_TONE,
   type PoolRow,
@@ -78,7 +80,16 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
   const series = useTenantSeries(selected !== null);
   const { history, groupKeys, oldestTs, retentionMs } = useFairshareHistory(scope);
 
-  const raw = live.data;
+  // A weight saved here shows at once; the scheduler takes it with the
+  // tenant's next request, and reports it from then on.
+  const [savedWeights, setSavedWeights] = useState<Record<string, number>>({});
+  useEffect(() => {
+    setSavedWeights((saved) => {
+      const pending = pendingWeights(live.data, saved);
+      return Object.keys(pending).length === Object.keys(saved).length ? saved : pending;
+    });
+  }, [live.data]);
+  const raw = useMemo(() => withSavedWeights(live.data, savedWeights), [live.data, savedWeights]);
   // A pool the answering gateway has served has tenants to show; one it has
   // not (idle since it started) still opens, with its size and occupancy.
   const scoped = scope !== "all";
@@ -157,7 +168,7 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
       {/* History is sampled per gateway process, so with several it is the answering one's. */}
       {raw && <RunningHistory history={history} groups={groupKeys} oldestTs={oldestTs} retentionMs={retentionMs} scopeLabel={scoped ? scope : "all pools"} replicas={raw.replicas ?? 1} />}
 
-      <TenantPanel tenant={selectedTenant} view={raw} keys={view?.keys} series={series.data} onClose={() => setSelected(null)} />
+      <TenantPanel tenant={selectedTenant} view={raw} keys={view?.keys} series={series.data} onClose={() => setSelected(null)} onWeightSaved={(id, weight) => setSavedWeights((saved) => ({ ...saved, [id]: weight }))} />
     </div>
   );
 }

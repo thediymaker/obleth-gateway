@@ -389,6 +389,21 @@ describe("tenant panel", () => {
     expect(panel()!.textContent).toContain("2 keys active");
   });
 
+  it("shows a saved weight at once, before the scheduler reports it", async () => {
+    await render("llama");
+    await act(async () => button("below-share", host.querySelector('[aria-label="Who holds the slots"]')!).click());
+    await type("Fairshare weight", "300");
+    await click("Save weight");
+    expect(mocks.save).toHaveBeenCalledWith("below-share", 300);
+    // The next poll still has the old weight: the scheduler takes the new one
+    // with the tenant's next request.
+    await render("llama");
+    const row = [...host.querySelectorAll('[aria-label="Who holds the slots"] li')].find((li) => li.textContent?.includes("below-share"))!;
+    expect(row.textContent).toContain("weight 300");
+    expect(panel()!.textContent).not.toContain("was");
+    expect(button("Save weight").hasAttribute("disabled")).toBe(true);
+  });
+
   it("sets and clears the per-model cap", async () => {
     await render();
     await act(async () => button("below-share", host.querySelector('[aria-label="Tenants right now"]')!).click());

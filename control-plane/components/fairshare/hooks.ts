@@ -56,12 +56,12 @@ export function useCapacityDiscovery<T = CapacityDiscoveryView>({ select }: { se
  * re-renders the cell only when they change, and never the row, form or page
  * around it. `query` is the fair-share read, for "can't read the live load".
  */
-export function usePoolLoad(model: ModelRoute): { load: Occupancy; query: ReturnType<typeof useFairshareLive<Occupancy>> } {
+export function usePoolLoad(model: ModelRoute, { intervalMs }: { intervalMs?: number } = {}): { load: Occupancy; query: ReturnType<typeof useFairshareLive<Occupancy>> } {
   const name = model.model_name;
   const pickDiscovered = useCallback((view: CapacityDiscoveryView) => discoveredPool(name, view), [name]);
   const discovered = useCapacityDiscovery({ select: pickDiscovered }).data ?? null;
   const select = useCallback((view: FairshareLiveView) => occupancyOf(name, model, view, discovered), [name, model, discovered]);
-  const query = useFairshareLive({ select });
+  const query = useFairshareLive({ select, intervalMs });
   return { load: query.data ?? occupancyOf(name, model, undefined, discovered), query };
 }
 

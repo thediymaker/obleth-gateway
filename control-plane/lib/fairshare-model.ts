@@ -378,23 +378,59 @@ export function previewTenantWeight(view: FairshareLiveView | undefined, tenantI
     if (!me || (me.in_flight === 0 && me.queued === 0)) continue;
     const active = pool.tenants.filter((t) => t.in_flight > 0 || t.queued > 0 || t.tenant_id === tenantId);
     const peers = active.filter((t) => t.fairshare_group === me.fairshare_group && t.tenant_id !== tenantId);
-    // The group keeps its slots: the tenant and its peers split them again
-    // by weight, and everyone else keeps their share.
-    const peerWeight = peers.reduce((n, t) => n + t.weight, 0);
-    const groupBefore = Math.max(peerWeight + me.weight, 1);
-    const groupAfter = Math.max(peerWeight + weight, 1);
-    const inGroup = new Set(peers.map((p) => p.tenant_id));
-    const after = pool.tenants.map((t) =>
-      t.tenant_id === tenantId
-        ? { ...t, expected_slots: me.weight > 0 ? (me.expected_slots * weight * groupBefore) / (me.weight * groupAfter) : me.expected_slots }
-        : inGroup.has(t.tenant_id)
-          ? { ...t, expected_slots: (t.expected_slots * groupBefore) / groupAfter }
-          : t,
-    );
+    const after = reweighted(pool.tenants, tenantId, weight);
     const cap = pool.configured_cap ?? pool.cap;
     rows.push({ model: pool.model, cap, from: shareSlots(me, pool.tenants), to: wholeShares(after).get(tenantId) ?? 0, groupPeers: peers.map((p) => p.name) });
   }
   return rows.sort((a, b) => Math.abs(b.to - b.from) - Math.abs(a.to - a.from) || a.model.localeCompare(b.model));
+}
+
+/**
+ * One pool's tenant rows with one tenant's weight changed, everything else
+ * held still: its group keeps its slots, which the tenant and the group's
+ * other active tenants split again by weight, and every other tenant keeps
+ * its exact share. Returns `tenants` itself when nothing changes.
+ */
+export function reweighted(tenants: TenantFairshareView[], tenantId: string, weight: number): TenantFairshareView[] {
+  const me = tenants.find((t) => t.tenant_id === tenantId);
+  if (!me || me.weight === weight) return tenants;
+  const isActive = (t: TenantFairshareView) => t.in_flight > 0 || t.queued > 0;
+  const peers = tenants.filter((t) => t.tenant_id !== tenantId && isActive(t) && t.fairshare_group === me.fairshare_group);
+  const peerWeight = peers.reduce((n, t) => n + t.weight, 0);
+  const groupBefore = Math.max(peerWeight + me.weight, 1);
+  const groupAfter = Math.max(peerWeight + weight, 1);
+  const inGroup = new Set(peers.map((p) => p.tenant_id));
+  return tenants.map((t) =>
+    t.tenant_id === tenantId
+      ? { ...t, weight, expected_slots: me.weight > 0 ? (me.expected_slots * weight * groupBefore) / (me.weight * groupAfter) : me.expected_slots }
+      : inGroup.has(t.tenant_id)
+        ? { ...t, expected_slots: (t.expected_slots * groupBefore) / groupAfter }
+        : t,
+  );
+}
+
+/**
+ * The live view with weights just saved on this page applied, until the
+ * scheduler reports them itself: it takes a tenant's new weight with that
+ * tenant's next request, a few seconds later on a busy pool. Pools are
+ * re-split as {@link reweighted} does; the aggregated rows only change weight.
+ */
+export function withSavedWeights(view: FairshareLiveView | undefined, saved: Record<string, number>): FairshareLiveView | undefined {
+  const ids = Object.keys(saved);
+  if (!view || ids.length === 0) return view;
+  const apply = (tenants: TenantFairshareView[]) => ids.reduce((rows, id) => reweighted(rows, id, saved[id]), tenants);
+  return {
+    ...view,
+    tenants: view.tenants.map((t) => (t.tenant_id in saved ? { ...t, weight: saved[t.tenant_id] } : t)),
+    pools: view.pools?.map((p) => ({ ...p, tenants: apply(p.tenants) })),
+  };
+}
+
+/** The saved weights the live view does not report yet; a tenant it no longer lists is dropped. */
+export function pendingWeights(view: FairshareLiveView | undefined, saved: Record<string, number>): Record<string, number> {
+  if (!view) return saved;
+  const rows = view.pools ? view.pools.flatMap((p) => p.tenants) : view.tenants;
+  return Object.fromEntries(Object.entries(saved).filter(([id, weight]) => rows.some((t) => t.tenant_id === id && t.weight !== weight)));
 }
 
 export interface GroupShareRow {

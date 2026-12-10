@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FairshareLiveView, GroupFairshareView, KeyFairshareView, ModelRoute, TenantFairshareView } from "@/lib/obleth";
-import { buildPoolRows, groupShares, keyRowLabel, nextInLine, poolState, poolTenantRows, previewTenantWeight, tenantPools, whyWaiting } from "./fairshare-model";
+import { buildPoolRows, groupShares, keyRowLabel, nextInLine, pendingWeights, poolState, poolTenantRows, previewTenantWeight, tenantPools, whyWaiting, withSavedWeights } from "./fairshare-model";
 
 const tenant = (id: string, o: Partial<TenantFairshareView> = {}): TenantFairshareView => ({
   tenant_id: id, name: id, fairshare_group: "research", weight: 100, in_flight: 0, queued: 0,
@@ -134,6 +134,17 @@ describe("weight previews", () => {
     const rows = poolTenantRows(pool);
     expect(rows.find((r) => r.tenant.name === "lab")?.share).toBe(p.from);
     expect([p.from, p.to]).toEqual([2, 3]);
+  });
+
+  it("applies a saved weight until the scheduler reports it", () => {
+    const v = withSavedWeights(view(kimi), { "cs-teaching": 200 })!;
+    const row = v.pools![0].tenants.find((t) => t.name === "cs-teaching")!;
+    expect(row.weight).toBe(200);
+    expect(row.expected_slots).toBeCloseTo(17.04);
+    expect(v.tenants.find((t) => t.name === "cs-teaching")!.weight).toBe(200);
+    expect(pendingWeights(view(kimi), { "cs-teaching": 200 })).toEqual({ "cs-teaching": 200 });
+    const caughtUp = kimi.map((t) => (t.name === "cs-teaching" ? { ...t, weight: 200 } : t));
+    expect(pendingWeights(view(caughtUp), { "cs-teaching": 200 })).toEqual({});
   });
 
   it("changes nothing where the tenant is its group's only active one", () => {
