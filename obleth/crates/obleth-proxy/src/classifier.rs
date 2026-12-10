@@ -95,6 +95,7 @@ impl Classifier {
     /// Returns no answer (`Classified::default()`) on timeout or transport
     /// error, and no answer for a question whose reply was not one of its
     /// labels; callers settle the rest from the heuristics.
+    #[cfg(test)]
     pub async fn classify(
         &self,
         http: &reqwest::Client,
@@ -107,9 +108,11 @@ impl Classifier {
             .0
     }
 
-    /// [`Classifier::classify`], and how the call went: answered, timed out
-    /// or failed, how long it took, and whether the result came from the
-    /// cache.
+    /// Ask `brain` how hard `prompt` is and which of `available_tags` it is
+    /// about, and say how the call went: answered, timed out or failed, how
+    /// long it took, and whether the result came from the cache. No answer
+    /// (`Classified::default()`) on timeout, transport error or a reply that
+    /// was not one of a question's labels.
     ///
     /// Concurrent classifications of one prompt share one brain call, so a
     /// slower duplicate cannot time out after the first answered and cache
@@ -289,7 +292,7 @@ impl Classifier {
 
     /// p(yes) that `message` says the previous answer was wrong, did not
     /// work, or missed what was asked; `None` when the brain gave no usable
-    /// answer. Bounded by the same timeout as [`Classifier::classify`].
+    /// answer. Bounded by the same timeout as [`Classifier::classify_run`].
     pub async fn complaint(
         &self,
         http: &reqwest::Client,
