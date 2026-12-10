@@ -1136,7 +1136,7 @@ async fn run_pipeline(
         None => model_visible(allowed_models_for(&resolved), &model),
     };
     if !permitted {
-        return error_json(StatusCode::FORBIDDEN, "model not permitted for tenant");
+        return model_not_permitted(&state, &resolved, &client);
     }
 
     // ---- request fields the model refuses ----
@@ -4763,6 +4763,18 @@ pub(crate) fn ip_not_allowed_response(
     (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
 }
 
+/// `403 model not permitted for tenant`, for a model the tenant's model list
+/// leaves out, recorded in the `key_rejections` ledger like the post-auth
+/// gates' refusals. Every endpoint that checks the model list answers with it.
+pub(crate) fn model_not_permitted(
+    state: &AppState,
+    resolved: &ResolvedKey,
+    client: &crate::client::ClientInfo,
+) -> Response<Body> {
+    record_key_rejection(state, resolved, client, KeyRejectionReason::ModelNotAllowed);
+    error_json(StatusCode::FORBIDDEN, "model not permitted for tenant")
+}
+
 /// Note a refused use of a real key in the `key_rejections` ledger. Never
 /// waits: the sink folds it into the current window in memory. Gateway-owned
 /// probe keys and work the gateway runs itself are not client uses.
@@ -6711,7 +6723,9 @@ mod lifecycle_tests {
             .find("serve_variant(&state.variant_cache,r,&model)")
             .expect("variant resolution");
         let gate = h.find("crate::lifecycle::gate(").expect("lifecycle gate");
-        let allow = h.find("modelnotpermittedfortenant").expect("allowlist");
+        let allow = h
+            .find("returnmodel_not_permitted(&state,&resolved,&client);")
+            .expect("allowlist");
         let pool = h
             .find("letadmitted=matchBox::pin(admit(&state,Admit{")
             .expect("admission pool");
@@ -6728,7 +6742,9 @@ mod lifecycle_tests {
     #[test]
     fn rejected_request_fields_are_refused_before_anything_is_sent() {
         let h = squash(handler());
-        let allow = h.find("modelnotpermittedfortenant").expect("allowlist");
+        let allow = h
+            .find("returnmodel_not_permitted(&state,&resolved,&client);")
+            .expect("allowlist");
         let check = h
             .find("obleth_config::rejected_request_field(&json,&r.rejected_request_fields)")
             .expect("rejected field check");

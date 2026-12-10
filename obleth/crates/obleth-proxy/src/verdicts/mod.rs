@@ -1012,7 +1012,7 @@ async fn handler_inner(
                 .iter()
                 .any(|m| m == &model || family.as_deref() == Some(m.as_str()))
             {
-                return error_json(StatusCode::FORBIDDEN, "model not permitted for tenant");
+                return proxy::model_not_permitted(&state, &resolved, &client);
             }
         }
     }

@@ -186,7 +186,7 @@ async fn handle(
         Ok(r) => r,
         Err(msg) => return error_json(StatusCode::BAD_REQUEST, &msg),
     };
-    let route = match pick_tool(state, &resolved, tool.or(request.tool.take())).await {
+    let route = match pick_tool(state, &resolved, &client, tool.or(request.tool.take())).await {
         Ok(route) => route,
         Err(resp) => return resp,
     };
@@ -352,6 +352,7 @@ fn tool_names(candidates: &[Candidate], allowed: Option<&[String]>) -> Vec<Strin
 async fn pick_tool(
     state: &AppState,
     resolved: &ResolvedKey,
+    client: &crate::client::ClientInfo,
     name: Option<String>,
 ) -> Result<Arc<ResolvedModel>, Response<Body>> {
     let name = match name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
@@ -408,10 +409,7 @@ async fn pick_tool(
         &route,
         crate::proxy::variant_called(&route, &name),
     ) {
-        return Err(error_json(
-            StatusCode::FORBIDDEN,
-            "model not permitted for tenant",
-        ));
+        return Err(crate::proxy::model_not_permitted(state, resolved, client));
     }
     Ok(route)
 }

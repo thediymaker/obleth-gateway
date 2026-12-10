@@ -2282,7 +2282,8 @@ pub struct KeyRejectionAgg {
     #[schema(value_type = String)]
     pub tenant_id: Uuid,
     pub tenant_name: String,
-    /// `disabled`, `ip_not_allowed`, `tenant_inactive` or `outside_hours`.
+    /// `disabled`, `ip_not_allowed`, `tenant_inactive`, `outside_hours` or
+    /// `model_not_allowed`.
     pub reason: String,
     /// Empty once the address's retention has passed.
     pub client_ip: String,
@@ -2363,8 +2364,9 @@ pub struct KeyRejections {
 }
 
 /// Refused uses of real keys in the window (disabled, used from outside
-/// their allowed networks, or their tenant suspended or outside its access
-/// hours), per key, reason, address and country.
+/// their allowed networks, their tenant suspended or outside its access
+/// hours, or for a model their tenant's list leaves out), per key, reason,
+/// address and country.
 pub async fn query_key_rejections(
     client: &clickhouse::Client,
     q: &KeyWatchQuery,

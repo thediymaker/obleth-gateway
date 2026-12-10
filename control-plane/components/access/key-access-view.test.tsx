@@ -89,14 +89,16 @@ describe("Key access", () => {
     expect(text).toContain("python-requests/2.32");
   });
 
-  it("names refusals for a tenant's access hours and status", async () => {
-    const data = { ...initial, rejections: [{ ...rejection, reason: "outside_hours" }, { ...rejection, client_ip: "203.0.113.10", reason: "tenant_inactive" }] };
+  it("names refusals for a tenant's access hours, status and model list", async () => {
+    const data = { ...initial, rejections: [{ ...rejection, reason: "outside_hours" }, { ...rejection, client_ip: "203.0.113.10", reason: "tenant_inactive" }, { ...rejection, client_ip: "203.0.113.11", reason: "model_not_allowed" }] };
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => data }) as Response));
     await render(data);
     const text = host.textContent ?? "";
     expect(text).toContain("Outside access hours");
     expect(text).toContain("Tenant suspended or archived");
+    expect(text).toContain("Model not on its tenant's list");
     expect(text).not.toContain("outside_hours");
+    expect(text).not.toContain("model_not_allowed");
   });
 
   it("pages a long refused list instead of cutting it off", async () => {
