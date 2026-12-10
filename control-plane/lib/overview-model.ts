@@ -92,11 +92,6 @@ export function healthState(row: ModelHealthSummary | undefined, now = Date.now(
   return "unknown";
 }
 
-export function isBenchmarkRoute(model: Pick<ModelRoute, "model_name" | "upstream_model" | "api_base">) {
-  const s = [model.model_name, model.upstream_model, model.api_base].join(" ").toLowerCase();
-  return s.includes("benchmark") || s.includes("mock-model") || s.includes("mock-backend");
-}
-
 export interface FleetTile {
   id: string;
   name: string;
@@ -129,7 +124,7 @@ export function buildFleet(
   const healthById = new Map(health.map((h) => [h.model_id, h]));
   const usageByName = new Map(usage.map((u) => [u.model, u]));
   const tiles = models
-    .filter((m) => m.enabled && !isBenchmarkRoute(m))
+    .filter((m) => m.enabled)
     .map<FleetTile>((m) => {
       const row = healthById.get(m.id);
       const state = healthState(row, now);

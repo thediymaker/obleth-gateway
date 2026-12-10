@@ -16,7 +16,7 @@ import type {
   ReasoningMode,
   UsageModelAgg,
 } from "@/lib/obleth";
-import { healthState, isBenchmarkRoute, type HealthState } from "@/lib/overview-model";
+import { healthState, type HealthState } from "@/lib/overview-model";
 import { dateLabel, money, perMillion } from "@/lib/format";
 import { poolOccupancy } from "@/lib/occupancy";
 import { parseTagLevel, TAG_LEVEL_LABELS } from "@/lib/utils";
@@ -239,11 +239,9 @@ export interface ModelFilters {
   group: TypeGroup | "all";
   status: StatusFilter;
   runs: RunsOn | "all";
-  /** Benchmark and mock routes stay out of the way unless asked for. */
-  benchmarks: boolean;
 }
 
-export const EMPTY_FILTERS: ModelFilters = { query: "", group: "all", status: "all", runs: "all", benchmarks: false };
+export const EMPTY_FILTERS: ModelFilters = { query: "", group: "all", status: "all", runs: "all" };
 
 /** Name, alias, variant, upstream, description or tag: every word of the query must match one of them. */
 export function matchesQuery(model: ModelRoute, query: string): boolean {
@@ -257,7 +255,6 @@ export function matchesQuery(model: ModelRoute, query: string): boolean {
 
 export function filterRows(rows: ModelRow[], f: ModelFilters): ModelRow[] {
   return rows.filter((r) => {
-    if (!f.benchmarks && isBenchmarkRoute(r.model)) return false;
     if (f.group !== "all" && r.group !== f.group) return false;
     if (f.runs !== "all" && r.runs !== f.runs) return false;
     if (f.status === "attention" && !(r.status === "down" || (r.cap > 0 && r.queued > 0))) return false;

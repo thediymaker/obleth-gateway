@@ -35,12 +35,14 @@ describe("pools", () => {
 
   it("lists every enabled model, fullest first, from the snapshot or its configured size", () => {
     const rows = buildPoolRows(
-      [route("idle"), route("kimi"), route("busy", { max_in_flight: 10 }), route("off", { enabled: false }), route("mock-model-x")],
-      view(kimi, { model_in_flight: { busy: 9 } }),
+      [route("idle"), route("kimi"), route("busy", { max_in_flight: 10 }), route("off", { enabled: false }), route("benchmark-endpoint", { max_in_flight: 4 })],
+      view(kimi, { model_in_flight: { busy: 9, "benchmark-endpoint": 4 }, model_queued: { "benchmark-endpoint": 2 } }),
     );
-    expect(rows.map((r) => [r.model, r.state])).toEqual([["kimi", "full"], ["busy", "busy"], ["idle", "idle"]]);
+    // A model is a pool whatever its name: one whose queue counts is listed.
+    expect(rows.map((r) => [r.model, r.state])).toEqual([["kimi", "full"], ["benchmark-endpoint", "full"], ["busy", "busy"], ["idle", "idle"]]);
     expect(rows[0]).toMatchObject({ inFlight: 64, cap: 64, queued: 23, tenants: 5 });
-    expect(rows[1]).toMatchObject({ inFlight: 9, cap: 10, tenants: 0 });
+    expect(rows[1]).toMatchObject({ inFlight: 4, cap: 4, queued: 2 });
+    expect(rows[2]).toMatchObject({ inFlight: 9, cap: 10, tenants: 0 });
   });
 
   it("marks a model with no servers as such and lists it after the idle pools", () => {

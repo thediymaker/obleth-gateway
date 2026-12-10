@@ -145,9 +145,8 @@ describe("finding a model in the list", () => {
     expect(names("nothing-like-it")).toEqual([]);
   });
 
-  it("hides benchmark routes unless asked", () => {
-    expect(filterRows(rows, EMPTY_FILTERS).map((r) => r.name)).not.toContain("benchmark-endpoint-1");
-    expect(filterRows(rows, { ...EMPTY_FILTERS, benchmarks: true }).map((r) => r.name)).toContain("benchmark-endpoint-1");
+  it("lists a model whatever its name, upstream or address says", () => {
+    expect(filterRows(rows, EMPTY_FILTERS).map((r) => r.name)).toContain("benchmark-endpoint-1");
   });
 
   it("filters by type, status and where it runs", () => {
@@ -161,7 +160,7 @@ describe("finding a model in the list", () => {
     const sorted = sortRows(filterRows(rows, EMPTY_FILTERS), "busiest").map((r) => r.name);
     expect(sorted[0]).toBe("flux-2");
     expect(sorted.at(-1)).toBe("gemma4");
-    expect(sortRows(filterRows(rows, EMPTY_FILTERS), "name").map((r) => r.name)).toEqual(["flux-2", "gemma4", "glm-5-3", "kimi-k2-7-code"]);
+    expect(sortRows(filterRows(rows, EMPTY_FILTERS), "name").map((r) => r.name)).toEqual(["benchmark-endpoint-1", "flux-2", "gemma4", "glm-5-3", "kimi-k2-7-code"]);
   });
 });
 

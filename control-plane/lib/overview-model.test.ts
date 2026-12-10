@@ -41,14 +41,14 @@ describe("window comparisons", () => {
 
 describe("buildFleet", () => {
   it("puts failing models first, then full pools, then the busiest", () => {
-    const models = [model("idle"), model("busy"), model("down"), model("full"), model("new"), model("off", { enabled: false }), model("mock-model-a")];
+    const models = [model("idle"), model("busy"), model("down"), model("full"), model("new"), model("off", { enabled: false }), model("benchmark-endpoint")];
     const fleet = buildFleet(
       models,
       [health("idle", "healthy"), health("busy", "healthy"), health("down", "unhealthy"), health("full", "healthy")],
       fairshare({ model_in_flight: { busy: 6, full: 8 }, model_queued: { full: 3 } }),
       [{ model: "idle", requests: 50, p50_ttft_ms: 200 } as UsageModelAgg],
     );
-    expect(fleet.map((t) => t.name)).toEqual(["down", "full", "busy", "idle", "new"]);
+    expect(fleet.map((t) => t.name)).toEqual(["down", "full", "busy", "idle", "benchmark-endpoint", "new"]);
     expect(fleet[0].attention).toBe("down");
     expect(fleet[1]).toMatchObject({ attention: "full", inFlight: 8, cap: 8, queued: 3 });
     expect(fleet.find((t) => t.name === "new")?.health).toBe("unknown");

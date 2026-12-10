@@ -9,7 +9,6 @@ import type {
   TenantFairshareView,
 } from "@/lib/obleth";
 import { isAboveShare, isWaitingBelowShare, shareSlots, slotsAboveShare, wholeShares } from "@/lib/fairshare";
-import { isBenchmarkRoute } from "@/lib/overview-model";
 import { poolOccupancy } from "@/lib/occupancy";
 import { clockSeconds, formatNumber } from "@/lib/format";
 
@@ -249,7 +248,7 @@ export function buildPoolRows(models: ModelRoute[], view: FairshareLiveView | un
   // says so instead of reading as idle capacity.
   const noServers = new Set(view?.models_without_servers ?? []);
   const rows = models
-    .filter((m) => m.enabled && !isBenchmarkRoute(m))
+    .filter((m) => m.enabled)
     .map<PoolRow>((m) => {
       const occ = poolOccupancy(m.model_name, m, view, discovery);
       const pool = byName.get(m.model_name);
