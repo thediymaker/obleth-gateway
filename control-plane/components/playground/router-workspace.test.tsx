@@ -163,6 +163,66 @@ describe("RouterWorkspace", () => {
     expect(setAutoRouterSettingsAction).not.toHaveBeenCalled();
   });
 
+  it("shows no pick while there is no prompt, though the gateway answers one", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as SimulateRouteRequest;
+      calls.push(body);
+      return new Response(JSON.stringify({ ...makeExplain(body), chosen: "model-a" }), { status: 200 });
+    }));
+    const prompt = host.querySelector<HTMLTextAreaElement>('[aria-label="Prompt"]')!;
+    await act(async () => setNativeValue(prompt, "x"));
+    await act(async () => setNativeValue(prompt, ""));
+    await flush();
+    expect(host.textContent).toContain("Matches live"); // the weights still load
+    expect(host.textContent).not.toContain("routes this to");
+    expect(host.textContent).toContain("Enter a prompt above");
+    // Nothing to classify: the classifier is not asked about a blank prompt.
+    expect(calls.every((c) => !c.classify)).toBe(true);
+  });
+
+  it("clears the old pick while a new prompt is routed", async () => {
+    const prompt = host.querySelector<HTMLTextAreaElement>('[aria-label="Prompt"]')!;
+    await act(async () => setNativeValue(prompt, "Summarize this contract"));
+    await flush();
+    expect(host.textContent).toContain("auto routes this to");
+
+    // The next answers take their time, as a classifier call does.
+    let release: () => void = () => {};
+    const gate = new Promise<void>((r) => { release = r; });
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as SimulateRouteRequest;
+      await gate;
+      return new Response(JSON.stringify({ ...makeExplain(body), chosen: "model-b" }), { status: 200 });
+    }));
+    await act(async () => setNativeValue(prompt, "Prove that there are infinitely many primes"));
+    expect(host.textContent).not.toContain("model-a");
+    await flush();
+    expect(host.textContent).not.toContain("routes this to");
+    expect(host.textContent).toContain("Routing this prompt");
+    await act(async () => { release(); await new Promise((r) => setTimeout(r, 20)); });
+    expect(host.textContent).toContain("auto routes this to");
+    expect(host.textContent).toContain("model-b");
+  });
+
+  it("says when the classifier timed out and the keyword heuristic decided", async () => {
+    vi.stubGlobal("fetch", vi.fn(async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string) as SimulateRouteRequest;
+      const explain: RouteExplainView = {
+        ...makeExplain(body),
+        classifier_ms: 601,
+        classifier: { outcome: "timed_out", ms: 601, timeout_ms: 600, cached: false },
+      };
+      return new Response(JSON.stringify(explain), { status: 200 });
+    }));
+    const prompt = host.querySelector<HTMLTextAreaElement>('[aria-label="Prompt"]')!;
+    await act(async () => setNativeValue(prompt, "Summarize this contract"));
+    await flush();
+    const status = [...host.querySelectorAll('[role="status"]')].map((n) => n.textContent).join(" ");
+    expect(status).toContain("The classifier timed out after 600 ms");
+    expect(status).toContain("keyword heuristic");
+    expect(host.textContent).toContain("Classifier timed out");
+  });
+
   it("debounces slider drags instead of firing a request per change", async () => {
     await flush();
     calls = [];
