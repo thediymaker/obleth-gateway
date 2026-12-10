@@ -572,6 +572,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 1,
                 used_prefill: false,
+                used_no_think: false,
                 used_splice: false,
             }),
             start_ms: 0,

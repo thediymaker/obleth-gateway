@@ -79,6 +79,26 @@ fn remember_think_prefill(model: &str) {
     }
 }
 
+/// Models observed to answer only with thinking switched off in the chat
+/// template (see [`prompt::build_body_no_think`]): their template rewrites the
+/// empty think block, so the backend refuses the prefill, but reads
+/// `enable_thinking`. Learned and bounded exactly like [`THINK_PREFILL`].
+static THINKING_OFF: std::sync::LazyLock<std::sync::RwLock<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashSet::new()));
+
+fn needs_thinking_off(model: &str) -> bool {
+    THINKING_OFF
+        .read()
+        .map(|s| s.contains(model))
+        .unwrap_or(false)
+}
+
+fn remember_thinking_off(model: &str) {
+    if let Ok(mut s) = THINKING_OFF.write() {
+        s.insert(model.to_string());
+    }
+}
+
 /// Models observed to need the harmony completions splice (see
 /// [`prompt::build_body_spliced`]): their reasoning lives in harmony channels
 /// (gpt-oss), so the plain chat call's first token is the `<|channel|>`
@@ -139,6 +159,8 @@ enum Variant {
     Plain,
     /// [`prompt::build_body_prefilled`].
     Prefill,
+    /// [`prompt::build_body_no_think`].
+    NoThink,
     /// [`prompt::build_body_spliced`], sent to `/v1/completions`.
     Splice,
     /// [`prompt::build_body_continued`] after this first letter, without
@@ -146,6 +168,9 @@ enum Variant {
     Continue(char, bool),
     /// [`prompt::build_body_spliced_continued`] after this first letter.
     SpliceContinue(char),
+    /// [`prompt::build_body_continued`] after this first letter, with thinking
+    /// switched off in the chat template.
+    NoThinkContinue(char),
 }
 
 impl Variant {
@@ -168,6 +193,9 @@ impl QuestionCall {
             Variant::Prefill => {
                 prompt::build_body_prefilled(&p.upstream_model, &p.system, &self.user, &p.images)
             }
+            Variant::NoThink => {
+                prompt::build_body_no_think(&p.upstream_model, &p.system, &self.user, &p.images)
+            }
             Variant::Splice => prompt::build_body_spliced(&p.upstream_model, &p.system, &self.user),
             Variant::Continue(first, think) => prompt::build_body_continued(
                 &p.upstream_model,
@@ -183,6 +211,16 @@ impl QuestionCall {
                 &self.user,
                 first,
             ),
+            Variant::NoThinkContinue(first) => {
+                prompt::with_thinking_off(prompt::build_body_continued(
+                    &p.upstream_model,
+                    &p.system,
+                    &self.user,
+                    &p.images,
+                    false,
+                    first,
+                ))
+            }
         }
     }
 
@@ -284,6 +322,8 @@ pub(crate) struct QuestionSuccess {
     pub output_tokens: u32,
     /// The answer came from the empty-think prefill variant.
     pub used_prefill: bool,
+    /// The answer came with thinking switched off in the chat template.
+    pub used_no_think: bool,
     /// The answer came from the harmony `/v1/completions` splice variant.
     pub used_splice: bool,
 }
@@ -294,15 +334,17 @@ pub(crate) struct QuestionSuccess {
 /// byte-identical prompt prefix, and scattering them across replicas would
 /// re-prefill the state on each one instead of hitting the prefix cache.
 ///
-/// Reasoning models get one adaptive retry: when the plain call succeeds but
+/// Reasoning models get an adaptive retry: when the plain call succeeds but
 /// none of its top tokens is an answer label, the failing attempt's own top
 /// token says which envelope the scratchpad lives in. A harmony control token
 /// (`<|channel|>` — gpt-oss) sends the question to `/v1/completions` with a
 /// hand-rendered harmony prompt ending in the open final channel; anything
-/// else (think-style prose) retries with the empty-think prefill. A success
-/// teaches [`HARMONY_SPLICE`] or [`THINK_PREFILL`] respectively, so later
-/// requests on this `model` skip the doomed plain attempt. Usage of both
-/// attempts is billed.
+/// else (think-style prose) retries with the empty-think prefill and, when the
+/// backend refuses that or the model still gives no label, once more with
+/// thinking switched off in the chat template. A success teaches
+/// [`HARMONY_SPLICE`], [`THINK_PREFILL`] or [`THINKING_OFF`] respectively, so
+/// later requests on this `model` skip the doomed attempts. Usage of every
+/// attempt the backend answered is billed.
 pub(crate) async fn fan_out(
     http: &reqwest::Client,
     url: &str,
@@ -314,6 +356,7 @@ pub(crate) async fn fan_out(
 ) -> Vec<QuestionOutcome> {
     let splice_known = needs_harmony_splice(model);
     let prefill_known = needs_think_prefill(model);
+    let thinking_off_known = needs_thinking_off(model);
     let splice_url = completions_url(url);
     let splice_url = splice_url.as_str();
     let futures = calls.into_iter().map(|call| async move {
@@ -334,9 +377,12 @@ pub(crate) async fn fan_out(
             }
         };
         let splice_first = splice_known && call.can_splice();
-        let prefill_first = !splice_first && prefill_known;
+        let no_think_first = !splice_first && thinking_off_known;
+        let prefill_first = !splice_first && !no_think_first && prefill_known;
         let (first_url, first_variant) = if splice_first {
             (splice_url, Variant::Splice)
+        } else if no_think_first {
+            (url, Variant::NoThink)
         } else if prefill_first {
             (url, Variant::Prefill)
         } else {
@@ -354,67 +400,68 @@ pub(crate) async fn fan_out(
         .await;
         if let Ok(success) = &mut result {
             success.used_prefill = prefill_first;
+            success.used_no_think = no_think_first;
             success.used_splice = splice_first;
         }
-        if !prefill_first && !splice_first {
+        if first_variant == Variant::Plain {
             // Sub-threshold label mass on a *successful* plain call is the
             // reasoning-model signature: the first token is scratchpad prose
             // or a channel opener (possibly leaking a label at ~1e-4). Try
-            // once more past the scratchpad before settling.
+            // past the scratchpad before settling.
             let no_label = matches!(&result, Ok(s) if in_set_of(s) < MIN_IN_SET_MASS);
             if no_label {
                 let plain = result.expect("checked Ok above");
-                let harmony = answers::top_entry_is_control_token(&plain.entries);
-                let retry = if harmony {
-                    call.can_splice().then_some((splice_url, Variant::Splice))
-                } else {
-                    Some((url, Variant::Prefill))
-                };
-                result = match retry {
-                    // A harmony model asked about images: there is no splice
-                    // to retry with, so the plain result (and its "no
+                let retries: &[Variant] = if answers::top_entry_is_control_token(&plain.entries) {
+                    // A harmony model asked about images has no splice to
+                    // retry with, so the plain result (and its "no
                     // recognizable answer label" error) stands.
-                    None => Ok(plain),
-                    Some((retry_url, variant)) => {
-                        match one_call(http, retry_url, api_key, headers, &call, variant, timeout)
-                            .await
-                        {
-                            Ok(mut retried) => {
-                                let retried_mass = in_set_of(&retried);
-                                if retried_mass >= MIN_IN_SET_MASS {
-                                    if harmony {
-                                        remember_harmony_splice(model);
-                                    } else {
-                                        remember_think_prefill(model);
-                                    }
-                                }
-                                // Keep whichever attempt actually carried
-                                // answer mass; bill both either way — both
-                                // calls really ran.
-                                if retried_mass > in_set_of(&plain) {
-                                    retried.input_tokens =
-                                        retried.input_tokens.saturating_add(plain.input_tokens);
-                                    retried.output_tokens =
-                                        retried.output_tokens.saturating_add(plain.output_tokens);
-                                    retried.used_prefill = !harmony;
-                                    retried.used_splice = harmony;
-                                    Ok(retried)
-                                } else {
-                                    let mut plain = plain;
-                                    plain.input_tokens =
-                                        plain.input_tokens.saturating_add(retried.input_tokens);
-                                    plain.output_tokens =
-                                        plain.output_tokens.saturating_add(retried.output_tokens);
-                                    Ok(plain)
-                                }
-                            }
-                            // Keep the plain result: its label mass (or the
-                            // clearer "no recognizable answer label" error)
-                            // stands, and its usage is still billed.
-                            Err(_) => Ok(plain),
-                        }
+                    if call.can_splice() {
+                        &[Variant::Splice]
+                    } else {
+                        &[]
                     }
+                } else {
+                    // Templates that keep an assistant `<think></think>`
+                    // as written take the prefill; those that rewrite it
+                    // (Qwen3's) make vLLM refuse it, and read
+                    // `enable_thinking` instead.
+                    &[Variant::Prefill, Variant::NoThink]
                 };
+                // Keep whichever attempt carried the most answer mass; bill
+                // every attempt the backend answered — those calls really ran.
+                let (mut input_tokens, mut output_tokens) =
+                    (plain.input_tokens, plain.output_tokens);
+                let mut best = plain;
+                for &variant in retries {
+                    let retry_url = if variant.is_splice() { splice_url } else { url };
+                    // A refused or failed retry leaves the best result so far
+                    // (and its "no recognizable answer label" error) standing.
+                    let Ok(mut retried) =
+                        one_call(http, retry_url, api_key, headers, &call, variant, timeout).await
+                    else {
+                        continue;
+                    };
+                    input_tokens = input_tokens.saturating_add(retried.input_tokens);
+                    output_tokens = output_tokens.saturating_add(retried.output_tokens);
+                    let retried_mass = in_set_of(&retried);
+                    if retried_mass > in_set_of(&best) {
+                        retried.used_prefill = variant == Variant::Prefill;
+                        retried.used_no_think = variant == Variant::NoThink;
+                        retried.used_splice = variant == Variant::Splice;
+                        best = retried;
+                    }
+                    if retried_mass >= MIN_IN_SET_MASS {
+                        match variant {
+                            Variant::Splice => remember_harmony_splice(model),
+                            Variant::NoThink => remember_thinking_off(model),
+                            _ => remember_think_prefill(model),
+                        }
+                        break;
+                    }
+                }
+                best.input_tokens = input_tokens;
+                best.output_tokens = output_tokens;
+                result = Ok(best);
             }
         }
         // Two-letter codes on a vocabulary that splits them: the call above
@@ -428,15 +475,18 @@ pub(crate) async fn fan_out(
                         .into_iter()
                         .filter(|(_, m)| *m >= CONTINUE_MIN_MASS)
                         .collect();
-                let (cont_url, think, splice) = (
+                let (cont_url, think, splice, no_think) = (
                     if success.used_splice { splice_url } else { url },
                     success.used_prefill,
                     success.used_splice,
+                    success.used_no_think,
                 );
                 let continued =
                     futures_util::future::join_all(pending.iter().map(|&(first, _)| {
                         let variant = if splice {
                             Variant::SpliceContinue(first)
+                        } else if no_think {
+                            Variant::NoThinkContinue(first)
                         } else {
                             Variant::Continue(first, think)
                         };
@@ -551,6 +601,7 @@ async fn one_attempt(
             input_tokens,
             output_tokens,
             used_prefill: false,
+            used_no_think: false,
             used_splice: false,
         })
     };
@@ -1183,6 +1234,7 @@ async fn handler_inner(
                             "input_tokens": success.input_tokens,
                             "output_tokens": success.output_tokens,
                             "think_prefill": success.used_prefill,
+                            "thinking_off": success.used_no_think,
                             "harmony_splice": success.used_splice,
                         });
                         verdicts_map.insert(outcome.id.clone(), answer);
@@ -1201,6 +1253,7 @@ async fn handler_inner(
                             "input_tokens": success.input_tokens,
                             "output_tokens": success.output_tokens,
                             "think_prefill": success.used_prefill,
+                            "thinking_off": success.used_no_think,
                             "harmony_splice": success.used_splice,
                         });
                         verdicts_map.insert(outcome.id.clone(), answer);
@@ -1646,6 +1699,126 @@ mod tests {
             3,
             "prefill only on the second request"
         );
+    }
+
+    /// A Qwen3-style upstream on vLLM: the plain call thinks first; its chat
+    /// template rewrites an assistant `<think></think>` as
+    /// `<think>\n\n</think>\n\n`, so vLLM refuses the empty-think prefill with
+    /// 400; `chat_template_kwargs.enable_thinking: false` answers with labels.
+    /// Returns the URL, the hit count and every body received.
+    async fn serve_switchable_thinking_upstream() -> (
+        String,
+        Arc<AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    ) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (hits_c, bodies_c) = (hits.clone(), bodies.clone());
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let (hits, bodies) = (hits_c.clone(), bodies_c.clone());
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    bodies.lock().unwrap().push(body.clone());
+                    if body.get("continue_final_message") == Some(&serde_json::json!(true)) {
+                        return (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({"error": {"message":
+                                "continue_final_message is set but the final message does not \
+                                 appear in the chat after applying the chat template!"}})),
+                        );
+                    }
+                    let thinking_off = body.pointer("/chat_template_kwargs/enable_thinking")
+                        == Some(&serde_json::json!(false));
+                    let top = if thinking_off {
+                        serde_json::json!([
+                            {"token": " B", "logprob": -0.2},
+                            {"token": " A", "logprob": -1.8}
+                        ])
+                    } else {
+                        serde_json::json!([
+                            {"token": "Here", "logprob": -0.14},
+                            {"token": "Thinking", "logprob": -2.0}
+                        ])
+                    };
+                    (
+                        axum::http::StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": ""},
+                                "logprobs": {"content": [{
+                                    "token": "x", "logprob": -0.5, "top_logprobs": top
+                                }]},
+                                "finish_reason": "length"
+                            }],
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 1}
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/v1/chat/completions"), hits, bodies)
+    }
+
+    #[tokio::test]
+    async fn a_thinking_model_whose_template_refuses_the_prefill_answers_with_thinking_off() {
+        let (url, hits, bodies) = serve_switchable_thinking_upstream().await;
+        let http = reqwest::Client::new();
+        let outcomes = fan_out(
+            &http,
+            &url,
+            None,
+            &reqwest::header::HeaderMap::new(),
+            "switchable-thinking-model",
+            vec![call("q1", "first")],
+            Duration::from_secs(5),
+        )
+        .await;
+        let success = outcomes[0]
+            .result
+            .as_ref()
+            .expect("thinking off should answer");
+        let (masses, in_set) =
+            answers::label_masses(&success.entries, &call("q1", "x").labels, false);
+        assert!(
+            in_set > 0.5 && masses[1] > masses[0],
+            "{:?}",
+            success.entries
+        );
+        assert!(!success.used_prefill);
+        // Plain, then the refused prefill, then thinking off; the refused
+        // call has no usage, so two attempts are billed.
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(success.input_tokens, 200);
+        {
+            let sent = bodies.lock().unwrap();
+            let last = sent.last().unwrap();
+            assert_eq!(last["chat_template_kwargs"]["enable_thinking"], false);
+            assert!(last.get("continue_final_message").is_none());
+            assert_eq!(last["messages"].as_array().unwrap().len(), 2);
+        }
+
+        // The next request on that model goes straight to thinking off.
+        let outcomes = fan_out(
+            &http,
+            &url,
+            None,
+            &reqwest::header::HeaderMap::new(),
+            "switchable-thinking-model",
+            vec![call("q2", "second")],
+            Duration::from_secs(5),
+        )
+        .await;
+        let second = outcomes[0].result.as_ref().expect("second answers");
+        let (_, in_set) = answers::label_masses(&second.entries, &call("q2", "x").labels, false);
+        assert!(in_set > 0.5);
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "thinking off only");
     }
 
     /// A gpt-oss-style upstream: the chat endpoint deterministically answers
