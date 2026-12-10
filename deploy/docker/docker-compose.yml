@@ -290,7 +290,10 @@ services:
     # host. Bump COMPRESSOR_CPUS locally to taste. In production, throughput comes
     # from scaling HORIZONTALLY: many replicas each pinned to N cores behind the
     # Service — see the k8s chart (compressor.replicas / numThreads / resources /
-    # autoscaling), not one fat container.
+    # autoscaling), not one fat container. Docker refuses to create a container
+    # whose CPU limit is above the host's CPU count ("range of CPUs is from 0.01
+    # to 2.00, as there are only 2 CPUs available"), so on a host (or Docker
+    # Desktop VM) with fewer than 4 CPUs set COMPRESSOR_CPUS to at most that.
     cpus: ${COMPRESSOR_CPUS:-4}
     environment:
       COMPRESSOR_NUM_THREADS: ${COMPRESSOR_CPUS:-4}
