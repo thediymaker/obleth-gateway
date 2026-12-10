@@ -320,13 +320,24 @@ describe("tenant panel", () => {
     expect(panel()!.textContent).toContain("llama");
     expect(panel()!.textContent).toContain("over-share");
     mocks.save.mockResolvedValueOnce({ ok: false, error: "offline" });
-    await click("Apply weight");
+    await click("Save weight");
     expect(mocks.save).toHaveBeenCalledWith("below-share", 300);
     expect(panel()!.textContent).toContain("Could not save weight: offline");
     expect(input.value).toBe("300");
-    await click("Apply weight");
+    await click("Save weight");
     expect(mocks.invalidate).toHaveBeenCalledWith({ queryKey: ["fairshare-live"] });
     expect(panel()!.textContent).toContain("Weight saved: 300.");
+  });
+
+  it("names the weight button by its text and shows the preview under it, so typing moves no button", async () => {
+    await render();
+    await act(async () => button("below-share", host.querySelector('[aria-label="Tenants right now"]')!).click());
+    const save = button("Save weight", panel()!);
+    expect(save.hasAttribute("aria-label")).toBe(false);
+    expect(panel()!.querySelector('[data-testid="weight-preview"]')).toBeNull();
+    await type("Fairshare weight", "300");
+    const preview = panel()!.querySelector('[data-testid="weight-preview"]')!;
+    expect(save.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("sets and clears the per-model cap", async () => {

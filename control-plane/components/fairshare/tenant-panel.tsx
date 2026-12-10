@@ -123,9 +123,15 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
           <button type="button" aria-label="Increase weight" onClick={() => setDraft(String((validWeight ? weight : tenant.weight) + (weight >= 100 ? 50 : 10)))} className="flex h-9 w-9 items-center justify-center rounded-lg border border-border hover:bg-accent"><Plus className="h-3.5 w-3.5" /></button>
           {changed && <span className="text-[12.5px] text-muted-foreground">was <span className="font-mono line-through">{tenant.weight}</span></span>}
         </div>
+        <div className="flex items-center gap-2">
+          <button type="button" disabled={!changed || pending} onClick={saveWeight} className="inline-flex h-9 items-center rounded-lg border border-foreground bg-foreground px-3.5 text-[13px] font-medium text-background hover:bg-foreground/90 disabled:opacity-40">Save weight</button>
+          {changed && <button type="button" onClick={() => setDraft(String(tenant.weight))} className="inline-flex h-9 items-center rounded-lg border border-border px-3.5 text-[13px] hover:bg-accent">Reset</button>}
+        </div>
+        {status?.kind === "weight" && <p role={status.ok ? "status" : "alert"} className="text-xs text-secondary-foreground">{status.text}</p>}
         {!validWeight && <p className="text-xs text-muted-foreground">Weight is a whole number of at least 1.</p>}
+        {/* Under the buttons, so they stay where they are when this appears as you type. */}
         {changed && (
-          <div className="overflow-hidden rounded-[10px] border border-border">
+          <div data-testid="weight-preview" className="overflow-hidden rounded-[10px] border border-border">
             <div className="bg-background/60 px-3.5 py-2.5 text-[12.5px] text-secondary-foreground">Fair share if every tenant in the pool is busy, after this change:</div>
             {preview.length === 0 && <div className="border-t border-border px-3.5 py-2.5 text-[12.5px] text-muted-foreground">Not active in any pool right now, so nothing moves until it is.</div>}
             {preview.map((p) => (
@@ -144,11 +150,6 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
             )}
           </div>
         )}
-        <div className="flex items-center gap-2">
-          <button type="button" disabled={!changed || pending} onClick={saveWeight} aria-label="Apply weight" className="inline-flex h-9 items-center rounded-lg border border-foreground bg-foreground px-3.5 text-[13px] font-medium text-background hover:bg-foreground/90 disabled:opacity-40">Save weight</button>
-          {changed && <button type="button" onClick={() => setDraft(String(tenant.weight))} className="inline-flex h-9 items-center rounded-lg border border-border px-3.5 text-[13px] hover:bg-accent">Reset</button>}
-        </div>
-        {status?.kind === "weight" && <p role={status.ok ? "status" : "alert"} className="text-xs text-secondary-foreground">{status.text}</p>}
       </section>
 
       <section className="space-y-2">
