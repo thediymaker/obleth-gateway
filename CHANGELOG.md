@@ -4,7 +4,19 @@ The release workflow uses the matching `## vX.Y.Z` section below as the GitHub
 Release notes. Add a section here when cutting a release; if none exists, the
 workflow falls back to auto-generated notes.
 
-## Unreleased
+## v2.15.0
+
+A release of fixes from a pass over the whole product: the Fairshare pages show one whole-slot share everywhere and hold still under the pointer, Auto routing says when its classifier timed out and no longer caches that for five minutes, Verdicts answer on Qwen3-style thinking models, and a boon's prompt section joins the request's system message instead of adding a second one. Refusals for access hours, tenant status and the model list are recorded under Reports › Key access › Refused. Code snippets show the gateway's public address, Add tenant starts a new group, the chart's compressor schedules on a small cluster, and dashboard pages no longer fail to hydrate for a viewer outside UTC. Batches gains a Usage tab.
+
+> **Upgrade notes.**
+>
+> - **Set the gateway's public address if it is not the chart's ingress host.** Code snippets in the portal and the Playground use the new `controlPlane.publicBaseUrl` (`OBLETH_PUBLIC_BASE_URL`), which defaults to `http(s)://<ingress.host>` in the chart and `http://localhost:8088` in Compose; without one they show the address the browser used.
+> - **The compressor asks for one CPU.** Without autoscaling its pod is recreated once with the smaller request. Set `compressor.resources.requests.cpu: "4"` to keep the old reservation. On Docker Compose, `COMPRESSOR_CPUS` must not exceed the host's CPU count.
+> - **`key_rejections` has three more reasons:** `outside_hours`, `tenant_inactive` and `model_not_allowed`. A reader of the feed that lists the reasons it knows needs them added.
+> - **`POST /api/v1/tenants` with an unknown `fairshare_group` starts the group** at weight 100, where it failed on a foreign key before.
+> - **The tool loop's markers changed wording** and never carry raw arguments; a client that matched ``Searching `name`: {…}`` needs the new text.
+> - **Models with "benchmark" in their name, upstream or address are no longer hidden** on Overview, Fairshare and Models.
+> - No Postgres or ClickHouse schema changes.
 
 - **Request logs: an open request stays open, and the Key menu finds every key.** The side panel looked its request up in the list on every render, and the live list re-reads its newest 50 rows every 5 seconds, so on a busy gateway the row left the list within one poll and the panel closed by itself. The panel now keeps the request it was opened with, and the list holds still while one is open (so the row stays put and the up and down arrows keep stepping through its neighbours) and resumes when the panel closes. The Key menu was given the first 500 keys by name, so on a gateway with more its filter box answered "No options match" for any key past those. It now gets every key: a menu with more than 100 options draws the first 100, says how many there are, and its filter box searches them all. The same holds for every other menu in the dashboard. Dashboard only; no API change, no migration.
 
@@ -45,7 +57,6 @@ workflow falls back to auto-generated notes.
 - **The provisioner warms up a replica whose server has no `/models` route.** The warm-up first asked `GET /v1/models` for the served model and gave up when that failed, so a server without the route (the benchmark backend, some custom servers) was never warmed. When the server lists no models, the 1-token warm-up completion is now sent under the model's upstream name, or its gateway name when it has none.
 
 - **The chart's compressor asks for one CPU and may use four.** `compressor.resources` requested 4 whole CPUs, so on a small cluster the pod stayed Pending. The chart's values no longer set a CPU request: the pod asks for `1` (limits `4` / `2Gi`, memory request `1536Mi`), schedules anywhere and uses up to its four threads when the node has room. With `compressor.autoscaling` on it asks for its whole limit, as before, because the autoscaler's target is measured against the request. A `compressor.resources.requests.cpu` you set yourself is used as it is. With fewer cores, more scoring calls run past `compressor.timeoutMs` and that prose is sent whole.
-  - **Upgrade note:** without autoscaling the compressor pod is recreated once with the smaller request. Set `compressor.resources.requests.cpu: "4"` to keep the old reservation.
 
 - **A tenant's fair share is one whole number of slots everywhere the dashboard shows or compares it.** Badges and tiles used the fractional share while rows and bars used a rounded one ("3 running · fair share 3 · At share" over an above-share bar; preview "2.1 → 3, +0.9"). One largest-remainder split, the scheduler's, now gives shares that add up to the pool; rows, bars, Needs attention, the tenant tile and the weight preview all use it.
 
@@ -62,7 +73,6 @@ workflow falls back to auto-generated notes.
 - **A Verdicts result's request id opens the request in Request logs.** It was plain text.
 
 - **Code snippets show the gateway's public address.** The portal and the Playground's Get code used `OBLETH_PROXY_BASE_URL`, the dashboard's in-cluster address. They now use the new `OBLETH_PUBLIC_BASE_URL` (Helm `controlPlane.publicBaseUrl`, which defaults to the ingress host; Compose sets `http://localhost:8088`). Without it they use the address the browser used.
-  - **Upgrade note:** set `controlPlane.publicBaseUrl` when the gateway is published at another address than the chart's ingress host.
 
 - **The portal has no gateway-wide footer.** It showed the dashboard's footer, whose figures cover every tenant and whose route refuses portal users, so it read "24H Metrics unavailable".
 
