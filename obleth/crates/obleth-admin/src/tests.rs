@@ -2632,6 +2632,129 @@ async fn delete_key_is_a_502_when_the_eviction_fails() {
     );
 }
 
+/// A tenant made in, or moved to, a group that does not exist yet starts
+/// that group at weight 100, in the same write, and the new group is
+/// audited. A blank group name and a tenant name already taken are 4xx
+/// answers that say what is wrong, never a database error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_new_group_name_starts_the_group() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let group = format!("g-{}", Uuid::new_v4().simple());
+    let moved_to = format!("g-{}", Uuid::new_v4().simple());
+    // Dropped in reverse order: `second` takes the tenant before `fixture`
+    // removes the first group.
+    let mut fixture = GroupFixture {
+        store: t.store.clone(),
+        group: group.clone(),
+        tenants: Vec::new(),
+    };
+    let mut second = GroupFixture {
+        store: t.store.clone(),
+        group: moved_to.clone(),
+        tenants: Vec::new(),
+    };
+    let name = format!("t-{}", Uuid::new_v4());
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "POST",
+            "/api/v1/tenants",
+            serde_json::json!({ "name": name, "fairshare_group": group }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id: Uuid = body["id"]
+        .as_str()
+        .unwrap_or_default()
+        .parse()
+        .expect("tenant id");
+    fixture.tenants.push(id);
+    assert_eq!(body["fairshare_group"], group.as_str());
+    let groups = t.store.list_fairshare_groups().await.expect("list groups");
+    let made = groups.iter().find(|g| g.name == group).expect("group made");
+    assert_eq!(made.weight, 100);
+    let audited = t
+        .store
+        .list_audit_filtered(&obleth_store::AuditFilter {
+            entity_id: Some(group.clone()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("audit rows");
+    assert!(
+        audited.iter().any(|r| r.action == "create_fairshare_group"),
+        "{audited:?}"
+    );
+
+    // The tenant's own group setting does the same.
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "PUT",
+            &format!("/api/v1/tenants/{id}/group"),
+            serde_json::json!({ "fairshare_group": moved_to }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fairshare_group"], moved_to.as_str());
+    let groups = t.store.list_fairshare_groups().await.expect("list groups");
+    assert!(groups.iter().any(|g| g.name == moved_to && g.weight == 100));
+    second.tenants.push(id);
+    fixture.tenants.clear();
+
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "POST",
+            "/api/v1/tenants",
+            serde_json::json!({ "name": name, "fairshare_group": group }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert_eq!(error, format!("a tenant named `{name}` already exists"));
+
+    for blank in ["", "  "] {
+        let (status, body) = send(
+            &t.app,
+            json_request(
+                "POST",
+                "/api/v1/tenants",
+                serde_json::json!({
+                    "name": format!("t-{}", Uuid::new_v4()),
+                    "fairshare_group": blank,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fairshare_group"),
+            "{body}"
+        );
+    }
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "PUT",
+            &format!("/api/v1/tenants/{id}/group"),
+            serde_json::json!({ "fairshare_group": "" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
 /// Removes the group test's tenants and fairshare group on drop, including
 /// on a failed assertion. The store has no group delete, so the group row
 /// goes through the pool; tenants go first because they reference it.

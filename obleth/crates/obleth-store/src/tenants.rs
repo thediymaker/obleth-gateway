@@ -101,6 +101,28 @@ fn fairshare_group_from_row(row: &PgRow) -> Result<FairshareGroup> {
     })
 }
 
+/// The weight a group starts at when a tenant names it before it exists.
+pub const NEW_GROUP_WEIGHT: i64 = 100;
+
+/// Make `name` a fairshare group at [`NEW_GROUP_WEIGHT`] unless it already
+/// is one, inside the caller's transaction, so a tenant written in the same
+/// transaction can reference it. Returns the group when this call made it.
+async fn start_group_if_missing(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    name: &str,
+) -> Result<Option<FairshareGroup>> {
+    let row = sqlx::query(
+        "insert into fairshare_groups (name, weight) values ($1, $2)
+         on conflict (name) do nothing
+         returning name, weight, created_at, updated_at",
+    )
+    .bind(name)
+    .bind(NEW_GROUP_WEIGHT)
+    .fetch_optional(&mut **tx)
+    .await?;
+    row.as_ref().map(fairshare_group_from_row).transpose()
+}
+
 impl Store {
     pub async fn list_fairshare_groups(&self) -> Result<Vec<FairshareGroup>> {
         let rows = sqlx::query(
@@ -146,17 +168,34 @@ impl Store {
         id: Uuid,
         fairshare_group: &str,
     ) -> Result<Tenant> {
+        self.move_tenant_to_group(id, fairshare_group)
+            .await
+            .map(|(tenant, _)| tenant)
+    }
+
+    /// Move a tenant to `fairshare_group`, starting the group at
+    /// [`NEW_GROUP_WEIGHT`] when it does not exist yet, in one transaction.
+    /// Returns the tenant and the group when this call made it.
+    pub async fn move_tenant_to_group(
+        &self,
+        id: Uuid,
+        fairshare_group: &str,
+    ) -> Result<(Tenant, Option<FairshareGroup>)> {
         Self::guard_reserved_tenant(id)?;
+        let mut tx = self.pool.begin().await?;
+        let made = start_group_if_missing(&mut tx, fairshare_group).await?;
         let row = sqlx::query(&format!(
             "update tenants set fairshare_group = $2, updated_at = now() where id = $1
              returning {TENANT_COLUMNS}"
         ))
         .bind(id)
         .bind(fairshare_group)
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::NotFound)?;
-        tenant_from_row(&row)
+        let tenant = tenant_from_row(&row)?;
+        tx.commit().await?;
+        Ok((tenant, made))
     }
 
     // ---- tenants ---------------------------------------------------------
@@ -169,7 +208,32 @@ impl Store {
         max_in_flight: Option<i64>,
         fairshare_group: Option<&str>,
     ) -> Result<Tenant> {
+        self.create_tenant_in_group(
+            name,
+            weight,
+            tokens_per_minute,
+            max_in_flight,
+            fairshare_group,
+        )
+        .await
+        .map(|(tenant, _)| tenant)
+    }
+
+    /// Create a tenant in `fairshare_group` (`default` when `None`), starting
+    /// the group at [`NEW_GROUP_WEIGHT`] when it does not exist yet, in one
+    /// transaction. Returns the tenant and the group when this call made it.
+    /// A name already in use is a [`StoreError::Conflict`] that names it.
+    pub async fn create_tenant_in_group(
+        &self,
+        name: &str,
+        weight: i64,
+        tokens_per_minute: i64,
+        max_in_flight: Option<i64>,
+        fairshare_group: Option<&str>,
+    ) -> Result<(Tenant, Option<FairshareGroup>)> {
         let group = fairshare_group.unwrap_or("default");
+        let mut tx = self.pool.begin().await?;
+        let made = start_group_if_missing(&mut tx, group).await?;
         let row = sqlx::query(&format!(
             "insert into tenants (id, name, fairshare_group, weight, tokens_per_minute, max_in_flight)
              values ($1, $2, $3, $4, $5, $6)
@@ -180,9 +244,18 @@ impl Store {
         .bind(weight)
         .bind(tokens_per_minute.max(0))
         .bind(max_in_flight)
-        .fetch_one(&self.pool)
-        .await?;
-        tenant_from_row(&row)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if e.as_database_error().is_some_and(|d| d.is_unique_violation()) {
+                StoreError::Conflict(format!("a tenant named `{name}` already exists"))
+            } else {
+                e.into()
+            }
+        })?;
+        let tenant = tenant_from_row(&row)?;
+        tx.commit().await?;
+        Ok((tenant, made))
     }
 
     pub async fn list_tenants(&self) -> Result<Vec<Tenant>> {
