@@ -151,6 +151,13 @@ describe("VerdictsWorkspace", () => {
     expect(text).toContain("rid-7");
   });
 
+  it("links the request id to the request in Request logs", async () => {
+    render(session());
+    await clickRun();
+    const link = host.querySelector<HTMLAnchorElement>("a[href='/logs?requestId=rid-7']");
+    expect(link?.textContent).toBe("rid-7");
+  });
+
   it("shows the gateway's error message when the relay rejects the request", async () => {
     vi.stubGlobal(
       "fetch",
