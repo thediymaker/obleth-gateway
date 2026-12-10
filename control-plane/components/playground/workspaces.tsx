@@ -9,6 +9,7 @@ import { ActivityCards } from "@/components/charo/activity-launcher";
 import { CharoPanel } from "@/components/charo/charo-panel";
 import { useCharoStream, type ChatTurn } from "@/components/charo/use-charo-stream";
 import { uuid } from "@/lib/uuid";
+import { describeAutoWhy } from "@/lib/charo/auto-route";
 import type { ModelRoute } from "@/lib/obleth";
 import { acceptsImages } from "@/lib/models-model";
 import { cn } from "@/lib/utils";
@@ -23,9 +24,13 @@ import { SectionLabel } from "@/components/ui/section-label";
 type Stream = ReturnType<typeof useCharoStream>;
 
 /** Per-answer numbers pulled off the last assistant turn of a lane. */
-function turnStats(messages: ChatTurn[], model?: ModelRoute) {
+function turnStats(messages: ChatTurn[], lane: string, registry: (name: string) => ModelRoute | undefined) {
   const last = [...messages].reverse().find((m) => m.role === "assistant");
   if (!last) return null;
+  // On Automatic routing the answer comes from the model the gateway chose:
+  // name it, and price the answer by that model's list price.
+  const routedModel = lane === "auto" ? last.route?.model || last.trace?.model || undefined : undefined;
+  const model = registry(routedModel ?? lane);
   const m = last.metrics;
   const generating = m ? Math.max(0, m.totalMs - (m.ttftMs ?? 0)) : 0;
   const tps = m?.outputTokens && generating > 0 ? m.outputTokens / (generating / 1000) : undefined;
@@ -45,6 +50,8 @@ function turnStats(messages: ChatTurn[], model?: ModelRoute) {
     cost: traced ?? estimated,
     costEstimated: traced === undefined && estimated !== undefined,
     requestId: last.requestId,
+    routedModel,
+    routeWhy: lane === "auto" && last.route?.why ? describeAutoWhy(last.route.why) : undefined,
   };
 }
 type Stats = NonNullable<ReturnType<typeof turnStats>>;
@@ -233,7 +240,7 @@ export function UnifiedWorkspace({ storageKey, session, update, models, loading,
             )}
             {rows.map((row) => {
               const entries = [...row.answers];
-              const stats = new Map(entries.map(([i, msgs]) => [i, turnStats(msgs, registry(session.models[i]))]));
+              const stats = new Map(entries.map(([i, msgs]) => [i, turnStats(msgs, session.models[i], registry)]));
               const badges = rowBadges(stats);
               const asCards = entries.length > 1;
               return (
@@ -426,20 +433,27 @@ function Answer({ card, name, model, temperature, stream, messages, stats, badge
         : canRetry && <Button variant="ghost" size="icon" className="h-[30px] w-[30px] text-muted-foreground" title="Retry this response" aria-label="Retry this response" disabled={!stream.ready} onClick={() => void stream.retry()}><RotateCcw className="h-3.5 w-3.5" /></Button>)}
     </>
   );
+  // The dashboard's own requests are not traced, so this opens the request's
+  // row in Request logs (status, tokens, cost, timings), not a span timeline.
   const trace = stats?.requestId && (
-    <Link href={`/logs?requestId=${encodeURIComponent(stats.requestId)}`} className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-[3px] hover:text-foreground hover:underline">
-      <Activity className="h-3.5 w-3.5" />Trace
+    <Link href={`/logs?requestId=${encodeURIComponent(stats.requestId)}`} title="Open this request in Request logs" className="inline-flex items-center gap-1 text-xs text-muted-foreground underline-offset-[3px] hover:text-foreground hover:underline">
+      <Activity className="h-3.5 w-3.5" />Request log
     </Link>
   );
+  const routed = stats?.routedModel && (
+    <span className="truncate" title={stats.routeWhy ? `How the gateway read the request: ${stats.routeWhy}` : undefined}>→ {stats.routedModel}</span>
+  );
+  const why = stats?.routeWhy && <div className="text-[11.5px] text-muted-foreground">{stats.routeWhy}</div>;
   const body = <CharoPanel turns={messages} busy={stream.busy} actions={stream} />;
 
   if (!card) {
     return (
       <article aria-label={`${label} response`} className="flex min-w-0 flex-col gap-2.5">
         <div className="flex items-center gap-2 text-[12.5px] text-muted-foreground">
-          <ModelAvatar name={name} /><span className="font-medium text-foreground">{label}</span>{temperature !== undefined && <span>temp {temperature}</span>}
+          <ModelAvatar name={name} /><span className="font-medium text-foreground">{label}</span>{routed}{temperature !== undefined && <span>temp {temperature}</span>}
           {stats?.streaming && <Pill>Generating…</Pill>}
         </div>
+        {why}
         {body}
         {stats && !stats.streaming && (
           <div className="flex flex-wrap items-center gap-2">
@@ -456,6 +470,8 @@ function Answer({ card, name, model, temperature, stream, messages, stats, badge
         <ModelAvatar name={name} />
         <div className="min-w-0 flex-1">
           <div className="truncate text-[13px] font-semibold" title={label}>{label}</div>
+          {routed && <div className="truncate text-[11.5px] text-foreground">{routed}</div>}
+          {why}
           {meta && <div className="text-[11.5px] text-muted-foreground">{meta}</div>}
         </div>
         {actions}
