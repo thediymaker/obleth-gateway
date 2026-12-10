@@ -107,6 +107,21 @@ fn plan_yields_to_speculation(plan: Option<&ResponsePlan>, gateway_tool_pending:
     })
 }
 
+/// Whether the compression boon's passes may be reversible on this request:
+/// the model can call `retrieve_original`, run by the tool loop, and neither
+/// the client's own tools nor a granted MCP server already own that name (the
+/// existing owner wins, as for the image and search boons).
+fn retrieval_reversible(
+    route: &ResolvedModel,
+    settings: &obleth_config::BoonSettings,
+    json: &Value,
+    servers: Option<&std::collections::HashMap<String, String>>,
+) -> bool {
+    route.supports_function_calling
+        && settings.tool_loop.active()
+        && !gateway_tool::collides(json, servers, tool_loop::RETRIEVE_ORIGINAL_TOOL)
+}
+
 /// Per-request boon control header (comma-separated tokens), also echoed on
 /// responses listing the boons that were applied. Recognized request tokens:
 /// - `off`   — disable ALL boon processing for this request (wins over others).
@@ -623,7 +638,7 @@ impl BoonEngine {
         // tool-loop injection so retrieve_original can ride the same loop. They
         // are reversible only when the model can call that tool: then the
         // originals are stashed and the markers say so.
-        let reversible = route.supports_function_calling && settings.tool_loop.active();
+        let reversible = retrieval_reversible(route, &settings, json, tool_loop_servers.as_ref());
         let dedup_on = compression::dedup_eligible(route, &settings, key);
         let logs_on = compression::log_compaction_eligible(route, &settings, key);
         let lossy_on = compression::lossy_eligible(route, &settings, key, force_lossy);
@@ -1175,6 +1190,37 @@ mod tests {
             Some(&plan_with(Some(search_only))),
             true
         ));
+    }
+
+    #[test]
+    fn retrieve_original_owned_by_a_client_or_mcp_tool_leaves_compression_irreversible() {
+        // The existing owner of the name wins, as for the image and search
+        // boons: the gateway neither injects a second `retrieve_original` nor
+        // takes the name's calls from the client or the MCP server.
+        let settings = obleth_config::BoonSettings {
+            tool_loop: obleth_config::ToolLoopSettings {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut route = crate::boons::tests::endpoint_only_route("http://unused/v1");
+        route.supports_function_calling = true;
+        let plain = serde_json::json!({ "messages": [] });
+        assert!(retrieval_reversible(&route, &settings, &plain, None));
+
+        let mcp: std::collections::HashMap<String, String> = [(
+            tool_loop::RETRIEVE_ORIGINAL_TOOL.to_string(),
+            "mcp-docs".to_string(),
+        )]
+        .into();
+        assert!(!retrieval_reversible(&route, &settings, &plain, Some(&mcp)));
+
+        let client = serde_json::json!({
+            "messages": [],
+            "tools": [{ "type": "function", "function": { "name": "retrieve_original" } }]
+        });
+        assert!(!retrieval_reversible(&route, &settings, &client, None));
     }
 
     #[test]

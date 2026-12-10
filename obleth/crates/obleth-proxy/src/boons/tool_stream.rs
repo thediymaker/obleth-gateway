@@ -971,14 +971,23 @@ fn marker_text(
             .find_map(|k| args.get(*k).and_then(Value::as_str))
             .map(str::to_string)
     };
-    let line = if name == super::tool_loop::RETRIEVE_ORIGINAL_TOOL {
+    // A boon's tool name owned by a granted MCP server is that server's tool.
+    let gateway = |synthetic| super::tool_loop::gateway_owns(servers, name, synthetic);
+    let line = if name == super::tool_loop::RETRIEVE_ORIGINAL_TOOL
+        && gateway(super::tool_loop::COMPRESSION_SYNTHETIC_SERVER)
+    {
         "\u{1f4c4} Fetching a compressed passage in full".to_string()
-    } else if name == super::image_gen::GENERATE_IMAGE_TOOL {
+    } else if name == super::image_gen::GENERATE_IMAGE_TOOL
+        && gateway(super::image_gen::IMAGE_SYNTHETIC_SERVER)
+    {
         with_detail(
             "\u{1f3a8} Generating an image".into(),
             string_arg(&["prompt"]).as_deref(),
         )
-    } else if name == super::web_search::WEB_SEARCH_TOOL && search_boon {
+    } else if name == super::web_search::WEB_SEARCH_TOOL
+        && search_boon
+        && gateway(super::web_search::SEARCH_SYNTHETIC_SERVER)
+    {
         with_detail(
             format!("{SEARCH_GLYPH} Searching the web"),
             string_arg(&["query", "q"]).as_deref(),
@@ -1386,6 +1395,17 @@ mod tests {
         assert_eq!(m, "\n\n⚙️ Running `web_search`\n\n");
         let m = marker_text("do_thing", "{\"secret\":\"s3\"}", &HashMap::new(), false);
         assert_eq!(m, "\n\n⚙️ Running `do_thing`\n\n");
+    }
+
+    #[test]
+    fn marker_for_a_boon_named_tool_owned_by_an_mcp_server_names_that_server() {
+        // The server's tool runs, so the marker says so rather than claiming
+        // the gateway draws or fetches a compressed passage.
+        let owned = servers(&[("generate_image", "art"), ("retrieve_original", "docs")]);
+        let m = marker_text("generate_image", "{\"prompt\":\"a cat\"}", &owned, false);
+        assert_eq!(m, "\n\n🔧 Calling `generate_image` on art\n\n");
+        let m = marker_text("retrieve_original", "{\"ref\":\"abc\"}", &owned, false);
+        assert_eq!(m, "\n\n🔧 Calling `retrieve_original` on docs\n\n");
     }
 
     #[test]
