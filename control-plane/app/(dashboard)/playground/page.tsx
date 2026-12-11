@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { snippetGatewayBase } from "@/lib/public-base";
 import { Playground } from "@/components/playground/playground";
 import { requireAdmin } from "@/lib/auth/roles";
 import { obleth } from "@/lib/obleth";
@@ -19,7 +20,7 @@ export default async function PlaygroundPage({ searchParams }: { searchParams: P
   return (
     <Playground
       scope={user.email}
-      gatewayBase={process.env.OBLETH_PROXY_BASE_URL ?? "http://localhost:8080"}
+      gatewayBase={await snippetGatewayBase()}
       openModel={target ? { name: target.model_name, type: target.model_type } : undefined}
       visionBoonActive={visionBoonActive}
     />

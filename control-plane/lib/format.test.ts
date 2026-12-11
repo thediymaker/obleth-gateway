@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ago, clamp, clock, clockOrDate, compact, dateLabel, dateTime, duration, formatBytes, formatMs, formatNumber, money, oneDecimal, percent, perMillion, secsAgo, whenLogged } from "./format";
+import { ago, clamp, clock, clockOrDate, compact, dateLabel, dateTime, duration, formatBytes, formatMs, formatNumber, money, oneDecimal, percent, plural, perMillion, secsAgo, whenLogged } from "./format";
 
 describe("compact", () => {
   it.each([
@@ -215,5 +215,21 @@ describe("one home for number formatting", () => {
     const retired = /\b(?:function\s+(?:ago|agoShort|timeAgo|shortAgo|seenAgo|formatLastUsed|clockLabel|duration|since|stamp)\s*\(|const\s+(?:ago|agoShort|timeAgo|shortAgo|seenAgo|formatLastUsed|clockLabel|duration|since|stamp)\s*=\s*\()/;
     const offenders = sources.filter((p) => retired.test(readFileSync(p, "utf8"))).map((p) => p.slice(root.length + 1));
     expect(offenders).toEqual([]);
+  });
+});
+
+describe("plural", () => {
+  it.each([
+    [0, "0 requests"],
+    [1, "1 request"],
+    [2, "2 requests"],
+    [12_345, "12,345 requests"],
+  ])("%s reads %s", (n, out) => {
+    expect(plural(n, "request")).toBe(out);
+  });
+
+  it("takes the plural when it is not the noun plus s", () => {
+    expect(plural(1, "replica")).toBe("1 replica");
+    expect(plural(3, "batch", "batches")).toBe("3 batches");
   });
 });

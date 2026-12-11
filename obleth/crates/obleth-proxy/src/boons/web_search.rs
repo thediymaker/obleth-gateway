@@ -525,12 +525,12 @@ mod tests {
     fn domains_arg_accepts_a_list_or_one_string() {
         assert!(domains_arg(&json!({})).is_empty());
         assert_eq!(
-            domains_arg(&json!({ "domains": ["arxiv.org", " ", "asu.edu"] })),
-            vec!["arxiv.org".to_string(), "asu.edu".to_string()]
+            domains_arg(&json!({ "domains": ["arxiv.org", " ", "example.edu"] })),
+            vec!["arxiv.org".to_string(), "example.edu".to_string()]
         );
         assert_eq!(
-            domains_arg(&json!({ "domains": "asu.edu" })),
-            vec!["asu.edu".to_string()]
+            domains_arg(&json!({ "domains": "example.edu" })),
+            vec!["example.edu".to_string()]
         );
         let many: Vec<String> = (0..30).map(|i| format!("d{i}.org")).collect();
         assert_eq!(

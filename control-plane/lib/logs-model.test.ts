@@ -74,20 +74,20 @@ describe("the search box", () => {
   const many = {
     tenants: [{ id: "t-rc", name: "rcusers" }, { id: "t-cs", name: "cs-teaching" }],
     keys: [
-      { id: "k-a", name: "jlee379-thisisatest", prefix: "sk_ac0c", tenantId: "t-rc" },
-      { id: "k-b", name: "jlee379-cli", prefix: "sk_9f1e", tenantId: "t-cs" },
+      { id: "k-a", name: "jdoe-thisisatest", prefix: "sk_ac0c", tenantId: "t-rc" },
+      { id: "k-b", name: "jdoe-cli", prefix: "sk_9f1e", tenantId: "t-cs" },
       { id: "k-c", name: "canvas-tutor", prefix: "sk-ct9", tenantId: "t-cs" },
     ],
     models: ["glm-5-3", "glm-5-3-spec", "kimi-k2-7-code"],
   };
 
   it("matches every key a * pattern fits, across teams", () => {
-    const want = { keyId: "k-a,k-b", tenantId: "", patterns: { keyId: "jlee379*" } };
-    expect(parseSearch("key:jlee379*", many).patch).toEqual(want);
+    const want = { keyId: "k-a,k-b", tenantId: "", patterns: { keyId: "jdoe*" } };
+    expect(parseSearch("key:jdoe*", many).patch).toEqual(want);
     // Case-insensitive; the label keeps the pattern as typed.
-    expect(parseSearch("JLEE379*", many).patch).toEqual({ ...want, patterns: { keyId: "JLEE379*" } });
+    expect(parseSearch("JDOE*", many).patch).toEqual({ ...want, patterns: { keyId: "JDOE*" } });
     // A bare word that cannot be a request id matches names starting with it.
-    expect(parseSearch("jlee379", many).patch).toEqual(want);
+    expect(parseSearch("jdoe", many).patch).toEqual(want);
   });
 
   it("keeps a key's team when every match shares it", () => {
@@ -133,8 +133,8 @@ describe("a * search's list", () => {
   });
 
   it("reads in its menu as the pattern and a count, and gives way to a single pick", () => {
-    const f = { ...DEFAULT_LOG_FILTERS, keyId: "k-a,k-b", model: "glm-5-3,glm-5-3-spec", patterns: { keyId: "jlee379*", model: "glm-5-3*" } };
-    expect(listLabel(f, "keyId", "keys")).toBe("jlee379* · 2 keys");
+    const f = { ...DEFAULT_LOG_FILTERS, keyId: "k-a,k-b", model: "glm-5-3,glm-5-3-spec", patterns: { keyId: "jdoe*", model: "glm-5-3*" } };
+    expect(listLabel(f, "keyId", "keys")).toBe("jdoe* · 2 keys");
     expect(listLabel({ ...f, patterns: {} }, "keyId", "keys")).toBe("2 keys");
     expect(listLabel(f, "tenantId", "teams")).toBeNull();
     const picked = { ...f, ...pickOne(f, "keyId", "k-a") };
@@ -144,8 +144,8 @@ describe("a * search's list", () => {
 
   it("merges a search's patterns over the ones in place", () => {
     const f = { ...DEFAULT_LOG_FILTERS, model: "a,b", patterns: { model: "*" } };
-    const p = withPatterns(f, parseSearch("key:jlee379*", many2()).patch);
-    expect(p.patterns).toEqual({ model: "*", keyId: "jlee379*", tenantId: undefined });
+    const p = withPatterns(f, parseSearch("key:jdoe*", many2()).patch);
+    expect(p.patterns).toEqual({ model: "*", keyId: "jdoe*", tenantId: undefined });
   });
 });
 
@@ -153,8 +153,8 @@ function many2() {
   return {
     tenants: [],
     keys: [
-      { id: "k-a", name: "jlee379-a", prefix: "sk_1", tenantId: "t1" },
-      { id: "k-b", name: "jlee379-b", prefix: "sk_2", tenantId: "t2" },
+      { id: "k-a", name: "jdoe-a", prefix: "sk_1", tenantId: "t1" },
+      { id: "k-b", name: "jdoe-b", prefix: "sk_2", tenantId: "t2" },
     ],
     models: [],
   };
@@ -238,6 +238,12 @@ describe("what happened", () => {
   it("puts a request turned away at admission on the gateway", () => {
     expect(describeRequest(row({ status_code: 429, admission: "rejected", cost_usd: 0, total_ms: 3 }))).toBe(
       "Turned away at admission. The gateway answered 429 (Too many requests) after 3 ms. Nothing was billed.",
+    );
+  });
+
+  it("leaves out the time when the request recorded none", () => {
+    expect(describeRequest(row({ status_code: 429, admission: "rejected", cost_usd: 0, total_ms: 0 }))).toBe(
+      "Turned away at admission. The gateway answered 429 (Too many requests). Nothing was billed.",
     );
   });
 

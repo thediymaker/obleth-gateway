@@ -26,7 +26,6 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { OblethLogo } from "@/components/obleth-logo";
-import { StatusFooter } from "@/components/status-footer";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
 const SIDEBAR_STORAGE_KEY = "obleth-portal-sidebar-collapsed";
@@ -268,8 +267,9 @@ export function PortalShell({
             })}
           </nav>
 
+          {/* No status footer: its figures cover every tenant and its route is
+              for administrators, so a portal user would only ever see it fail. */}
           <main className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8">{children}</main>
-          <StatusFooter />
         </div>
       </div>
     </TooltipProvider>

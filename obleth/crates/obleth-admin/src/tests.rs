@@ -687,6 +687,10 @@ async fn all_endpoints_are_read_at_once() {
         .body(axum::body::Body::empty())
         .unwrap();
     let (status, body) = send(&t.app, req).await;
+    // Removed before any assertion, so a failed one leaves no models behind
+    // in the shared test database (due health checks would pile up there).
+    t.store.delete_model(a.id).await.ok();
+    t.store.delete_model(b.id).await.ok();
     assert_eq!(status, StatusCode::OK, "{body}");
     let names_of = |m: Uuid| {
         let mut names: Vec<String> = body
@@ -1871,6 +1875,72 @@ async fn simulate_returns_an_explanation_without_dispatching() {
         .contains(&serde_json::json!("coding")));
 }
 
+/// A dry run whose classifier timed out says so, with the time it waited
+/// and the timeout it ran under, instead of quietly showing the heuristics'
+/// reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn simulate_says_when_the_classifier_timed_out() {
+    use obleth_config::routing::route_explain::{ClassifierOutcome, ClassifierRun};
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let saved = t
+        .store
+        .get_auto_router_settings()
+        .await
+        .expect("read settings");
+    let mut on = saved.clone().unwrap_or_default();
+    on.classifier_enabled = true;
+    on.classifier_model = Some("brain-test".into());
+    on.classifier_timeout_ms = 600;
+    t.store
+        .put_auto_router_settings(&on)
+        .await
+        .expect("turn the classifier on");
+    let name = format!("m-{}", Uuid::new_v4());
+    let model = fixture_model(&t.store, &name, 0.0).await;
+
+    let mut state = t.replica();
+    state.classify = Some(std::sync::Arc::new(|_prompt, _tags| {
+        Box::pin(async {
+            (
+                obleth_config::routing::Classified::default(),
+                Some(ClassifierRun {
+                    outcome: ClassifierOutcome::TimedOut,
+                    ms: 601,
+                    timeout_ms: 600,
+                    cached: false,
+                }),
+            )
+        })
+    }));
+    let app = router(state);
+    let (status, body) = send(
+        &app,
+        simulate_request(
+            Some(TEST_ADMIN_TOKEN),
+            serde_json::json!({ "prompt": "write a python function", "classify": true }),
+        ),
+    )
+    .await;
+
+    let _ = t.store.delete_model(model.id).await;
+    match saved {
+        Some(saved) => t.store.put_auto_router_settings(&saved).await,
+        None => t.store.put_auto_router_settings(&Default::default()).await,
+    }
+    .expect("restore settings");
+
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(body["tag_source"], serde_json::json!("heuristic"));
+    assert_eq!(
+        body["classifier"],
+        serde_json::json!({ "outcome": "timed_out", "ms": 601, "timeout_ms": 600, "cached": false })
+    );
+    assert_eq!(body["classifier_ms"], serde_json::json!(601));
+}
+
 /// Weight overrides must be clamped exactly as a settings write would be,
 /// and unset fields must fall through to the persisted values — otherwise
 /// the tuner shows a ranking no saved configuration could produce.
@@ -2630,6 +2700,129 @@ async fn delete_key_is_a_502_when_the_eviction_fails() {
             .is_some_and(|e| e.contains(RESYNC_ROUTE)),
         "{deleted}"
     );
+}
+
+/// A tenant made in, or moved to, a group that does not exist yet starts
+/// that group at weight 100, in the same write, and the new group is
+/// audited. A blank group name and a tenant name already taken are 4xx
+/// answers that say what is wrong, never a database error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_new_group_name_starts_the_group() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let group = format!("g-{}", Uuid::new_v4().simple());
+    let moved_to = format!("g-{}", Uuid::new_v4().simple());
+    // Dropped in reverse order: `second` takes the tenant before `fixture`
+    // removes the first group.
+    let mut fixture = GroupFixture {
+        store: t.store.clone(),
+        group: group.clone(),
+        tenants: Vec::new(),
+    };
+    let mut second = GroupFixture {
+        store: t.store.clone(),
+        group: moved_to.clone(),
+        tenants: Vec::new(),
+    };
+    let name = format!("t-{}", Uuid::new_v4());
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "POST",
+            "/api/v1/tenants",
+            serde_json::json!({ "name": name, "fairshare_group": group }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id: Uuid = body["id"]
+        .as_str()
+        .unwrap_or_default()
+        .parse()
+        .expect("tenant id");
+    fixture.tenants.push(id);
+    assert_eq!(body["fairshare_group"], group.as_str());
+    let groups = t.store.list_fairshare_groups().await.expect("list groups");
+    let made = groups.iter().find(|g| g.name == group).expect("group made");
+    assert_eq!(made.weight, 100);
+    let audited = t
+        .store
+        .list_audit_filtered(&obleth_store::AuditFilter {
+            entity_id: Some(group.clone()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .expect("audit rows");
+    assert!(
+        audited.iter().any(|r| r.action == "create_fairshare_group"),
+        "{audited:?}"
+    );
+
+    // The tenant's own group setting does the same.
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "PUT",
+            &format!("/api/v1/tenants/{id}/group"),
+            serde_json::json!({ "fairshare_group": moved_to }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fairshare_group"], moved_to.as_str());
+    let groups = t.store.list_fairshare_groups().await.expect("list groups");
+    assert!(groups.iter().any(|g| g.name == moved_to && g.weight == 100));
+    second.tenants.push(id);
+    fixture.tenants.clear();
+
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "POST",
+            "/api/v1/tenants",
+            serde_json::json!({ "name": name, "fairshare_group": group }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let error = body["error"].as_str().unwrap_or_default();
+    assert_eq!(error, format!("a tenant named `{name}` already exists"));
+
+    for blank in ["", "  "] {
+        let (status, body) = send(
+            &t.app,
+            json_request(
+                "POST",
+                "/api/v1/tenants",
+                serde_json::json!({
+                    "name": format!("t-{}", Uuid::new_v4()),
+                    "fairshare_group": blank,
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fairshare_group"),
+            "{body}"
+        );
+    }
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "PUT",
+            &format!("/api/v1/tenants/{id}/group"),
+            serde_json::json!({ "fairshare_group": "" }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
 
 /// Removes the group test's tenants and fairshare group on drop, including
@@ -4974,12 +5167,12 @@ fn deprecating_records_when_and_names_the_canonical_replacement() {
     let mut body = status_body(obleth_config::ModelStatus::Deprecated);
     body.replacement = Some("gemma-alias".into());
     body.retire_at = Some(now + chrono::Duration::days(14));
-    body.note = Some("  Ask rc@asu.edu.  ".into());
+    body.note = Some("  Ask help@example.edu.  ".into());
     let l = lifecycle_from_request(&old, body, Some(&new), now).unwrap();
     assert_eq!(l.status, obleth_config::ModelStatus::Deprecated);
     assert_eq!(l.replacement, "gemma4-31b-it", "canonical, not the alias");
     assert_eq!(l.changed_at, Some(now));
-    assert_eq!(l.note, "Ask rc@asu.edu.");
+    assert_eq!(l.note, "Ask help@example.edu.");
     assert!(!l.redirect);
 }
 

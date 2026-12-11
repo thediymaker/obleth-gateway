@@ -245,6 +245,29 @@ pub(crate) fn build_body_prefilled(
     })
 }
 
+/// The plain call with thinking switched off in the chat template
+/// (`chat_template_kwargs.enable_thinking: false`, which the Qwen3 templates
+/// and others with a thinking switch read on vLLM and SGLang). Such a template
+/// then renders the closed, empty think block itself, so the first generated
+/// token is the answer. The retry for a thinking model whose template rewrites
+/// the empty-think prefill (Qwen3 renders `<think></think>` as
+/// `<think>\n\n</think>\n\n`, which vLLM's `continue_final_message` then cannot
+/// find and refuses with 400).
+pub(crate) fn build_body_no_think(
+    upstream_model: &str,
+    system: &str,
+    user: &str,
+    images: &[String],
+) -> serde_json::Value {
+    with_thinking_off(build_body(upstream_model, system, user, images))
+}
+
+/// `body` with `chat_template_kwargs.enable_thinking` set to `false`.
+pub(crate) fn with_thinking_off(mut body: serde_json::Value) -> serde_json::Value {
+    body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    body
+}
+
 /// The call that reads a two-letter code's second letter: the assistant turn
 /// is pre-opened with the code's first letter (after the empty think block
 /// when the model needs it) and continued, so the first generated token is

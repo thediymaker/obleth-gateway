@@ -16,8 +16,7 @@ import { useConfirm } from "@/components/ui/confirm-dialog";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { buildModelRows, contextLabel, EMPTY_FILTERS, filterRows, groupCounts, LIFECYCLE_BADGES, lifecycleLabel, lifecycleStatus, MODEL_TYPE_NAMES, type ModelFilters, modelHref, type ModelRow, type ModelSort, RUNS_LABELS, type RunsOn, SORT_LABELS, sortRows, STATUS_LABELS, type StatusFilter, statusLine, tagLabels, TYPE_GROUPS, type TypeGroup } from "@/lib/models-model";
 import type { CacheStats, ModelFamily, ModelHealthSummary, ModelRoute, UsageModelAgg } from "@/lib/obleth";
-import { isBenchmarkRoute } from "@/lib/overview-model";
-import { compact, formatMs } from "@/lib/format";
+import { compact, formatMs, plural } from "@/lib/format";
 import { logsHref } from "@/lib/log-links";
 import { cn, getJson } from "@/lib/utils";
 import { ReadNotice, readFailed } from "@/components/ui/read-state";
@@ -80,10 +79,8 @@ export function ModelsList({
     () => buildModelRows(models, healthQuery.data ?? [], managed, usageQuery.data ?? [], fairshare.data, discovery.data),
     [models, healthQuery.data, managed, usageQuery.data, fairshare.data, discovery.data],
   );
-  const real = useMemo(() => rows.filter((r) => !isBenchmarkRoute(r.model)), [rows]);
-  const benchmarkCount = rows.length - real.length;
   const shown = useMemo(() => sortRows(filterRows(rows, filters), sort), [rows, filters, sort]);
-  const counts = groupCounts(filters.benchmarks ? rows : real);
+  const counts = groupCounts(rows);
   const filtered = filters.query !== "" || filters.group !== "all" || filters.status !== "all" || filters.runs !== "all";
 
   // Selection only ever holds rows that still exist.
@@ -96,8 +93,8 @@ export function ModelsList({
   }, [models]);
 
   const set = <K extends keyof ModelFilters>(key: K, value: ModelFilters[K]) => setFilters((f) => ({ ...f, [key]: value }));
-  const down = real.filter((r) => r.status === "down");
-  const pressured = real.filter((r) => r.queued > 0 || (r.cap > 0 && r.inFlight / r.cap >= 0.9));
+  const down = rows.filter((r) => r.status === "down");
+  const pressured = rows.filter((r) => r.queued > 0 || (r.cap > 0 && r.inFlight / r.cap >= 0.9));
   const hits = cacheStats?.hits ?? 0;
   const lookups = hits + (cacheStats?.misses ?? 0);
   const selectedRows = rows.filter((r) => selected.has(r.id));
@@ -158,7 +155,7 @@ export function ModelsList({
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="min-w-0">
           <h1 className="text-[26px] font-semibold tracking-tight">Models</h1>
-          <p className="mt-1 text-[13px] text-muted-foreground">{real.length === 0 ? "No models yet" : statusLine(real)}</p>
+          <p className="mt-1 text-[13px] text-muted-foreground">{rows.length === 0 ? "No models yet" : statusLine(rows)}</p>
           <ReadNotice query={usageQuery} what="the last day's requests" />
           <ReadNotice query={fairshare} what="the live load" />
         </div>
@@ -187,7 +184,7 @@ export function ModelsList({
       </div>
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label="Models" value={real.length} detail={`${real.filter((r) => r.model.enabled).length} on · ${real.filter((r) => !r.model.enabled).length} off`} />
+        <Tile label="Models" value={rows.length} detail={`${rows.filter((r) => r.model.enabled).length} on · ${rows.filter((r) => !r.model.enabled).length} off`} />
         <Tile
           label={STATUS_LABELS.down}
           value={down.length}
@@ -225,11 +222,6 @@ export function ModelsList({
             onChange={(v) => set("runs", v)}
           />
           <FilterSelect label="Sort" value={sort} options={(Object.keys(SORT_LABELS) as ModelSort[]).map((s) => ({ value: s, label: `Sort: ${SORT_LABELS[s]}` }))} onChange={setSort} />
-          {benchmarkCount > 0 && (
-            <button type="button" onClick={() => set("benchmarks", !filters.benchmarks)} className="text-[12.5px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline">
-              {filters.benchmarks ? "Hide" : "Show"} {benchmarkCount} benchmark route{benchmarkCount === 1 ? "" : "s"}
-            </button>
-          )}
         </FilterBar>
         {notice && (
           <Notice onDismiss={() => setNotice(null)} strong={notice.failed.length > 0}>
@@ -268,12 +260,12 @@ export function ModelsList({
             ) : (
               <>
                 <p>No model matches{filters.query ? ` “${filters.query}”` : ""}{filtered ? " with these filters" : ""}.</p>
-                <Button type="button" size="sm" variant="outline" onClick={() => setFilters((f) => ({ ...EMPTY_FILTERS, benchmarks: f.benchmarks }))}>Clear filters</Button>
+                <Button type="button" size="sm" variant="outline" onClick={() => setFilters(EMPTY_FILTERS)}>Clear filters</Button>
               </>
             )}
           </div>
         }
-        footer={shown.length > 0 && <span>{shown.length === rows.length ? `${shown.length} models` : `${shown.length} of ${filters.benchmarks ? rows.length : real.length} models`}</span>}
+        footer={shown.length > 0 && <span>{shown.length === rows.length ? plural(shown.length, "model") : `${shown.length} of ${plural(rows.length, "model")}`}</span>}
       >
         {shown.map((row) => (
           <Row key={row.id} model={row.model} status={row.status} requests={row.requests} p50TtftMs={row.p50TtftMs} price={row.price} requestsUnread={requestsUnread} selected={selected.has(row.id)} onToggle={toggle} />

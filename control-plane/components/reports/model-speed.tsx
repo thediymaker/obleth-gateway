@@ -8,7 +8,7 @@ import { Panel } from "@/components/overview/ui";
 import type { ModelSpeedPoint } from "@/lib/obleth";
 import { linkTime, type LogsLink } from "@/lib/log-links";
 import { modelHref } from "@/lib/model-links";
-import { compact, formatMs, formatNumber } from "@/lib/format";
+import { compact, formatMs, formatNumber, plural } from "@/lib/format";
 import type { DayRange } from "@/lib/reports-model";
 import {
   bucketLabel,
@@ -85,7 +85,7 @@ function Detail({ row, bucket, onModel, logsFor, single }: { row: SpeedRow; buck
         </div>
         <p className="text-[12.5px] leading-relaxed text-secondary-foreground">{describeSpeed(row, bucket)}</p>
         <div className="flex flex-wrap gap-4 text-[12.5px] text-secondary-foreground">
-          <Link href={logsFor({ model: row.model })} className="hover:text-foreground">See its {formatNumber(row.requests)} requests →</Link>
+          <Link href={logsFor({ model: row.model })} className="hover:text-foreground">See its {plural(row.requests, "request")} →</Link>
           <Link href={modelHref(row.model)} className="hover:text-foreground">Open the model →</Link>
           {!single && <button type="button" onClick={() => onModel(row.model)} className="hover:text-foreground">Report on this model only</button>}
         </div>
@@ -237,7 +237,7 @@ export function ModelSpeed({ range, previous, filters, against, retentionDays, m
             </div>
             {!single && few.length > 0 && (
               <button type="button" onClick={() => setShowFew((v) => !v)} className="hover:text-foreground">
-                {showFew ? `Hide the ${few.length} with few requests` : `Show ${few.length} more with fewer than ${FEW_REQUESTS} requests`}
+                {showFew ? `Hide the ${few.length} with few requests` : `Show ${few.length} more with fewer than ${plural(FEW_REQUESTS, "request")}`}
               </button>
             )}
           </div>

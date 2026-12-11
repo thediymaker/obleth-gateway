@@ -36,6 +36,7 @@ import {
 import type { AuditEntry } from "@/lib/obleth";
 import { cn } from "@/lib/utils";
 import { clock, clockSeconds, dateTime } from "@/lib/format";
+import { useMounted } from "@/lib/use-mounted";
 import { Segmented } from "@/components/ui/segmented";
 import { Tile } from "@/components/ui/tile";
 import { SearchBox } from "@/components/ui/search-box";
@@ -148,6 +149,8 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
 export function AuditLog({ entries: initial, filters, names, alive: aliveIds, total }: { entries: AuditEntry[]; filters: AuditFilters; names: Record<string, string>; alive: string[]; total: number | null }) {
   const router = useRouter();
   const pathname = usePathname();
+  // Days and clock times are the reader's own; the list is drawn once the page is in the browser.
+  const mounted = useMounted();
   const [extra, setExtra] = useState<AuditEntry[]>([]);
   const [done, setDone] = useState(initial.length < AUDIT_PAGE);
   const [open, setOpen] = useState<Set<number>>(new Set());
@@ -226,7 +229,7 @@ export function AuditLog({ entries: initial, filters, names, alive: aliveIds, to
       </div>
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label={`Changes · ${RANGE_LABEL[filters.range].toLowerCase()}`} value={`${entries.length}${done ? "" : "+"}`} detail={busiest && days.size > 1 ? `${busiest[1]} of them ${busiest[0] === "Today" || busiest[0] === "Yesterday" ? busiest[0].toLowerCase() : `on ${busiest[0]}`}` : null} />
+        <Tile label={`Changes · ${RANGE_LABEL[filters.range].toLowerCase()}`} value={`${entries.length}${done ? "" : "+"}`} detail={mounted && busiest && days.size > 1 ? `${busiest[1]} of them ${busiest[0] === "Today" || busiest[0] === "Yesterday" ? busiest[0].toLowerCase() : `on ${busiest[0]}`}` : null} />
         <Tile label="People" value={actors.size} detail={topActors.slice(0, 2).map(([a, n]) => `${actorLabel(a)} ${pct(n)}`).join(" · ") || null} />
         <Tile label="Most changed" value={topKind ? KIND_LABEL[topKind[0]] : "—"} detail={topKind ? `${topKind[1]} changes${topThing ? ` · ${names[topThing[0]] ?? "one"} the most, ${topThing[1]}` : ""}` : null} />
         <Tile label="Deletions" value={deletions.length} detail={deletions.length ? [...delKinds.entries()].map(([k, n]) => `${n} ${k.replace(/_/g, " ")}${n === 1 ? "" : "s"}`).join(", ") : "none"} />
@@ -245,8 +248,9 @@ export function AuditLog({ entries: initial, filters, names, alive: aliveIds, to
       </div>
 
       <section aria-label="Changes" className="overflow-hidden rounded-xl border border-border bg-card">
-        {groups.length === 0 && <p className="px-[18px] py-10 text-center text-[13px] text-muted-foreground">{filters.q || filters.who || filters.kind || filters.entity ? "No change matches these filters." : `No changes ${rangeWord}.`}</p>}
-        {groups.map((g) => {
+        {!mounted && <div aria-hidden="true" className="skeleton m-[18px] h-40 rounded-md" />}
+        {mounted && groups.length === 0 && <p className="px-[18px] py-10 text-center text-[13px] text-muted-foreground">{filters.q || filters.who || filters.kind || filters.entity ? "No change matches these filters." : `No changes ${rangeWord}.`}</p>}
+        {(mounted ? groups : []).map((g) => {
           const day = dayLabel(g.events[0].ts);
           const header = day !== lastDay;
           lastDay = day;

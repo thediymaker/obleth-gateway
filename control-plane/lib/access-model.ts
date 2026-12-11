@@ -1,5 +1,5 @@
 import type { AdminUser } from "@/lib/auth/users";
-import { compact, dateLabel, money } from "@/lib/format";
+import { compact, dateLabel, money, plural } from "@/lib/format";
 import { keyQueryParams, type KeyListQuery } from "@/lib/key-query";
 import { networksSummary } from "@/lib/key-networks";
 import type { ApiKey, BudgetUsage, FairshareLiveView, KeyUsageSummary, NamedNetwork, Tenant, UsageAgg, WeeklyWindow } from "@/lib/obleth";
@@ -468,7 +468,7 @@ export function lastUsed(ms: number, now = Date.now()): string {
   if (s < 3600) return `${Math.floor(s / 60)} min ago`;
   if (s < 86_400) return `${Math.floor(s / 3600)} h ago`;
   const days = Math.floor(s / 86_400);
-  return days === 1 ? "yesterday" : `${days} days ago`;
+  return days === 1 ? "yesterday" : `${plural(days, "day")} ago`;
 }
 
 // ---------------------------------------------------------------------------

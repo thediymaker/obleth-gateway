@@ -1,19 +1,19 @@
 "use client";
 
-import { memo, useCallback, useContext, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { saveModelSettingsAction } from "@/app/actions";
-import { usePoolLoad } from "@/components/fairshare/hooks";
+import { useFairshareLive, usePoolLoad } from "@/components/fairshare/hooks";
 import { AutotuneButton, CapacityDiscoveryFields, capacityMode, CapacityModeToggle, type CapacityMode } from "@/components/models/capacity";
 import { ALIASES_HINT, ChangesContext, ChatCapabilityFields, MODEL_TYPE_OPTIONS, fromPerMillion, QUANTIZATION_HINT, QUANTIZATION_OPTIONS, RoutingTagsField, SelectField, Setting, toPerMillion, TextArea, TextField, toPlainDecimal, UPSTREAM_HEADERS_HINT, VARIANTS_HINT, VariantsField } from "@/components/models/fields";
 import { SettingsCard } from "@/components/ui/settings-card";
 import { type SaveResult, SettingsForm } from "@/components/ui/settings-form";
 import type { BoonBlockers } from "@/lib/boon-availability";
 import { checkStatusLabel, fieldLabel, fieldSection, type FormSnapshot, type SettingsSectionId } from "@/lib/models-model";
-import type { McpServer, ModelHealthCheck, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
+import type { FairshareLiveView, McpServer, ModelHealthCheck, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
 import { upstreamHeadersText } from "@/lib/upstream-headers";
 import { cn } from "@/lib/utils";
-import { dateTime } from "@/lib/format";
+import { dateTime, plural } from "@/lib/format";
 import { Switch } from "@/components/ui/switch";
 
 /**
@@ -383,11 +383,41 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
   );
 }
 
-/** The Capacity card's "3 of 16 slots in use right now", read live in this leaf. */
+/** How often the Capacity line reads the pool while it waits for a saved size to take. */
+const RESIZE_POLL_MS = 1000;
+/** How long it waits for that before going back to its usual pace. */
+const RESIZE_WAIT_MS = 30_000;
+
+/**
+ * The Capacity card's "3 of 16 slots in use right now", read live in this
+ * leaf. After Max slots is saved the scheduler resizes the pool with the
+ * model's next request, so until the live view reports the saved size the
+ * line says the change is coming and reads the pool every second.
+ */
 function CapacityNow({ model }: { model: ModelRoute }) {
-  const { load } = usePoolLoad(model);
+  const name = model.model_name;
+  const saved = capacityMode(model.capacity_mode) === "static" ? model.max_in_flight ?? null : null;
+  const [savedAt, setSavedAt] = useState<number | null>(null);
+  const previous = useRef(saved);
+  useEffect(() => {
+    if (previous.current === saved) return;
+    previous.current = saved;
+    setSavedAt(Date.now());
+  }, [saved]);
+  const waiting = savedAt !== null;
+  const { load } = usePoolLoad(model, { intervalMs: waiting ? RESIZE_POLL_MS : undefined });
+  const pickSize = useCallback((view: FairshareLiveView) => { const p = view.pools?.find((x) => x.model === name); return p ? p.configured_cap ?? p.cap : null; }, [name]);
+  const live = useFairshareLive({ select: pickSize, intervalMs: waiting ? RESIZE_POLL_MS : undefined }).data ?? null;
+  const resizing = waiting && saved !== null && live !== null && live !== saved;
+  useEffect(() => {
+    if (savedAt === null) return;
+    if (!resizing) { setSavedAt(null); return; }
+    const timer = setTimeout(() => setSavedAt(null), Math.max(0, savedAt + RESIZE_WAIT_MS - Date.now()));
+    return () => clearTimeout(timer);
+  }, [savedAt, resizing, live, saved]);
   if (!model.enabled) return <>Off: takes no requests.</>;
-  return <>{load.cap > 0 ? `${load.inFlight} of ${load.cap} slots in use${load.queued ? `, ${load.queued} waiting` : ""} right now.` : `${load.inFlight} in flight, no cap.`}</>;
+  const now = load.cap > 0 ? `${load.inFlight} of ${plural(load.cap, "slot")} in use${load.queued ? `, ${load.queued} waiting` : ""} right now` : `${load.inFlight} in flight, no cap`;
+  return <>{resizing ? `${now} · resizing to ${saved} with the model's next request.` : `${now}.`}</>;
 }
 
 function RecentChecks({ checks }: { checks: ModelHealthCheck[] }) {

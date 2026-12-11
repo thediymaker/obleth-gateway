@@ -176,7 +176,7 @@ export function failuresOnly(f: LogFilters): boolean {
  * Turn `status:error model:glm-5-3 team:cs-teaching 7c1e` into filters.
  * Teams and keys resolve by name (or key prefix), case-insensitively. In
  * `model:`, `team:` and `key:` a `*` stands for any run of characters and
- * picks every match (`key:jlee379*`). `fault:platform` or `fault:caller`
+ * picks every match (`key:jdoe*`). `fault:platform` or `fault:caller`
  * keeps one side's failures, and `class:capacity,network` those classes
  * (lib/failure-classes.ts). A bare word with a `*`, or one that
  * cannot be a request id, is looked up as a key, then a team, then a model;
@@ -466,7 +466,7 @@ export function describeRequest(row: UsageLogEntry, spans: SpanEntry[] = []): st
     const tried = targets > 1 ? `, with ${targets} endpoints to try` : "";
     if (isFailure(row)) {
       const who = up ? "The upstream" : "The gateway";
-      parts.push(`${who} answered ${row.status_code}${HTTP_REASONS[row.status_code] ? ` (${HTTP_REASONS[row.status_code]})` : ""} after ${formatMs(row.total_ms)}${tried}.`);
+      parts.push(`${who} answered ${row.status_code}${HTTP_REASONS[row.status_code] ? ` (${HTTP_REASONS[row.status_code]})` : ""}${formatMs(row.total_ms) === "—" ? "" : ` after ${formatMs(row.total_ms)}`}${tried}.`);
     } else if (row.output_tokens > 0 && row.ttft_ms > 0 && row.total_ms - row.ttft_ms > 50) {
       parts.push(`First token after ${formatMs(row.ttft_ms)}, finished at ${formatMs(row.total_ms)}${tried}.`);
     } else {

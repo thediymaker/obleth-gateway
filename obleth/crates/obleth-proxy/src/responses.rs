@@ -166,13 +166,6 @@ pub(crate) fn to_chat_request(body: &Value) -> Value {
     }
 
     let mut messages: Vec<Value> = Vec::new();
-    // `instructions` is the Responses spelling of a system prompt, and it
-    // applies to this turn only, so it leads the conversation.
-    if let Some(text) = body.get("instructions").and_then(Value::as_str) {
-        if !text.trim().is_empty() {
-            messages.push(json!({ "role": "system", "content": text }));
-        }
-    }
     match body.get("input") {
         Some(Value::String(s)) => messages.push(json!({ "role": "user", "content": s })),
         Some(Value::Array(items)) => {
@@ -181,6 +174,24 @@ pub(crate) fn to_chat_request(body: &Value) -> Value {
             }
         }
         _ => {}
+    }
+    // `instructions` is the Responses spelling of a system prompt, and it
+    // applies to this turn only, so it leads the conversation. When the input
+    // opens with a system message of its own, the two become one: several
+    // chat templates refuse a second system message.
+    if let Some(text) = body.get("instructions").and_then(Value::as_str) {
+        if !text.trim().is_empty() {
+            let leading = messages
+                .first_mut()
+                .filter(|m| m.get("role").and_then(Value::as_str) == Some("system"));
+            match leading.and_then(|m| m.get_mut("content")) {
+                Some(Value::String(own)) => *own = format!("{text}\n\n{own}"),
+                Some(Value::Array(parts)) => {
+                    parts.insert(0, json!({ "type": "text", "text": text }));
+                }
+                _ => messages.insert(0, json!({ "role": "system", "content": text })),
+            }
+        }
     }
     out.insert("messages".into(), Value::Array(messages));
 
@@ -767,6 +778,26 @@ mod tests {
         );
         // `instructions` must not also survive as a top-level chat field.
         assert!(chat.get("instructions").is_none());
+    }
+
+    #[test]
+    fn instructions_join_a_leading_system_input_message() {
+        // Two system messages in a row make several chat templates answer
+        // HTTP 400, so the instructions lead the input's own system message.
+        let chat = to_chat_request(&json!({
+            "input": [
+                { "type": "message", "role": "system", "content": "cite sources" },
+                { "type": "message", "role": "user", "content": "hi" },
+            ],
+            "instructions": "be terse",
+        }));
+        assert_eq!(
+            chat["messages"],
+            json!([
+                { "role": "system", "content": "be terse\n\ncite sources" },
+                { "role": "user", "content": "hi" },
+            ])
+        );
     }
 
     #[test]

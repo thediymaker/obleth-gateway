@@ -72,6 +72,10 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
 
   const [baseline, setBaseline] = useState<RouteExplainView | null>(null);
   const [edited, setEdited] = useState<RouteExplainView | null>(null);
+  // The request (everything but the weights) the shown decision was made
+  // for. A decision for another prompt is never shown as this one's, so the
+  // old pick goes as soon as the prompt changes, not when the answer comes.
+  const [decidedFor, setDecidedFor] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [applying, setApplying] = useState(false);
@@ -85,6 +89,11 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
   // `run`, re-arm the debounce effect below, and refetch forever.
   const seeded = useRef(false);
   const controller = useRef<AbortController | null>(null);
+
+  const requestKey = JSON.stringify([
+    prompt.trim(), tenantId.trim(), effort, maxTokens ?? null,
+    needsFunctionCalling, needsToolChoice, needsResponseSchema, classifyLive,
+  ]);
 
   const run = useCallback(async () => {
     controller.current?.abort();
@@ -106,7 +115,9 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
     if (needsFunctionCalling) shared.needs_function_calling = true;
     if (needsToolChoice) shared.needs_tool_choice = true;
     if (needsResponseSchema) shared.needs_response_schema = true;
-    if (classifyLive) shared.classify = true;
+    // A blank prompt is fetched only for the saved weights: there is nothing
+    // to classify and no pick to show.
+    if (classifyLive && prompt.trim()) shared.classify = true;
     const editedBody: SimulateRouteRequest = {
       ...shared,
       capacity_weight: capacityWeight,
@@ -127,6 +138,7 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
       if (ac.signal.aborted) return true;
       setBaseline(b);
       setEdited(e);
+      setDecidedFor(requestKey);
       if (!seeded.current) {
         seeded.current = true;
         setCapacityWeight(b.weights.capacity);
@@ -146,7 +158,7 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     prompt, tenantId, effort, maxTokens, needsFunctionCalling, needsToolChoice, needsResponseSchema,
-    classifyLive, capacityWeight, costWeight, tagWeight, softCap, temperature, difficultyEnabled, rightSize,
+    classifyLive, capacityWeight, costWeight, tagWeight, softCap, temperature, difficultyEnabled, rightSize, requestKey,
   ]);
 
   // Debounce every input, including range-input drags (which fire per frame)
@@ -215,7 +227,12 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
     setRightSize(baseline.weights.right_size ?? false);
   }
 
-  const current = edited ?? baseline;
+  // No pick without a prompt (the gateway still answers one, from the
+  // heuristics), and none left over from the previous prompt while the new
+  // one is being routed.
+  const hasPrompt = prompt.trim() !== "";
+  const current = hasPrompt && decidedFor === requestKey ? edited ?? baseline : null;
+  const routing = hasPrompt && !current && !error;
   // What Apply would change, spelled out for the confirmation.
   const changes = !baseline ? [] : [
     { label: "Capacity weight", from: baseline.weights.capacity.toFixed(2), to: capacityWeight.toFixed(2) },
@@ -269,8 +286,14 @@ export function RouterWorkspace({ session, update, settingsOpen = true, onOpenSe
           </div>
 
           {error && <p role="alert" className="rounded-xl border border-border bg-secondary/50 px-3.5 py-2.5 text-sm">{error}</p>}
-          {!current && !busy && !error && (
+          {!hasPrompt && !error && (
             <p className="rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">Enter a prompt above to see how the auto-router would score it.</p>
+          )}
+          {routing && (
+            <p role="status" className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              Routing this prompt…
+            </p>
           )}
           {current && <RouteDecision explain={current} baseline={dirty ? baseline ?? undefined : undefined} onOpenInChat={onOpenSession && prompt.trim() ? openInChat : undefined} />}
         </div>

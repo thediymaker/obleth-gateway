@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { FairshareLiveView, ModelPoolView, TenantFairshareView } from "@/lib/obleth";
-import { backgroundRoom, backgroundRunning, belowShareInPools, countsScope, isBackgroundPool, isWaitingBelowShare, tenantsAboveShare, tenantsBelowShare } from "./fairshare";
+import { backgroundRoom, backgroundRunning, belowShareInPools, countsScope, isAboveShare, isBackgroundPool, isWaitingBelowShare, shareSlots, tenantShareSlots, tenantsAboveShare, tenantsBelowShare, wholeShares } from "./fairshare";
 
 const tenant = (id: string, o: Partial<TenantFairshareView> = {}): TenantFairshareView => ({
   tenant_id: id, name: id, fairshare_group: "default", weight: 100, in_flight: 0, queued: 0,
@@ -13,6 +13,48 @@ const pool = (model: string, cap: number, tenants: TenantFairshareView[]): Model
 const view = (pools: ModelPoolView[], extra: Partial<FairshareLiveView> = {}): FairshareLiveView => ({
   algorithm: "hierarchical", max_in_flight: 0, global_in_flight: 0, global_queued: 0, groups: [],
   tenants: [], pools, ...extra,
+});
+
+describe("whole shares", () => {
+  const slots = (o: { tenant_id: string; expected_slots: number; in_flight?: number; queued?: number }) => ({ in_flight: 0, queued: 0, ...o });
+
+  it("split the pool into whole slots that add up to it, the same way every poll", () => {
+    const pool = [slots({ tenant_id: "a", expected_slots: 8 / 3 }), slots({ tenant_id: "b", expected_slots: 8 / 3 }), slots({ tenant_id: "c", expected_slots: 8 / 3 })];
+    const shares = wholeShares(pool);
+    expect([...shares.values()].reduce((n, s) => n + s, 0)).toBe(8);
+    expect([shares.get("a"), shares.get("b"), shares.get("c")]).toEqual([3, 3, 2]);
+    expect(wholeShares([...pool])).toEqual(shares);
+  });
+
+  it("give the leftover slot to the largest remainder and keep at least one slot for each active tenant", () => {
+    const pool = [slots({ tenant_id: "a", expected_slots: 0.6 }), slots({ tenant_id: "b", expected_slots: 2.4 }), slots({ tenant_id: "c", expected_slots: 5 }), slots({ tenant_id: "idle", expected_slots: 0 })];
+    expect(Object.fromEntries(wholeShares(pool))).toEqual({ a: 1, b: 2, c: 5, idle: 0 });
+  });
+
+  it("are what above and below share are judged against", () => {
+    // Three groups in an 8-slot pool: exact shares 0.6, 2.4 and 5. The
+    // first waits with nothing while the second holds 3.
+    const a = slots({ tenant_id: "a", expected_slots: 0.6, queued: 2 });
+    const b = slots({ tenant_id: "b", expected_slots: 2.4, in_flight: 3 });
+    const c = slots({ tenant_id: "c", expected_slots: 5, in_flight: 5 });
+    const pool = [a, b, c];
+    expect(shareSlots(a, pool)).toBe(1);
+    expect(isAboveShare(b, pool)).toBe(true);
+    expect(isWaitingBelowShare(a, pool)).toBe(true);
+    // Holding exactly its whole share is neither above nor below it.
+    const held = slots({ tenant_id: "h", expected_slots: 2.6, in_flight: 3 });
+    expect(isAboveShare(held, [held, slots({ tenant_id: "o", expected_slots: 5.4, in_flight: 5 })])).toBe(false);
+  });
+
+  it("add up across a tenant's pools", () => {
+    const v = view([
+      pool("a", 8, [tenant("t", { in_flight: 3, expected_slots: 2.6 }), tenant("u", { in_flight: 5, expected_slots: 5.4 })]),
+      pool("b", 4, [tenant("t", { in_flight: 1, expected_slots: 1.5 }), tenant("v", { in_flight: 3, expected_slots: 2.5 })]),
+    ]);
+    // 3 of pool a, and the tie in pool b goes to the larger share: 1 of b.
+    expect(tenantShareSlots(v, "t")).toBe(4);
+    expect(tenantShareSlots(v, "nobody")).toBe(0);
+  });
 });
 
 describe("isWaitingBelowShare", () => {
@@ -52,6 +94,16 @@ describe("below share, judged per pool", () => {
     expect(belowShareInPools(view([full]))).toEqual([]);
   });
 
+  it("flags a tenant short of its whole share while another holds more than its own", () => {
+    const v = view([pool("m", 8, [
+      tenant("a", { queued: 2, expected_slots: 0.6 }),
+      tenant("b", { in_flight: 3, expected_slots: 2.4 }),
+      tenant("c", { in_flight: 5, expected_slots: 5 }),
+    ])]);
+    expect(belowShareInPools(v).map((b) => [b.model, b.tenant.tenant_id, b.share])).toEqual([["m", "a", 1]]);
+    expect([...tenantsAboveShare(v)]).toEqual(["b"]);
+  });
+
   it("flags the pool a tenant is short in, even when it is over its share in another", () => {
     const busy = pool("a", 10, [tenant("t", { in_flight: 10, expected_slots: 5 }), tenant("u", { in_flight: 0, queued: 1, expected_slots: 5 })]);
     const short = pool("b", 10, [tenant("t", { in_flight: 1, queued: 4, expected_slots: 5 }), tenant("v", { in_flight: 9, expected_slots: 5 })]);
@@ -64,7 +116,7 @@ describe("below share, judged per pool", () => {
 
   it("falls back to the aggregated tenants for a view with no per-pool detail", () => {
     const v = view([], { pools: undefined, tenants: [tenant("t", { in_flight: 1, queued: 2, expected_slots: 3.6 }), tenant("b", { in_flight: 6, expected_slots: 3.6 })] });
-    expect(belowShareInPools(v)).toEqual([{ model: null, tenant: v.tenants[0] }]);
+    expect(belowShareInPools(v)).toEqual([{ model: null, tenant: v.tenants[0], share: 3 }]);
   });
 
   it("is empty without a view", () => {

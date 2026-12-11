@@ -31,7 +31,7 @@ import {
 } from "@/lib/deployments-model";
 import { logsHref } from "@/lib/log-links";
 import { MODEL_TYPE_NAMES } from "@/lib/models-model";
-import { compact, secsAgo } from "@/lib/format";
+import { compact, plural, secsAgo } from "@/lib/format";
 import { poolOccupancy } from "@/lib/occupancy";
 import { useClusterResources } from "@/lib/use-cluster-resources";
 import { getJson } from "@/lib/utils";
@@ -200,7 +200,7 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
                   ) : (
                     <p className="text-[12.5px] text-secondary-foreground">{resources.error ? "No nodes could be read, so none are shown." : `Slurm is set up to use ${data.slurm?.slurmrestd_url || "slurmrestd"}, but it hasn't listed any nodes yet. Test the connection to see why.`}</p>
                   )}
-                  <p className="text-xs text-muted-foreground">{slurm.length ? `${slurmReady} of ${slurmWanted} replicas serving${queued ? ` · ${queued} starting` : ""}` : "Nothing launched yet."} <button type="button" onClick={() => setSlurmOpen(true)} className="text-secondary-foreground underline underline-offset-2 hover:text-foreground">Slurm connection</button></p>
+                  <p className="text-xs text-muted-foreground">{slurm.length ? `${slurmReady} of ${plural(slurmWanted, "replica")} serving${queued ? ` · ${queued} starting` : ""}` : "Nothing launched yet."} <button type="button" onClick={() => setSlurmOpen(true)} className="text-secondary-foreground underline underline-offset-2 hover:text-foreground">Slurm connection</button></p>
                 </>
               ) : (
                 <p className="text-[12.5px] text-secondary-foreground">
@@ -252,7 +252,7 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
             empty={rows.length ? "Nothing matches these filters." : <>Nothing deployed yet. <Link href="/deployments/new" className="text-foreground underline underline-offset-2">Launch a recipe</Link>{" "}or point a model&apos;s capacity at a Kubernetes Service.</>}
             footer={
               <>
-                <span>{shown.length === rows.length ? `${rows.length} deployments` : `${shown.length} of ${rows.length} deployments`} · click one for its page</span>
+                <span>{shown.length === rows.length ? plural(rows.length, "deployment") : `${shown.length} of ${plural(rows.length, "deployment")}`} · click one for its page</span>
                 <span>Filled dot serving · half dot starting · ring not seen lately · dashed ring off or not running · white pill needs you</span>
               </>
             }

@@ -15,6 +15,7 @@ import { inputDefault, inputSource, type ClusterValues, type RecipeInput } from 
 import { cn } from "@/lib/utils";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
+import { plural } from "@/lib/format";
 
 const SOURCE_LABEL: Record<Source, string> = { recipe: "Recipe", cluster: "Cluster default", learned: "Learned", changed: "Changed", default: "Slurm default" };
 
@@ -333,9 +334,9 @@ function PartitionCard({ f, on, nodes, onPick }: { f: PartitionFit; on: boolean;
   const idle = f.idleFitting;
   return (
     <button type="button" aria-pressed={on} onClick={onPick} className={cn("flex flex-col gap-1 rounded-lg px-3.5 py-3 text-left", on ? "border-[1.5px] border-foreground bg-secondary/60" : "border border-border hover:border-muted-foreground/60", !f.fits && "opacity-60")}>
-      <span className="flex justify-between gap-2"><b className="text-[13.5px] font-semibold">{f.name}</b><span className="text-[11.5px]">{f.fits ? (f.nodes.filter((n) => n.fits).length >= nodes ? "Fits" : `Has ${f.nodes.filter((n) => n.fits).length} of ${nodes} nodes`) : "Won't fit"}</span></span>
+      <span className="flex justify-between gap-2"><b className="text-[13.5px] font-semibold">{f.name}</b><span className="text-[11.5px]">{f.fits ? (f.nodes.filter((n) => n.fits).length >= nodes ? "Fits" : `Has ${f.nodes.filter((n) => n.fits).length} of ${plural(nodes, "node")}`) : "Won't fit"}</span></span>
       <span className="text-xs text-muted-foreground">{f.shape || "no node details"}</span>
-      <span className="text-xs text-secondary-foreground">{f.fits ? `${f.nodes.length} nodes${idle != null ? ` · ${idle} idle` : ""}${f.maxMinutes ? ` · max ${walltimeLabel(f.maxMinutes)}` : ""}` : f.reason}</span>
+      <span className="text-xs text-secondary-foreground">{f.fits ? `${plural(f.nodes.length, "node")}${idle != null ? ` · ${idle} idle` : ""}${f.maxMinutes ? ` · max ${walltimeLabel(f.maxMinutes)}` : ""}` : f.reason}</span>
     </button>
   );
 }

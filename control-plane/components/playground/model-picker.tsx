@@ -8,7 +8,7 @@ import { lifecycleStatus } from "@/lib/models-model";
 import type { FairshareLiveView, ModelRoute } from "@/lib/obleth";
 import { cn } from "@/lib/utils";
 import { ModelAvatar, capabilities, modelLabel } from "./ui";
-import { compact, money, perMillion } from "@/lib/format";
+import { compact, money, perMillion, plural } from "@/lib/format";
 import { fairshareLiveQuery } from "@/lib/live-queries";
 import { useQuery } from "@tanstack/react-query";
 import { Pill } from "@/components/ui/pill";
@@ -211,7 +211,7 @@ export function ModelPicker({ open, onOpenChange, models, selected, locked, onCh
           <div className="flex-1" />
           <div className="space-y-2">
             {multi && (
-              <Button className="h-10 w-full" onClick={() => choose(ticked)}>Compare {ticked.length} models side by side</Button>
+              <Button className="h-10 w-full" onClick={() => choose(ticked)}>Compare {plural(ticked.length, "model")} side by side</Button>
             )}
             {current && (
               <Button variant={multi ? "outline" : "default"} className="h-10 w-full" onClick={() => choose([current.name])}>
@@ -279,7 +279,7 @@ function Detail({ entry, inFlight, cap }: { entry: Entry; inFlight?: number; cap
       )}
       {m && inFlight !== undefined && (
         <div className="space-y-2">
-          <div className="flex justify-between"><SectionLabel>Load now</SectionLabel><span className="text-xs text-muted-foreground">{cap ? `${inFlight} of ${cap} slots` : `${inFlight} in flight`}</span></div>
+          <div className="flex justify-between"><SectionLabel>Load now</SectionLabel><span className="text-xs text-muted-foreground">{cap ? `${inFlight} of ${plural(cap, "slot")}` : `${inFlight} in flight`}</span></div>
           {cap ? (
             cap <= 16 ? (
               <div className="flex gap-[3px]" aria-hidden="true">

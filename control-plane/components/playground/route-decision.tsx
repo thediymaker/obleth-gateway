@@ -16,6 +16,27 @@ const domainList = (domains: string[]) =>
 
 const SOURCE: Record<string, string> = { classifier: "Live classifier", heuristic: "Keyword heuristic", header: "Request header", default: "Default" };
 
+/** Stage 1's caption: where the intent came from, and how the classifier call went. */
+function classifyCaption(explain: RouteExplainView): string {
+  const source = SOURCE[explain.tag_source] ?? explain.tag_source;
+  const run = explain.classifier;
+  if (run?.outcome === "timed_out") return `${source} · Classifier timed out`;
+  if (run?.outcome === "failed") return `${source} · Classifier failed`;
+  if (run?.cached) return `${source} · cached`;
+  return `${source}${explain.classifier_ms > 0 ? ` · ${explain.classifier_ms} ms` : ""}`;
+}
+
+/** Why the keyword heuristic read the prompt although the classifier is on; null when it answered. */
+function classifierNotice(explain: RouteExplainView): string | null {
+  const run = explain.classifier;
+  if (!run || run.outcome === "answered") return null;
+  const earlier = run.cached ? " on a try in the last 30 seconds" : "";
+  const what = run.outcome === "timed_out"
+    ? `The classifier timed out after ${run.timeout_ms} ms${earlier}, so the keyword heuristic read this prompt. If it usually needs longer, raise Classifier timeout in Settings › Routing.`
+    : `The classifier gave no usable answer${earlier}, so the keyword heuristic read this prompt.`;
+  return what;
+}
+
 /**
  * Mirrors the gateway's scoring (obleth-config's routing/mod.rs): capacity and
  * cost form a base, tags (when requested) blend into it, and `bias` multiplies
@@ -60,8 +81,16 @@ export function RouteDecision({ explain, baseline, onOpenInChat }: {
   const scale = Math.max(1, ...explain.scored.map((r) => r.score));
   const cols = baseline ? "grid-cols-[minmax(0,1fr)_minmax(0,14rem)_3.5rem_3.5rem]" : "grid-cols-[minmax(0,1fr)_minmax(0,14rem)_3.5rem]";
 
+  const notice = classifierNotice(explain);
+
   return (
     <div className="space-y-4">
+      {notice && (
+        <p role="status" className="flex items-start gap-2 rounded-xl border border-foreground/40 px-3.5 py-2.5 text-sm">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+          <span>{notice}</span>
+        </p>
+      )}
       {explain.tier_floor_clamped && (
         <p role="status" className="flex items-start gap-2 rounded-xl border border-foreground/40 px-3.5 py-2.5 text-sm">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
@@ -89,7 +118,7 @@ export function RouteDecision({ explain, baseline, onOpenInChat }: {
       </div>
 
       <ol aria-label="Routing stages" className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-        <Stage n={1} title="Classify" caption={`${SOURCE[explain.tag_source] ?? explain.tag_source}${explain.classifier_ms > 0 ? ` · ${explain.classifier_ms} ms` : ""}`}>
+        <Stage n={1} title="Classify" caption={classifyCaption(explain)}>
           <div className="flex flex-wrap gap-1">
             {explain.tags.length ? explain.tags.map((t) => <Pill key={t}>{t}</Pill>) : <span className="text-[13px] text-muted-foreground">No tags</span>}
             <Pill>difficulty {explain.difficulty}</Pill>

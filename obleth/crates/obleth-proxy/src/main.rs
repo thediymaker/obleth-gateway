@@ -4,6 +4,7 @@
 //! a Prometheus metrics endpoint. Wires Postgres (config SoT), Redis (hot cache
 //! + budgets), ClickHouse (usage ledger) and the fairshare scheduler together.
 
+mod backlog;
 mod batches;
 mod completion;
 mod crash_guard;
@@ -589,6 +590,9 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    // Background work waiting at the gateway, exported per upstream model so
+    // autoscalers can count it with the engines' load.
+    backlog::spawn(app_state.clone());
 
     match store.all_resolved_models().await {
         Ok(models) => {
@@ -768,7 +772,14 @@ async fn main() -> anyhow::Result<()> {
                 let st = st.clone();
                 Box::pin(async move { proxy::classify_for_simulate(&st, prompt, tags).await })
                     as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = router::Classified> + Send>,
+                        Box<
+                            dyn std::future::Future<
+                                    Output = (
+                                        router::Classified,
+                                        Option<router::route_explain::ClassifierRun>,
+                                    ),
+                                > + Send,
+                        >,
                     >
             }
         })),

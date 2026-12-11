@@ -152,7 +152,7 @@ services:
       # Boot-time seed only; the dashboard's routing settings win once saved.
       OBLETH_AUTO_CLASSIFIER_ENABLED: ${OBLETH_AUTO_CLASSIFIER_ENABLED:-false}
       OBLETH_AUTO_CLASSIFIER_MODEL: ${OBLETH_AUTO_CLASSIFIER_MODEL:-}
-      OBLETH_AUTO_CLASSIFIER_TIMEOUT_MS: ${OBLETH_AUTO_CLASSIFIER_TIMEOUT_MS:-250}
+      OBLETH_AUTO_CLASSIFIER_TIMEOUT_MS: ${OBLETH_AUTO_CLASSIFIER_TIMEOUT_MS:-1000}
       OBLETH_UPSTREAM_CONNECT_TIMEOUT_SECS: ${OBLETH_UPSTREAM_CONNECT_TIMEOUT_SECS:-5}
       # Empty = the upstream request timeout (OBLETH_UPSTREAM_TIMEOUT_SECS).
       OBLETH_UPSTREAM_READ_TIMEOUT_SECS: ${OBLETH_UPSTREAM_READ_TIMEOUT_SECS:-}
@@ -290,7 +290,10 @@ services:
     # host. Bump COMPRESSOR_CPUS locally to taste. In production, throughput comes
     # from scaling HORIZONTALLY: many replicas each pinned to N cores behind the
     # Service — see the k8s chart (compressor.replicas / numThreads / resources /
-    # autoscaling), not one fat container.
+    # autoscaling), not one fat container. Docker refuses to create a container
+    # whose CPU limit is above the host's CPU count ("range of CPUs is from 0.01
+    # to 2.00, as there are only 2 CPUs available"), so on a host (or Docker
+    # Desktop VM) with fewer than 4 CPUs set COMPRESSOR_CPUS to at most that.
     cpus: ${COMPRESSOR_CPUS:-4}
     environment:
       COMPRESSOR_NUM_THREADS: ${COMPRESSOR_CPUS:-4}
@@ -356,6 +359,8 @@ services:
       OBLETH_ADMIN_BASE_URL: http://obleth:9180
       # Data plane (model-test console): reach the gateway's /v1 endpoint in-cluster.
       OBLETH_PROXY_BASE_URL: http://obleth:8080
+      # The gateway address code snippets show callers (the published :8088).
+      OBLETH_PUBLIC_BASE_URL: ${OBLETH_PUBLIC_BASE_URL:-http://localhost:8088}
       OBLETH_ADMIN_TOKEN: ${OBLETH_ADMIN_TOKEN:?set OBLETH_ADMIN_TOKEN in deploy/docker/.env (copy from .env.example)}
       DASHBOARD_PASSWORD: ${DASHBOARD_PASSWORD:?set DASHBOARD_PASSWORD in deploy/docker/.env}
       DASHBOARD_SESSION_SECRET: ${DASHBOARD_SESSION_SECRET:?set DASHBOARD_SESSION_SECRET (>=32 chars) in deploy/docker/.env}

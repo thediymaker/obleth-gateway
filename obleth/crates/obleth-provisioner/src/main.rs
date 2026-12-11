@@ -1335,7 +1335,12 @@ async fn spawn_warmup(
     // paid on a DNS miss.
     let api_base = resolver.resolve_url_host(api_base).await;
     let model_name = identity.name.clone();
-    let prefer = identity.served_names();
+    // The names the replica was launched for: matched against the server's
+    // model list, and warmed directly when the server has none.
+    let mut prefer = identity.served_names();
+    if prefer.is_empty() {
+        prefer.push(identity.expected().to_string());
+    }
     let budget = Duration::from_secs(cfg.warmup_timeout_secs);
     tokio::spawn(async move {
         match warmup::warm_up_preferring(&http, &api_base, &prefer, budget, api_key.as_deref())

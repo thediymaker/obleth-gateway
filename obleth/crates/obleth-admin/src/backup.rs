@@ -343,7 +343,7 @@ mod tests {
         assert!(!contains_ciphertext(&data));
         data.app_settings.push(setting(
             "slurm",
-            serde_json::json!({ "host": "sol", "slurm_jwt": "enc:v1:abc", "hf_token": "" }),
+            serde_json::json!({ "host": "login1", "slurm_jwt": "enc:v1:abc", "hf_token": "" }),
         ));
         assert!(contains_ciphertext(&data));
         let counts = entity_counts(&data);

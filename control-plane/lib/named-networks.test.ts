@@ -69,14 +69,14 @@ describe("named networks", () => {
 
   it("names the other networks that hold every range of one", () => {
     const groups = [
-      { name: "Sol", ranges: ["10.139.121.0/24", "2001:db8:0:1::/64"], ours: true },
-      { name: "Research", ranges: ["10.139.0.0/16", "2001:db8::/48"], ours: true },
+      { name: "Cluster", ranges: ["10.30.121.0/24", "2001:db8:0:1::/64"], ours: true },
+      { name: "Research", ranges: ["10.30.0.0/16", "2001:db8::/48"], ours: true },
       { name: "Campus", ranges: ["10.0.0.0/8", "2001:db8::/32"], ours: true },
-      { name: "Lab", ranges: ["10.139.121.0/25"], ours: false },
-      { name: "Mapped", ranges: ["::ffff:10.139.121.0/120"], ours: false },
+      { name: "Lab", ranges: ["10.30.121.0/25"], ours: false },
+      { name: "Mapped", ranges: ["::ffff:10.30.121.0/120"], ours: false },
     ];
     expect(networksHolding(groups[0]!, groups)).toEqual(["Research", "Campus"]);
-    expect(networksHolding(groups[3]!, groups)).toEqual(["Sol", "Research", "Campus"]);
+    expect(networksHolding(groups[3]!, groups)).toEqual(["Cluster", "Research", "Campus"]);
     expect(networksHolding(groups[2]!, groups)).toEqual([]);
     expect(networksHolding(groups[4]!, groups)).toEqual([]);
     expect(networksHolding({ name: "Bad", ranges: ["nope"], ours: false }, groups)).toEqual([]);

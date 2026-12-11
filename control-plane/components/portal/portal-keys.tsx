@@ -19,6 +19,7 @@ import type { ApiKey, KeyUsageSummary } from "@/lib/obleth";
 import type { ActionResult } from "@/lib/action-result";
 import { describeIdentityKey } from "@/lib/key-kind";
 import { ago, compact, formatNumber, money } from "@/lib/format";
+import { useNow } from "@/lib/use-mounted";
 
 /**
  * The tenant's own keys. Every action names a key by id only: the server
@@ -46,7 +47,7 @@ export function PortalKeys({
   const on = keys.filter((k) => !k.disabled).length;
   const sum = (pick: (u: KeyUsageSummary) => number) => keyUsage.reduce((n, u) => n + Number(pick(u) ?? 0), 0);
   const snippets = requestSnippets(gatewayBase, defaultModel);
-  const now = Date.now();
+  const now = useNow(30_000);
 
   function make(formData: FormData) {
     const name = String(formData.get("name") ?? "");
@@ -137,7 +138,7 @@ export function PortalKeys({
               <Cell align="right" mono>{formatNumber(Number(u?.requests ?? 0))}</Cell>
               <Cell align="right" mono>{compact(Number(u?.total_tokens ?? 0))}</Cell>
               <Cell align="right" mono>{money(Number(u?.cost_usd ?? 0))}</Cell>
-              <Cell className="whitespace-nowrap text-muted-foreground">{ago(u?.last_used_ms, now)}</Cell>
+              <Cell className="whitespace-nowrap text-muted-foreground">{now === null ? "" : ago(u?.last_used_ms, now)}</Cell>
               <Cell>
                 <span className="flex justify-end gap-1">
                   {/* Turning a key back on is an administrator's call. */}

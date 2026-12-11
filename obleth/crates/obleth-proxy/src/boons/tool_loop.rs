@@ -967,6 +967,19 @@ pub(super) enum Planned {
     },
 }
 
+/// Whether a call of `name` runs the gateway's own tool registered under the
+/// synthetic server `synthetic`: the name maps to that server, or to none. A
+/// granted MCP server that owns the name keeps it.
+pub(super) fn gateway_owns(
+    tool_servers: &HashMap<String, String>,
+    name: &str,
+    synthetic: &str,
+) -> bool {
+    tool_servers
+        .get(name)
+        .is_none_or(|server| server == synthetic)
+}
+
 /// Plan a turn's calls in order: the per-turn call cap and the loop's time
 /// budget answer a call outright, and the image and search budgets are
 /// reserved call by call, so the calls can then run at once and the excess
@@ -991,10 +1004,16 @@ pub(super) fn plan_turn(
                 return Planned::Done(refusal);
             }
             let timeout = deadline.bound(tool_timeout).unwrap_or(tool_timeout);
-            if call.name == RETRIEVE_ORIGINAL_TOOL {
+            // The owner of the name decides: a granted MCP server that owns
+            // a boon's tool name keeps it (the boon stood aside when it was
+            // armed), so its calls fall through to that server below.
+            let gateway = |synthetic| gateway_owns(tool_servers, &call.name, synthetic);
+            if call.name == RETRIEVE_ORIGINAL_TOOL && gateway(COMPRESSION_SYNTHETIC_SERVER) {
                 return Planned::Retrieve;
             }
-            if call.name == super::image_gen::GENERATE_IMAGE_TOOL {
+            if call.name == super::image_gen::GENERATE_IMAGE_TOOL
+                && gateway(super::image_gen::IMAGE_SYNTHETIC_SERVER)
+            {
                 let (Some((cfg, _)), Some(left)) = (images, images_left.as_mut()) else {
                     return Planned::Done(super::image_gen::failure_receipt(
                         "image generation is not configured",
@@ -1013,9 +1032,11 @@ pub(super) fn plan_turn(
                 };
                 return Planned::Image { budget, timeout };
             }
-            if call.name == super::web_search::WEB_SEARCH_TOOL {
-                // Without the boon the name belongs to someone else (a granted
-                // MCP server's `web_search`, say), so it falls through below.
+            if call.name == super::web_search::WEB_SEARCH_TOOL
+                && gateway(super::web_search::SEARCH_SYNTHETIC_SERVER)
+            {
+                // Without the boon the name belongs to someone else, so it
+                // falls through below.
                 if let Some((cfg, used)) = searches {
                     let Some(timeout) = super::web_search::call_timeout(cfg, deadline) else {
                         return Planned::Done(deadline_result(&call.name));
@@ -1628,6 +1649,87 @@ mod tests {
             plans[3],
             Planned::Done("Error: tool `missing` is not available.".into())
         );
+    }
+
+    #[test]
+    fn a_granted_mcp_servers_tool_runs_there_even_under_a_boons_tool_name() {
+        // A granted MCP server owns `generate_image`, `web_search` and
+        // `retrieve_original`: the boons stood aside for it, so each call goes
+        // to that server, whether or not the boon is configured.
+        let owned: HashMap<String, String> = [
+            (super::super::image_gen::GENERATE_IMAGE_TOOL, "mcp-art"),
+            (super::super::web_search::WEB_SEARCH_TOOL, "mcp-web"),
+            (RETRIEVE_ORIGINAL_TOOL, "mcp-docs"),
+        ]
+        .into_iter()
+        .map(|(tool, server)| (tool.to_string(), server.to_string()))
+        .collect();
+        let calls = vec![
+            call(
+                super::super::image_gen::GENERATE_IMAGE_TOOL,
+                json!({ "prompt": "a cat" }),
+            ),
+            call(
+                super::super::web_search::WEB_SEARCH_TOOL,
+                json!({ "query": "q" }),
+            ),
+            call(RETRIEVE_ORIGINAL_TOOL, json!({ "ref": "abc" })),
+        ];
+        let image_cfg = obleth_config::ImageGenerationBoonSettings {
+            enabled: true,
+            image_model: Some("img".into()),
+            max_images_per_request: 3,
+            ..Default::default()
+        };
+        let search_cfg = obleth_config::WebSearchBoonSettings {
+            enabled: true,
+            search_tool: Some("web".into()),
+            max_searches_per_request: 3,
+            ..Default::default()
+        };
+        let deadline = LoopDeadline::after(Duration::from_secs(60));
+        let timeout = Duration::from_secs(5);
+        for (images, searches) in [
+            (None, None),
+            (Some((&image_cfg, 0)), Some((&search_cfg, 0))),
+        ] {
+            let servers: Vec<String> =
+                plan_turn(&calls, &owned, images, searches, &deadline, timeout)
+                    .into_iter()
+                    .map(|p| match p {
+                        Planned::Mcp { server, .. } => server,
+                        other => panic!("{other:?}"),
+                    })
+                    .collect();
+            assert_eq!(servers, vec!["mcp-art", "mcp-web", "mcp-docs"]);
+        }
+
+        // The boons' own entries still route to the boons.
+        let boons: HashMap<String, String> = [
+            (
+                super::super::image_gen::GENERATE_IMAGE_TOOL,
+                super::super::image_gen::IMAGE_SYNTHETIC_SERVER,
+            ),
+            (
+                super::super::web_search::WEB_SEARCH_TOOL,
+                super::super::web_search::SEARCH_SYNTHETIC_SERVER,
+            ),
+            (RETRIEVE_ORIGINAL_TOOL, COMPRESSION_SYNTHETIC_SERVER),
+        ]
+        .into_iter()
+        .map(|(tool, server)| (tool.to_string(), server.to_string()))
+        .collect();
+        let plans = plan_turn(
+            &calls,
+            &boons,
+            Some((&image_cfg, 0)),
+            Some((&search_cfg, 0)),
+            &deadline,
+            timeout,
+        );
+        assert!(matches!(plans[0], Planned::Image { budget: 1, .. }));
+        assert!(matches!(plans[1], Planned::Search { left: 3, .. }));
+        assert_eq!(plans[2], Planned::Retrieve);
     }
 
     fn tool_cache(ttl: Duration) -> ToolCache {

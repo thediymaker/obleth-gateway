@@ -7,6 +7,7 @@ import { imageUrls, promptFromMessages } from "@/lib/charo/images";
 import { deltaReasoning, deltaText, messageContent, messageReasoning, readUpstreamSse } from "@/lib/charo/relay";
 import { sseResponse } from "@/lib/charo/sse";
 import { lookupTrace } from "@/lib/charo/trace-lookup";
+import { autoRouteFromHeaders } from "@/lib/charo/auto-route";
 import { CHARO_PERSONA } from "@/lib/charo/persona";
 import { obleth } from "@/lib/obleth";
 
@@ -110,7 +111,10 @@ export async function POST(req: NextRequest) {
       req.signal,
     );
     const requestId = res.headers.get("x-obleth-request-id");
-    if (requestId) send("request", { requestId });
+    // On `auto` the gateway names the model it chose and how it read the
+    // request; the answer shows both, as soon as the reply starts.
+    const route = autoRouteFromHeaders(res.headers);
+    if (requestId || route) send("request", { requestId, ...(route ? { route } : {}) });
 
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok || !contentType.includes("text/event-stream")) {

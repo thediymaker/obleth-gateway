@@ -36,7 +36,7 @@ describe("sentences", () => {
 describe("bursts", () => {
   it("folds the same change by the same person within a minute", () => {
     const burst = ["a", "b", "c", "d"].map((m, i) => ev({ entity_id: m, ts: `2026-09-25T16:06:${String(50 - i * 10).padStart(2, "0")}Z` }));
-    const other = ev({ actor: "jlee379@asu.edu", action: "create_key", entity_type: "api_key", entity_id: "k1", ts: "2026-09-25T16:05:00Z" });
+    const other = ev({ actor: "jdoe@example.edu", action: "create_key", entity_type: "api_key", entity_id: "k1", ts: "2026-09-25T16:05:00Z" });
     const later = ev({ entity_id: "e", ts: "2026-09-25T15:00:00Z" });
     const groups = groupBursts([...burst, other, later]);
     expect(groups.map((g) => g.events.length)).toEqual([4, 1, 1]);
@@ -87,10 +87,10 @@ describe("what changed", () => {
 
 describe("filters", () => {
   it("round-trip through the address and become a gateway query", () => {
-    const f = filtersFromParams({ range: "30d", who: "jlee379@asu.edu", kind: "keys", q: " comfy " });
-    expect(paramsFor(f)).toBe("?range=30d&who=jlee379%40asu.edu&kind=keys&q=comfy");
+    const f = filtersFromParams({ range: "30d", who: "jdoe@example.edu", kind: "keys", q: " comfy " });
+    expect(paramsFor(f)).toBe("?range=30d&who=jdoe%40example.edu&kind=keys&q=comfy");
     const q = queryFor(f, Date.parse("2026-09-28T00:00:00Z"));
-    expect(q).toMatchObject({ actor: "jlee379@asu.edu", entityType: "api_key", q: "comfy", since: "2026-08-29T00:00:00.000Z" });
+    expect(q).toMatchObject({ actor: "jdoe@example.edu", entityType: "api_key", q: "comfy", since: "2026-08-29T00:00:00.000Z" });
     expect(filtersFromParams({ entity: "model:m1" })).toMatchObject({ range: "all", entity: "model:m1" });
     expect(queryFor(filtersFromParams({ entity: "model:m1" }))).toMatchObject({ entityType: "model", entityId: "m1", since: undefined });
     // A kind of several entity types asks the gateway for all of them, so paging stays within the kind.

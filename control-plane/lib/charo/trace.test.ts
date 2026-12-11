@@ -65,6 +65,11 @@ describe("assembleTrace", () => {
     expect(t.errorStages).toEqual([]);
   });
 
+  it("says whether the request was traced at all", () => {
+    expect(assembleTrace(log, [span("boon:vision")]).traced).toBe(true);
+    expect(assembleTrace(log, []).traced).toBe(false);
+  });
+
   it("records error stages and tolerates a missing log", () => {
     const spans: SpanEntry[] = [
       span("boon:guardrails_input", { status: "error" }),

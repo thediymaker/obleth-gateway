@@ -791,7 +791,7 @@ async fn run_pipeline(
         // derived before the tenant input guardrails run: under an input
         // policy, route on the header and heuristics instead.
         let skip_classifier = has_input_guardrails(&resolved);
-        let (intent, complaint) = tokio::join!(
+        let ((intent, classifier_run), complaint) = tokio::join!(
             derive_intent(
                 &state,
                 &json,
@@ -897,6 +897,7 @@ async fn run_pipeline(
                 &intent,
             );
             explain.classifier_ms = classifier_ms;
+            explain.classifier = classifier_run;
             let among = explain.among();
             let mut span = serde_json::to_value(&explain).unwrap_or_else(|_| {
                 serde_json::json!({
@@ -1135,7 +1136,7 @@ async fn run_pipeline(
         None => model_visible(allowed_models_for(&resolved), &model),
     };
     if !permitted {
-        return error_json(StatusCode::FORBIDDEN, "model not permitted for tenant");
+        return model_not_permitted(&state, &resolved, &client);
     }
 
     // ---- request fields the model refuses ----
@@ -1609,10 +1610,11 @@ async fn run_pipeline(
     // settled exactly once, through `term_reconcile` at settlement or
     // `release_term_hold` on a rejection between the two scopes.
     let est_cost = estimated_cost(est, in_cost_rate, out_cost_rate, modality_cost);
+    let hold = TermHold::of(est, est_cost, out_cost_rate);
     // Boxed: the reservation's state would otherwise sit inline in this
     // function's already large future, which a 2 MB worker stack cannot hold
     // in debug builds.
-    let reserved = match Box::pin(reserve_budget(&state, &resolved, &model, est, est_cost)).await {
+    let reserved = match Box::pin(reserve_budget(&state, &resolved, &model, est, hold)).await {
         Ok(reserved) => reserved,
         Err(refusal) => {
             drop(permit);
@@ -3065,9 +3067,11 @@ pub(crate) struct BudgetRefusal {
     pub(crate) ledger: bool,
 }
 
-/// Reserve an admitted request's estimate against the key's term cap, then
-/// the tenant's per-minute bucket and term cap, in one Redis round trip per
-/// scope. The term gate runs first inside the script, so a term-exhausted
+/// Reserve an admitted request's hold against the key's term cap, then its
+/// estimate from the tenant's per-minute bucket and its hold against the
+/// tenant's term cap, in one Redis round trip per scope. A budget that is not
+/// spent but held by requests in flight answers 429, not 403: it frees up as
+/// they finish. The term gate runs first inside the script, so a term-exhausted
 /// request never reserves per-minute tokens it has no completion path to
 /// refund; a key reservation is released when the tenant scope refuses, and
 /// handed to settlement otherwise. A Redis failure admits the request without
@@ -3079,7 +3083,7 @@ pub(crate) async fn reserve_budget(
     resolved: &ResolvedKey,
     model: &str,
     est: CostEstimate,
-    est_cost: f64,
+    hold: TermHold,
 ) -> Result<Reserved, BudgetRefusal> {
     let capacity = resolved.tokens_per_minute.max(0);
     let now = chrono::Utc::now();
@@ -3110,15 +3114,15 @@ pub(crate) async fn reserve_budget(
     if let Some(gate) = key_term_gate {
         match state
             .redis
-            .reserve_with_term(&resolved.key_id, 0, 0, est.total(), Some(gate), est_cost)
+            .reserve_with_term(&resolved.key_id, 0, 0, hold.tokens, Some(gate), hold.cost)
             .instrument(tracing::info_span!("reserve_key_budget"))
             .await
         {
             Ok(obleth_redis::ReserveOutcome::Reserved { .. }) => {
                 key_term_held = true;
-                key_hold = key_term_period.clone().map(|period| {
-                    PendingTermHold::new(state, resolved.key_id, period, est, est_cost)
-                });
+                key_hold = key_term_period
+                    .clone()
+                    .map(|period| PendingTermHold::new(state, resolved.key_id, period, hold));
             }
             // Capacity 0 has no per-minute bucket; nothing was reserved.
             Ok(obleth_redis::ReserveOutcome::RateLimited { .. }) => {}
@@ -3143,6 +3147,13 @@ pub(crate) async fn reserve_budget(
                     ledger: true,
                 });
             }
+            Ok(obleth_redis::ReserveOutcome::TermHeld { .. }) => {
+                return Err(BudgetRefusal {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    message: "api key term budget is held by requests in flight; retry shortly",
+                    ledger: true,
+                });
+            }
             Err(e) => {
                 if !state.fail_open {
                     state.alerts.issue(
@@ -3161,6 +3172,7 @@ pub(crate) async fn reserve_budget(
                     });
                 }
                 tracing::warn!(error = %e, "key budget reserve failed; failing open");
+                state.metrics.record_unchecked_admission("key");
                 state.alerts.issue(
                     "redis_key_budget_reserve_failed_open",
                     "Redis key-budget reserve failed",
@@ -3177,13 +3189,14 @@ pub(crate) async fn reserve_budget(
     if capacity > 0 || tenant_gate_armed {
         match state
             .redis
-            .reserve_with_term(
+            .reserve_holding(
                 &resolved.tenant_id,
                 capacity,
                 resolved.tokens_per_minute,
                 est.total(),
                 term_gate,
-                est_cost,
+                hold.tokens,
+                hold.cost,
             )
             .instrument(tracing::info_span!("reserve_budget"))
             .await
@@ -3224,6 +3237,16 @@ pub(crate) async fn reserve_budget(
                     ledger: true,
                 });
             }
+            Ok(obleth_redis::ReserveOutcome::TermHeld { .. }) => {
+                if let Some(hold) = key_hold.take() {
+                    hold.release().await;
+                }
+                return Err(BudgetRefusal {
+                    status: StatusCode::TOO_MANY_REQUESTS,
+                    message: "tenant term budget is held by requests in flight; retry shortly",
+                    ledger: true,
+                });
+            }
             Err(e) => {
                 if !state.fail_open {
                     if let Some(hold) = key_hold.take() {
@@ -3244,6 +3267,7 @@ pub(crate) async fn reserve_budget(
                     });
                 }
                 tracing::warn!(error = %e, "budget reserve failed; failing open");
+                state.metrics.record_unchecked_admission("tenant");
                 state.alerts.issue(
                     "redis_budget_reserve_failed_open",
                     "Redis budget reserve failed",
@@ -3265,18 +3289,45 @@ pub(crate) async fn reserve_budget(
         holds: TermHolds {
             tenant: tenant_term_held,
             key: key_term_held,
-            est_cost,
+            est_tokens: i64::from(hold.tokens),
+            est_cost: hold.cost,
         },
     })
 }
 
-/// Which term reservations a request holds, and the cost estimate they were
-/// made with; settlement must release exactly these.
+/// Which term reservations a request holds, and the tokens and cost they
+/// were made with (its `TermHold`); settlement must release exactly these.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TermHolds {
     pub(crate) tenant: bool,
     pub(crate) key: bool,
+    pub(crate) est_tokens: i64,
     pub(crate) est_cost: f64,
+}
+
+/// What a request holds against a term budget while it runs, in tokens and
+/// USD: its admission estimate, or, when it named no output cap, its input
+/// and the largest output an estimate assumes (`CostEstimate::budget_hold`).
+/// Requests in parallel cannot then pass a cap together on a guess that was
+/// too small. The per-minute bucket still takes the estimate itself, so a
+/// token rate admits as many requests at once as before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TermHold {
+    pub(crate) tokens: u32,
+    pub(crate) cost: f64,
+}
+
+impl TermHold {
+    /// `est_cost` is the estimate priced by `estimated_cost`; the tokens held
+    /// beyond the estimate are output, priced at `out_rate`.
+    pub(crate) fn of(est: CostEstimate, est_cost: f64, out_rate: f64) -> Self {
+        let tokens = est.budget_hold();
+        let beyond = tokens.saturating_sub(est.total());
+        Self {
+            tokens,
+            cost: est_cost + f64::from(beyond) * out_rate,
+        }
+    }
 }
 
 /// Admission-time cost estimate, priced the same way settlement prices
@@ -3335,25 +3386,7 @@ pub(crate) async fn try_resolve_key(
 
 /// Union of routing tags across the candidates the request may actually use.
 /// Restricting the classifier to achievable tags keeps it honest and cheap.
-pub(crate) fn union_candidate_tags(
-    candidates: &[crate::router::Candidate],
-    allowed_models: Option<&[String]>,
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for c in candidates {
-        if let Some(allowed) = allowed_models {
-            if !allowed.iter().any(|m| m == &c.model.model_name) {
-                continue;
-            }
-        }
-        for t in &c.model.tags {
-            if !out.contains(t) {
-                out.push(t.clone());
-            }
-        }
-    }
-    out
-}
+pub(crate) use obleth_config::routing::union_candidate_tags;
 
 /// Routing intent for an `auto` request. An explicit effort header sets the
 /// difficulty. Otherwise the classifier brain is asked (when enabled,
@@ -3372,17 +3405,23 @@ pub(crate) async fn derive_intent(
     effort_header: Option<&str>,
     classify_system: Option<usize>,
     skip_classifier: bool,
-) -> crate::router::Intent {
+) -> (
+    crate::router::Intent,
+    Option<crate::router::route_explain::ClassifierRun>,
+) {
     let mut classified = crate::router::Classified::default();
+    let mut run = None;
     if !skip_classifier && settings.classifier_active() && !available_tags.is_empty() {
         if let Some(name) = settings.classifier_brain() {
             if name != crate::router::AUTO_MODEL_NAME {
                 if let Some(prompt) = crate::router::classifier_prompt(json, classify_system) {
                     if let Some(brain) = resolve_model(state, name).await {
-                        classified = state
+                        let (answer, how) = state
                             .classifier
-                            .classify(&state.http, &brain, &prompt, available_tags)
+                            .classify_run(&state.http, &brain, &prompt, available_tags)
                             .await;
+                        classified = answer;
+                        run = Some(how);
                     }
                 }
             }
@@ -3394,7 +3433,7 @@ pub(crate) async fn derive_intent(
         intent.difficulty = d;
         intent.source = crate::router::IntentSource::Header;
     }
-    intent
+    (intent, run)
 }
 
 fn message_text(content: Option<&serde_json::Value>) -> String {
@@ -3416,16 +3455,20 @@ fn message_text(content: Option<&serde_json::Value>) -> String {
 
 /// Bridge for the admin simulate endpoint: run the live intent classifier
 /// exactly as `derive_intent` would — same brain resolution, same shared
-/// cache, same timeout — on an already-built prompt and tag menu. Returns no
-/// answer when the classifier is off, unconfigured, or unresolvable, which is
-/// what the data plane settles from the heuristics.
+/// cache, same timeout — on an already-built prompt and tag menu, and say how
+/// the call went. Returns no answer and no call when the classifier is off,
+/// unconfigured, or unresolvable, which is what the data plane settles from
+/// the heuristics.
 pub async fn classify_for_simulate(
     state: &AppState,
     prompt: String,
     available_tags: Vec<String>,
-) -> crate::router::Classified {
+) -> (
+    crate::router::Classified,
+    Option<crate::router::route_explain::ClassifierRun>,
+) {
     let settings = state.classifier.settings();
-    let none = crate::router::Classified::default();
+    let none = (crate::router::Classified::default(), None);
     if !settings.classifier_active() || available_tags.is_empty() {
         return none;
     }
@@ -3438,10 +3481,11 @@ pub async fn classify_for_simulate(
     let Some(brain) = resolve_model(state, name).await else {
         return none;
     };
-    state
+    let (classified, run) = state
         .classifier
-        .classify(&state.http, &brain, &prompt, &available_tags)
-        .await
+        .classify_run(&state.http, &brain, &prompt, &available_tags)
+        .await;
+    (classified, Some(run))
 }
 
 /// A model by name, or `None` when it is not registered or Redis could not
@@ -4613,9 +4657,9 @@ pub(crate) async fn admit(
 /// the near-expiry operator alert. Internal probe keys bypass tenant lifecycle
 /// gating. Every data-plane surface that authenticates a credential calls
 /// this right after `authenticate_credential`, with the client the request
-/// came from; a refusal of a real key for being disabled or used from outside
-/// its networks is recorded in the `key_rejections` ledger (folded per key,
-/// address and reason, so a hammering client costs nothing extra).
+/// came from; every refusal of a real key is recorded in the `key_rejections`
+/// ledger (folded per key, address and reason, so a hammering client costs
+/// nothing extra).
 // The error is the finished response every caller returns as-is
 // (`return resp`); boxing it would push a deref into each call site for a
 // rejection path that is cold anyway.
@@ -4625,23 +4669,12 @@ pub(crate) fn gate_resolved_key(
     resolved: &ResolvedKey,
     client: &crate::client::ClientInfo,
 ) -> Result<(), Response<Body>> {
-    if resolved.disabled {
-        record_key_rejection(state, resolved, client, KeyRejectionReason::Disabled);
-        return Err(error_json(StatusCode::FORBIDDEN, "api key disabled"));
+    let now = chrono::Utc::now();
+    if let Some(refusal) = gate_refusal(resolved, client, now) {
+        record_key_rejection(state, resolved, client, refusal.ledger);
+        return Err(refusal.response);
     }
-    if !client_network_allowed(resolved, client) {
-        record_key_rejection(state, resolved, client, KeyRejectionReason::IpNotAllowed);
-        return Err(ip_not_allowed_response(resolved, client));
-    }
-    if !resolved.internal && resolved.status != "active" {
-        return Err(error_json(StatusCode::FORBIDDEN, "tenant is not active"));
-    }
-    // Schedule gate: activation start, expiry cutoff, and recurring weekly windows.
     if !resolved.internal {
-        let now = chrono::Utc::now();
-        if let Err(reason) = tenant_active_now(resolved, now) {
-            return Err(error_json(StatusCode::FORBIDDEN, reason));
-        }
         // Phase 5: warn operators when a tenant is within 72h of expiry. This
         // runs on every request in that window, so the alert text is only
         // formatted when a channel could deliver it; repeats are then
@@ -4663,6 +4696,51 @@ pub(crate) fn gate_resolved_key(
         }
     }
     Ok(())
+}
+
+/// A refusal by the post-auth gates: the answer, and the reason the
+/// `key_rejections` ledger records it under.
+pub(crate) struct GateRefusal {
+    pub(crate) response: Response<Body>,
+    pub(crate) ledger: KeyRejectionReason,
+}
+
+/// Which post-auth gate, if any, refuses this key at `now`, in the order
+/// [`gate_resolved_key`] applies them.
+pub(crate) fn gate_refusal(
+    resolved: &ResolvedKey,
+    client: &crate::client::ClientInfo,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<GateRefusal> {
+    if resolved.disabled {
+        return Some(GateRefusal {
+            response: error_json(StatusCode::FORBIDDEN, "api key disabled"),
+            ledger: KeyRejectionReason::Disabled,
+        });
+    }
+    if !client_network_allowed(resolved, client) {
+        return Some(GateRefusal {
+            response: ip_not_allowed_response(resolved, client),
+            ledger: KeyRejectionReason::IpNotAllowed,
+        });
+    }
+    if resolved.internal {
+        return None;
+    }
+    if resolved.status != "active" {
+        return Some(GateRefusal {
+            response: error_json(StatusCode::FORBIDDEN, "tenant is not active"),
+            ledger: KeyRejectionReason::TenantInactive,
+        });
+    }
+    // Schedule gate: activation start, expiry cutoff, and recurring weekly windows.
+    if let Err(reason) = tenant_active_now(resolved, now) {
+        return Some(GateRefusal {
+            response: error_json(StatusCode::FORBIDDEN, reason),
+            ledger: KeyRejectionReason::OutsideHours,
+        });
+    }
+    None
 }
 
 /// Whether the key's network and country limits admit this client (see
@@ -4715,6 +4793,18 @@ pub(crate) fn ip_not_allowed_response(
         "code": "ip_not_allowed",
     } });
     (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
+}
+
+/// `403 model not permitted for tenant`, for a model the tenant's model list
+/// leaves out, recorded in the `key_rejections` ledger like the post-auth
+/// gates' refusals. Every endpoint that checks the model list answers with it.
+pub(crate) fn model_not_permitted(
+    state: &AppState,
+    resolved: &ResolvedKey,
+    client: &crate::client::ClientInfo,
+) -> Response<Body> {
+    record_key_rejection(state, resolved, client, KeyRejectionReason::ModelNotAllowed);
+    error_json(StatusCode::FORBIDDEN, "model not permitted for tenant")
 }
 
 /// Note a refused use of a real key in the `key_rejections` ledger. Never
@@ -4807,13 +4897,15 @@ mod tests {
         response_cache_name, route_keeps_sessions, strip_tool_strict, sure_overflow,
         tenant_active_now, RequestMeta, END_USER_HEADER, SEED_CAP,
     };
-    use super::{model_permitted, variant_called};
+    use super::{gate_refusal, model_permitted, variant_called};
     use crate::router::{BoonGrants, Candidate, Intent, RequestFeatures, RouterWeights};
 
     use axum::http::{HeaderMap, Method, StatusCode};
     use chrono::{DateTime, TimeZone, Utc};
     use obleth_admin::{session_hash_order, weighted_order};
-    use obleth_config::{ResolvedEndpoint, ResolvedKey, ResolvedModel, WeeklyWindow};
+    use obleth_config::{
+        KeyRejectionReason, ResolvedEndpoint, ResolvedKey, ResolvedModel, WeeklyWindow,
+    };
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::time::Duration;
@@ -5259,6 +5351,56 @@ mod tests {
             }]),
         );
         assert!(tenant_active_now(&key, now).is_err());
+    }
+
+    /// Every refusal of a real key by the post-auth gates is recorded in the
+    /// `key_rejections` ledger: a closed access-hours window and a tenant
+    /// that is not active, as well as a turned-off key and an outside network.
+    #[test]
+    fn every_gate_refusal_has_a_ledger_reason() {
+        let thursday_night = Utc.with_ymd_and_hms(2026, 1, 1, 20, 0, 0).unwrap();
+        let client = crate::client::ClientInfo::default();
+        let refused = |key: &ResolvedKey| {
+            let refusal = gate_refusal(key, &client, thursday_night).expect("refused");
+            assert_eq!(refusal.response.status(), StatusCode::FORBIDDEN);
+            refusal.ledger
+        };
+        let open = key_with_schedule("UTC", None, None, None);
+        assert!(gate_refusal(&open, &client, thursday_night).is_none());
+
+        let mut disabled = open.clone();
+        disabled.disabled = true;
+        assert_eq!(refused(&disabled), KeyRejectionReason::Disabled);
+
+        let mut fenced = open.clone();
+        fenced.allowed_networks = vec!["192.0.2.0/24".into()];
+        assert_eq!(refused(&fenced), KeyRejectionReason::IpNotAllowed);
+
+        let mut suspended = open.clone();
+        suspended.status = "suspended".into();
+        assert_eq!(refused(&suspended), KeyRejectionReason::TenantInactive);
+
+        let window = WeeklyWindow {
+            day: 4,
+            start_min: 9 * 60,
+            end_min: 17 * 60,
+        };
+        let closed = key_with_schedule("UTC", None, None, Some(vec![window]));
+        assert_eq!(refused(&closed), KeyRejectionReason::OutsideHours);
+        let expired = key_with_schedule("UTC", None, Some(thursday_night), None);
+        assert_eq!(refused(&expired), KeyRejectionReason::OutsideHours);
+        let early = key_with_schedule(
+            "UTC",
+            Some(thursday_night + chrono::Duration::days(1)),
+            None,
+            None,
+        );
+        assert_eq!(refused(&early), KeyRejectionReason::OutsideHours);
+
+        // A gateway-owned probe key is never refused for its tenant's hours.
+        let mut internal = closed.clone();
+        internal.internal = true;
+        assert!(gate_refusal(&internal, &client, thursday_night).is_none());
     }
 
     #[test]
@@ -6613,7 +6755,9 @@ mod lifecycle_tests {
             .find("serve_variant(&state.variant_cache,r,&model)")
             .expect("variant resolution");
         let gate = h.find("crate::lifecycle::gate(").expect("lifecycle gate");
-        let allow = h.find("modelnotpermittedfortenant").expect("allowlist");
+        let allow = h
+            .find("returnmodel_not_permitted(&state,&resolved,&client);")
+            .expect("allowlist");
         let pool = h
             .find("letadmitted=matchBox::pin(admit(&state,Admit{")
             .expect("admission pool");
@@ -6630,7 +6774,9 @@ mod lifecycle_tests {
     #[test]
     fn rejected_request_fields_are_refused_before_anything_is_sent() {
         let h = squash(handler());
-        let allow = h.find("modelnotpermittedfortenant").expect("allowlist");
+        let allow = h
+            .find("returnmodel_not_permitted(&state,&resolved,&client);")
+            .expect("allowlist");
         let check = h
             .find("obleth_config::rejected_request_field(&json,&r.rejected_request_fields)")
             .expect("rejected field check");
@@ -6811,18 +6957,18 @@ mod lifecycle_tests {
             .find(".reserve_with_term(&resolved.key_id,")
             .expect("key reserve");
         let tenant = flat
-            .find(".reserve_with_term(&resolved.tenant_id,")
+            .find(".reserve_holding(&resolved.tenant_id,")
             .expect("tenant reserve");
         assert!(key < tenant);
         let releases = flat[tenant..].matches("hold.release().await").count();
-        // Rate limited, term exhausted, and fail-closed error.
-        assert_eq!(releases, 3);
+        // Rate limited, term exhausted, term held, and fail-closed error.
+        assert_eq!(releases, 4);
         // Success hands the hold to settlement before the guard exists.
         assert!(flat[tenant..].contains("hold.hand_off()"));
         // The pipeline takes the helper's answer and records a refusal once.
         let h = squash(handler());
         let reserve = h
-            .find("reserve_budget(&state,&resolved,&model,est,est_cost)")
+            .find("reserve_budget(&state,&resolved,&model,est,hold)")
             .expect("pipeline reserve");
         let guard = h
             .find("letmutsettle_guard=accounting.unbilled_guard();")
@@ -6836,9 +6982,65 @@ mod lifecycle_tests {
         let est = CostEstimate {
             input_tokens: 100,
             estimated_output_tokens: 50,
+            open_ended: false,
         };
         let cost = estimated_cost(est, 0.01, 0.02, 0.5);
         assert!((cost - (1.0 + 1.0 + 0.5)).abs() < 1e-9);
+    }
+
+    /// A request that named an output cap holds its estimate against a term
+    /// budget. One that named none holds its input and the largest output an
+    /// estimate assumes, priced as output, while its per-minute estimate
+    /// stays what it was: a token rate admits as many at once as before.
+    #[test]
+    fn a_request_without_an_output_cap_holds_more_against_a_term_budget() {
+        let capped = CostEstimate {
+            input_tokens: 100,
+            estimated_output_tokens: 300,
+            open_ended: false,
+        };
+        let cost = estimated_cost(capped, 0.01, 0.02, 0.0);
+        assert_eq!(
+            TermHold::of(capped, cost, 0.02),
+            TermHold { tokens: 400, cost }
+        );
+        let open = CostEstimate {
+            input_tokens: 100,
+            estimated_output_tokens: 512,
+            open_ended: true,
+        };
+        let cost = estimated_cost(open, 0.01, 0.02, 0.0);
+        let hold = TermHold::of(open, cost, 0.02);
+        assert_eq!(open.total(), 612);
+        assert_eq!(hold.tokens, 100 + 8192);
+        assert!((hold.cost - (1.0 + 8192.0 * 0.02)).abs() < 1e-9);
+    }
+
+    /// The per-minute bucket takes the estimate and the term caps the hold,
+    /// in both scopes, and settlement releases the hold it was told of.
+    #[test]
+    fn the_bucket_takes_the_estimate_and_the_term_caps_take_the_hold() {
+        let src = squash(include_str!("proxy.rs"));
+        let start = src
+            .find("pub(crate)asyncfnreserve_budget(")
+            .expect("reserve_budget");
+        let flat = &src[start..];
+        let flat = &flat[..flat.find("pub(crate)structTermHolds").expect("end")];
+        assert!(flat
+            .contains(".reserve_with_term(&resolved.key_id,0,0,hold.tokens,Some(gate),hold.cost)"));
+        assert!(flat.contains(
+            ".reserve_holding(&resolved.tenant_id,capacity,resolved.tokens_per_minute,est.total(),term_gate,hold.tokens,hold.cost,)"
+        ));
+        assert!(flat.contains("est_tokens:i64::from(hold.tokens),est_cost:hold.cost,"));
+        let settle = squash(include_str!("proxy/settle.rs"));
+        for scope in ["tenant", "key"] {
+            assert!(settle.contains(&format!(
+                "holds.{scope}.then_some((holds.est_tokens,holds.est_cost)),(added,cost_usd),"
+            )));
+        }
+        // A held budget is a refusal to retry, not an exhausted one.
+        assert_eq!(flat.matches("ReserveOutcome::TermHeld{..})=>{").count(), 2);
+        assert_eq!(flat.matches("requestsinflight;retryshortly").count(), 2);
     }
 
     pub(super) fn sse(v: serde_json::Value) -> String {

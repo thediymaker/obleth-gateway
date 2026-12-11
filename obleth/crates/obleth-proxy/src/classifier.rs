@@ -38,6 +38,7 @@ use arc_swap::ArcSwap;
 use moka::future::Cache;
 use obleth_config::{AutoRouterSettings, ResolvedModel};
 
+use crate::router::route_explain::{ClassifierOutcome, ClassifierRun};
 use crate::router::Classified;
 use crate::verdicts::prompt::{self as vprompt, LabelSemantics};
 use crate::verdicts::types::Question;
@@ -47,12 +48,16 @@ use crate::verdicts::{answers, fan_out, QuestionCall, QuestionOutcome, SharedPro
 #[derive(Clone)]
 pub struct Classifier {
     settings: Arc<ArcSwap<AutoRouterSettings>>,
-    /// hash(brain + prompt + available tags) -> what the brain said.
-    cache: Cache<u64, Classified>,
-    /// hash(brain + prompt + categories) -> the categories that apply.
-    categories: Cache<u64, Vec<String>>,
-    /// hash(brain + message) -> p(the message says the last answer was wrong).
-    complaints: Cache<u64, Option<f64>>,
+    /// hash(brain + prompt + available tags) -> what the brain said and how
+    /// the call went. Answers are kept [`ANSWER_TTL`], failures
+    /// [`FAILURE_TTL`] ([`RunExpiry`]).
+    cache: Cache<u64, CachedRun>,
+    /// hash(brain + prompt + categories) -> the categories that apply, kept
+    /// like `cache` ([`KeptExpiry`]).
+    categories: Cache<u64, Kept<Vec<String>>>,
+    /// hash(brain + message) -> p(the message says the last answer was
+    /// wrong), kept like `cache` ([`KeptExpiry`]).
+    complaints: Cache<u64, Kept<Option<f64>>>,
 }
 
 impl Classifier {
@@ -61,15 +66,15 @@ impl Classifier {
             settings: Arc::new(ArcSwap::from_pointee(initial)),
             cache: Cache::builder()
                 .max_capacity(10_000)
-                .time_to_live(Duration::from_secs(300))
+                .expire_after(RunExpiry)
                 .build(),
             categories: Cache::builder()
                 .max_capacity(10_000)
-                .time_to_live(Duration::from_secs(300))
+                .expire_after(KeptExpiry)
                 .build(),
             complaints: Cache::builder()
                 .max_capacity(10_000)
-                .time_to_live(Duration::from_secs(300))
+                .expire_after(KeptExpiry)
                 .build(),
         }
     }
@@ -90,6 +95,7 @@ impl Classifier {
     /// Returns no answer (`Classified::default()`) on timeout or transport
     /// error, and no answer for a question whose reply was not one of its
     /// labels; callers settle the rest from the heuristics.
+    #[cfg(test)]
     pub async fn classify(
         &self,
         http: &reqwest::Client,
@@ -97,32 +103,137 @@ impl Classifier {
         prompt: &str,
         available_tags: &[String],
     ) -> Classified {
+        self.classify_run(http, brain, prompt, available_tags)
+            .await
+            .0
+    }
+
+    /// Ask `brain` how hard `prompt` is and which of `available_tags` it is
+    /// about, and say how the call went: answered, timed out or failed, how
+    /// long it took, and whether the result came from the cache. No answer
+    /// (`Classified::default()`) on timeout, transport error or a reply that
+    /// was not one of a question's labels.
+    ///
+    /// Concurrent classifications of one prompt share one brain call, so a
+    /// slower duplicate cannot time out after the first answered and cache
+    /// its empty result over the answer. A failure is kept [`FAILURE_TTL`],
+    /// long enough not to wait on a struggling brain again for every repeat
+    /// of a prompt, short enough that the next try asks again.
+    pub async fn classify_run(
+        &self,
+        http: &reqwest::Client,
+        brain: &ResolvedModel,
+        prompt: &str,
+        available_tags: &[String],
+    ) -> (Classified, ClassifierRun) {
         let key = cache_key(&brain.model_name, prompt, available_tags);
-        if let Some(hit) = self.cache.get(&key).await {
-            return hit;
-        }
+        let timeout_ms = self.settings().classifier_timeout_ms.max(1);
+        let entry = self
+            .cache
+            .entry(key)
+            .or_insert_with(async {
+                let started = std::time::Instant::now();
+                let timeout = Duration::from_millis(timeout_ms);
+                let (classified, outcome) = match tokio::time::timeout(
+                    timeout,
+                    call_brain(http, brain, prompt, available_tags, timeout),
+                )
+                .await
+                {
+                    Ok(Ok(classified))
+                        if classified.difficulty.is_some() || classified.tags.is_some() =>
+                    {
+                        (classified, ClassifierOutcome::Answered)
+                    }
+                    Ok(Ok(classified)) => (classified, ClassifierOutcome::Failed),
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, model = %brain.model_name, "classifier call failed");
+                        (Classified::default(), ClassifierOutcome::Failed)
+                    }
+                    Err(_) => {
+                        tracing::debug!(model = %brain.model_name, "classifier call timed out");
+                        (Classified::default(), ClassifierOutcome::TimedOut)
+                    }
+                };
+                let outcome = timed_out_if_out_of_time(outcome, started.elapsed(), timeout);
+                CachedRun {
+                    classified,
+                    run: ClassifierRun {
+                        outcome,
+                        ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+                        timeout_ms,
+                        cached: false,
+                    },
+                }
+            })
+            .await;
+        let cached = !entry.is_fresh();
+        let CachedRun {
+            classified,
+            mut run,
+        } = entry.into_value();
+        run.cached = cached;
+        (classified, run)
+    }
+}
 
-        let timeout = Duration::from_millis(self.settings().classifier_timeout_ms.max(1));
-        let classified = match tokio::time::timeout(
-            timeout,
-            call_brain(http, brain, prompt, available_tags, timeout),
-        )
-        .await
-        {
-            Ok(Ok(classified)) => classified,
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, model = %brain.model_name, "classifier call failed");
-                Classified::default()
-            }
-            Err(_) => {
-                tracing::debug!(model = %brain.model_name, "classifier call timed out");
-                Classified::default()
-            }
-        };
+/// How long a classification the brain answered is kept.
+const ANSWER_TTL: Duration = Duration::from_secs(300);
 
-        // Cache even an empty result briefly to avoid hammering a flaky brain.
-        self.cache.insert(key, classified.clone()).await;
-        classified
+/// How long a classification that timed out or failed is kept.
+const FAILURE_TTL: Duration = Duration::from_secs(30);
+
+/// One classification in the cache.
+#[derive(Clone)]
+struct CachedRun {
+    classified: Classified,
+    run: ClassifierRun,
+}
+
+/// Keeps answers [`ANSWER_TTL`] and failures [`FAILURE_TTL`].
+struct RunExpiry;
+
+impl moka::Expiry<u64, CachedRun> for RunExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &u64,
+        value: &CachedRun,
+        _created_at: std::time::Instant,
+    ) -> Option<Duration> {
+        Some(kept_for(value.run.outcome == ClassifierOutcome::Answered))
+    }
+}
+
+/// How long a brain's result is kept: [`ANSWER_TTL`] when it answered,
+/// [`FAILURE_TTL`] when the call timed out or failed.
+fn kept_for(answered: bool) -> Duration {
+    if answered {
+        ANSWER_TTL
+    } else {
+        FAILURE_TTL
+    }
+}
+
+/// A category or complaint result in its cache, and whether the brain
+/// answered (rather than timing out or failing).
+#[derive(Clone)]
+struct Kept<T> {
+    value: T,
+    answered: bool,
+}
+
+/// Keeps answers [`ANSWER_TTL`] and failures [`FAILURE_TTL`], as
+/// [`RunExpiry`] does for classifications.
+struct KeptExpiry;
+
+impl<T> moka::Expiry<u64, Kept<T>> for KeptExpiry {
+    fn expire_after_create(
+        &self,
+        _key: &u64,
+        value: &Kept<T>,
+        _created_at: std::time::Instant,
+    ) -> Option<Duration> {
+        Some(kept_for(value.answered))
     }
 }
 
@@ -142,35 +253,47 @@ impl Classifier {
             return Vec::new();
         }
         let key = cache_key(&brain.model_name, prompt, categories);
-        if let Some(hit) = self.categories.get(&key).await {
-            return hit;
-        }
         let timeout = Duration::from_millis(self.settings().classifier_timeout_ms.max(1));
-        let questions: Vec<(String, Question)> = categories
-            .iter()
-            .take(MAX_CATEGORY_QUESTIONS)
-            .map(|c| (format!("tag:{c}"), category_question(c)))
-            .collect();
-        let chosen =
-            match tokio::time::timeout(timeout, ask(http, brain, prompt, questions, timeout)).await
-            {
-                Ok(Ok(outcomes)) => categories_from_outcomes(&outcomes),
-                Ok(Err(e)) => {
-                    tracing::debug!(error = %e, model = %brain.model_name, "category call failed");
-                    Vec::new()
+        // Concurrent duplicates share one call, as in `classify_run`.
+        self.categories
+            .entry(key)
+            .or_insert_with(async {
+                let questions: Vec<(String, Question)> = categories
+                    .iter()
+                    .take(MAX_CATEGORY_QUESTIONS)
+                    .map(|c| (format!("tag:{c}"), category_question(c)))
+                    .collect();
+                match tokio::time::timeout(timeout, ask(http, brain, prompt, questions, timeout))
+                    .await
+                {
+                    Ok(Ok(outcomes)) => Kept {
+                        value: categories_from_outcomes(&outcomes),
+                        answered: true,
+                    },
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, model = %brain.model_name, "category call failed");
+                        Kept {
+                            value: Vec::new(),
+                            answered: false,
+                        }
+                    }
+                    Err(_) => {
+                        tracing::debug!(model = %brain.model_name, "category call timed out");
+                        Kept {
+                            value: Vec::new(),
+                            answered: false,
+                        }
+                    }
                 }
-                Err(_) => {
-                    tracing::debug!(model = %brain.model_name, "category call timed out");
-                    Vec::new()
-                }
-            };
-        self.categories.insert(key, chosen.clone()).await;
-        chosen
+            })
+            .await
+            .into_value()
+            .value
     }
 
     /// p(yes) that `message` says the previous answer was wrong, did not
     /// work, or missed what was asked; `None` when the brain gave no usable
-    /// answer. Bounded by the same timeout as [`Classifier::classify`].
+    /// answer. Bounded by the same timeout as [`Classifier::classify_run`].
     pub async fn complaint(
         &self,
         http: &reqwest::Client,
@@ -178,26 +301,37 @@ impl Classifier {
         message: &str,
     ) -> Option<f64> {
         let key = cache_key(&brain.model_name, message, &[COMPLAINT_ID.to_string()]);
-        if let Some(hit) = self.complaints.get(&key).await {
-            return hit;
-        }
         let timeout = Duration::from_millis(self.settings().classifier_timeout_ms.max(1));
-        let questions = vec![(COMPLAINT_ID.to_string(), complaint_question())];
-        let p = match tokio::time::timeout(timeout, ask(http, brain, message, questions, timeout))
+        // Concurrent duplicates share one call, as in `classify_run`.
+        self.complaints
+            .entry(key)
+            .or_insert_with(async {
+                let questions = vec![(COMPLAINT_ID.to_string(), complaint_question())];
+                let p = match tokio::time::timeout(
+                    timeout,
+                    ask(http, brain, message, questions, timeout),
+                )
+                .await
+                {
+                    Ok(Ok(outcomes)) => complaint_from_outcomes(&outcomes),
+                    Ok(Err(e)) => {
+                        tracing::debug!(error = %e, model = %brain.model_name, "complaint call failed");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::debug!(model = %brain.model_name, "complaint call timed out");
+                        None
+                    }
+                };
+                // No usable answer is a failure: asked again after a short while.
+                Kept {
+                    value: p,
+                    answered: p.is_some(),
+                }
+            })
             .await
-        {
-            Ok(Ok(outcomes)) => complaint_from_outcomes(&outcomes),
-            Ok(Err(e)) => {
-                tracing::debug!(error = %e, model = %brain.model_name, "complaint call failed");
-                None
-            }
-            Err(_) => {
-                tracing::debug!(model = %brain.model_name, "complaint call timed out");
-                None
-            }
-        };
-        self.complaints.insert(key, p).await;
-        p
+            .into_value()
+            .value
     }
 }
 
@@ -274,6 +408,22 @@ const TOPICS: [(&str, &str); 6] = [
 /// The topic that stands for "none of the others". It is always on offer, so
 /// the brain is never made to pick a subject a request does not have.
 const GENERAL_TOPIC: &str = "general";
+
+/// The brain's own request is cut off at the same moment as the wait for it,
+/// and either can be first: a call that only failed once its time was up
+/// timed out. Without this, a timeout read as a failure about one time in
+/// three, on the Router tab and in a trace.
+fn timed_out_if_out_of_time(
+    outcome: ClassifierOutcome,
+    took: Duration,
+    timeout: Duration,
+) -> ClassifierOutcome {
+    if outcome == ClassifierOutcome::Failed && took >= timeout {
+        ClassifierOutcome::TimedOut
+    } else {
+        outcome
+    }
+}
 
 /// Ask the brain its two questions about `prompt`, together, and read the
 /// answers off the first-token label distributions. Thinking and
@@ -572,6 +722,7 @@ mod tests {
                 input_tokens: 10,
                 output_tokens: 1,
                 used_prefill: false,
+                used_no_think: false,
                 used_splice: false,
             }),
             start_ms: 0,
@@ -1042,5 +1193,224 @@ mod tests {
             .await;
         assert_eq!(again, classified);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    /// A canned brain that answers "A" (or "yes" to a yes/no question) to
+    /// every question after `delay`.
+    /// Returns its `/v1` base and how many calls reached it.
+    async fn serve_brain(delay: Duration) -> (String, std::sync::Arc<AtomicUsize>) {
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = axum::Router::new().route(
+            "/v1/chat/completions",
+            axum::routing::post(move || {
+                let hits = hits_clone.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(delay).await;
+                    axum::Json(serde_json::json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": "x"},
+                            "logprobs": {"content": [{
+                                "token": " A", "logprob": -0.05,
+                                "top_logprobs": [
+                                    {"token": " A", "logprob": -0.05},
+                                    {"token": " yes", "logprob": -0.1},
+                                    {"token": " B", "logprob": -3.5},
+                                    {"token": " no", "logprob": -4.0}
+                                ]
+                            }]},
+                            "finish_reason": "length"
+                        }],
+                        "usage": {"prompt_tokens": 50, "completion_tokens": 1}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    fn timeout_settings(ms: u64) -> AutoRouterSettings {
+        serde_json::from_value(serde_json::json!({ "classifier_timeout_ms": ms })).unwrap()
+    }
+
+    /// Two classifications of one prompt at once (the Router tab's saved and
+    /// draft weights, or two requests) are one brain call: a slow second call
+    /// can no longer time out after the first answered and leave its empty
+    /// result in the cache in place of the answer.
+    #[tokio::test]
+    async fn a_slow_duplicate_call_cannot_replace_a_cached_answer() {
+        let (fast, fast_hits) = serve_brain(Duration::ZERO).await;
+        let (slow, slow_hits) = serve_brain(Duration::from_secs(2)).await;
+        // Both serve the same brain model, so they share cache entries.
+        let classifier = Classifier::new(timeout_settings(300));
+        let http = reqwest::Client::new();
+        let tags = vec!["coding".to_string()];
+        let prompt = "Write a Rust function";
+        let (fast_brain, slow_brain) = (brain(&fast), brain(&slow));
+        let (a, b) = tokio::join!(
+            classifier.classify(&http, &fast_brain, prompt, &tags),
+            classifier.classify(&http, &slow_brain, prompt, &tags),
+        );
+        assert_eq!(a.difficulty, Some(1));
+        assert_eq!(b, a, "the second caller waits for the first call");
+        let later = classifier.classify(&http, &fast_brain, prompt, &tags).await;
+        assert_eq!(later, a, "the answer stays cached");
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A call that failed when its time was up timed out; one that failed
+    /// sooner, or answered, is what it was.
+    #[test]
+    fn a_failure_at_the_timeout_is_a_timeout() {
+        use ClassifierOutcome::*;
+        let timeout = Duration::from_millis(150);
+        let at = |ms| Duration::from_millis(ms);
+        assert_eq!(timed_out_if_out_of_time(Failed, at(150), timeout), TimedOut);
+        assert_eq!(timed_out_if_out_of_time(Failed, at(152), timeout), TimedOut);
+        assert_eq!(timed_out_if_out_of_time(Failed, at(40), timeout), Failed);
+        assert_eq!(
+            timed_out_if_out_of_time(Answered, at(150), timeout),
+            Answered
+        );
+        assert_eq!(
+            timed_out_if_out_of_time(TimedOut, at(150), timeout),
+            TimedOut
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_says_whether_the_brain_answered_timed_out_or_was_cached() {
+        let (slow, slow_hits) = serve_brain(Duration::from_secs(2)).await;
+        let (fast, _) = serve_brain(Duration::ZERO).await;
+        let classifier = Classifier::new(timeout_settings(150));
+        let http = reqwest::Client::new();
+        let tags = vec!["coding".to_string()];
+
+        let (classified, run) = classifier
+            .classify_run(&http, &brain(&slow), "slow prompt", &tags)
+            .await;
+        assert_eq!(classified, Classified::default());
+        assert_eq!(run.outcome, ClassifierOutcome::TimedOut);
+        assert_eq!(run.timeout_ms, 150);
+        assert!(run.ms >= 150, "{run:?}");
+        assert!(!run.cached);
+
+        // Kept briefly: the same prompt does not wait on the brain again.
+        let (_, again) = classifier
+            .classify_run(&http, &brain(&slow), "slow prompt", &tags)
+            .await;
+        assert_eq!(again.outcome, ClassifierOutcome::TimedOut);
+        assert!(again.cached);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 2);
+
+        let (classified, run) = classifier
+            .classify_run(&http, &brain(&fast), "fast prompt", &tags)
+            .await;
+        assert_eq!(classified.difficulty, Some(1));
+        assert_eq!(run.outcome, ClassifierOutcome::Answered);
+        assert!(!run.cached);
+        let (_, run) = classifier
+            .classify_run(&http, &brain(&fast), "fast prompt", &tags)
+            .await;
+        assert!(run.cached);
+    }
+
+    #[test]
+    fn answers_are_kept_five_minutes_and_failures_thirty_seconds() {
+        let entry = |outcome| CachedRun {
+            classified: Classified::default(),
+            run: ClassifierRun {
+                outcome,
+                ms: 1,
+                timeout_ms: 1,
+                cached: false,
+            },
+        };
+        let now = std::time::Instant::now();
+        let ttl = |outcome| moka::Expiry::expire_after_create(&RunExpiry, &0, &entry(outcome), now);
+        assert_eq!(
+            ttl(ClassifierOutcome::Answered),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            ttl(ClassifierOutcome::TimedOut),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            ttl(ClassifierOutcome::Failed),
+            Some(Duration::from_secs(30))
+        );
+    }
+
+    /// The speculation boon's category question, as the intent cache: two
+    /// calls at once share one, so a slow duplicate cannot cache "none apply"
+    /// over the answer.
+    #[tokio::test]
+    async fn a_slow_duplicate_category_call_cannot_replace_a_cached_answer() {
+        let (fast, fast_hits) = serve_brain(Duration::ZERO).await;
+        let (slow, slow_hits) = serve_brain(Duration::from_secs(2)).await;
+        let classifier = Classifier::new(timeout_settings(300));
+        let http = reqwest::Client::new();
+        let vocab = vec!["coding".to_string()];
+        let (fast_brain, slow_brain) = (brain(&fast), brain(&slow));
+        let (a, b) = tokio::join!(
+            classifier.categories(&http, &fast_brain, "Write a Rust function", &vocab),
+            classifier.categories(&http, &slow_brain, "Write a Rust function", &vocab),
+        );
+        assert_eq!(a, vec!["coding".to_string()]);
+        assert_eq!(b, a, "the second caller waits for the first call");
+        let later = classifier
+            .categories(&http, &fast_brain, "Write a Rust function", &vocab)
+            .await;
+        assert_eq!(later, a, "the answer stays cached");
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// The same for the complaint question.
+    #[tokio::test]
+    async fn a_slow_duplicate_complaint_call_cannot_replace_a_cached_answer() {
+        let (fast, fast_hits) = serve_brain(Duration::ZERO).await;
+        let (slow, slow_hits) = serve_brain(Duration::from_secs(2)).await;
+        let classifier = Classifier::new(timeout_settings(300));
+        let http = reqwest::Client::new();
+        let (fast_brain, slow_brain) = (brain(&fast), brain(&slow));
+        let (a, b) = tokio::join!(
+            classifier.complaint(&http, &fast_brain, "That did not work"),
+            classifier.complaint(&http, &slow_brain, "That did not work"),
+        );
+        assert!(a.is_some_and(|p| p > 0.5), "{a:?}");
+        assert_eq!(b, a, "the second caller waits for the first call");
+        let later = classifier
+            .complaint(&http, &fast_brain, "That did not work")
+            .await;
+        assert_eq!(later, a, "the answer stays cached");
+        assert_eq!(fast_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(slow_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn category_and_complaint_answers_are_kept_five_minutes_and_failures_thirty_seconds() {
+        let now = std::time::Instant::now();
+        let ttl = |answered| {
+            moka::Expiry::expire_after_create(
+                &KeptExpiry,
+                &0,
+                &Kept {
+                    value: None::<f64>,
+                    answered,
+                },
+                now,
+            )
+        };
+        assert_eq!(ttl(true), Some(Duration::from_secs(300)));
+        assert_eq!(ttl(false), Some(Duration::from_secs(30)));
     }
 }

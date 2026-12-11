@@ -1349,6 +1349,42 @@ mod pipeline {
             .unwrap();
     }
 
+    /// A request for a model its tenant's model list leaves out is refused
+    /// with 403 before it reaches the model, and the refusal is recorded in
+    /// the `key_rejections` ledger, folded per key, address and reason.
+    #[tokio::test]
+    async fn a_model_left_out_of_the_model_list_is_refused_and_recorded() {
+        let Some(gw) = gateway().await else { return };
+        let (upstream, base) = spawn_upstream().await;
+        let model = format!("listed-out-{}", Uuid::new_v4());
+        gw.register(route(&model, &base)).await;
+        let (_, mut key) = gw.tenant().await;
+        key.key_id = Uuid::new_v4();
+        key.allowed_models = Some(vec!["some-other-model".into()]);
+        let secret = format!("sk-listed-out-{}", Uuid::new_v4());
+        gw.state
+            .key_cache
+            .insert(obleth_config::hash_api_key(&secret), Arc::new(key))
+            .await;
+        let lost = || {
+            gw.state.telemetry.stats().lost(
+                obleth_telemetry::Stream::Rejections,
+                obleth_telemetry::Outcome::Dropped,
+            )
+        };
+        let before = lost();
+        for _ in 0..3 {
+            let (status, _, body) = gw.chat(&secret, &request(&model, false)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("model not permitted for tenant"), "{body}");
+        }
+        assert_eq!(upstream.hits(&model), 0);
+        // The test sink has no ClickHouse, so a recorded row is counted as
+        // dropped when the window is flushed: three refusals fold into one.
+        gw.state.telemetry.shutdown().await;
+        assert_eq!(lost() - before, 1);
+    }
+
     #[tokio::test]
     async fn a_registry_lookup_redis_cannot_answer_is_503_with_retry_after_and_a_miss_is_404() {
         let Some(gw) = gateway().await else { return };

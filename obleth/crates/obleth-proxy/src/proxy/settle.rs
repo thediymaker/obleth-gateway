@@ -37,25 +37,17 @@ pub(crate) struct PendingTermHold {
     state: AppState,
     scope: Uuid,
     period: String,
-    est: CostEstimate,
-    est_cost: f64,
+    hold: TermHold,
     armed: bool,
 }
 
 impl PendingTermHold {
-    pub(crate) fn new(
-        state: &AppState,
-        scope: Uuid,
-        period: String,
-        est: CostEstimate,
-        est_cost: f64,
-    ) -> Self {
+    pub(crate) fn new(state: &AppState, scope: Uuid, period: String, hold: TermHold) -> Self {
         Self {
             state: state.clone(),
             scope,
             period,
-            est,
-            est_cost,
+            hold,
             armed: true,
         }
     }
@@ -73,14 +65,13 @@ impl PendingTermHold {
     }
 
     fn release_task(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let (state, scope, period, est, est_cost) = (
+        let (state, scope, period, hold) = (
             self.state.clone(),
             self.scope,
             self.period.clone(),
-            self.est,
-            self.est_cost,
+            self.hold,
         );
-        async move { release_term_hold(&state, &scope, Some(&period), est, est_cost).await }
+        async move { release_term_hold(&state, &scope, Some(&period), hold).await }
     }
 }
 
@@ -92,22 +83,134 @@ impl Drop for PendingTermHold {
     }
 }
 
+/// One request's usage for one budget scope: the hold to release, if it has
+/// one, and the tokens and cost to add. It carries an id of its own, so it
+/// can be sent again after an answer that never came: Redis applies it once
+/// (`RedisStore::term_reconcile_once`), whether or not the first try ran.
+#[derive(Clone, Debug)]
+pub(crate) struct TermCommit {
+    /// `tenant` or `key`, for the log and the counter.
+    what: &'static str,
+    scope: Uuid,
+    period: String,
+    hold: Option<(i64, f64)>,
+    used: (i64, f64),
+    id: Uuid,
+}
+
+/// The waits before each further try of a commit Redis did not answer: about
+/// a minute in all, well inside the five minutes Redis remembers a commit.
+const COMMIT_RETRY_WAITS: [Duration; 6] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
+
+impl TermCommit {
+    pub(crate) fn new(
+        what: &'static str,
+        scope: Uuid,
+        period: &str,
+        hold: Option<(i64, f64)>,
+        used: (i64, f64),
+    ) -> Self {
+        Self {
+            what,
+            scope,
+            period: period.to_owned(),
+            hold,
+            used,
+            id: Uuid::new_v4(),
+        }
+    }
+
+    /// Send it. The totals after it, for budget alerts.
+    pub(crate) async fn apply(
+        &self,
+        redis: &obleth_redis::RedisStore,
+    ) -> Result<(i64, f64), obleth_redis::RedisError> {
+        let (tokens, cost) = self.used;
+        match self.hold {
+            Some((held_tokens, held_cost)) => {
+                redis
+                    .term_reconcile_once(
+                        &self.scope,
+                        &self.period,
+                        held_tokens,
+                        held_cost,
+                        tokens,
+                        cost,
+                        Some(&self.id),
+                    )
+                    .await
+            }
+            None => {
+                redis
+                    .term_usage_add_once(&self.scope, &self.period, tokens, cost, Some(&self.id))
+                    .await
+            }
+        }
+    }
+
+    /// Keep trying in the background after a first try Redis did not answer.
+    /// The request has been answered and its ledger row is on its way; only
+    /// the budget's running total waits on this. A commit given up on leaves
+    /// the budget short of this request's usage: it is counted and alerted.
+    pub(crate) fn retry(self, state: &AppState, tenant_name: String) {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let outcome = self.retry_with(&state.redis, &COMMIT_RETRY_WAITS).await;
+            state.metrics.record_budget_commit(self.what, outcome);
+            if outcome == "lost" {
+                tracing::error!(
+                    scope = self.what,
+                    tokens = self.used.0,
+                    "term usage commit lost: Redis did not answer for a minute"
+                );
+                state.alerts.issue(
+                    format!("redis_term_usage_lost:{}", self.what),
+                    "Usage missing from a budget",
+                    format!(
+                        "Redis did not take a usage commit for a minute, so the {} budget of tenant `{tenant_name}` is short of {} tokens (${:.4}) that the request log has",
+                        self.what, self.used.0, self.used.1
+                    ),
+                );
+            }
+        });
+    }
+
+    /// `retried` when a later try applied it, `lost` when none did.
+    async fn retry_with(
+        &self,
+        redis: &obleth_redis::RedisStore,
+        waits: &[Duration],
+    ) -> &'static str {
+        for wait in waits {
+            tokio::time::sleep(*wait).await;
+            match self.apply(redis).await {
+                Ok(_) => return "retried",
+                Err(e) => {
+                    tracing::warn!(error = %e, scope = self.what, "term usage commit failed again")
+                }
+            }
+        }
+        "lost"
+    }
+}
+
 /// Release a term reservation for a request that will never settle (it was
 /// rejected by a later admission step). Best effort: a failure only leaves
 /// the reservation to lapse with its key's TTL.
-async fn release_term_hold(
-    state: &AppState,
-    scope: &Uuid,
-    period: Option<&str>,
-    est: CostEstimate,
-    est_cost: f64,
-) {
+async fn release_term_hold(state: &AppState, scope: &Uuid, period: Option<&str>, hold: TermHold) {
     let Some(period) = period else {
         return;
     };
     if let Err(e) = state
         .redis
-        .term_reconcile(scope, period, est.total() as i64, est_cost, 0, 0.0)
+        .term_reconcile(scope, period, i64::from(hold.tokens), hold.cost, 0, 0.0)
         .await
     {
         tracing::warn!(error = %e, "term reservation release failed");
@@ -527,7 +630,6 @@ impl StreamAccounting {
             queue_wait_ms,
         );
         let added = input_tokens.saturating_add(output_tokens) as i64;
-        let est_tokens = est.total() as i64;
 
         // The response-cache store, the per-minute bucket and the two term
         // commits touch different keys and do not depend on each other, so
@@ -586,65 +688,44 @@ impl StreamAccounting {
         };
         let commit_tenant_term = async {
             if let Some(period) = term_period {
-                let committed = if holds.tenant {
-                    state
-                        .redis
-                        .term_reconcile(
-                            &resolved.tenant_id,
-                            period,
-                            est_tokens,
-                            holds.est_cost,
-                            added,
-                            cost_usd,
-                        )
-                        .await
-                } else {
-                    state
-                        .redis
-                        .term_usage_add(&resolved.tenant_id, period, added, cost_usd)
-                        .await
-                };
-                match committed {
+                let commit = TermCommit::new(
+                    "tenant",
+                    resolved.tenant_id,
+                    period,
+                    holds.tenant.then_some((holds.est_tokens, holds.est_cost)),
+                    (added, cost_usd),
+                );
+                match commit.apply(&state.redis).await {
                     Ok((total_tokens, total_cost)) => {
                         maybe_alert_budget(state, resolved, total_tokens, total_cost);
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "term usage commit failed");
+                        tracing::warn!(error = %e, "term usage commit failed; trying again");
                         state.alerts.issue(
                             "redis_term_usage_failed",
                             "Redis term-usage commit failed",
                             format!("tenant `{}` model `{model}`: {e}", resolved.tenant_name),
                         );
+                        commit.retry(state, resolved.tenant_name.clone());
                     }
                 }
             }
         };
         let commit_key_term = async {
             if let Some(period) = key_term_period {
-                let committed = if holds.key {
-                    state
-                        .redis
-                        .term_reconcile(
-                            &resolved.key_id,
-                            period,
-                            est_tokens,
-                            holds.est_cost,
-                            added,
-                            cost_usd,
-                        )
-                        .await
-                } else {
-                    state
-                        .redis
-                        .term_usage_add(&resolved.key_id, period, added, cost_usd)
-                        .await
-                };
-                match committed {
+                let commit = TermCommit::new(
+                    "key",
+                    resolved.key_id,
+                    period,
+                    holds.key.then_some((holds.est_tokens, holds.est_cost)),
+                    (added, cost_usd),
+                );
+                match commit.apply(&state.redis).await {
                     Ok((total_tokens, total_cost)) => {
                         maybe_alert_key_budget(state, resolved, total_tokens, total_cost);
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "key term usage commit failed");
+                        tracing::warn!(error = %e, "key term usage commit failed; trying again");
                         state.alerts.issue(
                             "redis_key_term_usage_failed",
                             "Redis key term-usage commit failed",
@@ -653,6 +734,7 @@ impl StreamAccounting {
                                 resolved.tenant_name, resolved.key_id
                             ),
                         );
+                        commit.retry(state, resolved.tenant_name.clone());
                     }
                 }
             }
@@ -872,6 +954,7 @@ mod tests {
         let est = CostEstimate {
             input_tokens: 30,
             estimated_output_tokens: 500,
+            open_ended: false,
         };
         // Two content deltas reach the client, then the upstream errors with
         // no usage chunk ever sent.
@@ -897,6 +980,125 @@ mod tests {
         assert_eq!(
             truncated_stream_billing(None, 0, est),
             (UpstreamUsage::default(), false)
+        );
+    }
+
+    /// A commit whose first try Redis ran, but whose answer never came, is
+    /// sent again by the retry and still counted once. Integration test; runs
+    /// only with `OBLETH_TEST_REDIS_URL`.
+    #[tokio::test]
+    async fn a_retried_commit_is_counted_once() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let redis = obleth_redis::RedisStore::connect(&url)
+            .await
+            .expect("connect");
+        let scope = Uuid::new_v4();
+        let gate = || obleth_redis::TermGate {
+            period_key: "l:0",
+            budget_tokens: Some(100_000),
+            budget_cost_usd: None,
+        };
+        // A request that named no output cap holds 8,292 and uses 450.
+        redis
+            .reserve_holding(&scope, 0, 0, 612, Some(gate()), 8_292, 0.0)
+            .await
+            .unwrap();
+        let commit = TermCommit::new("key", scope, "l:0", Some((8_292, 0.0)), (450, 0.0));
+        // The first try ran; its answer is taken to be lost.
+        assert_eq!(commit.apply(&redis).await.unwrap().0, 450);
+        let waits = [Duration::from_millis(1), Duration::from_millis(1)];
+        assert_eq!(commit.retry_with(&redis, &waits).await, "retried");
+        // Used once, and the hold given back once: the next request sees
+        // 450 used and nothing held.
+        let next = redis
+            .reserve_holding(&scope, 0, 0, 612, Some(gate()), 8_292, 0.0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            next,
+            obleth_redis::ReserveOutcome::Reserved { .. }
+        ));
+        let after = TermCommit::new("key", scope, "l:0", Some((8_292, 0.0)), (0, 0.0));
+        assert_eq!(after.apply(&redis).await.unwrap().0, 450);
+        // Each settlement has an id of its own, so two requests with the
+        // same usage are two commits.
+        let a = TermCommit::new("key", scope, "l:0", None, (10, 0.0));
+        let b = TermCommit::new("key", scope, "l:0", None, (10, 0.0));
+        assert_ne!(a.id, b.id);
+        assert_eq!(a.apply(&redis).await.unwrap().0, 460);
+        assert_eq!(b.apply(&redis).await.unwrap().0, 470);
+    }
+
+    /// A commit Redis never takes is given up after the last wait and
+    /// reported as lost, for the counter and the alert.
+    #[tokio::test]
+    async fn a_commit_redis_never_takes_is_reported_lost() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        // A relay that is taken away once the connection is up.
+        let info = url.strip_prefix("redis://").expect("a redis:// URL");
+        let (auth, address) = info.rsplit_once('@').unwrap_or(("", info));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let target = address.to_owned();
+        // Dropped with the relay, the set ends every connection it carries.
+        let relay = tokio::spawn(async move {
+            let mut links = tokio::task::JoinSet::new();
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let target = target.clone();
+                links.spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(target).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+            }
+        });
+        let at = if auth.is_empty() {
+            String::new()
+        } else {
+            format!("{auth}@")
+        };
+        let redis = obleth_redis::RedisStore::connect(&format!("redis://{at}127.0.0.1:{port}"))
+            .await
+            .expect("connect through the relay");
+        relay.abort();
+        let _ = relay.await;
+        let commit = TermCommit::new("tenant", Uuid::new_v4(), "l:0", None, (10, 0.0));
+        let waits = [Duration::from_millis(1), Duration::from_millis(1)];
+        assert_eq!(commit.retry_with(&redis, &waits).await, "lost");
+    }
+
+    /// A commit that fails is tried again in the background, in both scopes,
+    /// and both the unchecked admissions and the commits are counted.
+    #[test]
+    fn a_failed_commit_is_retried_and_counted() {
+        let src = squash(include_str!("settle.rs"));
+        let src = &src[..src.find("#[cfg(test)]modtests{").expect("the tests")];
+        assert_eq!(
+            src.matches("commit.retry(state,resolved.tenant_name.clone());")
+                .count(),
+            2
+        );
+        assert!(src.contains("state.metrics.record_budget_commit(self.what,outcome);"));
+        let reserve = squash(include_str!("../proxy.rs"));
+        assert!(reserve.contains("state.metrics.record_unchecked_admission(\"key\");"));
+        assert!(reserve.contains("state.metrics.record_unchecked_admission(\"tenant\");"));
+        let m = crate::metrics::Metrics::new();
+        m.record_unchecked_admission("tenant");
+        m.record_budget_commit("key", "lost");
+        let text = m.encode();
+        assert!(
+            text.contains("obleth_unchecked_admissions_total{scope=\"tenant\"} 1"),
+            "{text}"
+        );
+        assert!(
+            text.contains("obleth_budget_commits_total{outcome=\"lost\",scope=\"key\"} 1"),
+            "{text}"
         );
     }
 
@@ -990,6 +1192,7 @@ mod tests {
         let est = CostEstimate {
             input_tokens: 30,
             estimated_output_tokens: 8192,
+            open_ended: false,
         };
         // An error event after "Hello, world and more" (21 characters)
         // streamed, with no usage reported: the delivered text is billed.
@@ -1032,6 +1235,7 @@ mod tests {
         let est = CostEstimate {
             input_tokens: 30,
             estimated_output_tokens: 8192,
+            open_ended: false,
         };
         let reported = UpstreamUsage::new(12, 7, 4);
         assert_eq!(

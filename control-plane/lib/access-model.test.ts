@@ -99,7 +99,7 @@ describe("keys", () => {
   });
   const now = Date.parse("2026-09-28T00:00:00Z");
   const rows = buildKeyRows(
-    [key(), key({ id: "k2", name: "bob", disabled: true }), key({ id: "k3", name: "mlee42", kind: "identity", identity_subject: "mlee42@asu.edu" })],
+    [key(), key({ id: "k2", name: "bob", disabled: true }), key({ id: "k3", name: "asmith42", kind: "identity", identity_subject: "asmith42@example.edu" })],
     [{ id: "t1", name: "rcusers" }],
     [usage("k1", 10, now - 60_000), usage("k3", 50, now - 3_600_000)],
     [],

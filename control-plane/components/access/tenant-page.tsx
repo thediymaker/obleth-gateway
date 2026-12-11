@@ -9,6 +9,7 @@ import { deleteTenantAction, setTenantStatusAction } from "@/app/actions";
 import { TenantSettings } from "@/components/access/tenant-settings";
 import { BudgetBar, TENANT_STATUS_LABEL, tenantGlyph } from "@/components/access/ui";
 import { useFairshareLive } from "@/components/fairshare/hooks";
+import { tenantShareSlots } from "@/lib/fairshare";
 import { Meter, Panel } from "@/components/overview/ui";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -37,6 +38,7 @@ import { Notice } from "@/components/ui/notice";
 import { Tile } from "@/components/ui/tile";
 import { jumpTo, SettingsNav, type FindItem, type NavItem } from "@/components/ui/settings-nav";
 import { SectionLabel } from "@/components/ui/section-label";
+import { useMounted } from "@/lib/use-mounted";
 
 type NavId = "overview" | "profile" | "limits" | "hours" | "budget" | "models" | "guardrails" | "compression" | "advanced" | "keys" | "people" | "activity";
 
@@ -163,7 +165,10 @@ export function TenantPage({
   const [deleting, setDeleting] = useState(false);
   const [dirty, setDirty] = useState<string[]>([]);
   // Only this tenant's row: the rest of the view changing does not re-render the page.
-  const fairshare = useFairshareLive({ select: (view) => view.tenants.find((t) => t.tenant_id === tenant.id) ?? null });
+  const fairshare = useFairshareLive({ select: (view) => {
+    const row = view.tenants.find((t) => t.tenant_id === tenant.id);
+    return row ? { ...row, share: tenantShareSlots(view, tenant.id) } : null;
+  } });
   const overview = useQuery({
     queryKey: ["tenant-overview", tenant.id],
     queryFn: () => getJson<TenantOverviewData>(`/api/live/tenants/${tenant.id}/overview`),
@@ -172,6 +177,8 @@ export function TenantPage({
   const data = overview.data;
 
   const usage = budgets.find((b) => b.scope === "tenant" && b.id === tenant.id);
+  // The pace, the month and the reset date come from the viewer's clock and zone: shown in the browser only.
+  const mounted = useMounted();
   const budget = budgetView(usage);
   const live = fairshare.data;
   const share = groupShare(tenants, tenant.id, tenant.fairshare_group, tenant.weight);
@@ -315,13 +322,13 @@ export function TenantPage({
                 detail={data?.failed24h ? `${pct(failShare)}${data.topFailure ? ` · mostly ${data.topFailure.status_code} on ${data.topFailure.model}` : ""}` : data ? "none" : null}
               />
               <div className={cn("flex min-w-0 flex-col gap-1 rounded-xl border bg-card px-4 py-3", budget && budget.share >= 0.8 ? "border-muted-foreground" : "border-border")}>
-                <SectionLabel>Budget{usage?.period === "monthly" ? ` · ${formatDate(new Date(), { month: "long" })}` : ""}</SectionLabel>
+                <SectionLabel>Budget{usage?.period === "monthly" && mounted ? ` · ${formatDate(new Date(), { month: "long" })}` : ""}</SectionLabel>
                 {budget ? (
                   <>
                     <span className="truncate text-[15px] font-semibold leading-[30px]">{budget.label}</span>
                     <BudgetBar share={budget.share} />
                     <span className="truncate text-xs text-muted-foreground">
-                      {[budget.pace, budget.resetsAt ? `resets ${dateLabel(budget.resetsAt)}` : null].filter(Boolean).join(" · ") || " "}
+                      {[mounted ? budget.pace : null, mounted && budget.resetsAt ? `resets ${dateLabel(budget.resetsAt)}` : null].filter(Boolean).join(" · ") || " "}
                     </span>
                   </>
                 ) : (
@@ -335,7 +342,7 @@ export function TenantPage({
                 label="Running now"
                 value={live ? live.in_flight : "—"}
                 href="/fairshare"
-                detail={live ? `fair share ${Math.round(live.expected_slots)}${live.queued ? ` · ${live.queued} waiting` : ""}` : fairshare.isLoading ? null : "not seen by the gateway"}
+                detail={live ? `fair share ${live.share}${live.queued ? ` · ${live.queued} waiting` : ""}` : fairshare.isLoading ? null : "not seen by the gateway"}
               />
               <Tile
                 label="Tokens · 30 days"

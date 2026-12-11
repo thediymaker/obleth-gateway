@@ -362,7 +362,11 @@ impl Default for AutoRouterSettings {
         AutoRouterSettings {
             classifier_enabled: false,
             classifier_model: None,
-            classifier_timeout_ms: 250,
+            // Long enough for a general model to answer both questions: the
+            // classifier asks the default model for verdicts unless another is
+            // set, and one of 30B or so takes 0.3 to 1 s. At 250 ms nearly
+            // every classification timed out and routing fell back to rules.
+            classifier_timeout_ms: 1000,
             capacity_weight: 0.6,
             cost_weight: 0.4,
             tag_weight: 0.5,
@@ -1186,6 +1190,17 @@ mod tests {
         assert_eq!(s.capacity_weight, 0.6);
         assert_eq!(s.default_soft_cap, 8);
         assert!(!s.difficulty_enabled);
+        // A timeout an install saved stays what it saved.
+        assert_eq!(s.classifier_timeout_ms, 250);
+    }
+
+    /// A new install waits a second for the classifier: long enough for the
+    /// default model for verdicts, which it asks unless another is set.
+    #[test]
+    fn a_new_install_gives_the_classifier_a_second() {
+        assert_eq!(AutoRouterSettings::default().classifier_timeout_ms, 1000);
+        let s: AutoRouterSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.classifier_timeout_ms, 1000);
     }
 
     #[test]
