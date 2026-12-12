@@ -81,6 +81,9 @@ pub struct ManagedModelBackup {
     #[schema(value_type = String)]
     pub model_id: Uuid,
     pub enabled: bool,
+    /// Absent in backups taken before there could be several clusters.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     pub partition: String,
     pub gres: String,
     pub nodes: i64,
@@ -122,6 +125,7 @@ impl From<&ManagedModelSpec> for ManagedModelBackup {
         Self {
             model_id: m.model_id,
             enabled: m.enabled,
+            cluster: m.cluster.clone(),
             partition: m.partition.clone(),
             gres: m.gres.clone(),
             nodes: m.nodes,

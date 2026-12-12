@@ -22,7 +22,7 @@ export const KIND_LABEL: Record<AuditKind, string> = {
 /** Entity types behind each kind, as the gateway records them. */
 export const KIND_TYPES: Record<AuditKind, string[]> = {
   models: ["model", "model_endpoint"],
-  deployments: ["managed_model", "model_replica", "recipe"],
+  deployments: ["managed_model", "model_replica", "recipe", "slurm_cluster"],
   keys: ["api_key"],
   tenants: ["tenant", "fairshare_group"],
   mcp: ["mcp_server"],
@@ -90,6 +90,7 @@ export function thingHref(e: Pick<AuditEntry, "entity_type" | "entity_id" | "act
     if (e.action === "set_slurm_settings") return "/deployments?slurm=1";
     return `/settings${SETTINGS_TABS[e.action] ? `?tab=${SETTINGS_TABS[e.action]}` : ""}`;
   }
+  if (e.entity_type === "slurm_cluster") return e.action === "delete_slurm_cluster" ? null : "/deployments?slurm=1";
   if (!alive.has(e.entity_id)) return null;
   switch (e.entity_type) {
     case "model":
@@ -117,6 +118,7 @@ const THING: Record<string, string> = {
   managed_model: "deployment",
   model_replica: "replica",
   recipe: "recipe",
+  slurm_cluster: "Slurm cluster",
   api_key: "key",
   tenant: "tenant",
   fairshare_group: "group",
@@ -134,6 +136,7 @@ export function verbOf(e: Pick<AuditEntry, "action" | "entity_type">): string {
   if (a === "create_key") return "made key";
   if (a === "create_tenant") return "made tenant";
   if (a === "upload_knowledge_document") return "uploaded";
+  if (e.entity_type === "slurm_cluster") return `${a === "add_slurm_cluster" ? "added" : a === "delete_slurm_cluster" ? "deleted" : a === "rename_slurm_cluster" ? "renamed" : "changed"} ${thing}`;
   if (a.startsWith("create_")) return `added ${thing}`;
   if (a.startsWith("delete_")) return `deleted ${thing}`;
   if (a.startsWith("update_") || a.startsWith("set_") || a === "put_managed_model") {

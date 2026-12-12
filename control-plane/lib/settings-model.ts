@@ -7,7 +7,7 @@ import type {
   KnowledgeSettingsView,
   ModelRoute,
   RouterReadinessView,
-  SlurmSettingsView,
+  SlurmClusters,
   SpeculationCategoryGate,
 } from "@/lib/obleth";
 import { boonsWaitingOnFunctionCalling } from "@/lib/boon-availability";
@@ -222,7 +222,7 @@ export function needsYou(input: {
   knowledge: KnowledgeSettingsView | null;
   models: ModelRoute[];
   readiness: RouterReadinessView | null;
-  slurm: SlurmSettingsView | null;
+  slurm: SlurmClusters | null;
   compressor: CompressorStatusView | null;
   router: AutoRouterSettingsView | null;
 }): Finding[] {
@@ -265,7 +265,7 @@ export function needsYou(input: {
   for (const f of input.readiness?.findings ?? []) {
     if (f.severity === "warn") out.push({ key: `router-${f.code}`, title: f.title, detail: f.detail, href: "#routing", action: "Routing" });
   }
-  if (input.slurm?.enabled && !input.slurm.provisioner_running) {
+  if (input.slurm?.clusters.some((c) => c.enabled) && !input.slurm.provisioner.running) {
     out.push({ key: "provisioner", title: "Slurm is on, but the provisioner isn't running", detail: "Nothing is launched or replaced until it checks in.", href: "/deployments?slurm=1", action: "Slurm connection" });
   }
   if (input.compressor?.configured && !input.compressor.reachable) {

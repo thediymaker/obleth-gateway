@@ -2327,22 +2327,18 @@ async fn put_boon_settings_validates_the_verify_url_template() {
     assert_eq!(status(2), StatusCode::BAD_REQUEST, "{:?}", results[2]);
 }
 
-/// Slurm URL policy: a disabled draft may hold a URL that doesn't resolve
-/// yet, enabling it (or testing it) holds the URL to the SSRF policy.
+/// Slurm URL policy: a cluster that is off may hold a URL that doesn't
+/// resolve yet; turning it on (or testing it) holds the URL to the SSRF
+/// policy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn slurm_url_is_validated_when_enabled_and_on_test() {
     let Some(t) = test_admin_app().await else {
         eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let original = t
-        .store
-        .get_slurm_settings()
-        .await
-        .expect("read slurm settings")
-        .unwrap_or_default();
+    let name = format!("url-{}", Uuid::new_v4().simple());
     let put = |body: serde_json::Value| {
-        axum::http::Request::put("/api/v1/settings/slurm")
+        axum::http::Request::put(format!("/api/v1/slurm/clusters/{name}"))
             .header("content-type", "application/json")
             .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
             .body(axum::body::Body::from(body.to_string()))
@@ -2374,20 +2370,26 @@ async fn slurm_url_is_validated_when_enabled_and_on_test() {
     )
     .await;
     // A blocked URL stored directly (legacy row / restore) must not be pinged.
-    let mut blocked = original.clone();
+    let mut blocked = t
+        .store
+        .get_slurm_cluster(&name)
+        .await
+        .expect("read cluster")
+        .expect("the cluster was added");
     blocked.slurmrestd_url = "http://169.254.169.254:6820".into();
     t.store
-        .put_slurm_settings(&blocked)
+        .put_slurm_cluster(&blocked)
         .await
         .expect("seed blocked url");
-    let test_req = axum::http::Request::post("/api/v1/settings/slurm/test")
+    let test_req = axum::http::Request::post(format!("/api/v1/slurm/clusters/{name}/test"))
         .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
         .body(axum::body::Body::empty())
         .expect("build request");
     let (tested, _) = send(&t.app, test_req).await;
 
-    let _ = t.store.put_slurm_settings(&original).await;
+    let _ = t.store.delete_slurm_cluster(&name).await;
 
+    assert_eq!(disabled_body["name"], name.as_str());
     assert_eq!(disabled, StatusCode::OK, "{disabled_body}");
     assert_eq!(enabled_unresolvable, StatusCode::BAD_REQUEST);
     assert_eq!(enabled_blocked, StatusCode::BAD_REQUEST);
@@ -2538,28 +2540,169 @@ async fn alerts_and_the_ceiling_saved_on_one_replica_apply_on_every_replica() {
     assert_eq!(zero, StatusCode::BAD_REQUEST);
 }
 
-/// What the provisioner reports about slurmrestd with its tick is kept in
-/// Redis, so every replica shows it, and only for the server it was about.
+/// One cluster's view from the cluster list, read through `app`.
+async fn cluster_view(app: &Router, name: &str) -> serde_json::Value {
+    let (_, list) = send(
+        app,
+        json_request("GET", "/api/v1/slurm/clusters", serde_json::json!({})),
+    )
+    .await;
+    list["clusters"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["name"] == name))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null)
+}
+
+/// A deployment runs on one cluster: it says which when there are several,
+/// a cluster in use cannot be deleted, a rename needs the cluster off and
+/// carries its deployments and replicas, and a job cannot be recorded on a
+/// cluster that does not exist.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn deployments_and_replicas_belong_to_a_cluster() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let tag = Uuid::new_v4().simple().to_string();
+    let (east, west, north) = (format!("e-{tag}"), format!("w-{tag}"), format!("n-{tag}"));
+    let cluster = |name: &str, body: serde_json::Value| {
+        json_request("PUT", &format!("/api/v1/slurm/clusters/{name}"), body)
+    };
+    for name in [&east, &west] {
+        let (status, body) = send(&t.app, cluster(name, serde_json::json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (bad_name, _) = send(&t.app, cluster("not%20a%20name", serde_json::json!({}))).await;
+
+    let model = fixture_model(&t.store, &format!("slurm-{tag}"), 0.0).await;
+    let spec = |cluster: Option<&str>| {
+        let mut body = serde_json::json!({ "serving_port": 8000, "launch_command": "serve" });
+        if let Some(c) = cluster {
+            body["cluster"] = c.into();
+        }
+        json_request("PUT", &format!("/api/v1/models/{}/managed", model.id), body)
+    };
+    let (unnamed, unnamed_body) = send(&t.app, spec(None)).await;
+    let (unknown, _) = send(&t.app, spec(Some("no-such-cluster"))).await;
+    let (named, named_body) = send(&t.app, spec(Some(&east))).await;
+    // Saved again without a cluster, the deployment stays where it is.
+    let (kept, kept_body) = send(&t.app, spec(None)).await;
+
+    let replica = |body: serde_json::Value| {
+        json_request(
+            "POST",
+            &format!("/api/v1/models/{}/replicas", model.id),
+            body,
+        )
+    };
+    let (recorded, recorded_body) = send(
+        &t.app,
+        replica(serde_json::json!({ "cluster": west, "slurm_job_id": "7", "port_base": 8000 })),
+    )
+    .await;
+    // Without a cluster a job is recorded on the deployment's.
+    let (unplaced, unplaced_body) = send(
+        &t.app,
+        replica(serde_json::json!({ "slurm_job_id": "9", "port_base": 8008 })),
+    )
+    .await;
+    let (nowhere, _) = send(
+        &t.app,
+        replica(serde_json::json!({
+            "cluster": "no-such-cluster", "slurm_job_id": "8", "port_base": 8016
+        })),
+    )
+    .await;
+
+    let delete = |name: &str| {
+        json_request(
+            "DELETE",
+            &format!("/api/v1/slurm/clusters/{name}"),
+            serde_json::Value::Null,
+        )
+    };
+    let rename = |from: &str, to: &str| {
+        json_request(
+            "POST",
+            &format!("/api/v1/slurm/clusters/{from}/rename"),
+            serde_json::json!({ "name": to }),
+        )
+    };
+    let (in_use, in_use_body) = send(&t.app, delete(&east)).await;
+    let (taken, _) = send(&t.app, rename(&east, &west)).await;
+    let (renamed, renamed_body) = send(&t.app, rename(&east, &north)).await;
+    let after = t.store.get_managed_model(model.id).await.unwrap().unwrap();
+    let replicas = t.store.list_replicas(model.id).await.unwrap();
+    // A cluster that is on is not renamed.
+    let mut on = t.store.get_slurm_cluster(&west).await.unwrap().unwrap();
+    on.enabled = true;
+    t.store.put_slurm_cluster(&on).await.unwrap();
+    let (while_on, _) = send(&t.app, rename(&west, &format!("s-{tag}"))).await;
+
+    for r in &replicas {
+        t.store.delete_replica(r.id).await.ok();
+    }
+    t.store.delete_managed_model(model.id).await.ok();
+    t.store.delete_model(model.id).await.ok();
+    let (deleted, _) = send(&t.app, delete(&north)).await;
+    let (deleted_other, _) = send(&t.app, delete(&west)).await;
+    let (gone, _) = send(&t.app, delete(&west)).await;
+
+    assert_eq!(bad_name, StatusCode::BAD_REQUEST);
+    assert_eq!(unnamed, StatusCode::BAD_REQUEST, "{unnamed_body}");
+    assert_eq!(unknown, StatusCode::BAD_REQUEST);
+    assert_eq!(named, StatusCode::OK, "{named_body}");
+    assert_eq!(named_body["cluster"], east.as_str());
+    assert_eq!(kept, StatusCode::OK, "{kept_body}");
+    assert_eq!(kept_body["cluster"], east.as_str());
+    assert_eq!(recorded, StatusCode::OK, "{recorded_body}");
+    assert_eq!(recorded_body["cluster"], west.as_str());
+    assert_eq!(unplaced, StatusCode::OK, "{unplaced_body}");
+    assert_eq!(unplaced_body["cluster"], east.as_str());
+    assert_eq!(nowhere, StatusCode::CONFLICT);
+    assert_eq!(in_use, StatusCode::CONFLICT, "{in_use_body}");
+    assert_eq!(taken, StatusCode::CONFLICT);
+    assert_eq!(renamed, StatusCode::OK, "{renamed_body}");
+    assert_eq!(renamed_body["name"], north.as_str());
+    assert_eq!(after.cluster, north);
+    let on_cluster = |name: &str| replicas.iter().filter(|r| r.cluster == name).count();
+    assert_eq!((on_cluster(&north), on_cluster(&west)), (1, 1));
+    assert_eq!(while_on, StatusCode::CONFLICT);
+    assert_eq!(deleted, StatusCode::NO_CONTENT);
+    assert_eq!(deleted_other, StatusCode::NO_CONTENT);
+    assert_eq!(gone, StatusCode::NOT_FOUND);
+}
+
+/// What the provisioner reports about slurmrestd with a cluster's tick is
+/// kept in Redis, so every replica shows it, and only for the cluster and
+/// server it was about.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn slurm_server_facts_from_the_provisioner_reach_every_replica() {
     let Some(t) = test_admin_app().await else {
         eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let original = t
-        .store
-        .get_slurm_settings()
-        .await
-        .expect("read slurm settings")
-        .unwrap_or_default();
-    let mut settings = original.clone();
-    settings.slurmrestd_url = "http://slurm.obleth-test.invalid:6820".into();
-    settings.slurm_user = "obleth".into();
-    settings.slurmrestd_api_version = "auto".into();
+    let name = format!("facts-{}", Uuid::new_v4().simple());
+    let quiet = format!("quiet-{}", Uuid::new_v4().simple());
+    let mut settings = obleth_config::SlurmSettings {
+        name: name.clone(),
+        slurmrestd_url: "http://slurm.obleth-test.invalid:6820".into(),
+        slurm_user: "obleth".into(),
+        slurm_jwt: "a.b.secret-token".into(),
+        ..Default::default()
+    };
     t.store
-        .put_slurm_settings(&settings)
+        .put_slurm_cluster(&settings)
         .await
-        .expect("seed slurm settings");
+        .expect("seed the cluster");
+    t.store
+        .put_slurm_cluster(&obleth_config::SlurmSettings {
+            name: quiet.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("seed a second cluster");
     let server = obleth_provisioner::slurm::SlurmServer {
         url: settings.slurmrestd_url.clone(),
         user: "obleth".into(),
@@ -2567,40 +2710,50 @@ async fn slurm_server_facts_from_the_provisioner_reach_every_replica() {
         available_api_versions: vec!["v0.0.41".into(), "v0.0.42".into()],
         slurm_release: Some("25.05.1".into()),
     };
-    let poll = |server: Option<&obleth_provisioner::slurm::SlurmServer>| {
-        let mut req = axum::http::Request::get("/api/v1/settings/slurm/resolved")
-            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
-            .header("x-obleth-provisioner-tick-status", "ok");
-        if let Some(server) = server {
-            req = req.header(
-                obleth_provisioner::slurm::SLURM_SERVER_HEADER,
-                serde_json::to_string(server).unwrap(),
-            );
-        }
-        req.body(axum::body::Body::empty()).unwrap()
+    let poll = |status: &str, server: Option<&obleth_provisioner::slurm::SlurmServer>| {
+        json_request(
+            "POST",
+            "/api/v1/slurm/sync",
+            serde_json::json!({ "ticks": [
+                { "cluster": name, "status": status, "detail": "", "warnings": ["Look."],
+                  "server": server },
+                { "cluster": "no-such-cluster", "status": "ok" },
+            ] }),
+        )
     };
-    let read = |app: Router| async move {
-        let req = axum::http::Request::get("/api/v1/settings/slurm")
-            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
-            .body(axum::body::Body::empty())
-            .unwrap();
-        send(&app, req).await.1
-    };
-    let (status, _) = send(&t.app, poll(Some(&server))).await;
+    let (status, synced) = send(&t.app, poll("ok", Some(&server))).await;
     assert_eq!(status, StatusCode::OK);
+    // The provisioner gets every cluster, with the token in full.
+    let mine = synced
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["name"] == name.as_str()))
+        .cloned()
+        .expect("the cluster is in the sync answer");
+    assert_eq!(mine["slurm_jwt"], "a.b.secret-token");
     // Another replica, which took no part in the poll, shows the facts.
-    let view = read(router(t.replica())).await;
+    let view = cluster_view(&router(t.replica()), &name).await;
+    let silent = cluster_view(&router(t.replica()), &quiet).await;
     // A tick that does not carry them (an error tick) keeps the last ones.
-    send(&t.app, poll(None)).await;
-    let kept = read(router(t.replica())).await;
+    send(&t.app, poll("error", None)).await;
+    let kept = cluster_view(&router(t.replica()), &name).await;
     // Settings for another server show none of them.
     settings.slurmrestd_url = "http://other.obleth-test.invalid:6820".into();
-    t.store.put_slurm_settings(&settings).await.unwrap();
-    let other = read(router(t.replica())).await;
+    t.store.put_slurm_cluster(&settings).await.unwrap();
+    let other = cluster_view(&router(t.replica()), &name).await;
 
-    let _ = t.store.put_slurm_settings(&original).await;
+    let _ = t.store.delete_slurm_cluster(&name).await;
+    let _ = t.store.delete_slurm_cluster(&quiet).await;
     let _ = t.redis.set_provisioner_tick_status("{}", 1).await;
 
+    assert_eq!(view["jwt_set"], true);
+    assert!(
+        view.get("slurm_jwt").is_none(),
+        "the list never carries a token"
+    );
+    assert_eq!(view["provisioner_tick_status"], "ok");
+    assert_eq!(view["provisioner_warnings"], serde_json::json!(["Look."]));
+    assert!(silent["provisioner_tick_status"].is_null(), "{silent}");
+    assert_eq!(kept["provisioner_tick_status"], "error");
     assert_eq!(view["resolved_api_version"], "v0.0.42");
     assert_eq!(
         view["available_api_versions"],

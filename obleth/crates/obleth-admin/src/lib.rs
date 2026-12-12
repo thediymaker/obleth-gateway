@@ -35,8 +35,8 @@ pub mod replica_settings;
 pub mod rewarm;
 pub mod router_readiness;
 mod settings;
+pub mod slurm_clusters;
 pub mod slurm_resources;
-pub mod slurm_settings;
 pub mod ssrf;
 mod sync;
 mod targets;
@@ -206,7 +206,7 @@ pub struct AdminState {
     /// [`usage_cache::USAGE_CACHE_TTL`].
     pub usage_cache: Arc<usage_cache::UsageCache>,
     /// The client the Slurm connection test and resource reads share.
-    pub slurm_http: slurm_settings::SlurmHttp,
+    pub slurm_http: slurm_clusters::SlurmHttp,
     /// How the gateway finds a request's client (`Config::client_address`),
     /// shown on the network settings.
     pub client_address: obleth_config::network::ClientAddressSettings,
@@ -624,16 +624,24 @@ pub fn router(state: AdminState) -> Router {
             get(get_network_settings).put(put_network_settings),
         )
         .route(
-            "/api/v1/settings/slurm",
-            get(slurm_settings::get_slurm_settings).put(slurm_settings::put_slurm_settings),
+            "/api/v1/slurm/clusters",
+            get(slurm_clusters::list_slurm_clusters),
         )
         .route(
-            "/api/v1/settings/slurm/test",
-            post(slurm_settings::test_slurm_settings),
+            "/api/v1/slurm/clusters/:name",
+            put(slurm_clusters::put_slurm_cluster).delete(slurm_clusters::delete_slurm_cluster),
         )
         .route(
-            "/api/v1/settings/slurm/resolved",
-            get(slurm_settings::get_slurm_settings_resolved),
+            "/api/v1/slurm/clusters/:name/rename",
+            post(slurm_clusters::rename_slurm_cluster),
+        )
+        .route(
+            "/api/v1/slurm/clusters/:name/test",
+            post(slurm_clusters::test_slurm_cluster),
+        )
+        .route(
+            "/api/v1/slurm/sync",
+            post(slurm_clusters::sync_slurm_clusters),
         )
         .route(
             "/api/v1/slurm/resources",

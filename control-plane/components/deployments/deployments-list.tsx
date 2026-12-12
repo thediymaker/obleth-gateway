@@ -6,6 +6,7 @@ import { usePathname, useRouter } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { Plus } from "lucide-react";
 import { RecipesTab } from "@/components/deployments/recipes-tab";
+import { clusterReplicas, SlurmClusterPanel } from "@/components/deployments/slurm-cluster-panel";
 import { SlurmConnection } from "@/components/deployments/slurm-connection";
 import { ReplicaDots, StateMark } from "@/components/deployments/ui";
 import { useFairshareLive } from "@/components/fairshare/hooks";
@@ -16,24 +17,22 @@ import type { DeploymentRequests, DeploymentsData } from "@/lib/deployments-data
 import {
   attentionWords,
   buildDeploymentRows,
+  clusterNamed,
   countReplicas,
   deploymentHref,
   deploymentsLine,
   filterDeployments,
-  nodeState,
-  provisionerHealth,
+  newCluster,
+  nextClusterName,
   sortDeployments,
-  START_PROVISIONER,
-  tokenExpiry,
   type DeploymentRow,
   type DeploySort,
   type RunsFilter,
 } from "@/lib/deployments-model";
 import { logsHref } from "@/lib/log-links";
 import { MODEL_TYPE_NAMES } from "@/lib/models-model";
-import { compact, plural, secsAgo } from "@/lib/format";
+import { compact, plural } from "@/lib/format";
 import { poolOccupancy } from "@/lib/occupancy";
-import { useClusterResources } from "@/lib/use-cluster-resources";
 import { getJson } from "@/lib/utils";
 import { ReadNotice } from "@/components/ui/read-state";
 import { StatusDot } from "@/components/ui/status";
@@ -51,11 +50,13 @@ export const REQUESTS_POLL_MS = 60_000;
 
 /** `recipes` is passed only when the page opens on the Recipes tab; otherwise
  *  they load when that tab is first opened. */
-export function DeploymentsList({ initial, recipes: initialRecipes, tab: initialTab, slurmSheet = false }: { initial: DeploymentsData; recipes?: RecipeCard[]; tab: "deployments" | "recipes"; slurmSheet?: boolean }) {
+export function DeploymentsList({ initial, recipes: initialRecipes, tab: initialTab, slurmSheet }: { initial: DeploymentsData; recipes?: RecipeCard[]; tab: "deployments" | "recipes"; slurmSheet?: string }) {
   const router = useRouter();
   const pathname = usePathname();
   const [tab, setTab] = useState(initialTab);
-  const [slurmOpen, setSlurmOpen] = useState(slurmSheet);
+  // The cluster whose connection sheet is open; `isNew` until its first save.
+  const [sheet, setSheet] = useState<{ name: string; isNew: boolean } | null>(null);
+  const [linked, setLinked] = useState(slurmSheet);
   const [query, setQuery] = useState("");
   const [runs, setRuns] = useState<RunsFilter>("all");
   const [sort, setSort] = useState<DeploySort>("requests");
@@ -71,8 +72,7 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
   const recipes = recipesQuery.data;
   const fairshare = useFairshareLive();
   const data = live.data ?? initial;
-  const slurmOn = !!data.slurm?.enabled;
-  const resources = useClusterResources();
+  const clusters = data.clusters;
 
   const rows = useMemo(
     () => buildDeploymentRows(data.models, data.specs, data.replicas, data.discovery?.models ?? [], requests.data ?? {}),
@@ -87,24 +87,9 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
   const full = rows.filter((r) => pool(r).cap > 0 && pool(r).inFlight >= pool(r).cap);
   const busiest = [...rows].filter((r) => pool(r).cap > 0).sort((a, b) => pool(b).inFlight / pool(b).cap - pool(a).inFlight / pool(a).cap)[0];
   const readyTotal = rows.reduce((n, r) => n + r.ready, 0);
-  const slurmWanted = slurm.reduce((n, r) => n + (r.wanted ?? 0), 0);
-  const slurmReady = slurm.reduce((n, r) => n + r.ready, 0);
-  const queued = slurm.reduce((n, r) => { const c = countReplicas(r.replicas); return n + c.queued + c.running; }, 0);
+  const { wanted: slurmWanted, ready: slurmReady, starting: queued } = clusterReplicas(slurm);
   const namespaces = new Map<string, number>();
   for (const r of k8s) { const ns = r.discovery?.status?.namespace; if (ns) namespaces.set(ns, (namespaces.get(ns) ?? 0) + 1); }
-  const nodeCounts = { idle: 0, busy: 0, asleep: 0, down: 0 };
-  for (const n of resources.nodes) nodeCounts[nodeState(n.state)] += 1;
-  const nodesTotal = resources.nodes.length;
-  const prov = provisionerHealth(data.slurm);
-  const token = data.slurm ? tokenExpiry(data.slurm) : null;
-  const apiVersion = data.slurm?.resolved_api_version ?? data.slurm?.slurmrestd_api_version;
-  const slurmProblems = [
-    prov.kind === "never" && slurm.length ? `No provisioner has run yet, so nothing is launched. ${START_PROVISIONER}` : null,
-    prov.kind === "failing" ? `The provisioner's passes are failing, so replica states below may be out of date${prov.detail ? `: ${prov.detail}` : "."}` : null,
-    token?.attention ? `${token.text} Mint a new token with scontrol token lifespan=2592000 and paste it on the Slurm connection.` : null,
-    ...(data.slurm?.provisioner_warnings ?? []),
-  ].filter((x): x is string => !!x);
-
   const switchTab = (t: "deployments" | "recipes") => {
     setTab(t);
     // Only the address changes: a router navigation would re-render the page
@@ -112,14 +97,25 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
     window.history.replaceState(null, "", t === "recipes" ? `${pathname}?tab=recipes` : pathname);
   };
 
+  const addCluster = () => setSheet({ name: nextClusterName(clusters ?? []), isNew: true });
+  // A link to `?slurm=<name>` opens that cluster's connection; `?slurm=1` the
+  // only cluster's, or the form that adds the first.
+  const linkedTo = linked && clusters ? clusters.find((c) => c.name === linked) ?? (clusters.length <= 1 ? clusters[0] ?? null : undefined) : undefined;
+  const open = sheet ?? (linkedTo !== undefined ? { name: linkedTo?.name ?? nextClusterName([]), isNew: !linkedTo } : null);
+  const openCluster = open && clusters ? clusters.find((c) => c.name === open.name) ?? newCluster(open.name) : null;
+  const openReplicas = open ? clusterReplicas(slurm.filter((r) => clusterNamed(clusters ?? [], r.spec?.cluster)?.name === open.name)) : null;
+
   function closeSlurm() {
-    setSlurmOpen(false);
+    setSheet(null);
+    setLinked(undefined);
     if (slurmSheet) window.history.replaceState(null, "", tab === "recipes" ? `${pathname}?tab=recipes` : pathname);
   }
 
   return (
     <div className="mx-auto flex max-w-[1600px] flex-col gap-[18px]">
-      {slurmOpen && data.slurm && <SlurmConnection settings={data.slurm} replicas={queued + slurmReady} onClose={closeSlurm} onSaved={() => { void live.refetch(); router.refresh(); }} />}
+      {open && openCluster && openReplicas && (
+        <SlurmConnection settings={openCluster} isNew={open.isNew} taken={clusters?.map((c) => c.name)} replicas={openReplicas.starting + openReplicas.ready} onClose={closeSlurm} onSaved={(name) => { setSheet({ name, isNew: false }); void live.refetch(); router.refresh(); }} />
+      )}
       <ReadNotice query={live} what="the deployments" />
       {!!data.failed?.length && (
         <p role="status" className="rounded-lg border border-foreground/60 px-3 py-2 text-[13px] text-foreground">
@@ -169,46 +165,18 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
                 {namespaces.size === 0 && <span>{data.discovery?.enabled ? "No model uses Kubernetes discovery yet." : "Turn it on with OBLETH_CAPACITY_DISCOVERY_ENABLED."}</span>}
               </div>
             </section>
-            <section aria-label="Slurm" className="flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+            {clusters?.map((c, i) => (
+              <SlurmClusterPanel key={c.name} cluster={c} rows={slurm.filter((r) => clusterNamed(clusters, r.spec?.cluster)?.name === c.name)} named={clusters.length > 1} onOpen={() => setSheet({ name: c.name, isNew: false })} onAdd={i === clusters.length - 1 ? addCluster : undefined} />
+            ))}
+            {!clusters?.length && (
+              <section aria-label="Slurm" className="flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5">
                 <span className="flex items-center gap-2.5"><span className="text-sm font-semibold">Slurm</span><Pill>launched by obleth</Pill></span>
-                {slurmOn && (
-                  <span className="inline-flex items-center gap-2 text-xs text-secondary-foreground">
-                    <StatusDot glyph={data.slurm?.provisioner_running ? (data.slurm.provisioner_tick_status === "error" ? "half" : "on") : "off"} className="h-[7px] w-[7px]" />
-                    {data.slurm?.provisioner_running ? `Provisioner checked in ${secsAgo(data.slurm.provisioner_last_seen_secs)}${data.slurm.provisioner_tick_status === "error" ? ", and its last pass failed" : ""}` : prov.kind === "never" ? "No provisioner has run yet" : `Provisioner stopped, last seen ${secsAgo(data.slurm?.provisioner_last_seen_secs)}`}
-                  </span>
-                )}
-              </div>
-              {slurmOn ? (
-                <>
-                  {slurmProblems.map((p) => (
-                    <p key={p} role="status" className="rounded-md border border-foreground/60 px-2.5 py-1.5 text-[12.5px] font-medium text-foreground">{p}</p>
-                  ))}
-                  {resources.error && <p className="text-[12.5px] text-secondary-foreground">{resources.error}</p>}
-                  {nodesTotal > 0 ? (
-                    <div className="flex flex-col gap-1.5">
-                      <div className="flex h-2 gap-0.5 overflow-hidden rounded-[3px] bg-muted" aria-hidden="true">
-                        <span className="bg-foreground" style={{ width: `${(nodeCounts.idle / nodesTotal) * 100}%` }} />
-                        <span className="bg-muted-foreground/60" style={{ width: `${(nodeCounts.busy / nodesTotal) * 100}%` }} />
-                        <span className="bg-muted-foreground/25" style={{ width: `${(nodeCounts.asleep / nodesTotal) * 100}%` }} />
-                        <span className="border border-border" style={{ width: `${(nodeCounts.down / nodesTotal) * 100}%` }} />
-                      </div>
-                      <span className="text-xs text-muted-foreground">
-                        {nodesTotal} nodes in {resources.partitions.length} partitions: {nodeCounts.idle} idle, {nodeCounts.busy} busy{nodeCounts.asleep ? `, ${nodeCounts.asleep} asleep (Slurm starts them when a job needs them, in a few minutes)` : ""}{nodeCounts.down ? `, ${nodeCounts.down} down or draining` : ""}.{apiVersion ? ` API ${apiVersion}.` : ""}
-                      </span>
-                    </div>
-                  ) : (
-                    <p className="text-[12.5px] text-secondary-foreground">{resources.error ? "No nodes could be read, so none are shown." : `Slurm is set up to use ${data.slurm?.slurmrestd_url || "slurmrestd"}, but it hasn't listed any nodes yet. Test the connection to see why.`}</p>
-                  )}
-                  <p className="text-xs text-muted-foreground">{slurm.length ? `${slurmReady} of ${plural(slurmWanted, "replica")} serving${queued ? ` · ${queued} starting` : ""}` : "Nothing launched yet."} <button type="button" onClick={() => setSlurmOpen(true)} className="text-secondary-foreground underline underline-offset-2 hover:text-foreground">Slurm connection</button></p>
-                </>
-              ) : (
                 <p className="text-[12.5px] text-secondary-foreground">
-                  obleth can launch models as jobs on a Slurm cluster, keep them at a replica count, and route to them once healthy.{" "}
-                  <button type="button" onClick={() => setSlurmOpen(true)} disabled={!data.slurm} className="text-foreground underline underline-offset-2 disabled:no-underline disabled:text-muted-foreground">{data.slurm ? "Set up Slurm ›" : "obleth couldn't read the Slurm settings just now"}</button>
+                  obleth can launch models as jobs on Slurm clusters, keep them at a replica count, and route to them once healthy.{" "}
+                  <button type="button" onClick={addCluster} disabled={!clusters} className="text-foreground underline underline-offset-2 disabled:no-underline disabled:text-muted-foreground">{clusters ? "Set up Slurm ›" : "obleth couldn't read the Slurm settings just now"}</button>
                 </p>
-              )}
-            </section>
+              </section>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
@@ -276,7 +244,7 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
                       <span className="font-mono text-[12px] text-secondary-foreground">{r.kind === "slurm" ? `${r.ready} / ${r.wanted}` : r.ready}</span>
                     </span>
                   </Cell>
-                  <Cell className="max-w-[16rem]"><RowTitle sub={<span title={r.where}>{r.where}</span>}>{r.kind === "slurm" ? "Slurm" : "Kubernetes"}</RowTitle></Cell>
+                  <Cell className="max-w-[16rem]"><RowTitle sub={<span title={r.where}>{r.where}</span>}>{r.kind === "slurm" ? ((clusters?.length ?? 0) > 1 && r.spec?.cluster ? `Slurm · ${r.spec.cluster}` : "Slurm") : "Kubernetes"}</RowTitle></Cell>
                   <Cell className="w-[130px]">
                     <span className="flex flex-col gap-1">
                       <span className="font-mono text-[12px]">{cap ? `${inFlight} of ${cap}` : "—"}</span>

@@ -326,8 +326,8 @@ fn no_answer(base: &str, what: &str, e: &reqwest::Error) -> SlurmApiError {
 // ---------------------------------------------------------------------------
 
 /// What the provisioner learned about the slurmrestd it talks to, reported
-/// with each tick so every gateway replica shows the same values on the Slurm
-/// settings sheet. The URL and user say which settings it belongs to.
+/// with each tick so every gateway replica shows the same values on the
+/// cluster's settings sheet. The URL and user say which settings it belongs to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlurmServer {
     pub url: String,
@@ -343,9 +343,28 @@ pub struct SlurmServer {
     pub slurm_release: Option<String>,
 }
 
-/// The header the provisioner's settings fetch carries [`SlurmServer`] in,
-/// as JSON.
-pub const SLURM_SERVER_HEADER: &str = "x-obleth-provisioner-slurm";
+/// How the provisioner's last tick on one cluster went, as it reports it to
+/// the gateway on its next poll. This is what lets the dashboard distinguish
+/// "process alive and reconciling" from "process alive but every tick
+/// failing/holding" — without it, a week of `slurm job lookup failed; holding
+/// tick` looks identical to a healthy provisioner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClusterTickReport {
+    /// The cluster's name.
+    pub cluster: String,
+    /// `ok` | `idle` | `error`.
+    pub status: String,
+    /// Idle reason or error text; empty for `ok`.
+    #[serde(default)]
+    pub detail: String,
+    /// Things an operator should know even when the tick worked, as plain
+    /// sentences ("2 cancels failed: ...", "The Slurm token expires in 2 days.").
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// What a tick that reached slurmrestd learned about it.
+    #[serde(default)]
+    pub server: Option<SlurmServer>,
+}
 
 /// The API versions a slurmrestd serves and the one obleth uses with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

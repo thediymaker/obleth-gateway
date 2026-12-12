@@ -23,6 +23,8 @@ pub struct NewRecipe {
 pub struct UpsertManagedModel {
     pub model_id: Uuid,
     pub enabled: bool,
+    /// The Slurm cluster the deployment runs on, by name.
+    pub cluster: String,
     pub partition: String,
     pub gres: String,
     pub nodes: i64,
@@ -84,6 +86,7 @@ fn managed_model_from_row(row: &PgRow) -> Result<ManagedModelSpec> {
     Ok(ManagedModelSpec {
         model_id: row.try_get("model_id")?,
         enabled: row.try_get("enabled")?,
+        cluster: row.try_get("cluster")?,
         partition: row.try_get("partition")?,
         gres: row.try_get("gres")?,
         nodes: row.try_get("nodes")?,
@@ -123,6 +126,7 @@ fn replica_from_row(row: &PgRow) -> Result<ModelReplica> {
     Ok(ModelReplica {
         id: row.try_get("id")?,
         model_id: row.try_get("model_id")?,
+        cluster: row.try_get("cluster")?,
         slurm_job_id: row.try_get("slurm_job_id")?,
         nodes: row.try_get("nodes")?,
         endpoint_id: row.try_get("endpoint_id")?,
@@ -148,6 +152,7 @@ fn launch_from_row(row: &PgRow) -> Result<DeploymentLaunch> {
         id: row.try_get("id")?,
         model_id: row.try_get("model_id")?,
         model_name: row.try_get("model_name")?,
+        cluster: row.try_get("cluster")?,
         recipe_id: row.try_get("recipe_id")?,
         slurm_job_id: row.try_get("slurm_job_id")?,
         partition: row.try_get("partition")?,
@@ -280,7 +285,7 @@ fn launch_transition_from_message(state: &str, message: Option<&str>) -> LaunchT
 impl Store {
     pub async fn get_managed_model(&self, model_id: Uuid) -> Result<Option<ManagedModelSpec>> {
         let row = sqlx::query(
-            "select model_id, enabled, partition, gres, nodes, constraints, exclude, account, \
+            "select model_id, enabled, cluster, partition, gres, nodes, constraints, exclude, account, \
              qos, time_limit, cpus_per_task, mem, image, preamble, log_output_dir, launch_command, \
              script_body, serving_port, \
              health_path, target_replicas, min_replicas, max_job_failures, launcher_spec, \
@@ -309,7 +314,7 @@ impl Store {
 
     pub async fn list_managed_models(&self) -> Result<Vec<ManagedModelSpec>> {
         let rows = sqlx::query(
-            "select model_id, enabled, partition, gres, nodes, constraints, exclude, account, \
+            "select model_id, enabled, cluster, partition, gres, nodes, constraints, exclude, account, \
              qos, time_limit, cpus_per_task, mem, image, preamble, log_output_dir, launch_command, \
              script_body, serving_port, \
              health_path, target_replicas, min_replicas, max_job_failures, launcher_spec, \
@@ -329,10 +334,11 @@ impl Store {
                  account, qos, time_limit, cpus_per_task, mem, image, preamble, log_output_dir,
                  launch_command, script_body,
                  serving_port, health_path, target_replicas, min_replicas, max_job_failures, launcher_spec,
-                 startup_timeout_mins, handoff_mins, replica_api_key)
-             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
+                 startup_timeout_mins, handoff_mins, replica_api_key, cluster)
+             values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
              on conflict (model_id) do update set
-                enabled = excluded.enabled, partition = excluded.partition,
+                enabled = excluded.enabled, cluster = excluded.cluster,
+                partition = excluded.partition,
                 gres = excluded.gres, nodes = excluded.nodes,
                 constraints = excluded.constraints, exclude = excluded.exclude,
                 account = excluded.account, qos = excluded.qos,
@@ -348,7 +354,7 @@ impl Store {
                 startup_timeout_mins = excluded.startup_timeout_mins,
                 handoff_mins = excluded.handoff_mins,
                 replica_api_key = excluded.replica_api_key, updated_at = now()
-             returning model_id, enabled, partition, gres, nodes, constraints, exclude, account, \
+             returning model_id, enabled, cluster, partition, gres, nodes, constraints, exclude, account, \
              qos, time_limit, cpus_per_task, mem, image, preamble, log_output_dir, launch_command, \
              script_body, serving_port, \
              health_path, target_replicas, min_replicas, max_job_failures, launcher_spec, \
@@ -385,6 +391,7 @@ impl Store {
         .bind(m.startup_timeout_mins.max(0))
         .bind(m.handoff_mins.max(0))
         .bind(m.replica_api_key)
+        .bind(&m.cluster)
         .fetch_one(&self.pool)
         .await?;
         managed_model_from_row(&row)
@@ -494,17 +501,19 @@ impl Store {
         slurm_job_id: &str,
         port_base: Option<i64>,
     ) -> Result<ModelReplica> {
-        self.create_replica_with_log(model_id, slurm_job_id, port_base, None, None)
+        self.create_replica_with_log(model_id, None, slurm_job_id, port_base, None, None)
             .await
     }
 
-    /// [`create_replica`](Self::create_replica), also recording where the
-    /// job's output goes and the API key its server was started with. The
-    /// key is stored encrypted and read back only by
-    /// [`replica_api_keys`](Self::replica_api_keys).
+    /// [`create_replica`](Self::create_replica), also recording the cluster
+    /// the job was submitted to, where its output goes and the API key its
+    /// server was started with. Without a cluster the replica is recorded on
+    /// the one its deployment names. The key is stored encrypted and read
+    /// back only by [`replica_api_keys`](Self::replica_api_keys).
     pub async fn create_replica_with_log(
         &self,
         model_id: Uuid,
+        cluster: Option<&str>,
         slurm_job_id: &str,
         port_base: Option<i64>,
         log_path: Option<&str>,
@@ -533,21 +542,25 @@ impl Store {
         // retried insert the launch row already exists and is left alone.
         let row = sqlx::query(
             "with r as (
-                insert into model_replicas (id, model_id, slurm_job_id, port_base, log_path, api_key)
-                values ($1, $2, $3, $4, $6, $7)
-                on conflict (model_id, slurm_job_id) do update set
+                insert into model_replicas
+                    (id, model_id, slurm_job_id, port_base, log_path, api_key, cluster)
+                values ($1, $2, $3, $4, $6, $7,
+                        coalesce($8,
+                                 (select cluster from managed_models where model_id = $2),
+                                 'default'))
+                on conflict (model_id, cluster, slurm_job_id) do update set
                     log_path = coalesce(model_replicas.log_path, excluded.log_path),
                     api_key = coalesce(model_replicas.api_key, excluded.api_key),
                     updated_at = now()
-                returning id, model_id, slurm_job_id, nodes, endpoint_id, state,
+                returning id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                           last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at
              ), launch as (
                 insert into deployment_launches
-                    (id, model_id, model_name, recipe_id, slurm_job_id, partition, account,
+                    (id, model_id, model_name, cluster, recipe_id, slurm_job_id, partition, account,
                      qos, time_limit, gres, nodes_requested, cpus_per_task, mem, exclude,
                      constraints, launcher_spec, submitted_at)
-                select r.id, r.model_id, m.model_name, mm.launcher_spec->>'recipe_id',
+                select r.id, r.model_id, m.model_name, r.cluster, mm.launcher_spec->>'recipe_id',
                        r.slurm_job_id, mm.partition, mm.account, mm.qos, mm.time_limit,
                        mm.gres, mm.nodes, mm.cpus_per_task, mm.mem, mm.exclude,
                        mm.constraints, $5::jsonb, r.created_at
@@ -565,6 +578,7 @@ impl Store {
         .bind(launcher_spec.map(sqlx::types::Json))
         .bind(log_path)
         .bind(api_key)
+        .bind(cluster.map(str::trim).filter(|c| !c.is_empty()))
         .fetch_one(&self.pool)
         .await?;
         replica_from_row(&row)
@@ -632,7 +646,7 @@ impl Store {
                  replace_requested = coalesce($7, replace_requested),
                  updated_at = now()
              where id = $1
-             returning id, model_id, slurm_job_id, nodes, endpoint_id, state,
+             returning id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                        last_message, port_base, cancel_requested, replace_requested,
                        job_started_at, job_ends_at, state_detail, log_path, port,
                        created_at, updated_at",
@@ -687,7 +701,7 @@ impl Store {
 
     pub async fn list_replicas(&self, model_id: Uuid) -> Result<Vec<ModelReplica>> {
         let rows = sqlx::query(
-            "select id, model_id, slurm_job_id, nodes, endpoint_id, state,
+            "select id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                     last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at
              from model_replicas where model_id = $1 order by created_at",
@@ -700,7 +714,7 @@ impl Store {
 
     pub async fn all_replicas(&self) -> Result<Vec<ModelReplica>> {
         let rows = sqlx::query(
-            "select id, model_id, slurm_job_id, nodes, endpoint_id, state,
+            "select id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                     last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at
              from model_replicas order by model_id, created_at",
@@ -725,7 +739,7 @@ impl Store {
             "with r as (
                 update model_replicas set state = $2, last_message = $3, updated_at = now()
                 where id = $1
-                returning id, model_id, slurm_job_id, nodes, endpoint_id, state,
+                returning id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                           last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at
              ), launch as (
@@ -776,7 +790,7 @@ impl Store {
                 update model_replicas set nodes = coalesce($2, nodes),
                        endpoint_id = coalesce($3, endpoint_id), updated_at = now()
                 where id = $1
-                returning id, model_id, slurm_job_id, nodes, endpoint_id, state,
+                returning id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                           last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at
              ), launch as (
@@ -803,7 +817,7 @@ impl Store {
         let row = sqlx::query(
             "update model_replicas set last_message = $2, updated_at = now()
              where id = $1
-             returning id, model_id, slurm_job_id, nodes, endpoint_id, state,
+             returning id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                        last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at",
         )
@@ -831,7 +845,7 @@ impl Store {
     /// Fetch a single replica by id. Returns `None` if no row exists.
     pub async fn get_replica(&self, id: Uuid) -> Result<Option<ModelReplica>> {
         let row = sqlx::query(
-            "select id, model_id, slurm_job_id, nodes, endpoint_id, state,
+            "select id, model_id, cluster, slurm_job_id, nodes, endpoint_id, state,
                     last_message, port_base, cancel_requested, replace_requested, job_started_at,
                     job_ends_at, state_detail, log_path, port, created_at, updated_at
              from model_replicas where id = $1",
@@ -877,7 +891,7 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<DeploymentLaunch>> {
         let rows = sqlx::query(
-            "select id, model_id, model_name, recipe_id, slurm_job_id, partition, account,
+            "select id, model_id, model_name, cluster, recipe_id, slurm_job_id, partition, account,
                     qos, time_limit, gres, nodes_requested, cpus_per_task, mem, exclude,
                     constraints, launcher_spec, nodes, submitted_at, started_at, healthy_at,
                     ended_at, end_state, end_reason, updated_at,
@@ -1040,6 +1054,7 @@ mod tests {
         let spec = store
             .upsert_managed_model(UpsertManagedModel {
                 model_id: model.id,
+                cluster: "default".into(),
                 enabled: true,
                 partition: "gpu-preempt".into(),
                 gres: "gpu:h100:2".into(),
@@ -1109,6 +1124,7 @@ mod tests {
         store
             .upsert_managed_model(UpsertManagedModel {
                 model_id: model.id,
+                cluster: "default".into(),
                 enabled: true,
                 partition: "gpu-preempt".into(),
                 gres: "gpu:h100:1".into(),
@@ -1186,6 +1202,7 @@ mod tests {
         store
             .upsert_managed_model(UpsertManagedModel {
                 model_id: model.id,
+                cluster: "default".into(),
                 enabled: true,
                 partition: "gpu-preempt".into(),
                 gres: "gpu:h100:1".into(),
@@ -1218,6 +1235,7 @@ mod tests {
         // Zero replicas is a valid target; the floor follows it down.
         let mut zero = UpsertManagedModel {
             model_id: model.id,
+            cluster: "default".into(),
             enabled: true,
             partition: String::new(),
             gres: String::new(),
@@ -1289,6 +1307,7 @@ mod tests {
         let r = store
             .create_replica_with_log(
                 model.id,
+                None,
                 "j-backoff",
                 Some(8000),
                 Some("/tmp/x-1.out"),
@@ -1301,11 +1320,11 @@ mod tests {
         // A replica started with its own API key: the key is read back only
         // by `replica_api_keys`, and a retried insert keeps it.
         let keyed = store
-            .create_replica_with_log(model.id, "j-keyed", Some(8010), None, Some(" k-one "))
+            .create_replica_with_log(model.id, None, "j-keyed", Some(8010), None, Some(" k-one "))
             .await
             .expect("keyed replica");
         let again = store
-            .create_replica_with_log(model.id, "j-keyed", Some(8010), None, None)
+            .create_replica_with_log(model.id, None, "j-keyed", Some(8010), None, None)
             .await
             .expect("retried insert");
         assert_eq!(again.id, keyed.id);
@@ -1686,6 +1705,7 @@ mod tests {
         store
             .upsert_managed_model(UpsertManagedModel {
                 model_id: model.id,
+                cluster: "default".into(),
                 enabled: true,
                 partition: "gpu".into(),
                 gres: "gpu:4".into(),

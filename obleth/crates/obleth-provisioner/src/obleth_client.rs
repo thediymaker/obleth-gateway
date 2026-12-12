@@ -1,6 +1,6 @@
 use crate::config::ProvisionerConfig;
 use crate::domain::{ReplicaState, ReplicaView};
-use crate::slurm::{SlurmServer, SLURM_SERVER_HEADER};
+use crate::slurm::ClusterTickReport;
 use async_trait::async_trait;
 use obleth_config::{ManagedBackoff, ManagedModelSpec, SlurmSettings};
 use std::collections::HashMap;
@@ -74,7 +74,6 @@ pub trait OblethClient: Send + Sync {
     /// System-wide Slurm connection settings (incl. the decrypted JWT) from the
     /// Management API's provisioner-facing `resolved` route. `None` only when
     /// the gateway has never had Slurm configured.
-    async fn get_slurm_settings(&self) -> anyhow::Result<Option<SlurmSettings>>;
     /// Every model's name and upstream name by id, in one read.
     async fn model_identities(&self) -> anyhow::Result<HashMap<Uuid, ModelIdentity>>;
     /// One model's name and upstream name.
@@ -262,116 +261,38 @@ fn identity_from_json(m: &serde_json::Value) -> Option<ModelIdentity> {
     })
 }
 
-/// Outcome of the previous reconcile tick, reported to the gateway as headers
-/// on the once-per-tick settings fetch (the same request that serves as the
-/// liveness heartbeat). This is what lets the dashboard distinguish "process
-/// alive and reconciling" from "process alive but every tick failing/holding" —
-/// without it, a week of `slurm job lookup failed; holding tick` looks
-/// identical to a healthy provisioner.
-#[derive(Debug, Clone)]
-pub struct TickReport {
-    /// `ok` | `idle` | `error`.
-    pub status: &'static str,
-    /// Idle reason or error text; empty for `ok`.
-    pub detail: String,
-    /// Things an operator should know even when the tick worked, as plain
-    /// sentences ("2 cancels failed: ...", "The Slurm token expires in 2 days.").
-    pub warnings: Vec<String>,
-    /// What a tick that reached slurmrestd learned about it.
-    pub server: Option<SlurmServer>,
-}
-
-impl TickReport {
-    pub fn ok() -> Self {
-        Self {
-            status: "ok",
-            detail: String::new(),
-            warnings: Vec::new(),
-            server: None,
-        }
-    }
-    pub fn idle(reason: &str) -> Self {
-        Self {
-            status: "idle",
-            detail: reason.to_string(),
-            warnings: Vec::new(),
-            server: None,
-        }
-    }
-    pub fn error(detail: &str) -> Self {
-        Self {
-            status: "error",
-            detail: detail.to_string(),
-            warnings: Vec::new(),
-            server: None,
-        }
-    }
-    /// The same report carrying `warnings`.
-    pub fn with_warnings(mut self, warnings: Vec<String>) -> Self {
-        self.warnings = warnings;
-        self
-    }
-    /// The same report carrying what the tick learned about slurmrestd.
-    pub fn with_server(mut self, server: SlurmServer) -> Self {
-        self.server = Some(server);
-        self
-    }
-}
-
-/// Most warnings carried per tick, and the longest each may be.
+/// Most warnings reported per cluster and tick, and the longest each (and
+/// the tick's detail) may be. Error chains can be long; the dashboard only
+/// needs the head of the message.
 const TICK_WARNINGS_MAX: usize = 8;
-const TICK_WARNING_MAX_LEN: usize = 400;
+const TICK_TEXT_MAX: usize = 400;
 
-/// The tick warnings as a JSON array that is safe as a header value.
-fn warnings_header(warnings: &[String]) -> Option<String> {
-    let list: Vec<String> = warnings
-        .iter()
-        .map(|w| header_safe(w, TICK_WARNING_MAX_LEN))
-        .filter(|w| !w.is_empty())
-        .take(TICK_WARNINGS_MAX)
-        .collect();
-    if list.is_empty() {
-        return None;
+/// A tick report trimmed to what the gateway keeps.
+fn bounded_report(report: &ClusterTickReport) -> ClusterTickReport {
+    let head = |text: &str| text.chars().take(TICK_TEXT_MAX).collect::<String>();
+    ClusterTickReport {
+        detail: head(&report.detail),
+        warnings: report
+            .warnings
+            .iter()
+            .filter(|w| !w.trim().is_empty())
+            .take(TICK_WARNINGS_MAX)
+            .map(|w| head(w))
+            .collect(),
+        ..report.clone()
     }
-    serde_json::to_string(&list).ok()
 }
 
-/// The server facts as JSON, or `None` when they do not fit in a header value
-/// the gateway can read (a non-ASCII URL or user): a bad header would fail
-/// the whole fetch.
-fn server_header(server: &SlurmServer) -> Option<String> {
-    serde_json::to_string(server).ok().filter(|json| {
-        json.len() <= 4096
-            && json.is_ascii()
-            && reqwest::header::HeaderValue::from_str(json).is_ok()
-    })
-}
-
-/// Longest tick detail we put on the wire. Error chains can be long; the
-/// dashboard only needs the head of the message.
-const TICK_DETAIL_MAX: usize = 240;
-
-/// Make an arbitrary string safe as an HTTP header value: collapse all
-/// whitespace/control characters to single spaces, drop non-ASCII, and bound
-/// the length. reqwest would otherwise reject the request outright on an
-/// invalid header value — and a failed settings fetch reads as "provisioner
-/// down", which is the exact confusion this reporting exists to remove.
-fn header_safe(value: &str, max: usize) -> String {
-    let cleaned: String = value
-        .chars()
-        .map(|c| if c.is_ascii_whitespace() { ' ' } else { c })
-        .filter(|c| c.is_ascii() && !c.is_control())
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(max).collect()
-}
-
+/// The gateway's Management API. [`HttpObleth::for_cluster`] gives the view
+/// one cluster's tick works with.
+#[derive(Clone)]
 pub struct HttpObleth {
     http: reqwest::Client,
     base: String,
     token: String,
-    /// Previous tick's outcome, attached to the next settings fetch.
-    last_tick: std::sync::Mutex<Option<TickReport>>,
+    /// When set, this client sees and records only this cluster's
+    /// deployments and replicas.
+    cluster: Option<String>,
 }
 
 impl HttpObleth {
@@ -380,20 +301,57 @@ impl HttpObleth {
             http,
             base: format!("{}/api/v1", cfg.admin_base_url.trim_end_matches('/')),
             token: cfg.admin_token.clone(),
-            last_tick: std::sync::Mutex::new(None),
+            cluster: None,
         }
     }
 
-    /// Record the outcome of the tick that just finished; the next
-    /// `get_slurm_settings` call carries it to the gateway.
-    pub fn set_last_tick(&self, report: TickReport) {
-        if let Ok(mut t) = self.last_tick.lock() {
-            *t = Some(report);
+    /// This client narrowed to one cluster: it lists only the deployments
+    /// that run there and the replicas recorded there, and records new
+    /// replicas on it. A tick given this client reconciles that cluster and
+    /// nothing else.
+    pub fn for_cluster(&self, name: &str) -> Self {
+        Self {
+            cluster: Some(name.to_string()),
+            ..self.clone()
         }
+    }
+
+    /// Every Slurm cluster with its connection details, reporting how the
+    /// last tick went on each. The gateway treats this once-per-loop call as
+    /// the provisioner's heartbeat, and the reports are what let the
+    /// dashboard show "reconcile failing since X" rather than a green
+    /// process light.
+    pub async fn sync_clusters(
+        &self,
+        ticks: &[ClusterTickReport],
+    ) -> anyhow::Result<Vec<SlurmSettings>> {
+        let ticks: Vec<ClusterTickReport> = ticks.iter().map(bounded_report).collect();
+        Ok(self
+            .req(reqwest::Method::POST, "/slurm/sync")
+            .json(&serde_json::json!({ "ticks": ticks }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
+    /// Whether a row (a deployment or a replica) belongs to this client's
+    /// cluster. A row without a cluster is from a gateway that has only the
+    /// default one.
+    fn in_cluster(&self, row: &serde_json::Value) -> bool {
+        let Some(cluster) = self.cluster.as_deref() else {
+            return true;
+        };
+        let of_row = row
+            .get("cluster")
+            .and_then(|c| c.as_str())
+            .unwrap_or(obleth_config::slurm::DEFAULT_CLUSTER_NAME);
+        of_row == cluster
     }
     fn req(&self, m: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         // Carry the provisioner's build identity on every call. The gateway reads
-        // it off the once-per-tick `/settings/slurm/resolved` poll (its heartbeat)
+        // it off the once-per-loop `/slurm/sync` poll (its heartbeat)
         // so the dashboard can show which provisioner build is actually running —
         // independently of the gateway/control-plane images.
         let mut req = self
@@ -444,6 +402,9 @@ impl OblethClient for HttpObleth {
         let rows = self.get_array("/managed").await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
+            if !self.in_cluster(&row) {
+                continue;
+            }
             let spec: ManagedModelSpec = serde_json::from_value(row)
                 .map_err(|e| anyhow::anyhow!("GET /managed: unreadable spec: {e}"))?;
             if spec.enabled {
@@ -451,29 +412,6 @@ impl OblethClient for HttpObleth {
             }
         }
         Ok(out)
-    }
-
-    async fn get_slurm_settings(&self) -> anyhow::Result<Option<SlurmSettings>> {
-        // Report the previous tick's outcome alongside this fetch (the same
-        // request the gateway treats as the heartbeat), so the dashboard can
-        // show "reconcile failing since X" rather than a green process light.
-        let mut req = self.req(reqwest::Method::GET, "/settings/slurm/resolved");
-        let tick = self.last_tick.lock().ok().and_then(|t| t.clone());
-        if let Some(t) = tick {
-            req = req.header("X-Obleth-Provisioner-Tick-Status", t.status);
-            let detail = header_safe(&t.detail, TICK_DETAIL_MAX);
-            if !detail.is_empty() {
-                req = req.header("X-Obleth-Provisioner-Tick-Detail", detail);
-            }
-            if let Some(w) = warnings_header(&t.warnings) {
-                req = req.header("X-Obleth-Provisioner-Tick-Warnings", w);
-            }
-            if let Some(server) = t.server.as_ref().and_then(server_header) {
-                req = req.header(SLURM_SERVER_HEADER, server);
-            }
-        }
-        let s: SlurmSettings = req.send().await?.error_for_status()?.json().await?;
-        Ok(Some(s))
     }
 
     async fn list_all_replicas(&self) -> anyhow::Result<Vec<ReplicaView>> {
@@ -488,12 +426,16 @@ impl OblethClient for HttpObleth {
             resp.status(),
             reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
         ) {
-            let rows = self.get_array("/replicas").await?;
+            let mut rows = self.get_array("/replicas").await?;
+            rows.retain(|r| self.in_cluster(r));
             return Ok(replica_views_from_json(&rows));
         }
         // Strict, as in `get_array`: an error must not read as "no replicas".
         match resp.error_for_status()?.json().await? {
-            serde_json::Value::Array(rows) => Ok(replica_views_from_json(&rows)),
+            serde_json::Value::Array(mut rows) => {
+                rows.retain(|r| self.in_cluster(r));
+                Ok(replica_views_from_json(&rows))
+            }
             _ => anyhow::bail!("GET /replicas/resolved: expected an array"),
         }
     }
@@ -664,6 +606,9 @@ impl OblethClient for HttpObleth {
         if let Some(key) = api_key {
             body["api_key"] = serde_json::json!(key);
         }
+        if let Some(cluster) = &self.cluster {
+            body["cluster"] = serde_json::json!(cluster);
+        }
         let v: serde_json::Value = self
             .req(
                 reqwest::Method::POST,
@@ -717,20 +662,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_safe_collapses_whitespace_and_bounds_length() {
-        // Multi-line error chains must flatten to one bounded ASCII line.
-        let raw = "slurm job lookup failed; holding tick:\n\n  error sending request for url (http://slurm:6820/…)\ttimed out";
-        let safe = header_safe(raw, 60);
-        assert!(safe.is_ascii());
-        assert!(!safe.contains('\n') && !safe.contains('\t'));
-        assert!(safe.len() <= 60, "got {} chars: {safe}", safe.len());
-        assert!(safe.starts_with("slurm job lookup failed; holding tick:"));
-    }
-
-    #[test]
-    fn header_safe_drops_non_ascii_and_controls() {
-        assert_eq!(header_safe("ok\u{7}\u{200b}→ done", 100), "ok done");
-        assert_eq!(header_safe("", 100), "");
+    fn a_tick_report_is_trimmed_to_what_the_gateway_keeps() {
+        let report = ClusterTickReport {
+            cluster: "east".into(),
+            status: "error".into(),
+            detail: "x".repeat(TICK_TEXT_MAX + 50),
+            warnings: (0..20)
+                .map(|i| format!("w{i}"))
+                .chain([String::new(), "é".repeat(TICK_TEXT_MAX + 1)])
+                .collect(),
+            server: None,
+        };
+        let sent = bounded_report(&report);
+        assert_eq!(sent.cluster, "east");
+        assert_eq!(sent.detail.len(), TICK_TEXT_MAX);
+        assert_eq!(sent.warnings.len(), TICK_WARNINGS_MAX);
+        // Cut by characters, so a multibyte warning is cut on a boundary.
+        let long = bounded_report(&ClusterTickReport {
+            warnings: vec!["é".repeat(TICK_TEXT_MAX + 1)],
+            ..report
+        });
+        assert_eq!(long.warnings[0].chars().count(), TICK_TEXT_MAX);
     }
 
     /// A throwaway HTTP/1.1 server that answers every request with the same
@@ -871,33 +823,31 @@ mod tests {
         assert!(c.delete_endpoint(Uuid::nil(), Uuid::nil()).await.is_err());
     }
 
-    #[test]
-    fn tick_warnings_travel_as_a_bounded_json_header() {
-        assert_eq!(warnings_header(&[]), None);
-        let w = warnings_header(&["The Slurm token\nexpires in 2 days.".into(), String::new()])
+    #[tokio::test]
+    async fn a_cluster_view_lists_only_that_clusters_deployments_and_replicas() {
+        // A row without a cluster (an older gateway) is on the default one.
+        let managed = r#"[{"model_id":"00000000-0000-0000-0000-000000000001","enabled":true,"cluster":"east","partition":"","gres":"","nodes":1,"image":"","preamble":"","log_output_dir":"","launch_command":"x","serving_port":8000,"health_path":"/health","target_replicas":1,"max_job_failures":0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"},
+                {"model_id":"00000000-0000-0000-0000-000000000002","enabled":true,"partition":"","gres":"","nodes":1,"image":"","preamble":"","log_output_dir":"","launch_command":"x","serving_port":8000,"health_path":"/health","target_replicas":1,"max_job_failures":0,"created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"}]"#;
+        let all = admin_stub(200, managed).await;
+        assert_eq!(all.list_managed_models().await.unwrap().len(), 2);
+        let east = all.for_cluster("east").list_managed_models().await.unwrap();
+        assert_eq!(east.len(), 1);
+        assert_eq!(east[0].cluster, "east");
+        let default = all
+            .for_cluster("default")
+            .list_managed_models()
+            .await
             .unwrap();
-        assert_eq!(w, r#"["The Slurm token expires in 2 days."]"#);
-        let many: Vec<String> = (0..20).map(|i| format!("w{i}")).collect();
-        let parsed: Vec<String> = serde_json::from_str(&warnings_header(&many).unwrap()).unwrap();
-        assert_eq!(parsed.len(), TICK_WARNINGS_MAX);
-    }
+        assert_eq!(default.len(), 1);
+        assert_eq!(default[0].model_id.as_u128(), 2);
 
-    #[test]
-    fn slurm_server_facts_travel_as_json_unless_they_cannot_be_a_header() {
-        let server = SlurmServer {
-            url: "http://slurm:6820".into(),
-            user: "obleth".into(),
-            api_version: "v0.0.42".into(),
-            available_api_versions: vec!["v0.0.42".into()],
-            slurm_release: Some("25.05.1".into()),
-        };
-        let json = server_header(&server).unwrap();
-        assert_eq!(serde_json::from_str::<SlurmServer>(&json).unwrap(), server);
-        let odd = SlurmServer {
-            user: "ölbeth".into(),
-            ..server
-        };
-        assert_eq!(server_header(&odd), None);
+        let replicas = r#"[{"id":"00000000-0000-0000-0000-00000000000a","model_id":"00000000-0000-0000-0000-000000000001","cluster":"east","slurm_job_id":"7","state":"pending"},
+                {"id":"00000000-0000-0000-0000-00000000000b","model_id":"00000000-0000-0000-0000-000000000001","cluster":"west","slurm_job_id":"7","state":"pending"}]"#;
+        let all = admin_stub(200, replicas).await;
+        assert_eq!(all.list_all_replicas().await.unwrap().len(), 2);
+        let west = all.for_cluster("west").list_all_replicas().await.unwrap();
+        assert_eq!(west.len(), 1);
+        assert_eq!(west[0].id.as_u128(), 0xb);
     }
 
     #[tokio::test]
@@ -980,7 +930,6 @@ mod tests {
 #[derive(Default)]
 pub struct MockObleth {
     pub managed: std::sync::Mutex<Vec<ManagedModelSpec>>,
-    pub slurm: std::sync::Mutex<Option<SlurmSettings>>,
     pub replicas: std::sync::Mutex<Vec<ReplicaView>>,
     pub created_replicas: std::sync::Mutex<Vec<(Uuid, String, i64)>>, // (model_id, slurm_job_id, port_base)
     pub created_endpoints: std::sync::Mutex<Vec<(Uuid, String, String)>>, // (model_id, name, api_base)
@@ -1031,9 +980,6 @@ impl OblethClient for MockObleth {
             anyhow::bail!("simulated list_managed_models failure");
         }
         Ok(self.managed.lock().unwrap().clone())
-    }
-    async fn get_slurm_settings(&self) -> anyhow::Result<Option<SlurmSettings>> {
-        Ok(self.slurm.lock().unwrap().clone())
     }
     async fn model_identities(&self) -> anyhow::Result<HashMap<Uuid, ModelIdentity>> {
         Ok(HashMap::new())

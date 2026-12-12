@@ -31,7 +31,7 @@ describe("the settings model", () => {
 
   it("says what needs you, and nothing when all is well", () => {
     const models = [model("glm-5-3", { boons: ["vision", "image_generation", "speculation", "knowledge"], supports_function_calling: true })];
-    const found = needsYou({ ...base, models, knowledge: { enabled: false } as never, slurm: { enabled: true, provisioner_running: false } as never, compressor: { configured: true, reachable: false, url: "", model: null, revision: null, error: null } });
+    const found = needsYou({ ...base, models, knowledge: { enabled: false } as never, slurm: { clusters: [{ enabled: true }], provisioner: { running: false } } as never, compressor: { configured: true, reachable: false, url: "", model: null, revision: null, error: null } });
     expect(found.map((f) => f.key)).toEqual(["alerts", "boon-vision", "knowledge", "provisioner", "compressor"]);
     expect(found[1]).toMatchObject({ title: "glm-5-3 asks for Vision, which is off", href: "#boon-vision" });
     expect(found.find((f) => f.key === "provisioner")!.href).toBe("/deployments?slurm=1");

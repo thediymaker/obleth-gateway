@@ -460,6 +460,8 @@ export interface CapacityServicesView {
 export interface ManagedModelSpec {
   model_id: string;
   enabled: boolean;
+  // The Slurm cluster the deployment runs on. Absent from older gateways.
+  cluster?: string;
   partition: string;
   gres: string;
   nodes: number;
@@ -502,6 +504,9 @@ export interface ManagedModelSpec {
 }
 
 export interface PutManagedModel {
+  /** The Slurm cluster to run on. Left out, the deployment stays on its
+   *  cluster, or goes to the only one there is. */
+  cluster?: string;
   enabled?: boolean;
   partition: string;
   gres?: string;
@@ -568,6 +573,8 @@ export type ClusterResources = {
 export interface ModelReplica {
   id: string;
   model_id: string;
+  // The Slurm cluster the job was submitted to. Absent from older gateways.
+  cluster?: string;
   slurm_job_id: string;
   nodes: string | null;
   endpoint_id: string | null;
@@ -597,6 +604,8 @@ export interface DeploymentLaunch {
   id: string;
   model_id: string;
   model_name: string;
+  // The Slurm cluster the job was submitted to. Absent from older gateways.
+  cluster?: string;
   recipe_id: string | null;
   slurm_job_id: string;
   // Managed spec as submitted.
@@ -1602,9 +1611,40 @@ export interface UpdateAlertSettings {
   email?: UpdateEmailSettings | null;
 }
 
-// Masked view of the system-wide Slurm settings. The JWT is never returned;
-// presence + last 4 chars are surfaced instead.
-export interface SlurmSettingsView {
+// Whether the provisioner process is running, and which build it is.
+export interface ProvisionerView {
+  // Seconds since the provisioner last polled, or null if never seen since the
+  // gateway started. `running` is true within the freshness window.
+  last_seen_secs: number | null;
+  running: boolean;
+  // Build identity the provisioner last reported (it ships as its own image, so
+  // it can drift from the gateway version). Null until it has reported.
+  version: string | null;
+  git_sha: string | null;
+  built_at: string | null;
+}
+
+/** Every Slurm cluster, as the gateway lists them. */
+export interface SlurmClustersResponse {
+  clusters: Omit<SlurmClusterView, "provisioner_last_seen_secs" | "provisioner_running" | "provisioner_version" | "provisioner_git_sha" | "provisioner_built_at">[];
+  provisioner: ProvisionerView;
+}
+
+/** Every Slurm cluster, each carrying the provisioner's state, and that state on its own. */
+export interface SlurmClusters {
+  clusters: SlurmClusterView[];
+  provisioner: ProvisionerView;
+}
+
+// Masked view of one Slurm cluster. The JWT is never returned; presence +
+// last 4 chars are surfaced instead. The provisioner_last_seen_secs,
+// provisioner_running and build fields are the one provisioner's, copied onto
+// each cluster by the client.
+export interface SlurmClusterView {
+  // What deployments and replicas refer to the cluster by.
+  name: string;
+  // Deployments that run on the cluster.
+  deployments: number;
   enabled: boolean;
   slurmrestd_url: string;
   slurmrestd_api_version: string;
@@ -1615,7 +1655,7 @@ export interface SlurmSettingsView {
   // node names unreliably, these take DNS out of the loop (endpoints register by
   // IP). Echoed back in full so the form can render and edit them.
   node_aliases: NodeAlias[];
-  // Cluster-wide paths, setup lines and engine images recipes fill into jobs.
+  // The cluster's paths, setup lines and engine images recipes fill into jobs.
   cluster_defaults: ClusterDefaults;
   // Hugging Face token: never returned; presence + last 4 chars only.
   hf_token_set: boolean;
@@ -1629,7 +1669,7 @@ export interface SlurmSettingsView {
   provisioner_version: string | null;
   provisioner_git_sha: string | null;
   provisioner_built_at: string | null;
-  // Outcome of the provisioner's last reconcile tick ("ok" | "idle" | "error").
+  // Outcome of the provisioner's last reconcile tick on this cluster ("ok" | "idle" | "error").
   // provisioner_running only proves the process is alive; a provisioner can
   // poll green while every tick fails and replica state sits frozen. Null until
   // reported (or for an older provisioner that doesn't send it).

@@ -34,6 +34,7 @@ import {
   jobEndLine,
   pauseOf,
   pendingReason,
+  DEFAULT_CLUSTER,
   provisionerHealth,
   refusalAdvice,
   scaleDownVictim,
@@ -250,7 +251,7 @@ function ScriptAndPlacement({ spec }: { spec: ManagedModelSpec }) {
           <span className="text-xs text-muted-foreground">Each job writes its output there as &lt;job name&gt;-&lt;job id&gt;.out. Left blank, the output goes to the job&apos;s working folder, /tmp on the node it ran on, which you can only read from that node.</span>
         </Setting>
       </SettingsCard>
-      <SettingsCard id="placement" title="Placement" description="Where Slurm runs each replica and what each job asks for. Choices come from the cluster.">
+      <SettingsCard id="placement" title="Placement" description={`Where Slurm runs each replica and what each job asks for. Choices come from ${spec.cluster && spec.cluster !== DEFAULT_CLUSTER ? `the cluster ${spec.cluster}` : "the cluster"}.`}>
         <PlacementFields spec={spec} value={place} set={set} />
       </SettingsCard>
     </>
@@ -286,7 +287,7 @@ function SbatchNotice({ lines, place, onMove }: { lines: SbatchLine[]; place: Pl
 }
 
 function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: Placement; set: (key: PlacementKey, v: string) => void }) {
-  const resources = useClusterResources();
+  const resources = useClusterResources(spec.cluster);
   const { partition, gres, cpus_per_task: cpus, mem, time_limit: time, account, qos } = value;
   const nodes = Number(value.nodes) || 1;
   const fits = useMemo(() => partitionFits(resources, { gpus: gresCount(gres), cpus: cpus ? Number(cpus) : null, memMb: memToMb(mem) }), [resources, gres, cpus, mem]);
@@ -401,7 +402,7 @@ const DeploymentSettings = memo(function DeploymentSettings({ modelId, name, spe
   onSaved: () => void;
   onDirty: (sections: string[]) => void;
 }) {
-  const resources = useClusterResources();
+  const resources = useClusterResources(spec.cluster);
   const surge = spec.startup_timeout_mins !== undefined;
   const validate = useCallback((d: FormData): string | null => {
     const partition = String(d.get("slurm_partition") ?? "");
@@ -671,7 +672,7 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
       {!provisionerOk && (
         <Notice strong>
           {prov.kind === "unread" ? <>obleth couldn&apos;t read the Slurm settings just now, so it can&apos;t tell whether the provisioner is running. It tries again every 10 seconds.</>
-            : prov.kind === "off" ? <>Slurm is turned off in its <Link href="/deployments?slurm=1" className="underline underline-offset-2">connection settings</Link>, so nothing is launched or replaced.</>
+            : prov.kind === "off" ? <>{spec.cluster && spec.cluster !== DEFAULT_CLUSTER ? `The cluster ${spec.cluster}` : "Slurm"} is turned off in its <Link href={`/deployments?slurm=${encodeURIComponent(data.slurm?.name ?? "1")}`} className="underline underline-offset-2">connection settings</Link>, so nothing is launched or replaced.</>
             : prov.kind === "never" ? <>No provisioner has run yet, so nothing will be launched. {START_PROVISIONER}</>
             : prov.kind === "stopped" ? <>The provisioner hasn&apos;t checked in{prov.lastSeenSecs != null ? ` for ${duration(prov.lastSeenSecs * 1000)}` : ""}. What you see may be out of date, and nothing is launched or replaced until it&apos;s back. {START_PROVISIONER}</>
             : <>The provisioner&apos;s passes are failing{prov.lastOkSecs != null ? `, and its last good pass was ${duration(prov.lastOkSecs * 1000)} ago` : ""}, so the replica states below are frozen and nothing is replaced.{prov.detail ? <> It says: <span className="font-mono text-[12px]">{prov.detail}</span>.</> : null} <Link href="/deployments?slurm=1" className="underline underline-offset-2">Test the Slurm connection</Link> to see why.</>}

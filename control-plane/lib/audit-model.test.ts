@@ -94,6 +94,6 @@ describe("filters", () => {
     expect(filtersFromParams({ entity: "model:m1" })).toMatchObject({ range: "all", entity: "model:m1" });
     expect(queryFor(filtersFromParams({ entity: "model:m1" }))).toMatchObject({ entityType: "model", entityId: "m1", since: undefined });
     // A kind of several entity types asks the gateway for all of them, so paging stays within the kind.
-    expect(queryFor(filtersFromParams({ kind: "deployments" })).entityType).toBe("managed_model,model_replica,recipe");
+    expect(queryFor(filtersFromParams({ kind: "deployments" })).entityType).toBe("managed_model,model_replica,recipe,slurm_cluster");
   });
 });

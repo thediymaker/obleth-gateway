@@ -34,7 +34,10 @@ mod models_io;
 mod settings;
 mod tenants;
 pub use audit::*;
-pub use backup::BACKUP_KEY_SENTINEL;
+pub use backup::{
+    legacy_slurm_setting_as_clusters, BACKUP_KEY_SENTINEL, LEGACY_SLURM_SETTING,
+    SLURM_CLUSTERS_SETTING,
+};
 pub use crypto::{Cipher, CryptoError};
 use endpoints::*;
 pub use health::*;
@@ -135,6 +138,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0048_schema_tidy"),
     migration!("0049_knowledge_document_bytes"),
     migration!("0050_replica_api_key"),
+    migration!("0051_slurm_clusters"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`

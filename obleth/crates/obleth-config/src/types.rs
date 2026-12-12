@@ -434,6 +434,9 @@ pub struct ManagedModelSpec {
     #[schema(value_type = String)]
     pub model_id: Uuid,
     pub enabled: bool,
+    /// The Slurm cluster the deployment runs on, by name.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     pub partition: String,
     pub gres: String,
     pub nodes: i64,
@@ -537,12 +540,16 @@ fn default_startup_timeout_mins() -> i64 {
 fn default_handoff_mins() -> i64 {
     DEFAULT_HANDOFF_MINS
 }
+fn default_cluster() -> String {
+    crate::slurm::DEFAULT_CLUSTER_NAME.to_string()
+}
 
 impl Default for ManagedModelSpec {
     fn default() -> Self {
         Self {
             model_id: Uuid::nil(),
             enabled: true,
+            cluster: default_cluster(),
             partition: String::new(),
             gres: String::new(),
             nodes: 1,
@@ -604,6 +611,9 @@ pub struct ModelReplica {
     pub id: Uuid,
     #[schema(value_type = String)]
     pub model_id: Uuid,
+    /// The Slurm cluster the job was submitted to, by name.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     pub slurm_job_id: String,
     pub nodes: Option<String>,
     #[schema(value_type = Option<String>)]
@@ -652,6 +662,9 @@ pub struct DeploymentLaunch {
     #[schema(value_type = String)]
     pub model_id: Uuid,
     pub model_name: String,
+    /// The Slurm cluster the job was submitted to, by name.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     /// `launcher_spec.recipe_id` at submit time, when launched from a recipe.
     pub recipe_id: Option<String>,
     pub slurm_job_id: String,

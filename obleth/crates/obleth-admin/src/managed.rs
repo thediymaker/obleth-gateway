@@ -6,6 +6,11 @@ use super::*;
 pub(crate) struct PutManagedModel {
     #[serde(default = "default_true")]
     enabled: bool,
+    /// The Slurm cluster to run on, by name. Left out, the deployment stays
+    /// on its cluster; a new deployment goes to the only cluster there is.
+    /// With several clusters a new deployment must name one.
+    #[serde(default)]
+    cluster: Option<String>,
     /// Empty uses the cluster's default partition.
     #[serde(default)]
     partition: String,
@@ -140,6 +145,38 @@ fn managed_spec_problems(b: &PutManagedModel) -> Vec<String> {
 mod managed_spec_tests {
     use super::*;
 
+    #[test]
+    fn a_deployment_lands_on_the_named_its_own_or_the_only_cluster() {
+        let cluster = |name: &str| obleth_config::SlurmSettings {
+            name: name.into(),
+            ..Default::default()
+        };
+        let (none, one, two) = (
+            vec![],
+            vec![cluster("east")],
+            vec![cluster("east"), cluster("west")],
+        );
+        let pick = |named: Option<&str>, current: Option<&str>, clusters: &[_]| {
+            deployment_cluster(named.map(String::from), current.map(String::from), clusters)
+        };
+        assert_eq!(pick(None, None, &none).as_deref(), Ok("default"));
+        assert_eq!(pick(None, None, &one).as_deref(), Ok("east"));
+        assert!(pick(None, None, &two)
+            .unwrap_err()
+            .starts_with("There are several"));
+        assert_eq!(
+            pick(Some("west"), Some("east"), &two).as_deref(),
+            Ok("west")
+        );
+        assert_eq!(pick(None, Some("west"), &two).as_deref(), Ok("west"));
+        // A cluster that was deleted, or never existed, is named in the answer.
+        assert_eq!(
+            pick(Some("south"), None, &two).unwrap_err(),
+            "There is no Slurm cluster named south."
+        );
+        assert!(pick(None, Some("south"), &one).is_err());
+    }
+
     fn spec(extra: serde_json::Value) -> PutManagedModel {
         let mut v = serde_json::json!({ "serving_port": 8000, "launch_command": "serve" });
         for (k, x) in extra.as_object().unwrap() {
@@ -237,6 +274,10 @@ fn default_health_path() -> String {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub(crate) struct CreateReplica {
+    /// The cluster the job was submitted to. Left out, the replica is
+    /// recorded on the cluster its deployment names.
+    #[serde(default)]
+    cluster: Option<String>,
     slurm_job_id: String,
     #[serde(default)]
     port_base: Option<i64>,
@@ -360,11 +401,20 @@ pub(crate) async fn put_managed_model(
         p => p.to_string(),
     };
     let opt = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let existing = state.store.get_managed_model(id).await?;
+    let clusters = state.store.list_slurm_clusters().await?;
+    let cluster = deployment_cluster(
+        opt(body.cluster),
+        existing.map(|spec| spec.cluster),
+        &clusters,
+    )
+    .map_err(AdminError::BadRequest)?;
     let spec = state
         .store
         .upsert_managed_model(obleth_store::UpsertManagedModel {
             model_id: id,
             enabled: body.enabled,
+            cluster,
             partition: body.partition.trim().to_string(),
             gres: body.gres.trim().to_string(),
             nodes: body.nodes,
@@ -403,6 +453,31 @@ pub(crate) async fn put_managed_model(
         )
         .await?;
     Ok(Json(spec))
+}
+
+/// The cluster a deployment is saved on: the one named, else the one it is
+/// already on, else the only cluster there is. A spec may be saved before any
+/// cluster is: it waits for the first one, which a single-cluster setup names
+/// `default`. `Err` holds a plain sentence.
+fn deployment_cluster(
+    named: Option<String>,
+    current: Option<String>,
+    clusters: &[obleth_config::SlurmSettings],
+) -> std::result::Result<String, String> {
+    let cluster = match (named.or(current), clusters) {
+        (Some(name), _) => name,
+        (None, []) => obleth_config::slurm::DEFAULT_CLUSTER_NAME.to_string(),
+        (None, [only]) => only.name.clone(),
+        (None, _) => {
+            return Err(
+                "There are several Slurm clusters; say which one the deployment runs on.".into(),
+            )
+        }
+    };
+    if !clusters.is_empty() && !clusters.iter().any(|c| c.name == cluster) {
+        return Err(format!("There is no Slurm cluster named {cluster}."));
+    }
+    Ok(cluster)
 }
 
 /// What the audit log keeps of a managed model's spec: everything but the
@@ -677,10 +752,26 @@ pub(crate) async fn create_replica(
     headers: HeaderMap,
     Json(body): Json<CreateReplica>,
 ) -> Result<Json<ModelReplica>> {
+    // A job recorded under a name no cluster has would never be reconciled
+    // (a cluster renamed while a tick was submitting): refuse it, and the
+    // provisioner cancels the job it could not record.
+    let cluster = body
+        .cluster
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    if let Some(name) = cluster {
+        if state.store.get_slurm_cluster(name).await?.is_none() {
+            return Err(AdminError::Conflict(format!(
+                "There is no Slurm cluster named {name}."
+            )));
+        }
+    }
     let r = state
         .store
         .create_replica_with_log(
             id,
+            cluster,
             &body.slurm_job_id,
             body.port_base,
             body.log_path.as_deref(),

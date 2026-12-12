@@ -27,6 +27,24 @@ pub const BACKUP_KEY_SENTINEL: &str = "obleth-backup-key-check";
 /// values when restoring.
 const ENC_PREFIX: &str = "enc:v1:";
 
+/// The settings row that holds every Slurm cluster, and the single-cluster
+/// row older backups carry in its place.
+pub const SLURM_CLUSTERS_SETTING: &str = "slurm_clusters";
+pub const LEGACY_SLURM_SETTING: &str = "slurm";
+
+/// A pre-clusters `slurm` settings document as a one-entry cluster list,
+/// named `default` (what the schema upgrade names it).
+pub fn legacy_slurm_setting_as_clusters(value: &serde_json::Value) -> serde_json::Value {
+    let mut cluster = value.clone();
+    if let Some(fields) = cluster.as_object_mut() {
+        fields.insert(
+            "name".into(),
+            obleth_config::slurm::DEFAULT_CLUSTER_NAME.into(),
+        );
+    }
+    serde_json::Value::Array(vec![cluster])
+}
+
 impl Store {
     /// True when `OBLETH_ENCRYPTION_KEY` is configured.
     pub fn cipher_enabled(&self) -> bool {
@@ -683,15 +701,29 @@ impl Store {
             tally(&mut report.mcp_servers, &row)?;
         }
 
+        let has_clusters = data
+            .app_settings
+            .iter()
+            .any(|s| s.key == SLURM_CLUSTERS_SETTING);
         for s in &data.app_settings {
+            // A backup from before there could be several clusters holds one
+            // `slurm` row: it is restored as the list's `default` cluster.
+            let (key, value) = match s.key.as_str() {
+                LEGACY_SLURM_SETTING if has_clusters => continue,
+                LEGACY_SLURM_SETTING => (
+                    SLURM_CLUSTERS_SETTING,
+                    legacy_slurm_setting_as_clusters(&s.value),
+                ),
+                key => (key, s.value.clone()),
+            };
             let row = sqlx::query(
                 "insert into app_settings (key, value, updated_at)
                  values ($1, $2, now())
                  on conflict (key) do update set value = excluded.value, updated_at = now()
                  returning (xmax = 0) as inserted",
             )
-            .bind(&s.key)
-            .bind(sqlx::types::Json(&s.value))
+            .bind(key)
+            .bind(sqlx::types::Json(&value))
             .fetch_one(&mut *tx)
             .await
             .map_err(restore_db_error)?;
@@ -730,11 +762,12 @@ impl Store {
                      qos, time_limit, cpus_per_task, mem, image, preamble, log_output_dir,
                      launch_command, script_body, serving_port, health_path, target_replicas,
                      min_replicas, max_job_failures, launcher_spec, startup_timeout_mins,
-                     handoff_mins, created_at, replica_api_key)
+                     handoff_mins, created_at, replica_api_key, cluster)
                  values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-                         $20,$21,$22,$23,$24,$25,$26,$27)
+                         $20,$21,$22,$23,$24,$25,$26,$27,$28)
                  on conflict (model_id) do update set
-                    enabled = excluded.enabled, partition = excluded.partition,
+                    enabled = excluded.enabled, cluster = excluded.cluster,
+                    partition = excluded.partition,
                     gres = excluded.gres, nodes = excluded.nodes,
                     constraints = excluded.constraints, exclude = excluded.exclude,
                     account = excluded.account, qos = excluded.qos,
@@ -780,6 +813,7 @@ impl Store {
             .bind(m.handoff_mins.max(0))
             .bind(m.created_at)
             .bind(m.replica_api_key)
+            .bind(&m.cluster)
             .fetch_one(&mut *tx)
             .await
             .map_err(restore_db_error)?;
@@ -1194,6 +1228,7 @@ mod tests {
         store
             .upsert_managed_model(crate::UpsertManagedModel {
                 model_id: model.id,
+                cluster: "default".into(),
                 enabled: false,
                 partition: "gpu".into(),
                 gres: "gpu:1".into(),

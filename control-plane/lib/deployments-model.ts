@@ -1,5 +1,5 @@
 import type { DeploymentData } from "@/lib/deployments-data";
-import type { CapacityDiscoveryModelView, ClusterResources, ManagedModelSpec, ModelReplica, ModelRoute, SlurmSettingsView } from "@/lib/obleth";
+import type { CapacityDiscoveryModelView, ClusterResources, ManagedModelSpec, ModelReplica, ModelRoute, SlurmClusterView } from "@/lib/obleth";
 import { STATUS_LABELS } from "@/lib/models-model";
 import { type StatusGlyph } from "@/components/ui/status";
 import { clockOrDate, plural } from "@/lib/format";
@@ -642,7 +642,7 @@ export function roughDuration(secs: number): string {
  * The stored Slurm token's expiry as a sentence, and whether it needs someone
  * (expired, or expires within 3 days). Null when the gateway doesn't say.
  */
-export function tokenExpiry(s: Pick<SlurmSettingsView, "jwt_set"> & Partial<Pick<SlurmSettingsView, "jwt_expires_at" | "jwt_expires_in_secs" | "jwt_user">>, now = Date.now()): { text: string; attention: boolean; expired: boolean } | null {
+export function tokenExpiry(s: Pick<SlurmClusterView, "jwt_set"> & Partial<Pick<SlurmClusterView, "jwt_expires_at" | "jwt_expires_in_secs" | "jwt_user">>, now = Date.now()): { text: string; attention: boolean; expired: boolean } | null {
   if (!s.jwt_set) return null;
   const at = s.jwt_expires_at ? new Date(s.jwt_expires_at) : null;
   const secs = s.jwt_expires_in_secs ?? (at && !Number.isNaN(at.getTime()) ? (at.getTime() - now) / 1000 : null);
@@ -651,6 +651,31 @@ export function tokenExpiry(s: Pick<SlurmSettingsView, "jwt_set"> & Partial<Pick
   const when = at && !Number.isNaN(at.getTime()) ? ` (${clockOrDate(at, now)})` : "";
   if (secs <= 0) return { text: `The Slurm token${who} has expired${at ? ` at ${clockOrDate(at, now)}` : ""}, so obleth can't launch or check jobs.`, attention: true, expired: true };
   return { text: `The Slurm token${who} expires in ${roughDuration(secs)}${when}.`, attention: secs < 3 * 86_400, expired: false };
+}
+
+/** The name a gateway's first cluster gets, and what a deployment saved before clusters had names runs on. */
+export const DEFAULT_CLUSTER = "default";
+
+/** The cluster a deployment runs on: the one it names, else the only one there is. */
+export function clusterNamed(clusters: SlurmClusterView[], name: string | null | undefined): SlurmClusterView | null {
+  return clusters.find((c) => c.name === (name ?? DEFAULT_CLUSTER)) ?? (name == null && clusters.length === 1 ? clusters[0] : null);
+}
+
+/** A cluster nobody has saved yet, for the form that adds one. */
+export function newCluster(name: string): SlurmClusterView {
+  return {
+    name, deployments: 0, enabled: false, slurmrestd_url: "", slurmrestd_api_version: "auto", slurm_user: "", jwt_set: false, jwt_last4: null,
+    node_aliases: [], cluster_defaults: { cache_dir: "", images_dir: "", log_dir: "", setup: "", images: {} }, hf_token_set: false, hf_token_last4: null,
+    provisioner_last_seen_secs: null, provisioner_running: false, provisioner_version: null, provisioner_git_sha: null, provisioner_built_at: null,
+    provisioner_tick_status: null, provisioner_tick_detail: null, provisioner_last_ok_secs: null, provisioner_held_secs: null,
+  };
+}
+
+/** A name for the next cluster that none of these has. */
+export function nextClusterName(clusters: SlurmClusterView[]): string {
+  const taken = new Set(clusters.map((c) => c.name));
+  if (!taken.has(DEFAULT_CLUSTER)) return DEFAULT_CLUSTER;
+  for (let n = 2; ; n += 1) if (!taken.has(`cluster-${n}`)) return `cluster-${n}`;
 }
 
 export type ProvisionerHealth =
@@ -666,7 +691,7 @@ export type ProvisionerHealth =
  * provisioner that checks in while its passes fail leaves replica states
  * frozen, so that counts as failing once it has gone on for a minute.
  */
-export function provisionerHealth(s: SlurmSettingsView | null | undefined): ProvisionerHealth {
+export function provisionerHealth(s: SlurmClusterView | null | undefined): ProvisionerHealth {
   if (!s) return { kind: "unread" };
   if (!s.enabled) return { kind: "off" };
   if (!s.provisioner_running) return s.provisioner_last_seen_secs == null ? { kind: "never" } : { kind: "stopped", lastSeenSecs: s.provisioner_last_seen_secs };

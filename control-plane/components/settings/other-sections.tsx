@@ -6,7 +6,7 @@ import { BackupRestore } from "@/components/backup-restore";
 import { SelectField, Setting, TextField } from "@/components/models/fields";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
-import type { CharoSettingsView, CompressorStatusView, EnergySettingsView, KeyPrefixView, ModelRoute, SlurmSettingsView, UsageRetentionView } from "@/lib/obleth";
+import type { CharoSettingsView, CompressorStatusView, EnergySettingsView, KeyPrefixView, ModelRoute, SlurmClusters, UsageRetentionView } from "@/lib/obleth";
 import { KEY_PREFIX_MAX, keyPrefixExample, keyPrefixProblem } from "@/lib/key-prefix";
 import { describeEnergyTest, describeResync } from "@/lib/settings-model";
 import { cn } from "@/lib/utils";
@@ -241,7 +241,11 @@ function Row({ label, children, mark }: { label: string; children: React.ReactNo
 }
 
 /** What's running: the gateway, the control plane, the provisioner and the compressor. */
-export function AboutSection({ version, slurm, compressor }: { version: VersionInfo; slurm: SlurmSettingsView | null; compressor: CompressorStatusView | null }) {
+export function AboutSection({ version, slurm, compressor }: { version: VersionInfo; slurm: SlurmClusters | null; compressor: CompressorStatusView | null }) {
+  const prov = slurm?.provisioner;
+  // Clusters that are on and whose last pass failed.
+  const failing = slurm?.clusters.filter((c) => c.enabled && c.provisioner_tick_status === "error") ?? [];
+  const many = (slurm?.clusters.length ?? 0) > 1;
   const g = version.gateway;
   const mismatch = g && g.version !== version.controlPlane.version;
   const sha = (s: string | null | undefined) => (s ? ` · ${s.slice(0, 7)}` : "");
@@ -253,9 +257,9 @@ export function AboutSection({ version, slurm, compressor }: { version: VersionI
       <Row label="Control plane" mark={mismatch ? <Pill inverted>Differs from the gateway</Pill> : <StatusPill glyph="on">Matches</StatusPill>}>
         <span className="font-mono text-[12px]">{version.controlPlane.version}{sha(version.controlPlane.sha)}</span>
       </Row>
-      <Row label="Provisioner" mark={slurm?.provisioner_running ? <StatusPill glyph={slurm.provisioner_tick_status === "error" ? "half" : "on"}>Running</StatusPill> : <StatusPill glyph="off">Not seen</StatusPill>}>
-        {slurm?.provisioner_running ? (
-          <><span className="font-mono text-[12px]">{slurm.provisioner_version ?? "?"}{sha(slurm.provisioner_git_sha)}</span><span className="text-muted-foreground"> · checked in {slurm.provisioner_last_seen_secs ?? "?"} s ago{slurm.provisioner_tick_detail ? ` · ${slurm.provisioner_tick_detail}` : ""}</span></>
+      <Row label="Provisioner" mark={prov?.running ? <StatusPill glyph={failing.length ? "half" : "on"}>Running</StatusPill> : <StatusPill glyph="off">Not seen</StatusPill>}>
+        {prov?.running ? (
+          <><span className="font-mono text-[12px]">{prov.version ?? "?"}{sha(prov.git_sha)}</span><span className="text-muted-foreground"> · checked in {prov.last_seen_secs ?? "?"} s ago{failing.map((c) => ` · ${many ? `${c.name}: ` : ""}${c.provisioner_tick_detail ?? "its last pass failed"}`).join("")}</span></>
         ) : (
           <span className="text-muted-foreground">Only needed to launch models on Slurm.</span>
         )}

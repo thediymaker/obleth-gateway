@@ -238,3 +238,18 @@ describe("the Slurm connection in words", () => {
     expect(p).toMatchObject({ fits: true, known: false });
   });
 });
+
+describe("Slurm clusters", () => {
+  it("finds a deployment's cluster, and names the next one", async () => {
+    const { clusterNamed, newCluster, nextClusterName } = await import("./deployments-model");
+    const a = newCluster("default");
+    const b = newCluster("cluster-2");
+    expect(clusterNamed([a, b], "cluster-2")).toBe(b);
+    // A deployment saved before clusters had names runs on the first one.
+    expect(clusterNamed([a, b], undefined)).toBe(a);
+    expect(clusterNamed([b], undefined)).toBe(b);
+    expect(clusterNamed([a], "gone")).toBeNull();
+    expect(nextClusterName([])).toBe("default");
+    expect(nextClusterName([a, b])).toBe("cluster-3");
+  });
+});

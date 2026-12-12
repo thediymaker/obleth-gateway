@@ -1,11 +1,11 @@
 //! Env-driven configuration.
 //!
 //! Only the **Management API endpoint/token** and operational **cadence** knobs
-//! come from the environment. The Slurm connection details (slurmrestd URL,
-//! version, user, JWT) and the master enable switch now live in system-wide
+//! come from the environment. Each Slurm cluster's connection details
+//! (slurmrestd URL, version, user, JWT) and its switch live in the gateway's
 //! settings, configured from the dashboard and fetched from the Management API
-//! each tick (see `obleth_client::get_slurm_settings`). Nothing cluster-specific
-//! is compiled in.
+//! each loop (see `obleth_client::HttpObleth::sync_clusters`). Nothing
+//! cluster-specific is compiled in.
 
 #[derive(Debug, Clone)]
 pub struct ProvisionerConfig {

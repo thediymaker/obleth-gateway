@@ -12,13 +12,14 @@ import { SlurmConnection } from "@/components/deployments/slurm-connection";
 import type { RecipeCard } from "@/components/recipes/recipe-card";
 import { baselineForm, formProblems, getField, setField, toOverrides, type DeployForm, type FieldPath } from "@/lib/deploy-form";
 import { deploymentHref, provisionerHealth, START_PROVISIONER } from "@/lib/deployments-model";
-import type { SlurmSettingsView } from "@/lib/obleth";
+import type { SlurmClusterView } from "@/lib/obleth";
 import { learnFrom, type LaunchRecord } from "@/lib/launch-learning";
 import { EMPTY_CLUSTER, resolveClusterTokens, type ClusterValues } from "@/lib/recipe-inputs";
 import { savedName } from "@/lib/recipe-save";
 import { useClusterResources } from "@/lib/use-cluster-resources";
 import { cn } from "@/lib/utils";
 import { Notice } from "@/components/ui/notice";
+import { Segmented } from "@/components/ui/segmented";
 
 type Step = 1 | 2 | 3;
 
@@ -41,18 +42,20 @@ function Steps({ step, onPick, reached }: { step: Step; onPick: (s: Step) => voi
   );
 }
 
-export function NewDeployment({ recipes, takenNames, slurmOn, slurm, initialRecipe, cluster = EMPTY_CLUSTER, launches = [] }: {
+export function NewDeployment({ recipes, takenNames, slurmOn, slurm, clusters = [], initialRecipe, cluster = EMPTY_CLUSTER, launches = [] }: {
   recipes: RecipeCard[];
   takenNames: string[];
   slurmOn: boolean;
-  /** The Slurm settings; undefined when they couldn't be read, null when absent. */
-  slurm?: SlurmSettingsView | null;
+  /** The cluster to launch on; undefined when the clusters couldn't be read, null when there is none. */
+  slurm?: SlurmClusterView | null;
+  /** Every cluster that is on, to pick from when there are several. */
+  clusters?: string[];
   initialRecipe?: string;
   cluster?: ClusterValues;
   launches?: LaunchRecord[];
 }) {
   const router = useRouter();
-  const resources = useClusterResources();
+  const resources = useClusterResources(slurm?.name);
   const usable = recipes.filter((r) => r.valid && r.preview);
   const initial = usable.find((r) => r.id === initialRecipe);
   const hasSaved = usable.some((r) => r.source === "db");
@@ -137,10 +140,10 @@ export function NewDeployment({ recipes, takenNames, slurmOn, slurm, initialReci
     setError(null);
     start(async () => {
       if (saveAs.on) {
-        const saved = await saveRecipeFromFormAction(card.id, form, { name: saveAs.name, model: card.preview?.kind === "engine" ? form.inputs.model : undefined, weightsGb: picked?.hf?.weightsGb ?? null, ...(script !== null ? { script } : {}) });
+        const saved = await saveRecipeFromFormAction(card.id, form, { name: saveAs.name, model: card.preview?.kind === "engine" ? form.inputs.model : undefined, weightsGb: picked?.hf?.weightsGb ?? null, ...(script !== null ? { script } : {}) }, slurm?.name);
         if (!saved.ok) return setError(`Not launched: saving the recipe failed. ${saved.error}`);
       }
-      const res = await launchRecipeAction(card.id, { ...toOverrides(form), ...(script !== null ? { script_body: script } : {}) });
+      const res = await launchRecipeAction(card.id, { ...toOverrides(form), ...(script !== null ? { script_body: script } : {}), ...(slurm ? { cluster: slurm.name } : {}) });
       if (!res.ok) return setError(res.error);
       router.push(deploymentHref(res.name));
     });
@@ -167,6 +170,16 @@ export function NewDeployment({ recipes, takenNames, slurmOn, slurm, initialReci
         <Notice strong>The provisioner isn&apos;t running, so nothing is launched until it&apos;s back. {START_PROVISIONER}</Notice>
       ) : null}
       {connectionOpen && slurm && <SlurmConnection settings={slurm} replicas={0} onClose={() => setConnectionOpen(false)} onSaved={() => router.refresh()} />}
+      {slurm && clusters.length > 1 && (
+        <div className="flex flex-wrap items-center gap-3 text-[13px]">
+          <span className="text-secondary-foreground">Launch on</span>
+          {step === 1 ? (
+            <Segmented label="Cluster" value={slurm.name} options={clusters.map((c) => ({ value: c, label: c }))} onChange={(c) => router.replace(`/deployments/new?cluster=${encodeURIComponent(c)}${picked ? `&recipe=${encodeURIComponent(picked.recipeId)}` : ""}`)} />
+          ) : (
+            <span className="font-mono text-[12.5px]">{slurm.name}</span>
+          )}
+        </div>
+      )}
 
       {step === 1 && <Picker recipes={recipes} launches={launches} resources={resources} tab={tab} onTab={setTab} picked={picked} onPick={setPicked} onNext={begin} />}
       {step === 2 && form && base && card?.preview && learned && (

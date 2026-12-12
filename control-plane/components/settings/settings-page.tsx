@@ -23,7 +23,7 @@ import type {
   KnowledgeSettingsView,
   ModelRoute,
   RouterReadinessView,
-  SlurmSettingsView,
+  SlurmClusters,
   UsageRetentionView,
 } from "@/lib/obleth";
 import { BOONS, needsYou, sectionOfField } from "@/lib/settings-model";
@@ -47,7 +47,7 @@ export interface SettingsData {
   /** The prefix new API keys start with; null when it could not be read. */
   keyPrefix: KeyPrefixView | null;
   networks: NetworkSettingsView | null;
-  slurm: SlurmSettingsView | null;
+  slurm: SlurmClusters | null;
   models: ModelRoute[];
   version: VersionInfo;
 }
