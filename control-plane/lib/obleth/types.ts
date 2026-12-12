@@ -563,6 +563,10 @@ export type ClusterResources = {
   qos: string[];
   /** The Slurm user's associations; `partition` null covers every partition. Absent from older gateways. */
   associations?: { account: string; partition: string | null; qos: string[]; user?: string | null }[];
+  /** What Slurm says about each QoS: the QoS whose jobs may preempt it, the
+   *  seconds of warning a preempted job gets, and its longest time limit in
+   *  minutes. Absent when the cluster doesn't list them, and from older gateways. */
+  qos_info?: { name: string; preempted_by: string[]; grace_secs?: number; max_wall_mins?: number }[];
   /** Why some or all of the cluster couldn't be read, as a sentence; null when
    *  every read worked. Absent from older gateways. */
   error?: string | null;

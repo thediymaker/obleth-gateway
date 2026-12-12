@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { engineName } from "@/components/deployments/new/picker";
 import { changedPaths, formToYaml, getField, setField, yamlToForm, type DeployForm, type FieldPath, type Problem, type Source } from "@/lib/deploy-form";
-import { accountsFor, formatTimeLimit, gresCount, mbLabel, memToMb, parseTimeLimit, partitionFits, walltimeChoices, walltimeLabel, type PartitionFit } from "@/lib/deployments-model";
+import { accountsFor, formatTimeLimit, gresCount, mbLabel, memToMb, parseTimeLimit, type PartitionFit, partitionFits, preemption, qosOptions, walltimeChoices, walltimeLabel } from "@/lib/deployments-model";
 import type { Learned, Suggestion } from "@/lib/launch-learning";
 import type { ClusterResources } from "@/lib/obleth";
 import { inputDefault, inputSource, type ClusterValues, type RecipeInput } from "@/lib/recipe-inputs";
@@ -173,6 +173,7 @@ export function Configure(props: ConfigureProps) {
   const fits = useMemo(() => partitionFits(resources, need), [resources, need.gpus, need.cpus, need.memMb]); // eslint-disable-line react-hooks/exhaustive-deps
   const fit = fits.find((f) => f.name === form.slurm.partition);
   const takes = form.slurm.partition ? accountsFor(resources, form.slurm.partition) : null;
+  const preempt = preemption(resources, form.slurm.qos);
   const flags = p.inputs.filter((i) => i.type === "flag");
   const settings = p.inputs.filter((i) => i.type !== "flag" && i.type !== "path");
   const paths = p.inputs.filter((i) => i.type === "path");
@@ -242,12 +243,15 @@ export function Configure(props: ConfigureProps) {
                 {suggestionsAt("slurm.account").map((s) => <Hint key={s.title} s={s} onApply={apply} />)}
               </Row>
               <Row label="QoS" hint="Sets the longest walltime and how many jobs can queue." source={sourceOf("slurm.qos")} saved={saved} problem={problemAt("slurm.qos")}>
-                {resources.qos.length ? (
-                  <Seg label="QoS" value={form.slurm.qos} onChange={(v) => set("slurm.qos", v)} options={[{ value: "", label: "Default" }, ...[...new Set([form.slurm.qos, ...resources.qos])].filter(Boolean).map((q) => ({ value: q, label: q }))]} />
+                {resources.qos.length > 6 ? (
+                  <Select aria-label="QoS" value={form.slurm.qos} onValueChange={(v) => set("slurm.qos", v)} className="h-9 w-72 text-[13px]" options={[{ value: "", label: "The default QoS" }, ...qosOptions(resources, form.slurm.qos)]} />
+                ) : resources.qos.length ? (
+                  <Seg label="QoS" value={form.slurm.qos} onChange={(v) => set("slurm.qos", v)} options={[{ value: "", label: "Default" }, ...qosOptions(resources, form.slurm.qos)]} />
                 ) : (
                   <input aria-label="QoS" value={form.slurm.qos} onChange={(e) => set("slurm.qos", e.target.value)} placeholder="The default QoS" className={cn(input, "w-72 font-mono text-[12.5px]")} />
                 )}
                 {learned.prefillWhy["slurm.qos"] && props.learnedPaths.has("slurm.qos") && <Why>{learned.prefillWhy["slurm.qos"]}</Why>}
+                {preempt && <p className="text-[12.5px] leading-snug text-secondary-foreground">{preempt.text}{form.serving.keep_running < 2 ? <> <span className="font-medium text-foreground">With one replica the model is down until the new job serves.</span> <button type="button" onClick={() => set("serving.keep_running", 2)} className="underline underline-offset-2 hover:text-foreground">Keep 2 running</button></> : null}</p>}
                 {suggestionsAt("slurm.qos").map((s) => <Hint key={s.title} s={s} onApply={apply} />)}
               </Row>
               <Row label="Walltime" hint="Slurm ends each job at this limit, and obleth starts another to keep the count. With one replica the model is down until the new job serves, so keep two or pick the longest walltime." source={sourceOf("slurm.time_limit")} saved={saved} problem={problemAt("slurm.time_limit")}>

@@ -239,6 +239,11 @@ pub struct ClusterResources {
     /// partition takes before Slurm refuses the job.
     #[serde(default)]
     pub associations: Vec<AssociationInfo>,
+    /// What Slurm says about each QoS in `qos`: whether other work can
+    /// preempt its jobs, and its limits. Empty when the accounting database
+    /// did not list them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qos_info: Vec<QosInfo>,
     /// Why some or all of the above could not be read, as plain sentences;
     /// `None` when every read worked.
     #[serde(default)]
@@ -249,6 +254,21 @@ pub struct ClusterResources {
     /// The Slurm release, when an answer carried it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slurm_release: Option<String>,
+}
+
+/// One QoS as the launcher needs it.
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq, Eq)]
+pub struct QosInfo {
+    pub name: String,
+    /// The QoS whose jobs may preempt this one's. Empty: its jobs run until
+    /// they end or reach their time limit.
+    pub preempted_by: Vec<String>,
+    /// Seconds a preempted job gets between its warning signal and the kill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub grace_secs: Option<i64>,
+    /// The longest time limit a job may ask for, in minutes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_wall_mins: Option<i64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]

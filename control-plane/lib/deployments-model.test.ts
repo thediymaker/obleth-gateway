@@ -253,3 +253,19 @@ describe("Slurm clusters", () => {
     expect(nextClusterName([a, b])).toBe("cluster-3");
   });
 });
+
+describe("a QoS that can be preempted", () => {
+  it("says who can stop its jobs, and marks it in the menu", async () => {
+    const { preemption, qosOptions } = await import("./deployments-model");
+    const resources = { qos: ["public", "private"], qos_info: [{ name: "public", preempted_by: [] }, { name: "private", preempted_by: ["grp_a", "grp_b", "grp_c", "grp_d"], grace_secs: 30 }] };
+    expect(preemption(resources, "public")).toBeNull();
+    expect(preemption(resources, "")).toBeNull();
+    // A cluster that doesn't list its QoS says nothing rather than guessing.
+    expect(preemption({}, "private")).toBeNull();
+    const p = preemption(resources, "private")!;
+    expect(p.text).toContain("Slurm can stop jobs in private to make room for grp_a, grp_b and 2 more.");
+    expect(p.text).toContain("30 seconds of warning");
+    expect(qosOptions(resources, "old")).toEqual([{ value: "old", label: "old" }, { value: "public", label: "public" }, { value: "private", label: "private · preemptible" }]);
+  });
+});
+

@@ -35,7 +35,9 @@ import {
   pauseOf,
   pendingReason,
   DEFAULT_CLUSTER,
+  preemption,
   provisionerHealth,
+  qosOptions,
   refusalAdvice,
   scaleDownVictim,
   START_PROVISIONER,
@@ -295,6 +297,7 @@ function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: 
   const minutes = parseTimeLimit(time);
   const partitions = [...new Set([partition, spec.partition, ...resources.partitions.map((p) => p.name)])].filter(Boolean);
   const pick = (list: string[], current: string) => [...new Set([current, ...list])].filter(Boolean);
+  const preempt = preemption(resources, qos);
   const box = "flex flex-col gap-1 text-[12px] text-muted-foreground";
   const accountList = (partition ? accountsFor(resources, partition) : null) ?? resources.accounts;
 
@@ -330,11 +333,12 @@ function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: 
             <TextField name="slurm_account" label="Account" value={account} onChange={(e) => set("account", e.target.value)} placeholder="Default account" mono className="w-48" />
           )}
           {resources.qos.length ? (
-            <div className="w-40"><Select name="slurm_qos" aria-label="QoS" value={qos} onValueChange={(v) => set("qos", v)} className="h-9 text-[13px]" options={[{ value: "", label: "Default QoS" }, ...pick(resources.qos, qos).map((a) => ({ value: a, label: a }))]} /></div>
+            <div className="w-40"><Select name="slurm_qos" aria-label="QoS" value={qos} onValueChange={(v) => set("qos", v)} className="h-9 text-[13px]" options={[{ value: "", label: "Default QoS" }, ...qosOptions(resources, qos)]} /></div>
           ) : (
             <TextField name="slurm_qos" label="QoS" value={qos} onChange={(e) => set("qos", e.target.value)} placeholder="Default QoS" mono className="w-40" />
           )}
         </div>
+        {preempt && <span className="text-xs leading-snug text-secondary-foreground">{preempt.text}{spec.target_replicas < 2 ? " With one replica the model is down until the new job serves; keep two running to stay up." : ""}</span>}
       </Setting>
       <Setting id="set-walltime" label="Walltime per job" hint={spec.handoff_mins ? `Slurm ends each job at this limit. obleth starts a replacement ${spec.handoff_mins} minutes before, and stops the old job once the new one serves.` : "Slurm ends each job at this limit, and obleth then submits a new one. With one replica, the model is down from when the job ends until the new one is healthy. Keep two replicas, or pick the longest walltime."} fields={["slurm_time_limit"]} was={{ field: "slurm_time_limit" }}>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -485,6 +489,7 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
   // Save as recipe can tell an edited script and keep it.
   const keepsScriptEdits = typeof spec.launcher_spec?.script_digest === "string";
   const prov = provisionerHealth(data.slurm);
+  const preemptible = !!preemption(useClusterResources(spec.cluster), spec.qos);
   const provisionerOk = prov.kind === "ok";
   const replicasUnread = !!data.failed?.includes("replicas");
   // A gateway that reports a startup timeout replaces a replica before
@@ -625,7 +630,8 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
           <div className="flex flex-wrap items-center gap-2">
             {row && <StateMark state={row.view.state} />}
             {row?.view.why && <span className="text-[12.5px] text-secondary-foreground">{row.view.why}</span>}
-            <Pill>Slurm · launched by obleth</Pill>
+            <Pill>{spec.cluster && spec.cluster !== DEFAULT_CLUSTER ? `Slurm · ${spec.cluster}` : "Slurm"} · launched by obleth</Pill>
+            {preemptible && <Pill>Preemptible</Pill>}
             {engine && <Pill>from {engine}</Pill>}
             <span className="text-[12.5px] text-muted-foreground">{row?.where}{spec.account || spec.qos ? ` · ${[spec.account, spec.qos].filter(Boolean).join(" / ")}` : ""}</span>
           </div>

@@ -1,5 +1,6 @@
 use crate::domain::{
     AssociationInfo, ClusterResources, JobInfo, JobState, JobSubmit, NodeInfo, PartitionInfo,
+    QosInfo,
 };
 use async_trait::async_trait;
 use obleth_config::slurm as slurm_values;
@@ -1567,8 +1568,8 @@ impl SlurmClient for Slurmrestd {
     }
 
     async fn discover_resources(&self) -> anyhow::Result<ClusterResources> {
-        // Three independent reads, sent together: against a slow or down
-        // slurmrestd the page waits one timeout, not three.
+        // Independent reads, sent together: against a slow or down
+        // slurmrestd the page waits one timeout, not one per read.
         let assoc_url = self.url("slurmdb", "associations");
         let rb = if self.user.is_empty() {
             self.http.get(&assoc_url)
@@ -1578,10 +1579,11 @@ impl SlurmClient for Slurmrestd {
                 .query(&[("user", self.user.as_str())])
         };
         let what = "reading your accounts from the accounting database";
-        let (partitions, nodes, associations) = tokio::join!(
+        let (partitions, nodes, associations, qos) = tokio::join!(
             self.get_json(self.url("slurm", "partitions"), "reading partitions"),
             self.get_json(self.url("slurm", "nodes"), "reading nodes"),
             self.send(rb, what),
+            self.get_json(self.url("slurmdb", "qos"), "reading the QoS list"),
         );
         let mut out = ClusterResources::default();
         let mut failed: Vec<String> = Vec::new();
@@ -1621,6 +1623,12 @@ impl SlurmClient for Slurmrestd {
                 failed.push(error_from_response(status, &body, what, &self.version).message)
             }
             Err(e) => failed.push(e.message),
+        }
+        // What each QoS allows is extra: a site that hides the list loses the
+        // preemption notes, not the launcher's choices.
+        match qos {
+            Ok(v) => out.qos_info = parse_qos_info(&v, &out.qos),
+            Err(e) => tracing::debug!(error = %e.message, "the QoS list could not be read"),
         }
         if !failed.is_empty() {
             for f in &failed {
@@ -1916,6 +1924,62 @@ pub fn parse_association_list(v: &serde_json::Value) -> Vec<AssociationInfo> {
             out.push(info);
         }
     }
+    out
+}
+
+/// A slurmrestd number object (`{set, infinite, number}`) or a bare number,
+/// when it is set and finite.
+fn set_number(v: Option<&serde_json::Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    let set = v.get("set").and_then(|x| x.as_bool()).unwrap_or(false);
+    let infinite = v.get("infinite").and_then(|x| x.as_bool()).unwrap_or(false);
+    (set && !infinite)
+        .then(|| v.get("number").and_then(|x| x.as_i64()))
+        .flatten()
+}
+
+/// The QoS named in `wanted`, each with the QoS that may preempt it. Slurm
+/// records preemption on the preemptor (its `preempt.list` names the QoS it
+/// can preempt), so the whole list is read to find who can preempt whom.
+pub fn parse_qos_info(v: &serde_json::Value, wanted: &[String]) -> Vec<QosInfo> {
+    let all: &[serde_json::Value] = v
+        .get("qos")
+        .and_then(|x| x.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    fn name_of(q: &serde_json::Value) -> &str {
+        q.get("name").and_then(|x| x.as_str()).unwrap_or("")
+    }
+    let mut out = Vec::new();
+    for q in all {
+        let name = name_of(q);
+        if name.is_empty() || !wanted.iter().any(|w| w == name) {
+            continue;
+        }
+        let mut preempted_by: Vec<String> = all
+            .iter()
+            .filter(|p| {
+                str_list(p.get("preempt").and_then(|x| x.get("list")))
+                    .iter()
+                    .any(|n| n == name)
+            })
+            .map(|p| name_of(p).to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        preempted_by.sort();
+        preempted_by.dedup();
+        let limits = q.get("limits");
+        out.push(QosInfo {
+            name: name.to_string(),
+            preempted_by,
+            grace_secs: set_number(limits.and_then(|l| l.get("grace_time"))).filter(|n| *n > 0),
+            max_wall_mins: set_number(limits.and_then(|l| l.pointer("/max/wall_clock/per/job"))),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -2526,6 +2590,38 @@ mod tests {
         assert_eq!(expand_nodelist("gpu7"), vec!["gpu7"]);
         assert_eq!(expand_nodelist("a,b"), vec!["a", "b"]);
         assert!(expand_nodelist("").is_empty());
+    }
+
+    #[test]
+    fn a_qos_names_the_qos_that_may_preempt_it() {
+        let num = |n: i64| serde_json::json!({"set": true, "infinite": false, "number": n});
+        let v = serde_json::json!({"qos": [
+            {"name": "normal", "preempt": {"list": ["spot"], "mode": ["DISABLED"]},
+             "limits": {"grace_time": 0, "max": {"wall_clock": {"per": {"job": {"set": false, "infinite": true, "number": 0}}}}}},
+            {"name": "lab", "preempt": {"list": ["spot", "other"]}},
+            {"name": "spot", "preempt": {"list": []},
+             "limits": {"grace_time": 30, "max": {"wall_clock": {"per": {"job": num(10080)}}}}},
+            {"name": "other", "preempt": {"list": []}},
+        ]});
+        let wanted = vec!["normal".to_string(), "spot".to_string()];
+        let info = parse_qos_info(&v, &wanted);
+        assert_eq!(
+            info,
+            vec![
+                QosInfo {
+                    name: "normal".into(),
+                    ..Default::default()
+                },
+                QosInfo {
+                    name: "spot".into(),
+                    preempted_by: vec!["lab".into(), "normal".into()],
+                    grace_secs: Some(30),
+                    max_wall_mins: Some(10080),
+                },
+            ]
+        );
+        // A site that hides the list yields nothing, not an error.
+        assert!(parse_qos_info(&serde_json::json!({}), &wanted).is_empty());
     }
 
     #[test]

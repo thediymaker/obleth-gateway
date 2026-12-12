@@ -435,6 +435,17 @@ describe("a new deployment", () => {
     expect(launchRecipeAction).toHaveBeenCalledWith("glm-5.2-multiuser", expect.objectContaining({ cluster: "spare" }));
   });
 
+  it("says when the QoS picked can be preempted", async () => {
+    const client = await render(<NewDeployment recipes={[recipe]} takenNames={[]} slurmOn initialRecipe="glm-5.2-multiuser" cluster={cluster} />);
+    await act(async () => {
+      client.setQueryData(["slurm", "resources", ""], { partitions: [], nodes: [], accounts: [], qos: ["public", "private"], qos_info: [{ name: "public", preempted_by: [] }, { name: "private", preempted_by: ["lab"], grace_secs: 30 }] });
+    });
+    await act(async () => button("Choose where it runs →").click());
+    expect(host.textContent).not.toContain("Slurm can stop jobs");
+    await act(async () => button("private · preemptible").click());
+    expect(host.textContent).toContain("Slurm can stop jobs in private to make room for lab. A job gets 30 seconds of warning.");
+  });
+
   it("won't go on while a required value has no cluster default", async () => {
     await render(<NewDeployment recipes={[recipe]} takenNames={[]} slurmOn initialRecipe="glm-5.2-multiuser" />);
     await act(async () => button("Choose where it runs →").click());

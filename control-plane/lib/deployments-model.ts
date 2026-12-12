@@ -285,6 +285,25 @@ export function slurmPlacement(s: Pick<ManagedModelSpec, "partition" | "gres" | 
   return [s.partition, s.gres || null, s.cpus_per_task ? `${s.cpus_per_task} CPU` : null, mem, s.time_limit ? walltimeLabel(parseTimeLimit(s.time_limit)) : null].filter(Boolean).join(" · ");
 }
 
+/** Whether Slurm may stop a QoS's jobs for other work, and what to tell someone picking it. Null when it can't, or the cluster doesn't say. */
+export function preemption(resources: Pick<ClusterResources, "qos_info">, qos: string | null | undefined): { by: string[]; graceSecs: number | null; text: string } | null {
+  const info = qos ? resources.qos_info?.find((q) => q.name === qos) : undefined;
+  if (!info?.preempted_by.length) return null;
+  const by = info.preempted_by;
+  const who = by.length <= 3 ? by.join(", ") : `${by.slice(0, 2).join(", ")} and ${by.length - 2} more`;
+  const grace = info.grace_secs ? ` A job gets ${roughDuration(info.grace_secs)} of warning.` : "";
+  return {
+    by,
+    graceSecs: info.grace_secs ?? null,
+    text: `Slurm can stop jobs in ${qos} to make room for ${who}.${grace} obleth takes a stopped replica out of rotation and launches another, which waits in the queue like any job.`,
+  };
+}
+
+/** A QoS as a menu option: its name, marked when its jobs can be preempted. */
+export function qosOptions(resources: Pick<ClusterResources, "qos" | "qos_info">, current: string): { value: string; label: string }[] {
+  return [...new Set([current, ...resources.qos])].filter(Boolean).map((q) => ({ value: q, label: preemption(resources, q) ? `${q} · preemptible` : q }));
+}
+
 /**
  * The accounts a partition takes from this Slurm user: their associations for
  * that partition (or for every partition), less what the partition's
