@@ -20,7 +20,7 @@ export function clusterReplicas(rows: DeploymentRow[]): { wanted: number; ready:
  * it, what needs someone, its nodes, and how many replicas it serves. `named`
  * shows the cluster's name, for a gateway with more than one.
  */
-export function SlurmClusterPanel({ cluster, rows, named, onOpen, onAdd }: { cluster: SlurmClusterView; rows: DeploymentRow[]; named: boolean; onOpen: () => void; onAdd?: () => void }) {
+export function SlurmClusterPanel({ cluster, rows, named, onOpen }: { cluster: SlurmClusterView; rows: DeploymentRow[]; named: boolean; onOpen: () => void }) {
   const resources = useClusterResources(cluster.name);
   const { wanted, ready, starting } = clusterReplicas(rows);
   const counts = { idle: 0, busy: 0, asleep: 0, down: 0 };
@@ -36,7 +36,6 @@ export function SlurmClusterPanel({ cluster, rows, named, onOpen, onAdd }: { clu
     token?.attention ? `${token.text} Mint a new token with ${MINT_TOKEN} and paste it on the Slurm connection.` : null,
     ...(cluster.provisioner_warnings ?? []),
   ].filter((x): x is string => !!x);
-  const link = "text-secondary-foreground underline underline-offset-2 hover:text-foreground";
 
   return (
     <section aria-label={named ? `Slurm cluster ${cluster.name}` : "Slurm"} className="flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5">
@@ -76,15 +75,13 @@ export function SlurmClusterPanel({ cluster, rows, named, onOpen, onAdd }: { clu
           )}
           <p className="flex flex-wrap gap-x-3 text-xs text-muted-foreground">
             <span>{rows.length ? `${ready} of ${plural(wanted, "replica")} serving${starting ? ` · ${starting} starting` : ""}` : "Nothing launched yet."}</span>
-            <button type="button" onClick={onOpen} className={link}>Slurm connection</button>
-            {onAdd && <button type="button" onClick={onAdd} className={link}>Add a cluster</button>}
+            <button type="button" onClick={onOpen} className="text-secondary-foreground underline underline-offset-2 hover:text-foreground">Slurm connection</button>
           </p>
         </>
       ) : (
         <p className="flex flex-wrap gap-x-3 text-[12.5px] text-secondary-foreground">
           <span>This cluster is turned off, so nothing is launched or replaced on it.</span>
           <button type="button" onClick={onOpen} className="text-foreground underline underline-offset-2">Slurm connection</button>
-          {onAdd && <button type="button" onClick={onAdd} className={link}>Add a cluster</button>}
         </p>
       )}
     </section>

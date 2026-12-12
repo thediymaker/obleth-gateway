@@ -223,7 +223,7 @@ describe("several Slurm clusters", () => {
 
   it("won't add a cluster under a name another has", async () => {
     await render(<DeploymentsList initial={two()} recipes={[]} tab="deployments" />);
-    await act(async () => button("Add a cluster").click());
+    await act(async () => button("Add Slurm cluster").click());
     const sheet = document.querySelector('[role="dialog"][aria-label="Add a Slurm cluster"]')!;
     expect(sheet.querySelector<HTMLInputElement>('input[name="name"]')!.value).toBe("cluster-2");
     await type(sheet.querySelector<HTMLInputElement>('input[name="name"]')!, "spare");

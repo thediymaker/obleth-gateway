@@ -129,6 +129,7 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
         </div>
         <div className="flex gap-2">
           {tab === "deployments" && <Button type="button" variant="outline" size="sm" className="h-9" onClick={() => switchTab("recipes")}>Recipes</Button>}
+          {tab === "deployments" && !!clusters?.length && <Button type="button" variant="outline" size="sm" className="h-9" onClick={addCluster}><Plus className="h-4 w-4" />Add Slurm cluster</Button>}
           <Button asChild size="sm" className="h-9"><Link href="/deployments/new"><Plus className="h-4 w-4" />New deployment</Link></Button>
         </div>
       </div>
@@ -165,8 +166,8 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
                 {namespaces.size === 0 && <span>{data.discovery?.enabled ? "No model uses Kubernetes discovery yet." : "Turn it on with OBLETH_CAPACITY_DISCOVERY_ENABLED."}</span>}
               </div>
             </section>
-            {clusters?.map((c, i) => (
-              <SlurmClusterPanel key={c.name} cluster={c} rows={slurm.filter((r) => clusterNamed(clusters, r.spec?.cluster)?.name === c.name)} named={clusters.length > 1} onOpen={() => setSheet({ name: c.name, isNew: false })} onAdd={i === clusters.length - 1 ? addCluster : undefined} />
+            {clusters?.map((c) => (
+              <SlurmClusterPanel key={c.name} cluster={c} rows={slurm.filter((r) => clusterNamed(clusters, r.spec?.cluster)?.name === c.name)} named={clusters.length > 1} onOpen={() => setSheet({ name: c.name, isNew: false })} />
             ))}
             {!clusters?.length && (
               <section aria-label="Slurm" className="flex flex-col gap-2.5 rounded-xl border border-border bg-card px-4 py-3.5">
