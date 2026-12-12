@@ -586,6 +586,8 @@ pub const PORT_COMMENT_KEY: &str = "obleth-port=";
 /// Insert a bash block that binds the first free port in the replica's window,
 /// exports `OBLETH_SERVING_PORT`, and records the port in the job's comment
 /// (a job's owner may update it) so the provisioner probes exactly that port.
+/// Where a plain shell has no `scontrol` on its PATH (a site that adds Slurm's
+/// tools in the login profile), the update is tried again from a login shell.
 /// Inserted after the shebang line if one is present, otherwise prepended.
 fn inject_port_preamble(script: &str, port_base: i64, span: i64) -> String {
     let span = span.max(1);
@@ -600,7 +602,8 @@ fn inject_port_preamble(script: &str, port_base: i64, span: i64) -> String {
          \x20 if ! (exec 3<>/dev/tcp/127.0.0.1/$__p) 2>/dev/null; then export OBLETH_SERVING_PORT=$__p; break; fi\n\
          done\n\
          export OBLETH_SERVING_PORT=${{OBLETH_SERVING_PORT:-{base}}}\n\
-         scontrol update JobId=\"${{SLURM_JOB_ID:-}}\" Comment=\"{key}$OBLETH_SERVING_PORT\" >/dev/null 2>&1 || true\n",
+         __c=\"scontrol update JobId=${{SLURM_JOB_ID:-}} Comment={key}$OBLETH_SERVING_PORT\"\n\
+         $__c >/dev/null 2>&1 || bash -lc \"$__c\" >/dev/null 2>&1 || true\n",
         base = port_base,
         last = port_base + span - 1,
         key = PORT_COMMENT_KEY,
@@ -2936,8 +2939,12 @@ mod tests {
     fn port_block_reports_the_port_in_the_job_comment() {
         let j = job_submit_from_spec(&spec(), "m", "obleth-", 8000, 4);
         assert!(j.script.contains(
-            "scontrol update JobId=\"${SLURM_JOB_ID:-}\" Comment=\"obleth-port=$OBLETH_SERVING_PORT\" >/dev/null 2>&1 || true"
+            "__c=\"scontrol update JobId=${SLURM_JOB_ID:-} Comment=obleth-port=$OBLETH_SERVING_PORT\"\n"
         ));
+        // Tried again from a login shell, for a site whose plain shell has no scontrol.
+        assert!(j
+            .script
+            .contains("$__c >/dev/null 2>&1 || bash -lc \"$__c\" >/dev/null 2>&1 || true\n"));
     }
 
     #[test]
