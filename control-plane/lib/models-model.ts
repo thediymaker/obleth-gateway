@@ -982,3 +982,14 @@ export function familyMemberOptions(
   }
   return options.sort((a, b) => a.value.localeCompare(b.value));
 }
+
+/** What a model's Endpoints card says about where its requests go. */
+export function endpointsDescription(endpoints: { launched?: boolean }[], apiBase: string): string {
+  if (endpoints.length === 0) return "Requests go to the API base above. Add an endpoint to spread them over more upstreams.";
+  if (endpoints.every((e) => e.launched)) {
+    return apiBase.trim()
+      ? "Replicas obleth launched serve this model beside the API base above. Each request goes to the least busy of them."
+      : "Replicas obleth launched serve this model. Each request goes to the least busy one.";
+  }
+  return "More upstreams serving this model. Changes here apply at once.";
+}

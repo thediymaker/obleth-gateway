@@ -910,7 +910,7 @@ impl Store {
             .collect::<std::result::Result<_, _>>()?;
         let endpoint_rows = sqlx::query(
             "select model_id, id, api_base, api_key, priority, weight, enabled, health_status,
-                    max_in_flight
+                    max_in_flight, launched, context_window
              from model_endpoints
              where model_id = any($1)
              order by priority asc, created_at asc",

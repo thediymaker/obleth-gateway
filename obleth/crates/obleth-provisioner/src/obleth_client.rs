@@ -461,9 +461,18 @@ impl OblethClient for HttpObleth {
         api_base: &str,
         api_key: Option<&str>,
     ) -> anyhow::Result<Uuid> {
-        let mut body = serde_json::json!({ "name": name, "api_base": api_base, "enabled": true });
+        // `launched` keeps the model's own upstream serving beside this
+        // replica. A server that says how many tokens it holds has that
+        // recorded, so a prompt too long for it goes to an upstream that can
+        // take it.
+        let mut body = serde_json::json!({
+            "name": name, "api_base": api_base, "enabled": true, "launched": true,
+        });
         if let Some(key) = api_key {
             body["api_key"] = serde_json::json!(key);
+        }
+        if let Some(window) = crate::probe::context_window(&self.http, api_base, api_key).await {
+            body["context_window"] = serde_json::json!(window);
         }
         let v: serde_json::Value = self
             .req(

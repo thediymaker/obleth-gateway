@@ -1484,6 +1484,8 @@ mod tests {
             enabled: true,
             healthy,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         }
     }
 

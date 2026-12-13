@@ -264,11 +264,7 @@ mod tests {
     }
 
     fn target(base: String) -> Target {
-        Target {
-            base,
-            api_key: Some("up-key".into()),
-            headers: HeaderMap::new(),
-        }
+        Target::single(base, Some("up-key".into()), HeaderMap::new())
     }
 
     #[tokio::test]

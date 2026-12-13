@@ -1088,6 +1088,8 @@ mod tests {
             enabled: true,
             healthy: true,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         }];
         // Far past the 250 ms default: a loaded test run must not time the
         // mock brain out.

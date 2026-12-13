@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   acceptsImages,
+  endpointsDescription,
   awaitingFirstPass,
   buildModelRows,
   contextLabel,
@@ -463,5 +464,17 @@ describe("model families", () => {
     ];
     expect(familyMemberOptions(models)).toEqual([{ value: "a-old", label: "a-old (deprecated)" }, { value: "b-chat", label: "b-chat" }]);
     expect(familyMemberOptions(models, ["gone"]).map((o) => o.value)).toEqual(["a-old", "b-chat", "gone"]);
+  });
+});
+
+describe("endpointsDescription", () => {
+  it("says launched replicas serve beside the API base and share load", () => {
+    expect(endpointsDescription([{ launched: true }, { launched: true }], "http://base/v1")).toMatch(/beside the API base above.*least busy/);
+    expect(endpointsDescription([{ launched: true }], " ")).toBe("Replicas obleth launched serve this model. Each request goes to the least busy one.");
+  });
+
+  it("keeps the wording for endpoints an operator added, and for none", () => {
+    expect(endpointsDescription([{ launched: true }, {}], "http://base/v1")).toMatch(/^More upstreams/);
+    expect(endpointsDescription([], "http://base/v1")).toMatch(/^Requests go to the API base above/);
   });
 });

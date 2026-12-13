@@ -825,6 +825,8 @@ fn endpoint(priority: i64, enabled: bool, healthy: bool, max: Option<usize>) -> 
         enabled,
         healthy,
         max_in_flight: max,
+        launched: false,
+        context_window: None,
     }
 }
 
@@ -1344,4 +1346,73 @@ async fn a_failed_namespace_list_fails_every_service_in_it() {
         assert!(s.reason.unwrap_or_default().contains("HTTP 403"));
     }
     assert_eq!(asked(&api).len(), 1);
+}
+
+fn launched(n: i64, max: Option<usize>) -> ResolvedEndpoint {
+    ResolvedEndpoint {
+        launched: true,
+        ..endpoint(n, true, true, max)
+    }
+}
+
+/// Replicas obleth launched for a model served from a Service add to the
+/// Service's pods: 2 pods x 8, one replica at its own 16 and one at 8.
+#[tokio::test]
+async fn launched_replicas_add_to_a_services_pods() {
+    let (client, api) = fake_api().await;
+    answer(
+        &api,
+        "inference",
+        "m-served",
+        vec![slice(
+            "m-served-abc",
+            vec![ready("a", "10.0.0.1"), ready("b", "10.0.0.2")],
+        )],
+    );
+    let handle = settings(&["inference"], TEMPLATE);
+    let fs = fairshare();
+    let mut d = Discoverer::new(Some(Ok(client)), fs.clone(), 32);
+    let mut t = kube_target("m");
+    t.endpoints = vec![launched(0, Some(16)), launched(1, None)];
+
+    d.pass(&handle, vec![t.clone()]).await;
+
+    let s = status(&handle, "m");
+    assert_eq!(s.state, STATE_DISCOVERED, "{s:?}");
+    assert_eq!(s.ready_replicas, Some(4));
+    assert_eq!(s.effective_max_in_flight, 40, "2 x 8 + 16 + 8");
+    assert_eq!(s.per_replica_max_in_flight, None, "the servers differ");
+    assert_eq!(handle.effective_cap("m"), Some(40));
+    assert_eq!(pool_size(&fs, "m").await, 40);
+
+    // An endpoint an operator added replaces the Service as the upstream,
+    // and the kubernetes source counts the Service alone, as before.
+    t.endpoints.push(endpoint(2, true, true, Some(99)));
+    d.pass(&handle, vec![t]).await;
+    let s = status(&handle, "m");
+    assert_eq!(s.ready_replicas, Some(2));
+    assert_eq!(s.effective_max_in_flight, 16);
+}
+
+/// On the endpoints source, launched replicas all serve whatever the
+/// selection mode, and the model's own api_base serves beside them.
+#[tokio::test]
+async fn launched_replicas_share_load_with_the_models_own_base() {
+    let handle = settings(&[], "");
+    let fs = fairshare();
+    let mut d = Discoverer::new(None, fs.clone(), 32);
+    let mut t = endpoints_target("failover", vec![launched(0, None), launched(1, None)]);
+    t.per_replica_max_in_flight = Some(8);
+
+    d.pass(&handle, vec![t.clone()]).await;
+    let s = status(&handle, "e");
+    assert_eq!(s.ready_replicas, Some(3), "two replicas and the api_base");
+    assert_eq!(s.effective_max_in_flight, 24);
+
+    // A model that only its launched replicas serve has no api_base.
+    t.api_base = String::new();
+    d.pass(&handle, vec![t]).await;
+    let s = status(&handle, "e");
+    assert_eq!(s.ready_replicas, Some(2));
+    assert_eq!(s.effective_max_in_flight, 16);
 }

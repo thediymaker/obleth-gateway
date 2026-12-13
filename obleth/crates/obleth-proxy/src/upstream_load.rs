@@ -1,0 +1,365 @@
+//! Which upstream a request goes to, when a model has several that are alike.
+//!
+//! Replicas the provisioner launched for a model share load with each other
+//! and with the model's own `api_base` (see
+//! [`obleth_config::serving_upstreams`]). This module counts the requests
+//! this gateway process has in flight at each upstream and orders a
+//! request's targets by it:
+//!
+//! - a conversation goes back to the upstream it hashes to, so that server's
+//!   prompt cache stays warm, unless that upstream is full;
+//! - any other request goes to the least busy upstream, measured as requests
+//!   in flight over the requests it takes at once;
+//! - an upstream that holds fewer tokens than the prompt may need comes after
+//!   the ones that hold it.
+//!
+//! The counts are this process's own. Several gateway replicas each see their
+//! share of a model's traffic, and each spreads that share the same way.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use obleth_admin::UpstreamTarget;
+
+/// A prompt estimate runs low on code and non-Latin text, so an upstream is
+/// only counted as holding a prompt whose estimate, times this, fits.
+const PROMPT_MARGIN_NUM: u64 = 3;
+const PROMPT_MARGIN_DEN: u64 = 2;
+
+/// Requests in flight per upstream base URL, in this gateway process.
+#[derive(Clone, Default)]
+pub struct UpstreamLoad {
+    in_flight: Arc<Mutex<HashMap<String, usize>>>,
+}
+
+/// One request counted against an upstream until dropped.
+pub struct Held {
+    load: UpstreamLoad,
+    base: String,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Ok(mut map) = self.load.in_flight.lock() else {
+            return;
+        };
+        if let Some(n) = map.get_mut(&self.base) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                map.remove(&self.base);
+            }
+        }
+    }
+}
+
+impl UpstreamLoad {
+    /// Count one request against `base` until the returned value is dropped.
+    pub fn hold(&self, base: &str) -> Held {
+        if let Ok(mut map) = self.in_flight.lock() {
+            *map.entry(base.to_string()).or_insert(0) += 1;
+        }
+        Held {
+            load: self.clone(),
+            base: base.to_string(),
+        }
+    }
+
+    fn in_flight(&self, base: &str) -> usize {
+        self.in_flight
+            .lock()
+            .ok()
+            .and_then(|map| map.get(base).copied())
+            .unwrap_or(0)
+    }
+
+    /// Put a request's targets in the order to try them. `pool` is the
+    /// model's pool size, from which its own `api_base` takes what the
+    /// launched replicas do not; `session` is the conversation, empty when
+    /// the request has none; `prompt_tokens` is the prompt's estimate.
+    pub fn order(
+        &self,
+        targets: &mut [UpstreamTarget],
+        pool: Option<usize>,
+        session: &str,
+        prompt_tokens: u32,
+    ) {
+        order_by(
+            targets,
+            pool,
+            session,
+            prompt_tokens,
+            |base| self.in_flight(base),
+            &mut time_seeded(),
+        );
+    }
+}
+
+/// A small generator of uniform numbers in (0, 1], seeded from the clock.
+fn time_seeded() -> impl FnMut() -> f64 {
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x9e37_79b9_7f4a_7c15);
+    move || {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        unit(z ^ (z >> 31))
+    }
+}
+
+/// A 64-bit value as a number in (0, 1].
+fn unit(z: u64) -> f64 {
+    ((z >> 11) as f64 + 1.0) / (1u64 << 53) as f64
+}
+
+/// FNV-1a of `session\0base`, as a number in (0, 1]: the same conversation
+/// scores an upstream the same on every request.
+fn session_score(session: &str, base: &str) -> f64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in session
+        .bytes()
+        .chain(std::iter::once(0u8))
+        .chain(base.bytes())
+    {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // FNV's low bits are its best mixed; fold the high half in.
+    unit(h ^ (h >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+/// The requests each shared target takes at once. The model's own `api_base`
+/// takes what is left of the pool after the launched replicas, at least one.
+/// When any share is unknown, every target counts the same.
+fn shares(targets: &[&UpstreamTarget], pool: Option<usize>) -> Vec<f64> {
+    let launched: Option<usize> = targets
+        .iter()
+        .filter(|t| !t.own_base)
+        .map(|t| t.slots.filter(|s| *s > 0))
+        .sum();
+    let known: Option<Vec<f64>> = targets
+        .iter()
+        .map(|t| {
+            if t.own_base {
+                Some(pool?.saturating_sub(launched?).max(1) as f64)
+            } else {
+                t.slots.filter(|s| *s > 0).map(|s| s as f64)
+            }
+        })
+        .collect();
+    known.unwrap_or_else(|| vec![1.0; targets.len()])
+}
+
+fn holds(target: &UpstreamTarget, prompt_tokens: u32) -> bool {
+    target.context_window.is_none_or(|window| {
+        u64::from(prompt_tokens) * PROMPT_MARGIN_NUM <= window * PROMPT_MARGIN_DEN
+    })
+}
+
+fn order_by(
+    targets: &mut [UpstreamTarget],
+    pool: Option<usize>,
+    session: &str,
+    prompt_tokens: u32,
+    in_flight: impl Fn(&str) -> usize,
+    uniform: &mut impl FnMut() -> f64,
+) {
+    let shared: Vec<&UpstreamTarget> = targets.iter().filter(|t| t.shared).collect();
+    if shared.len() > 1 {
+        let shares = shares(&shared, pool);
+        // (how busy, a tie-break that favours the larger share, base)
+        let mut ranked: Vec<(f64, f64, String)> = shared
+            .iter()
+            .zip(&shares)
+            .map(|(t, share)| {
+                let busy = in_flight(&t.base) as f64 / share;
+                (busy, uniform().powf(1.0 / share), t.base.clone())
+            })
+            .collect();
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        // The conversation's own upstream first while it has room: weighted
+        // rendezvous hashing, so a larger upstream is home to more of them.
+        if !session.is_empty() {
+            let home = shared
+                .iter()
+                .zip(&shares)
+                .map(|(t, share)| (share / -session_score(session, &t.base).ln(), &t.base))
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, base)| base.clone());
+            if let Some(i) = home.and_then(|home| ranked.iter().position(|r| r.2 == home)) {
+                if ranked[i].0 < 1.0 {
+                    let entry = ranked.remove(i);
+                    ranked.insert(0, entry);
+                }
+            }
+        }
+        let place = |t: &UpstreamTarget| {
+            ranked
+                .iter()
+                .position(|r| r.2 == t.base)
+                .unwrap_or(usize::MAX)
+        };
+        // Stable: targets that do not share load keep their order, after
+        // the shared ones (there are none today: a set is shared or not).
+        targets.sort_by_key(|t| if t.shared { place(t) } else { usize::MAX });
+    }
+    if targets.iter().any(|t| holds(t, prompt_tokens)) {
+        targets.sort_by_key(|t| !holds(t, prompt_tokens));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target(base: &str, own_base: bool, slots: Option<usize>) -> UpstreamTarget {
+        UpstreamTarget {
+            base: base.to_string(),
+            api_key: None,
+            headers: Default::default(),
+            shared: true,
+            own_base,
+            slots,
+            context_window: None,
+        }
+    }
+
+    fn bases(targets: &[UpstreamTarget]) -> Vec<&str> {
+        targets.iter().map(|t| t.base.as_str()).collect()
+    }
+
+    fn order_with(
+        targets: &mut [UpstreamTarget],
+        pool: Option<usize>,
+        session: &str,
+        prompt_tokens: u32,
+        load: &[(&str, usize)],
+    ) {
+        let in_flight = |base: &str| {
+            load.iter()
+                .find(|(b, _)| *b == base)
+                .map(|(_, n)| *n)
+                .unwrap_or(0)
+        };
+        order_by(
+            targets,
+            pool,
+            session,
+            prompt_tokens,
+            in_flight,
+            &mut || 0.5,
+        );
+    }
+
+    #[test]
+    fn a_request_goes_to_the_least_busy_upstream_for_its_size() {
+        // The base takes 100 - 16 - 16 = 68: 34 in flight is half full, and
+        // so is a replica with 8. A replica with 4 is the least busy.
+        let mut targets = vec![
+            target("base", true, None),
+            target("a", false, Some(16)),
+            target("b", false, Some(16)),
+        ];
+        order_with(
+            &mut targets,
+            Some(100),
+            "",
+            0,
+            &[("base", 34), ("a", 9), ("b", 4)],
+        );
+        assert_eq!(bases(&targets), ["b", "base", "a"]);
+    }
+
+    #[test]
+    fn upstreams_count_alike_when_a_share_is_unknown() {
+        let mut targets = vec![target("base", true, None), target("a", false, Some(16))];
+        order_with(&mut targets, None, "", 0, &[("base", 3), ("a", 2)]);
+        assert_eq!(bases(&targets), ["a", "base"]);
+    }
+
+    #[test]
+    fn a_conversation_returns_to_its_upstream_until_that_is_full() {
+        let fresh = || {
+            vec![
+                target("a", false, Some(4)),
+                target("b", false, Some(4)),
+                target("c", false, Some(4)),
+            ]
+        };
+        let mut idle = fresh();
+        order_with(&mut idle, None, "conversation-1", 0, &[]);
+        let home = idle[0].base.clone();
+        // Busier than the others, but not full: still first.
+        let mut busy = fresh();
+        order_with(&mut busy, None, "conversation-1", 0, &[(home.as_str(), 3)]);
+        assert_eq!(busy[0].base, home);
+        // Full: the least busy one instead.
+        let mut full = fresh();
+        order_with(&mut full, None, "conversation-1", 0, &[(home.as_str(), 4)]);
+        assert_ne!(full[0].base, home);
+    }
+
+    #[test]
+    fn a_larger_upstream_is_home_to_more_conversations() {
+        let mut at_base = 0;
+        for i in 0..400 {
+            let mut targets = vec![target("base", true, None), target("a", false, Some(16))];
+            order_with(
+                &mut targets,
+                Some(160),
+                &format!("conversation-{i}"),
+                0,
+                &[],
+            );
+            at_base += usize::from(targets[0].base == "base");
+        }
+        // The base holds 144 of 160: about nine conversations in ten.
+        assert!(
+            (320..=390).contains(&at_base),
+            "{at_base} of 400 at the base"
+        );
+    }
+
+    #[test]
+    fn a_long_prompt_goes_first_to_an_upstream_that_holds_it() {
+        let small = |base: &str| UpstreamTarget {
+            context_window: Some(131_072),
+            ..target(base, false, Some(16))
+        };
+        let load = [("base", 60)];
+        // 60 of 84 at the base: the idle replica is first for a short prompt.
+        let mut short = vec![target("base", true, None), small("a")];
+        order_with(&mut short, Some(100), "", 80_000, &load);
+        assert_eq!(bases(&short), ["a", "base"]);
+        // 100,000 estimated tokens may be more than 131,072 real ones.
+        let mut long = vec![target("base", true, None), small("a")];
+        order_with(&mut long, Some(100), "", 100_000, &load);
+        assert_eq!(bases(&long), ["base", "a"]);
+    }
+
+    #[test]
+    fn targets_that_do_not_share_load_keep_their_order() {
+        let fixed = |base: &str| UpstreamTarget {
+            shared: false,
+            ..target(base, false, None)
+        };
+        let mut targets = vec![fixed("first"), fixed("second")];
+        order_with(&mut targets, Some(10), "s", 0, &[("first", 9)]);
+        assert_eq!(bases(&targets), ["first", "second"]);
+    }
+
+    #[test]
+    fn a_held_request_is_counted_until_it_is_dropped() {
+        let load = UpstreamLoad::default();
+        let first = load.hold("a");
+        let second = load.hold("a");
+        assert_eq!(load.in_flight("a"), 2);
+        drop(first);
+        assert_eq!(load.in_flight("a"), 1);
+        drop(second);
+        assert_eq!(load.in_flight("a"), 0);
+        assert!(load.in_flight.lock().unwrap().is_empty());
+    }
+}

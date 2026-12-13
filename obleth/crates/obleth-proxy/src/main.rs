@@ -32,6 +32,7 @@ mod state;
 mod sticky;
 mod tool_slots;
 mod upstream_failure;
+mod upstream_load;
 mod verdicts;
 
 mod boons;
@@ -562,6 +563,8 @@ async fn main() -> anyhow::Result<()> {
             cfg.crash_guard,
             Some(capacity_discovery.clone()),
         ),
+        capacity_discovery: capacity_discovery.clone(),
+        upstream_load: Default::default(),
         batches: objects.map(|o| batches::Batches::new(store.clone(), o)),
     };
     tracing::info!(

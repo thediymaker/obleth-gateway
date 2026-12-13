@@ -11,7 +11,8 @@ import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import type { ModelEndpoint, ModelReplica, ModelRoute } from "@/lib/obleth";
 import { cn } from "@/lib/utils";
-import { checkStatusLabel, STATUS_LABELS } from "@/lib/models-model";
+import { formatNumber } from "@/lib/format";
+import { checkStatusLabel, endpointsDescription, STATUS_LABELS } from "@/lib/models-model";
 import { StatusText } from "@/components/ui/status";
 
 /**
@@ -60,7 +61,7 @@ export const EndpointsSection = memo(function EndpointsSection({ model, endpoint
     });
 
   return (
-    <SettingsCard id="endpoints" title="Endpoints" description={endpoints.length ? "More upstreams serving this model. Changes here apply at once." : "Requests go to the API base above. Add an endpoint to spread them over more upstreams."}
+    <SettingsCard id="endpoints" title="Endpoints" description={endpointsDescription(endpoints, model.api_base)}
       action={!adding && <Button type="button" size="sm" variant="outline" onClick={() => setAdding(true)}><Plus className="h-3.5 w-3.5" />Add endpoint</Button>}
     >
       {confirmElement}
@@ -76,6 +77,7 @@ export const EndpointsSection = memo(function EndpointsSection({ model, endpoint
             <DataRow key={ep.id} muted={!ep.enabled}>
               <Cell className="font-medium">
                 {ep.name}
+                {ep.launched && <span className="block text-[11px] font-normal text-muted-foreground">Launched replica{ep.context_window ? ` · holds ${formatNumber(ep.context_window)} tokens` : ""}</span>}
                 {ep.last_message && ep.health_status !== "healthy" && <span className="block max-w-[32ch] truncate text-[11px] font-normal text-muted-foreground" title={ep.last_message}>{ep.last_message}</span>}
               </Cell>
               <Cell className="max-w-[20rem] truncate font-mono text-[11.5px] text-muted-foreground" title={ep.api_base}>{ep.api_base}</Cell>

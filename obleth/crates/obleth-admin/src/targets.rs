@@ -25,6 +25,38 @@ pub struct UpstreamTarget {
     pub base: String,
     pub api_key: Option<String>,
     pub headers: reqwest::header::HeaderMap,
+    /// Shares load with the other shared targets: the caller sends each
+    /// request to the least busy of them (see
+    /// [`obleth_config::serving_upstreams`]).
+    pub shared: bool,
+    /// The model's own `api_base`, not one of its endpoints.
+    pub own_base: bool,
+    /// Requests it takes at once, when known: an endpoint's `max_in_flight`,
+    /// or the model's `per_replica_max_in_flight`. Unknown for the model's
+    /// own `api_base`, which takes the rest of the model's pool.
+    pub slots: Option<usize>,
+    /// Tokens it holds, when that is less than the model's context window.
+    pub context_window: Option<u64>,
+}
+
+impl UpstreamTarget {
+    /// A target that is addressed on its own, not chosen among a model's
+    /// upstreams.
+    pub fn single(
+        base: String,
+        api_key: Option<String>,
+        headers: reqwest::header::HeaderMap,
+    ) -> Self {
+        Self {
+            base,
+            api_key,
+            headers,
+            shared: false,
+            own_base: false,
+            slots: None,
+            context_window: None,
+        }
+    }
 }
 
 /// Build the ordered list of upstream targets for a request.
@@ -37,6 +69,11 @@ pub struct UpstreamTarget {
 /// with the rest following for failover. When no usable endpoints exist we fall
 /// back to the model's own `api_base`/`api_key` (or the global default base),
 /// preserving the legacy single-upstream path.
+///
+/// Endpoints of replicas the provisioner launched are the exception: they
+/// come back marked `shared`, together with the model's own `api_base` when
+/// it has one, in no particular order. The caller orders shared targets by
+/// how busy each is.
 pub fn build_targets(
     route: Option<&ResolvedModel>,
     default_base: &str,
@@ -47,35 +84,46 @@ pub fn build_targets(
     let headers = route
         .map(|r| upstream_header_map(&r.upstream_headers))
         .unwrap_or_default();
+    let own_base = |shared: bool, headers| UpstreamTarget {
+        base: route
+            .map(|r| r.api_base.clone())
+            .unwrap_or_else(|| default_base.to_string()),
+        api_key: route.and_then(|r| r.api_key.clone()),
+        headers,
+        shared,
+        own_base: true,
+        slots: None,
+        context_window: None,
+    };
     if let Some(r) = route {
-        let mut eligible: Vec<&obleth_config::ResolvedEndpoint> = r
-            .endpoints
-            .iter()
-            .filter(|e| e.enabled && e.healthy)
-            .collect();
+        let serving = obleth_config::serving_upstreams(&r.api_base, &r.endpoints);
+        let mut eligible = serving.endpoints;
         if !eligible.is_empty() {
-            match selection_mode {
-                "load_balance" => eligible = weighted_order(eligible),
-                "session_hash" => eligible = session_hash_order(eligible, session_key),
-                _ => eligible.sort_by_key(|e| e.priority), // failover (default)
+            if !serving.shared {
+                match selection_mode {
+                    "load_balance" => eligible = weighted_order(eligible),
+                    "session_hash" => eligible = session_hash_order(eligible, session_key),
+                    _ => eligible.sort_by_key(|e| e.priority), // failover (default)
+                }
+            }
+            if serving.base {
+                targets.push(own_base(true, headers.clone()));
             }
             for e in eligible {
                 targets.push(UpstreamTarget {
                     base: e.api_base.clone(),
                     api_key: e.api_key.clone().or_else(|| r.api_key.clone()),
                     headers: headers.clone(),
+                    shared: serving.shared,
+                    own_base: false,
+                    slots: e.max_in_flight.or(r.per_replica_max_in_flight),
+                    context_window: e.context_window,
                 });
             }
             return targets;
         }
     }
-    targets.push(UpstreamTarget {
-        base: route
-            .map(|r| r.api_base.clone())
-            .unwrap_or_else(|| default_base.to_string()),
-        api_key: route.and_then(|r| r.api_key.clone()),
-        headers,
-    });
+    targets.push(own_base(false, headers));
     targets
 }
 
@@ -165,5 +213,83 @@ mod tests {
         let map = upstream_header_map(&headers);
         assert_eq!(map.len(), 1);
         assert_eq!(map["x-routing-hint"], "sticky");
+    }
+
+    fn route(api_base: &str, endpoints: serde_json::Value) -> ResolvedModel {
+        serde_json::from_value(serde_json::json!({
+            "model_name": "m",
+            "upstream_model": "m",
+            "api_base": api_base,
+            "api_key": null,
+            "admission_weight": 100,
+            "per_replica_max_in_flight": 8,
+            "enabled": true,
+            "cache_enabled": false,
+            "cache_ttl_secs": 0,
+            "endpoints": endpoints,
+        }))
+        .expect("route")
+    }
+
+    fn endpoint(base: &str, launched: bool) -> serde_json::Value {
+        serde_json::json!({
+            "id": base, "api_base": base, "priority": 100, "weight": 100,
+            "enabled": true, "healthy": true, "launched": launched,
+        })
+    }
+
+    #[test]
+    fn launched_replicas_and_the_models_base_are_shared_targets() {
+        let mut replica = endpoint("http://replica/v1", true);
+        replica["max_in_flight"] = 16.into();
+        replica["context_window"] = 131_072.into();
+        let r = route(
+            "http://base/v1",
+            serde_json::json!([replica, endpoint("http://other/v1", true)]),
+        );
+        let targets = build_targets(Some(&r), "", "failover", "");
+        let seen: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                (
+                    t.base.as_str(),
+                    t.shared,
+                    t.own_base,
+                    t.slots,
+                    t.context_window,
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("http://base/v1", true, true, None, None),
+                ("http://replica/v1", true, false, Some(16), Some(131_072)),
+                ("http://other/v1", true, false, Some(8), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_operators_endpoint_keeps_the_selection_mode_and_drops_the_base() {
+        let r = route(
+            "http://base/v1",
+            serde_json::json!([
+                endpoint("http://replica/v1", true),
+                endpoint("http://mine/v1", false),
+            ]),
+        );
+        let targets = build_targets(Some(&r), "", "failover", "");
+        assert!(targets.iter().all(|t| !t.shared && !t.own_base));
+        let bases: Vec<_> = targets.iter().map(|t| t.base.as_str()).collect();
+        assert_eq!(bases, ["http://replica/v1", "http://mine/v1"]);
+    }
+
+    #[test]
+    fn a_model_with_no_endpoint_has_its_base_as_the_only_target() {
+        let r = route("http://base/v1", serde_json::json!([]));
+        let targets = build_targets(Some(&r), "", "failover", "");
+        assert_eq!(targets.len(), 1);
+        assert!(targets[0].own_base && !targets[0].shared);
     }
 }

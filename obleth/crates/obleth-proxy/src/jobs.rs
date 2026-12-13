@@ -290,17 +290,14 @@ pub(crate) fn spawn_job_pruner(jobs: JobStore, retention: Duration) {
 fn affinity_target(route: &ResolvedModel, base: &str) -> Option<Target> {
     let headers = obleth_admin::upstream_header_map(&route.upstream_headers);
     if let Some(e) = route.endpoints.iter().find(|e| e.api_base == base) {
-        return Some(Target {
-            base: e.api_base.clone(),
-            api_key: e.api_key.clone().or_else(|| route.api_key.clone()),
+        return Some(Target::single(
+            e.api_base.clone(),
+            e.api_key.clone().or_else(|| route.api_key.clone()),
             headers,
-        });
+        ));
     }
-    (route.api_base == base).then(|| Target {
-        base: route.api_base.clone(),
-        api_key: route.api_key.clone(),
-        headers,
-    })
+    (route.api_base == base)
+        .then(|| Target::single(route.api_base.clone(), route.api_key.clone(), headers))
 }
 
 /// Where a job's route leads, or the status and message explaining why it
@@ -887,6 +884,8 @@ mod tests {
                 enabled: true,
                 healthy: true,
                 max_in_flight: None,
+                launched: false,
+                context_window: None,
             },
             obleth_config::ResolvedEndpoint {
                 id: "b".into(),
@@ -897,6 +896,8 @@ mod tests {
                 enabled: false,
                 healthy: false,
                 max_in_flight: None,
+                launched: false,
+                context_window: None,
             },
         ];
         let b = affinity_target(&route, "http://b/v1").expect("configured endpoint");
@@ -1347,6 +1348,8 @@ mod pipeline_tests {
             jobs: JobStore::new(store.clone(), scope),
             load: None,
             crash_guard: crate::crash_guard::CrashGuard::disabled(),
+            capacity_discovery: obleth_admin::capacity_discovery::CapacityDiscovery::disabled(),
+            upstream_load: Default::default(),
             batches: None,
         };
         Some(Gateway {
@@ -1832,6 +1835,8 @@ mod pipeline_tests {
             enabled: true,
             healthy: true,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         };
         let mut route = video_route("video-model", "");
         route.endpoints = vec![

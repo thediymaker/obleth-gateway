@@ -633,6 +633,8 @@ mod tests {
             enabled: true,
             healthy: true,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         }];
         assert!(LoadModel::of(&route, &none).has_servers);
         route.enabled = false;

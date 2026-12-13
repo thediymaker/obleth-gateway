@@ -1845,12 +1845,22 @@ async fn run_pipeline(
     // endpoints we route across the healthy/enabled ones (priority order for
     // failover, weighted order for load_balance); otherwise we fall back to the
     // legacy single api_base/api_key on the model (or the global default).
-    let targets = build_targets(
+    let mut targets = build_targets(
         route.as_deref(),
         &state.upstream_base,
         selection_mode,
         &req_meta.session_id,
     );
+    // Upstreams that share load: the least busy first (see `upstream_load`).
+    let pool = route.as_deref().and_then(|r| {
+        state
+            .capacity_discovery
+            .effective_cap(&r.model_name)
+            .or(r.max_in_flight.filter(|c| *c > 0))
+    });
+    state
+        .upstream_load
+        .order(&mut targets, pool, &req_meta.session_id, est.input_tokens);
 
     // The JSON body is rebuilt once and replayed on each attempt/endpoint.
     // Multipart bodies cannot be replayed, so they get a single attempt against
@@ -1902,9 +1912,13 @@ async fn run_pipeline(
     let total_targets = targets.len();
     // Which target answered: a job lives on the backend that accepted it.
     let mut served_target = 0usize;
+    // The request counts against the target it is at, from the first attempt
+    // there until its response has ended.
+    let mut at_target: Option<crate::upstream_load::Held> = None;
 
     accounting.arm_dispatched(&mut settle_guard);
     'targets: for (ti, target) in targets.iter().enumerate() {
+        at_target = Some(state.upstream_load.hold(&target.base));
         let url = build_upstream_url(&target.base, &path, &query);
         last_url = url.clone();
         // Base budget = configured retries + 1. Plus one extra slot reserved for
@@ -2068,6 +2082,8 @@ async fn run_pipeline(
 
     let url = last_url;
     let dispatch_ms = (crate::tracer::now_ms() - dispatch_start) as u32;
+    // Released together from here on: the model's slot and the upstream's.
+    let permit = (permit, at_target);
     let upstream = match upstream_resp {
         Some(r) => r,
         None => {
@@ -2320,11 +2336,11 @@ async fn run_pipeline(
             model: model.clone(),
             tenant_id: resolved.tenant_id,
             key_id: resolved.key_id,
-            target: Target {
-                base: targets[served_target].base.clone(),
-                api_key: targets[served_target].api_key.clone(),
-                headers: targets[served_target].headers.clone(),
-            },
+            target: Target::single(
+                targets[served_target].base.clone(),
+                targets[served_target].api_key.clone(),
+                targets[served_target].headers.clone(),
+            ),
             started: upstream_start,
         };
         let recorded = tokio::spawn(async move {
@@ -4928,6 +4944,8 @@ mod tests {
             enabled,
             healthy,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         }
     }
 

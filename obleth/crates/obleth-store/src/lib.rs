@@ -139,6 +139,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0049_knowledge_document_bytes"),
     migration!("0050_replica_api_key"),
     migration!("0051_slurm_clusters"),
+    migration!("0052_endpoint_placement"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`

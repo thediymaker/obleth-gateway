@@ -1367,6 +1367,8 @@ mod tests {
             enabled: true,
             healthy: true,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         });
         let plan = ToolLoopPlan {
             tool_servers: HashMap::new(),

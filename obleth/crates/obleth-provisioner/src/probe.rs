@@ -131,6 +131,34 @@ pub async fn refuses_without_key(
 }
 
 /// The `data[].id` values of an OpenAI-style model list.
+/// The fewest tokens any model a server lists says it holds (`max_model_len`
+/// on `GET {api_base}/models`, which vLLM reports), or `None` when the server
+/// does not say. `api_base` is the OpenAI root, ending in `/v1`.
+pub async fn context_window(
+    http: &reqwest::Client,
+    api_base: &str,
+    api_key: Option<&str>,
+) -> Option<i64> {
+    let resp = with_key(http.get(format!("{api_base}/models")), api_key)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    listed_context_window(&resp.json().await.ok()?)
+}
+
+fn listed_context_window(v: &serde_json::Value) -> Option<i64> {
+    v.get("data")?
+        .as_array()?
+        .iter()
+        .filter_map(|m| m.get("max_model_len").and_then(serde_json::Value::as_i64))
+        .filter(|n| *n > 0)
+        .min()
+}
+
 fn model_ids(v: &serde_json::Value) -> Option<Vec<String>> {
     Some(
         v.get("data")?
@@ -172,6 +200,18 @@ mod tests {
         let v = serde_json::json!({"object": "list", "data": [{"id": "a"}, {"id": "b"}]});
         assert_eq!(model_ids(&v), Some(vec!["a".to_string(), "b".to_string()]));
         assert_eq!(model_ids(&serde_json::json!({"status": "ok"})), None);
+    }
+
+    #[test]
+    fn a_listed_context_window_is_read_when_the_server_gives_one() {
+        let vllm = serde_json::json!({"data": [{"id": "a", "max_model_len": 131072}]});
+        assert_eq!(listed_context_window(&vllm), Some(131072));
+        let plain = serde_json::json!({"data": [{"id": "a"}]});
+        assert_eq!(listed_context_window(&plain), None);
+        assert_eq!(
+            listed_context_window(&serde_json::json!({"status": "ok"})),
+            None
+        );
     }
 
     #[test]

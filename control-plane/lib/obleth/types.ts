@@ -359,6 +359,10 @@ export interface ModelEndpoint {
    * `endpoints` source. Null uses the model's per-replica value.
    */
   max_in_flight?: number | null;
+  /** The provisioner registered it for a replica it launched. */
+  launched?: boolean;
+  /** Tokens this endpoint holds, when that is less than the model's. */
+  context_window?: number | null;
   health_status: string;
   consecutive_failures: number;
   alert_state: string;
