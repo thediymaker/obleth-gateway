@@ -7,7 +7,8 @@
 //! request's targets by it:
 //!
 //! - a conversation goes back to the upstream it hashes to, so that server's
-//!   prompt cache stays warm, unless that upstream is full;
+//!   prompt cache stays warm, unless that upstream is full or a good deal
+//!   busier than the least busy one;
 //! - any other request goes to the least busy upstream, measured as requests
 //!   in flight over the requests it takes at once;
 //! - an upstream that holds fewer tokens than the prompt may need comes after
@@ -25,6 +26,12 @@ use obleth_admin::UpstreamTarget;
 /// only counted as holding a prompt whose estimate, times this, fits.
 const PROMPT_MARGIN_NUM: u64 = 3;
 const PROMPT_MARGIN_DEN: u64 = 2;
+
+/// How much busier than the least busy upstream a conversation's own
+/// upstream may be, as a share of what it takes at once, and still get the
+/// conversation. Keeping the cache warm is not worth more of a queue than
+/// this.
+const HOME_SLACK: f64 = 0.25;
 
 /// Requests in flight per upstream base URL, in this gateway process.
 #[derive(Clone, Default)]
@@ -181,6 +188,7 @@ fn order_by(
         ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
         // The conversation's own upstream first while it has room: weighted
         // rendezvous hashing, so a larger upstream is home to more of them.
+        let least = ranked.first().map_or(0.0, |r| r.0);
         if !session.is_empty() {
             let home = shared
                 .iter()
@@ -189,7 +197,7 @@ fn order_by(
                 .max_by(|a, b| a.0.total_cmp(&b.0))
                 .map(|(_, base)| base.clone());
             if let Some(i) = home.and_then(|home| ranked.iter().position(|r| r.2 == home)) {
-                if ranked[i].0 < 1.0 {
+                if ranked[i].0 < 1.0 && ranked[i].0 <= least + HOME_SLACK {
                     let entry = ranked.remove(i);
                     ranked.insert(0, entry);
                 }
@@ -280,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn a_conversation_returns_to_its_upstream_until_that_is_full() {
+    fn a_conversation_returns_to_its_upstream_while_that_is_not_much_busier() {
         let fresh = || {
             vec![
                 target("a", false, Some(4)),
@@ -291,14 +299,28 @@ mod tests {
         let mut idle = fresh();
         order_with(&mut idle, None, "conversation-1", 0, &[]);
         let home = idle[0].base.clone();
-        // Busier than the others, but not full: still first.
+        // A little busier than the others: still first.
         let mut busy = fresh();
-        order_with(&mut busy, None, "conversation-1", 0, &[(home.as_str(), 3)]);
+        order_with(&mut busy, None, "conversation-1", 0, &[(home.as_str(), 1)]);
         assert_eq!(busy[0].base, home);
-        // Full: the least busy one instead.
-        let mut full = fresh();
-        order_with(&mut full, None, "conversation-1", 0, &[(home.as_str(), 4)]);
-        assert_ne!(full[0].base, home);
+        // Half full while the others are idle: the least busy one instead.
+        let mut busier = fresh();
+        order_with(
+            &mut busier,
+            None,
+            "conversation-1",
+            0,
+            &[(home.as_str(), 2)],
+        );
+        assert_ne!(busier[0].base, home);
+        // Full: the one with room instead.
+        let mut one_free = fresh();
+        let other = ["a", "b", "c"].into_iter().find(|b| *b != home).unwrap();
+        let load: Vec<(&str, usize)> = ["a", "b", "c"]
+            .map(|b| (b, if b == other { 3 } else { 4 }))
+            .into();
+        order_with(&mut one_free, None, "conversation-1", 0, &load);
+        assert_eq!(one_free[0].base, other);
     }
 
     #[test]
