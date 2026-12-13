@@ -1917,7 +1917,13 @@ async fn run_pipeline(
     let mut at_target: Option<crate::upstream_load::Held> = None;
 
     accounting.arm_dispatched(&mut settle_guard);
+    // Set when an upstream refused the request for its length: only one that
+    // holds more is tried after it.
+    let mut outgrown: Option<u64> = None;
     'targets: for (ti, target) in targets.iter().enumerate() {
+        if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
+            continue;
+        }
         at_target = Some(state.upstream_load.hold(&target.base));
         let url = build_upstream_url(&target.base, &path, &query);
         last_url = url.clone();
@@ -2004,6 +2010,16 @@ async fn run_pipeline(
                             tokio::time::sleep(backoff_for(backoff, attempt)).await;
                             continue;
                         }
+                        state.metrics.record_upstream_attempt("failover");
+                        continue 'targets;
+                    }
+                    if more_targets
+                        && crate::upstream_load::refused_for_length(status)
+                        && crate::upstream_load::holds_more_after(&targets, ti)
+                    {
+                        last_err = Some(format!("upstream status {status}"));
+                        last_reason = Some(format!("model server answered {status}"));
+                        outgrown = target.context_window;
                         state.metrics.record_upstream_attempt("failover");
                         continue 'targets;
                     }

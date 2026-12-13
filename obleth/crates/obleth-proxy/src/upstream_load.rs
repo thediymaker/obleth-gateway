@@ -14,6 +14,10 @@
 //! - an upstream that holds fewer tokens than the prompt may need comes after
 //!   the ones that hold it.
 //!
+//! The prompt estimate can run low, and an answer needs room too, so an
+//! upstream may still refuse a request for its length. The request then goes
+//! on to one that holds more ([`holds_more_after`]).
+//!
 //! The counts are this process's own. Several gateway replicas each see their
 //! share of a model's traffic, and each spreads that share the same way.
 
@@ -165,6 +169,33 @@ fn holds(target: &UpstreamTarget, prompt_tokens: u32) -> bool {
     })
 }
 
+/// The statuses a model server refuses an over-long request with.
+pub fn refused_for_length(status: u16) -> bool {
+    matches!(status, 400 | 413)
+}
+
+/// Whether a shared target after `at` holds more tokens than the one at
+/// `at`, which then is not the one to refuse a request for its length.
+pub fn holds_more_after(targets: &[UpstreamTarget], at: usize) -> bool {
+    let Some(window) = targets
+        .get(at)
+        .filter(|t| t.shared)
+        .and_then(|t| t.context_window)
+    else {
+        return false;
+    };
+    targets[at + 1..]
+        .iter()
+        .any(|t| t.shared && holds_more_than(t, window))
+}
+
+/// Whether `target` holds more than `window` tokens. One that does not say
+/// what it holds is taken to: it is the model's own upstream, at the model's
+/// full size.
+pub fn holds_more_than(target: &UpstreamTarget, window: u64) -> bool {
+    target.context_window.is_none_or(|w| w > window)
+}
+
 fn order_by(
     targets: &mut [UpstreamTarget],
     pool: Option<usize>,
@@ -232,6 +263,38 @@ mod tests {
             slots,
             context_window: None,
         }
+    }
+
+    #[test]
+    fn a_request_refused_for_length_goes_on_to_an_upstream_that_holds_more() {
+        let sized = |base: &str, window: Option<u64>| UpstreamTarget {
+            context_window: window,
+            ..target(base, window.is_none(), Some(16))
+        };
+        let targets = [
+            sized("http://small-a", Some(65_536)),
+            sized("http://small-b", Some(65_536)),
+            sized("http://own", None),
+        ];
+        assert!(refused_for_length(400) && refused_for_length(413));
+        assert!(!refused_for_length(422) && !refused_for_length(429));
+        assert!(holds_more_after(&targets, 0));
+        assert!(holds_more_after(&targets, 1));
+        // The model's own upstream is the last word on a request's length.
+        assert!(!holds_more_after(&targets, 2));
+        assert!(!holds_more_than(&targets[1], 65_536));
+        assert!(holds_more_than(&targets[2], 65_536));
+        // Replicas of one size have nowhere larger to send it.
+        assert!(!holds_more_after(&targets[..2], 0));
+        // Targets that do not share load keep the answer they gave.
+        let apart = [
+            UpstreamTarget {
+                shared: false,
+                ..sized("http://small-a", Some(65_536))
+            },
+            sized("http://own", None),
+        ];
+        assert!(!holds_more_after(&apart, 0));
     }
 
     fn bases(targets: &[UpstreamTarget]) -> Vec<&str> {
