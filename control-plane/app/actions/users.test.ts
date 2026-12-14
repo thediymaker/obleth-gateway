@@ -54,7 +54,7 @@ describe("the personal tenant of an approved account", () => {
     const { setUserStatusAction, assignUserAction } = await import("./users");
     await setUserStatusAction("u9", "active");
     await assignUserAction({ id: "u9", role: "user" });
-    expect(ensurePersonalTenant.mock.calls).toEqual([["u9"], ["u9"]]);
+    expect(ensurePersonalTenant.mock.calls).toEqual([["u9", undefined, "admin@example.com"], ["u9", undefined, "admin@example.com"]]);
   });
 
   it("is not asked for when access is taken away or the change is refused", async () => {

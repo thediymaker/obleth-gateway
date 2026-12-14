@@ -63,8 +63,10 @@ export const accounts = {
    * `personal_only`, an issuer whose template is one shared tenant answers
    * 409 and nothing is written.
    */
-  provisionIdentity: (body: { issuer: string; subject: string; email: string; rehome?: boolean; personal_only?: boolean }) =>
-    api<ProvisionedIdentity>("/identities", send("POST", body)),
+  provisionIdentity: (
+    body: { issuer: string; subject: string; email: string; rehome?: boolean; personal_only?: boolean },
+    opts?: AuditOptions,
+  ) => api<ProvisionedIdentity>("/identities", send("POST", body), opts),
   memberships: (issuer: string, subject: string) =>
     api<Membership[]>(`/identities/memberships${qs({ issuer, subject })}`),
   identitiesByEmail: (email: string) => api<IdentityRef[]>(`/identities${qs({ email })}`),

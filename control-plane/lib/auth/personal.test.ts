@@ -70,7 +70,11 @@ describe("ensurePersonalTenant", () => {
   it("asks the gateway for a personal tenant only, and writes nothing to the user", async () => {
     const { deps, query, provisionIdentity } = makeDeps([{ providerId: "openbao", accountId: "s1" }]);
     expect(await ensurePersonalTenant("u1", deps)).toBe(true);
-    expect(provisionIdentity).toHaveBeenCalledWith({ issuer: ISSUER, subject: "s1", email: "a@x", personal_only: true });
+    // The audit log names the person themself for a sign-in.
+    expect(provisionIdentity).toHaveBeenCalledWith({ issuer: ISSUER, subject: "s1", email: "a@x", personal_only: true }, { auditActor: "a@x" });
+    // And the administrator who approved the account, when that is what made it.
+    await ensurePersonalTenant("u1", deps, "admin@x");
+    expect(provisionIdentity).toHaveBeenLastCalledWith(expect.anything(), { auditActor: "admin@x" });
     // The tenant the person was linked to stays theirs: no write at all.
     expect(writes(query)).toEqual([]);
   });

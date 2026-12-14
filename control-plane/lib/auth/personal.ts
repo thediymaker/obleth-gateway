@@ -29,7 +29,7 @@ export interface PersonalDeps {
 function defaultDeps(): PersonalDeps {
   return {
     query: (sql, params) => getDb().query(sql, params),
-    provisionIdentity: (body) => accounts.provisionIdentity(body),
+    provisionIdentity: (body, opts) => accounts.provisionIdentity(body, opts),
     providers: oidcProviders(),
   };
 }
@@ -115,8 +115,11 @@ function nothingToDo(err: unknown): boolean {
  * in at the provider is not approval. The user's row is never written: the
  * tenant they were linked to stays theirs. Never throws; answers whether a
  * personal tenant exists.
+ *
+ * `actor` is who the audit log names when a tenant is made: the administrator
+ * who approved the account, or the person themself when they sign in.
  */
-export async function ensurePersonalTenant(userId: string, deps?: PersonalDeps): Promise<boolean> {
+export async function ensurePersonalTenant(userId: string, deps?: PersonalDeps, actor?: string): Promise<boolean> {
   try {
     const d = deps ?? defaultDeps();
     const identity = await userIdentity(userId, d);
@@ -126,7 +129,7 @@ export async function ensurePersonalTenant(userId: string, deps?: PersonalDeps):
     if (!email || rows[0]?.status !== "active") return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      d.provisionIdentity({ ...identity, email, personal_only: true }),
+      d.provisionIdentity({ ...identity, email, personal_only: true }, { auditActor: actor ?? email }),
       new Promise<never>((_, rej) => {
         timer = setTimeout(() => rej(new Error("provisionIdentity timed out")), 5000);
       }),

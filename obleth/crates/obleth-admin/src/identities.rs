@@ -101,21 +101,25 @@ pub(crate) async fn provision_identity(
             },
         )
         .await?;
-    // Audited before the cache push: the rows are committed even if the push fails.
-    state
-        .store
-        .record_audit(
-            &audit_actor(&headers),
-            "provision_identity",
-            "tenant",
-            &provisioned.resolved.tenant_id.to_string(),
-            serde_json::json!({
-                "issuer": cfg.issuer, "subject": subject, "rehome": body.rehome,
-                "tenant_created": provisioned.tenant_created,
-                "key_created": provisioned.key_created,
-            }),
-        )
-        .await?;
+    // Audited before the cache push: the rows are committed even if the push
+    // fails. Only when something was made or moved: a dashboard asks on every
+    // sign-in, and an entry per sign-in would bury the ones that matter.
+    if provisioned.tenant_created || provisioned.key_created || body.rehome {
+        state
+            .store
+            .record_audit(
+                &audit_actor(&headers),
+                "provision_identity",
+                "tenant",
+                &provisioned.resolved.tenant_id.to_string(),
+                serde_json::json!({
+                    "issuer": cfg.issuer, "subject": subject, "rehome": body.rehome,
+                    "tenant_created": provisioned.tenant_created,
+                    "key_created": provisioned.key_created,
+                }),
+            )
+            .await?;
+    }
     push_key(&state, &provisioned.hash, &provisioned.resolved).await?;
     Ok(Json(ProvisionedIdentityOut {
         tenant_id: provisioned.resolved.tenant_id,
@@ -336,6 +340,24 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(j[0]["role"], "owner");
         assert_eq!(j[0]["kind"], "personal");
+
+        // Asking again makes nothing and records nothing: a dashboard asks on
+        // every sign-in.
+        let again =
+            serde_json::json!({"issuer": "https://iss.example", "subject": sub, "email": email});
+        let (st, j) = call(&app, "POST", "/api/v1/identities", Some(again), true).await;
+        assert_eq!(st, StatusCode::OK, "{j}");
+        assert_eq!(j["tenant_created"], false);
+        let recorded = store
+            .list_audit_filtered(&obleth_store::AuditFilter {
+                actions: Some(vec!["provision_identity".into()]),
+                entity_id: Some(tenant_id.to_string()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(recorded.len(), 1, "one entry for the tenant that was made");
 
         store.delete_tenant(tenant_id).await.ok();
     }

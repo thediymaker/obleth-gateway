@@ -93,7 +93,7 @@ export async function assignUserAction(input: {
     const res = changeResult(await assignUser(p.id, p.role));
     if (!res.ok) return res;
     // Approved: the personal tenant the sign-in did not make while they waited.
-    await ensurePersonalTenant(p.id);
+    await ensurePersonalTenant(p.id, undefined, caller.email);
     if (!p.tenants) return res;
     try {
       await syncTenants(p.id, p.tenants, new Set(p.known ?? []), caller.email);
@@ -115,7 +115,7 @@ export async function setUserStatusAction(id: string, status: "active" | "pendin
     const p = statusSchema.parse({ id, status });
     if (p.status !== "active" && p.id === caller.id) return { ok: false, error: SELF_REFUSAL };
     const res = changeResult(await setUserStatus(p.id, p.status));
-    if (res.ok && p.status === "active") await ensurePersonalTenant(p.id);
+    if (res.ok && p.status === "active") await ensurePersonalTenant(p.id, undefined, caller.email);
     return res;
   } catch (e) {
     return actionError(e);
