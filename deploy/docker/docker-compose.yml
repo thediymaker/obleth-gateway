@@ -374,6 +374,9 @@ services:
       TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
       DASHBOARD_ADMIN_EMAIL: ${DASHBOARD_ADMIN_EMAIL:-admin@example.com}
       OIDC_PROVIDERS: ${OIDC_PROVIDERS:-}
+      # true: a first sign-in through a provider is approved as its account is
+      # made, with no wait for an administrator. Accounts made before stay as they are.
+      OIDC_AUTO_APPROVE: ${OIDC_AUTO_APPROVE:-false}
     ports: ["3002:3000"]
     depends_on:
       obleth: { condition: service_started }

@@ -268,7 +268,8 @@ toggles in `values.yaml`, on by sensible defaults.
   `REDIS_PASSWORD`;
   `controlPlane.existingSecret` must carry `DASHBOARD_PASSWORD`,
   `DASHBOARD_SESSION_SECRET`, `DATABASE_URL`, and (for the break-glass admin and
-  SSO) `DASHBOARD_ADMIN_EMAIL`, `BETTER_AUTH_URL`, `OIDC_PROVIDERS`. See
+  SSO) `DASHBOARD_ADMIN_EMAIL`, `BETTER_AUTH_URL`, `OIDC_PROVIDERS` and,
+  to skip the approval step, `OIDC_AUTO_APPROVE`. See
   [`values-production.yaml`](obleth/examples/values-production.yaml).
 - **Spread + disruption protection.** `affinity.antiAffinity` (`soft`/`hard`)
   spreads obleth replicas across nodes; `podDisruptionBudget` keeps a minimum
@@ -602,7 +603,8 @@ the full dashboard.
 With `controlPlane.existingSecret` set, the chart renders **no** control-plane
 Secret, so the pre-created Secret must carry every key: `DASHBOARD_PASSWORD`,
 `DASHBOARD_SESSION_SECRET`, `DATABASE_URL`, `DASHBOARD_ADMIN_EMAIL`,
-`BETTER_AUTH_URL`, and `OIDC_PROVIDERS`. `DASHBOARD_SESSION_SECRET` is reused as
+`BETTER_AUTH_URL`, and `OIDC_PROVIDERS` (plus `OIDC_AUTO_APPROVE: "true"` if
+first sign-ins should not wait for approval). `DASHBOARD_SESSION_SECRET` is reused as
 `BETTER_AUTH_SECRET` when the latter is absent. See
 [`values-production.yaml`](obleth/examples/values-production.yaml).
 

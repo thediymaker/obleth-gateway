@@ -735,7 +735,9 @@ controlPlane:
   #                        default body credentials.
   # See deploy/k8s/README.md for the full explanation of each.
   oidcProviders: ""   # e.g. '[{"providerId":"dex","displayName":"Dev SSO (Dex)","discoveryUrl":"...","clientId":"...","clientSecret":"...","scopes":["openid","email","profile"]}]'
-  # true: OIDC sign-ins become active users at once (no admin approval step).
+  # true: a first sign-in through a provider is approved as its account is
+  # made (no wait for an administrator). Accounts made before stay as they are,
+  # and access an administrator takes away is not given back by signing in again.
   oidcAutoApprove: false
   resources:
     requests: { cpu: "100m", memory: "256Mi" }
