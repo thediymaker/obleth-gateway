@@ -3,8 +3,8 @@
 //! Replicas the provisioner launched for a model share load with each other
 //! and with the model's own `api_base` (see
 //! [`obleth_config::serving_upstreams`]). This module counts the requests
-//! this gateway process has in flight at each upstream and orders a
-//! request's targets by it:
+//! this gateway process has in flight for each model at each upstream and
+//! orders a request's targets by it:
 //!
 //! - a conversation goes back to the upstream it hashes to, so that server's
 //!   prompt cache stays warm, unless that upstream is full or a good deal
@@ -18,8 +18,12 @@
 //! upstream may still refuse a request for its length. The request then goes
 //! on to one that holds more ([`holds_more_after`]).
 //!
-//! The counts are this process's own. Several gateway replicas each see their
-//! share of a model's traffic, and each spreads that share the same way.
+//! The counts are a model's own: several models may be served behind one
+//! address (a router or an ingress in front of them all), and what the others
+//! have in flight there says nothing about how busy this model's servers are.
+//!
+//! The counts are also this process's own. Several gateway replicas each see
+//! their share of a model's traffic, and each spreads that share the same way.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -37,15 +41,17 @@ const PROMPT_MARGIN_DEN: u64 = 2;
 /// this.
 const HOME_SLACK: f64 = 0.25;
 
-/// Requests in flight per upstream base URL, in this gateway process.
+/// Requests in flight per model and upstream base URL, in this gateway
+/// process.
 #[derive(Clone, Default)]
 pub struct UpstreamLoad {
-    in_flight: Arc<Mutex<HashMap<String, usize>>>,
+    in_flight: Arc<Mutex<HashMap<String, HashMap<String, usize>>>>,
 }
 
-/// One request counted against an upstream until dropped.
+/// One request counted against a model's upstream until dropped.
 pub struct Held {
     load: UpstreamLoad,
+    model: String,
     base: String,
 }
 
@@ -54,41 +60,54 @@ impl Drop for Held {
         let Ok(mut map) = self.load.in_flight.lock() else {
             return;
         };
-        if let Some(n) = map.get_mut(&self.base) {
+        let Some(bases) = map.get_mut(&self.model) else {
+            return;
+        };
+        if let Some(n) = bases.get_mut(&self.base) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                map.remove(&self.base);
+                bases.remove(&self.base);
             }
+        }
+        if bases.is_empty() {
+            map.remove(&self.model);
         }
     }
 }
 
 impl UpstreamLoad {
-    /// Count one request against `base` until the returned value is dropped.
-    pub fn hold(&self, base: &str) -> Held {
+    /// Count one request of `model` against `base` until the returned value
+    /// is dropped.
+    pub fn hold(&self, model: &str, base: &str) -> Held {
         if let Ok(mut map) = self.in_flight.lock() {
-            *map.entry(base.to_string()).or_insert(0) += 1;
+            *map.entry(model.to_string())
+                .or_default()
+                .entry(base.to_string())
+                .or_insert(0) += 1;
         }
         Held {
             load: self.clone(),
+            model: model.to_string(),
             base: base.to_string(),
         }
     }
 
-    fn in_flight(&self, base: &str) -> usize {
+    fn in_flight(&self, model: &str, base: &str) -> usize {
         self.in_flight
             .lock()
             .ok()
-            .and_then(|map| map.get(base).copied())
+            .and_then(|map| map.get(model)?.get(base).copied())
             .unwrap_or(0)
     }
 
-    /// Put a request's targets in the order to try them. `pool` is the
-    /// model's pool size, from which its own `api_base` takes what the
-    /// launched replicas do not; `session` is the conversation, empty when
-    /// the request has none; `prompt_tokens` is the prompt's estimate.
+    /// Put the targets of a request for `model` in the order to try them.
+    /// `pool` is the model's pool size, from which its own `api_base` takes
+    /// what the launched replicas do not; `session` is the conversation,
+    /// empty when the request has none; `prompt_tokens` is the prompt's
+    /// estimate.
     pub fn order(
         &self,
+        model: &str,
         targets: &mut [UpstreamTarget],
         pool: Option<usize>,
         session: &str,
@@ -99,7 +118,7 @@ impl UpstreamLoad {
             pool,
             session,
             prompt_tokens,
-            |base| self.in_flight(base),
+            |base| self.in_flight(model, base),
             &mut time_seeded(),
         );
     }
@@ -438,13 +457,26 @@ mod tests {
     #[test]
     fn a_held_request_is_counted_until_it_is_dropped() {
         let load = UpstreamLoad::default();
-        let first = load.hold("a");
-        let second = load.hold("a");
-        assert_eq!(load.in_flight("a"), 2);
+        let first = load.hold("m", "a");
+        let second = load.hold("m", "a");
+        assert_eq!(load.in_flight("m", "a"), 2);
         drop(first);
-        assert_eq!(load.in_flight("a"), 1);
+        assert_eq!(load.in_flight("m", "a"), 1);
         drop(second);
-        assert_eq!(load.in_flight("a"), 0);
+        assert_eq!(load.in_flight("m", "a"), 0);
         assert!(load.in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_models_requests_at_the_same_address_do_not_count() {
+        // One address in front of every model: the other models' traffic
+        // there must not make this model's own servers look busy.
+        let load = UpstreamLoad::default();
+        let _others: Vec<Held> = (0..500).map(|_| load.hold("other", "base")).collect();
+        let _own: Vec<Held> = (0..8).map(|_| load.hold("m", "a")).collect();
+        assert_eq!(load.in_flight("m", "base"), 0);
+        let mut targets = vec![target("base", true, None), target("a", false, Some(16))];
+        load.order("m", &mut targets, Some(112), "", 0);
+        assert_eq!(bases(&targets), ["base", "a"]);
     }
 }

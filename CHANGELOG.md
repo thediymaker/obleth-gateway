@@ -4,6 +4,12 @@ The release workflow uses the matching `## vX.Y.Z` section below as the GitHub
 Release notes. Add a section here when cutting a release; if none exists, the
 workflow falls back to auto-generated notes.
 
+## Unreleased
+
+**Fixes**
+
+- **A model's launched replicas no longer take nearly all of its traffic when its own address also serves other models.** Requests in flight were counted per upstream address, so a model behind an address shared with other models (a router or an ingress in front of them all) looked as busy as all of them together, and each request went to a launched replica first. The launched replicas queued while the model's own servers stood idle, and an autoscaler watching those servers did not add any. Requests in flight are now counted per model at each address.
+
 ## v2.15.0
 
 A release of fixes from a pass over the whole product: requests in parallel can no longer pass a budget together, the Fairshare pages show one whole-slot share everywhere and hold still under the pointer, Auto routing says when its classifier timed out and no longer caches that for five minutes, Verdicts answer on Qwen3-style thinking models, and a boon's prompt section joins the request's system message instead of adding a second one. Refusals for access hours, tenant status and the model list are recorded under Reports › Key access › Refused. Code snippets show the gateway's public address, Add tenant starts a new group, the chart's compressor schedules on a small cluster, and dashboard pages no longer fail to hydrate for a viewer outside UTC. Batches gains a Usage tab, and the work waiting at the gateway for each model is exported for autoscalers. A person can now be in several tenants, as a member who sees only the keys they made or as a manager who sees every key and decides who is in the tenant.

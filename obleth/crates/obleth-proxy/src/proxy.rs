@@ -1858,9 +1858,15 @@ async fn run_pipeline(
             .effective_cap(&r.model_name)
             .or(r.max_in_flight.filter(|c| *c > 0))
     });
-    state
-        .upstream_load
-        .order(&mut targets, pool, &req_meta.session_id, est.input_tokens);
+    // Counted per model: one address may be in front of many models.
+    let load_model = route.as_deref().map_or("", |r| r.model_name.as_str());
+    state.upstream_load.order(
+        load_model,
+        &mut targets,
+        pool,
+        &req_meta.session_id,
+        est.input_tokens,
+    );
 
     // The JSON body is rebuilt once and replayed on each attempt/endpoint.
     // Multipart bodies cannot be replayed, so they get a single attempt against
@@ -1924,7 +1930,7 @@ async fn run_pipeline(
         if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
             continue;
         }
-        at_target = Some(state.upstream_load.hold(&target.base));
+        at_target = Some(state.upstream_load.hold(load_model, &target.base));
         let url = build_upstream_url(&target.base, &path, &query);
         last_url = url.clone();
         // Base budget = configured retries + 1. Plus one extra slot reserved for
