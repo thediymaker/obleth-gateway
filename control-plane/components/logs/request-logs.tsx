@@ -13,9 +13,10 @@ import { classLabel, classSide, failureReason, SIDE_PHRASE } from "@/lib/failure
 import type { UsageLogEntry, UsageLogFacets, UsageLogHistogram } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
 import { readFailed, readProblem } from "@/components/ui/read-state";
-import { clock, compact, dateLabel, dateTime, formatMs, formatNumber, fullDateTime, money, whenLogged } from "@/lib/format";
+import { clock, compact, dateLabel, dateTime, formatMs, formatNumber, fullDateTime, money, plural, whenLogged } from "@/lib/format";
 import { Segmented } from "@/components/ui/segmented";
 import { SearchBox } from "@/components/ui/search-box";
+import { useMounted } from "@/lib/use-mounted";
 
 const PAGE = 50;
 const LIVE_MS = 5_000;
@@ -74,7 +75,7 @@ function Strip({ buckets, bucketMs, split, loading, onZoom }: { buckets: Histogr
       <div
         ref={box}
         role="img"
-        aria-label={`${buckets.reduce((n, b) => n + b.requests, 0)} requests, ${buckets.reduce((n, b) => n + b.errors, 0)} failed`}
+        aria-label={`${plural(buckets.reduce((n, b) => n + b.requests, 0), "request")}, ${buckets.reduce((n, b) => n + b.errors, 0)} failed`}
         className="relative flex h-16 cursor-crosshair select-none items-end gap-px"
         onPointerDown={(e) => { if (buckets.length) { (e.target as HTMLElement).setPointerCapture?.(e.pointerId); const i = indexAt(e.clientX); setDrag({ a: i, b: i }); } }}
         onPointerMove={(e) => { if (drag) setDrag({ ...drag, b: indexAt(e.clientX) }); }}
@@ -89,7 +90,7 @@ function Strip({ buckets, bucketMs, split, loading, onZoom }: { buckets: Histogr
           const caller = b.errors - platform;
           const failed = !b.errors ? "" : split ? `, ${b.errors} failed (${platform} on the platform, ${caller} from callers)` : `, ${b.errors} failed`;
           return (
-            <div key={b.bucket_ms} title={`${fullDateTime(b.bucket_ms)} · ${b.requests} requests${failed}`} className={cn("flex h-full flex-1 flex-col justify-end", i >= lo && i <= hi && "bg-muted/60")}>
+            <div key={b.bucket_ms} title={`${fullDateTime(b.bucket_ms)} · ${plural(b.requests, "request")}${failed}`} className={cn("flex h-full flex-1 flex-col justify-end", i >= lo && i <= hi && "bg-muted/60")}>
               <span className="block rounded-t-[1px] bg-foreground" style={{ height: `${(platform / max) * 100}%` }} />
               <span className="block bg-muted-foreground" style={{ height: `${(caller / max) * 100}%` }} />
               <span className={cn("block", split ? "bg-muted-foreground/35" : "bg-muted-foreground/60")} style={{ height: `${((b.requests - b.errors) / max) * 100}%` }} />
@@ -113,12 +114,12 @@ const RELATIVE_MS = 3_600_000;
  * enough to show a relative time (`now` is passed to those alone), and a
  * keystroke in the search re-renders none.
  */
-const Row = memo(function Row({ row, selected, onOpen, now }: { row: UsageLogEntry; selected: boolean; onOpen: (id: string) => void; now?: number }) {
+const Row = memo(function Row({ row, selected, onOpen, now }: { row: UsageLogEntry; selected: boolean; onOpen: (row: UsageLogEntry) => void; now?: number }) {
   const failed = isFailure(row);
   const t = timeSplit(row);
   const pct = (ms: number) => `${t.total ? (ms / t.total) * 100 : 0}%`;
   return (
-    <tr onClick={() => onOpen(row.request_id)} className={cn("cursor-pointer border-t border-border/70 transition-colors hover:bg-muted/30", selected && "bg-secondary")}>
+    <tr onClick={() => onOpen(row)} className={cn("cursor-pointer border-t border-border/70 transition-colors hover:bg-muted/30", selected && "bg-secondary")}>
       <td className="whitespace-nowrap py-2 pl-[18px] pr-3 font-mono text-[12px] text-muted-foreground" title={fullDateTime(row.ts_ms)}>{whenLogged(row.ts_ms, now ?? Date.now())}</td>
       <td className="max-w-[18rem] py-2 pr-3">
         <span className="flex min-w-0 items-center gap-2">
@@ -175,11 +176,15 @@ export function RequestLogs({
   const [pinnedAt, setPinnedAt] = useState(() => Date.now());
   const [older, setOlder] = useState<UsageLogEntry[]>([]);
   const [loadingOlder, setLoadingOlder] = useState(false);
-  const [openId, setOpenId] = useState<string | null>(initialRequestId ?? null);
+  // The open request is the row itself, not a place in the list: the list
+  // moves on, and the panel stays open on a request that has left it.
+  const [open, setOpen] = useState<UsageLogEntry | null>(null);
+  const linked = useRef(initialRequestId);
   const [draft, setDraft] = useState("");
   const [searchNote, setSearchNote] = useState<string | null>(null);
   const [views, setViews] = useState<SavedView[]>([]);
   const [naming, setNaming] = useState<string | null>(null);
+  const mounted = useMounted();
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => setViews(loadViews()), []);
@@ -197,12 +202,22 @@ export function RequestLogs({
   // Live, the window slides with every poll; paused, it stays where it was
   // when paused, so paging back through history stays put.
   const rangeAt = live ? undefined : pinnedAt;
+  // An open request holds the list still: each poll would move its row down
+  // the page, and on a busy gateway off it. Closing the panel resumes.
   const head = useQuery({
     queryKey: ["request-logs", filters, rangeAt],
     queryFn: () => getJson<UsageLogEntry[]>(`/api/live/usage/logs?${logParams(filters, windowRange(filters, rangeAt ?? Date.now()), { limit: PAGE })}`),
-    refetchInterval: live ? LIVE_MS : false,
+    refetchInterval: live && !open ? LIVE_MS : false,
     placeholderData: keepPreviousData,
   });
+  // A link's request opens when its row arrives.
+  useEffect(() => {
+    const row = linked.current && head.data?.find((r) => r.request_id === linked.current);
+    if (row) {
+      linked.current = undefined;
+      setOpen(row);
+    }
+  }, [head.data]);
   const bucketMs = bucketFor(filters, rangeAt ?? now);
   const histogram = useQuery({
     queryKey: ["request-logs-histogram", filters, rangeAt, bucketMs],
@@ -270,31 +285,33 @@ export function RequestLogs({
     const { patch: p, unknown, tooBroad } = parseSearch(draft, { tenants, keys, models });
     if (Object.keys(p).length) patch(withPatterns(filters, p));
     const notes = [
-      ...(unknown.length ? [`Didn't recognise ${unknown.join(", ")}. Try model:, team:, key:, status:, fault: (platform or caller), class: (such as capacity), type: or session:, with * for any characters (key:jlee379*).`] : []),
+      ...(unknown.length ? [`Didn't recognise ${unknown.join(", ")}. Try model:, team:, key:, status:, fault: (platform or caller), class: (such as capacity), type: or session:, with * for any characters (key:jdoe*).`] : []),
       ...(tooBroad.length ? [`${tooBroad.join(", ")} matches more than ${MAX_MATCHES}. Narrow it down.`] : []),
     ];
     setSearchNote(notes.length ? notes.join(" ") : null);
     if (!notes.length) setDraft("");
   }
 
-  const openIndex = rows.findIndex((r) => r.request_id === openId);
-  const open = openIndex >= 0 ? rows[openIndex] : null;
+  // Where the open request is in the list, or -1 once it has left: the panel
+  // then keeps the row it was opened with, and has no neighbours to step to.
+  const openIndex = open ? rows.findIndex((r) => r.request_id === open.request_id) : -1;
   const step = useCallback((dir: -1 | 1) => {
-    setOpenId((id) => {
-      const i = rows.findIndex((r) => r.request_id === id);
-      const next = rows[i + dir];
-      return next ? next.request_id : id;
+    setOpen((row) => {
+      const i = row ? rows.findIndex((r) => r.request_id === row.request_id) : -1;
+      return (i >= 0 && rows[i + dir]) || row;
     });
   }, [rows]);
 
   const tenantName = useMemo(() => new Map(tenants.map((t) => [t.id, t.name])), [tenants]);
   const teamOptions = useMemo(() => tenants.map((t) => ({ value: t.id, label: t.name })), [tenants]);
   const modelOptions = useMemo(() => models.map((m) => ({ value: m, label: m })), [models]);
-  // Up to 500 keys of the chosen teams, built when the team or the key list changes.
+  // Every key of the chosen teams (every key there is when none is chosen),
+  // built when the team or the key list changes. The menu draws the first
+  // hundred and its filter box searches them all.
   const keyOptions = useMemo(() => {
     const chosen = listOf(filters.tenantId);
     const teamKeys = chosen.length ? keys.filter((k) => chosen.includes(k.tenantId)) : keys;
-    return teamKeys.slice(0, 500).map((k) => ({ value: k.id, label: `${k.name || k.prefix}`, hint: chosen.length === 1 ? k.prefix : `${k.prefix} · ${tenantName.get(k.tenantId) ?? ""}` }));
+    return teamKeys.map((k) => ({ value: k.id, label: `${k.name || k.prefix}`, hint: chosen.length === 1 ? k.prefix : `${k.prefix} · ${tenantName.get(k.tenantId) ?? ""}` }));
   }, [filters.tenantId, keys, tenantName]);
   // A `*` search's list shows in its menu as one choice: the pattern and its count.
   const listOption = (field: "model" | "tenantId" | "keyId", noun: string) => {
@@ -318,7 +335,7 @@ export function RequestLogs({
         <div className="min-w-0">
           <h1 className="text-[26px] font-semibold tracking-tight">Request logs</h1>
           <p className="mt-1 text-[13px] text-muted-foreground">
-            {readFailed(histogram) ? readProblem(histogram, "the request count") : histogram.isLoading ? "Counting…" : `${formatNumber(total)} requests ${winLabel}${total ? ` · ${((failedCount / total) * 100).toFixed(1)}% failed` : ""}${total && failedCount && split ? `, ${((platformCount / total) * 100).toFixed(1)}% ${SIDE_PHRASE.platform}` : ""}`}
+            {readFailed(histogram) ? readProblem(histogram, "the request count") : histogram.isLoading ? "Counting…" : `${plural(total, "request")} ${winLabel}${total ? ` · ${((failedCount / total) * 100).toFixed(1)}% failed` : ""}${total && failedCount && split ? `, ${((platformCount / total) * 100).toFixed(1)}% ${SIDE_PHRASE.platform}` : ""}`}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -402,7 +419,7 @@ export function RequestLogs({
       </div>
 
       <Strip
-        buckets={buckets}
+        buckets={mounted ? buckets : []}
         bucketMs={histogram.data?.bucket_ms ?? bucketMs}
         split={split}
         loading={histogram.isLoading}
@@ -434,7 +451,7 @@ export function RequestLogs({
               </tr>
             </thead>
             <tbody>
-              {rows.map((r) => <Row key={r.request_id} row={r} selected={r.request_id === openId} onOpen={setOpenId} now={now - r.ts_ms < RELATIVE_MS ? now : undefined} />)}
+              {rows.map((r) => <Row key={r.request_id} row={r} selected={r.request_id === open?.request_id} onOpen={setOpen} now={now - r.ts_ms < RELATIVE_MS ? now : undefined} />)}
             </tbody>
           </table>
         </div>
@@ -453,11 +470,11 @@ export function RequestLogs({
 
       {open && (
         <RequestPanel
-          row={open}
-          onClose={() => setOpenId(null)}
+          row={rows[openIndex] ?? open}
+          onClose={() => setOpen(null)}
           onStep={step}
-          canStep={{ newer: openIndex > 0, older: openIndex < rows.length - 1 }}
-          onFilter={(p) => { setOpenId(null); patch(p); }}
+          canStep={{ newer: openIndex > 0, older: openIndex >= 0 && openIndex < rows.length - 1 }}
+          onFilter={(p) => { setOpen(null); patch(p); }}
         />
       )}
     </div>

@@ -13,5 +13,5 @@ export default async function DeploymentsPage({ searchParams }: { searchParams: 
   // the list reads them when that tab is opened. The 24 h request counts load
   // in the browser, so the page doesn't wait on ClickHouse.
   const [data, recipes] = await Promise.all([loadDeployments(), onRecipes ? loadRecipeCards() : Promise.resolve(undefined)]);
-  return <DeploymentsList initial={data} recipes={recipes} tab={onRecipes ? "recipes" : "deployments"} slurmSheet={slurm === "1"} />;
+  return <DeploymentsList initial={data} recipes={recipes} tab={onRecipes ? "recipes" : "deployments"} slurmSheet={slurm} />;
 }

@@ -28,6 +28,12 @@ export interface CompressionPolicy {
 
 export interface Tenant {
   id: string;
+  /**
+   * `personal` for the tenant made for one person at sign-in, which has one
+   * owner and takes no other members. Optional so data from an older gateway
+   * still reads (as `standard`).
+   */
+  kind?: "standard" | "personal";
   name: string;
   fairshare_group: string;
   weight: number;
@@ -359,6 +365,10 @@ export interface ModelEndpoint {
    * `endpoints` source. Null uses the model's per-replica value.
    */
   max_in_flight?: number | null;
+  /** The provisioner registered it for a replica it launched. */
+  launched?: boolean;
+  /** Tokens this endpoint holds, when that is less than the model's. */
+  context_window?: number | null;
   health_status: string;
   consecutive_failures: number;
   alert_state: string;
@@ -460,6 +470,8 @@ export interface CapacityServicesView {
 export interface ManagedModelSpec {
   model_id: string;
   enabled: boolean;
+  // The Slurm cluster the deployment runs on. Absent from older gateways.
+  cluster?: string;
   partition: string;
   gres: string;
   nodes: number;
@@ -502,6 +514,9 @@ export interface ManagedModelSpec {
 }
 
 export interface PutManagedModel {
+  /** The Slurm cluster to run on. Left out, the deployment stays on its
+   *  cluster, or goes to the only one there is. */
+  cluster?: string;
   enabled?: boolean;
   partition: string;
   gres?: string;
@@ -558,6 +573,10 @@ export type ClusterResources = {
   qos: string[];
   /** The Slurm user's associations; `partition` null covers every partition. Absent from older gateways. */
   associations?: { account: string; partition: string | null; qos: string[]; user?: string | null }[];
+  /** What Slurm says about each QoS: the QoS whose jobs may preempt it, the
+   *  seconds of warning a preempted job gets, and its longest time limit in
+   *  minutes. Absent when the cluster doesn't list them, and from older gateways. */
+  qos_info?: { name: string; preempted_by: string[]; grace_secs?: number; max_wall_mins?: number }[];
   /** Why some or all of the cluster couldn't be read, as a sentence; null when
    *  every read worked. Absent from older gateways. */
   error?: string | null;
@@ -568,6 +587,8 @@ export type ClusterResources = {
 export interface ModelReplica {
   id: string;
   model_id: string;
+  // The Slurm cluster the job was submitted to. Absent from older gateways.
+  cluster?: string;
   slurm_job_id: string;
   nodes: string | null;
   endpoint_id: string | null;
@@ -597,6 +618,8 @@ export interface DeploymentLaunch {
   id: string;
   model_id: string;
   model_name: string;
+  // The Slurm cluster the job was submitted to. Absent from older gateways.
+  cluster?: string;
   recipe_id: string | null;
   slurm_job_id: string;
   // Managed spec as submitted.
@@ -843,7 +866,7 @@ export interface KeyRejectionAgg {
   key_name: string;
   tenant_id: string;
   tenant_name: string;
-  /** `disabled` or `ip_not_allowed`. */
+  /** `disabled`, `ip_not_allowed`, `tenant_inactive`, `outside_hours` or `model_not_allowed`. */
   reason: string;
   client_ip: string;
   client_country: string;
@@ -1163,7 +1186,7 @@ export interface KeyPrefixView {
  */
 export interface NamedNetwork {
   name: string;
-  /** Canonical ranges (`10.139.0.0/16`), in the order given. */
+  /** Canonical ranges (`10.30.0.0/16`), in the order given. */
   ranges: string[];
   /** The organisation's own network. Changes no check; apps can treat use from here as expected. */
   ours: boolean;
@@ -1602,9 +1625,40 @@ export interface UpdateAlertSettings {
   email?: UpdateEmailSettings | null;
 }
 
-// Masked view of the system-wide Slurm settings. The JWT is never returned;
-// presence + last 4 chars are surfaced instead.
-export interface SlurmSettingsView {
+// Whether the provisioner process is running, and which build it is.
+export interface ProvisionerView {
+  // Seconds since the provisioner last polled, or null if never seen since the
+  // gateway started. `running` is true within the freshness window.
+  last_seen_secs: number | null;
+  running: boolean;
+  // Build identity the provisioner last reported (it ships as its own image, so
+  // it can drift from the gateway version). Null until it has reported.
+  version: string | null;
+  git_sha: string | null;
+  built_at: string | null;
+}
+
+/** Every Slurm cluster, as the gateway lists them. */
+export interface SlurmClustersResponse {
+  clusters: Omit<SlurmClusterView, "provisioner_last_seen_secs" | "provisioner_running" | "provisioner_version" | "provisioner_git_sha" | "provisioner_built_at">[];
+  provisioner: ProvisionerView;
+}
+
+/** Every Slurm cluster, each carrying the provisioner's state, and that state on its own. */
+export interface SlurmClusters {
+  clusters: SlurmClusterView[];
+  provisioner: ProvisionerView;
+}
+
+// Masked view of one Slurm cluster. The JWT is never returned; presence +
+// last 4 chars are surfaced instead. The provisioner_last_seen_secs,
+// provisioner_running and build fields are the one provisioner's, copied onto
+// each cluster by the client.
+export interface SlurmClusterView {
+  // What deployments and replicas refer to the cluster by.
+  name: string;
+  // Deployments that run on the cluster.
+  deployments: number;
   enabled: boolean;
   slurmrestd_url: string;
   slurmrestd_api_version: string;
@@ -1615,7 +1669,7 @@ export interface SlurmSettingsView {
   // node names unreliably, these take DNS out of the loop (endpoints register by
   // IP). Echoed back in full so the form can render and edit them.
   node_aliases: NodeAlias[];
-  // Cluster-wide paths, setup lines and engine images recipes fill into jobs.
+  // The cluster's paths, setup lines and engine images recipes fill into jobs.
   cluster_defaults: ClusterDefaults;
   // Hugging Face token: never returned; presence + last 4 chars only.
   hf_token_set: boolean;
@@ -1629,7 +1683,7 @@ export interface SlurmSettingsView {
   provisioner_version: string | null;
   provisioner_git_sha: string | null;
   provisioner_built_at: string | null;
-  // Outcome of the provisioner's last reconcile tick ("ok" | "idle" | "error").
+  // Outcome of the provisioner's last reconcile tick on this cluster ("ok" | "idle" | "error").
   // provisioner_running only proves the process is alive; a provisioner can
   // poll green while every tick fails and replica state sits frozen. Null until
   // reported (or for an older provisioner that doesn't send it).
@@ -1881,6 +1935,16 @@ export interface RouteWeightsView {
   right_size?: boolean;
 }
 
+/// One intent-classifier call: answered, timed out (the keyword heuristic
+/// decided) or failed, how long it took, and the timeout it ran under.
+/// `cached`: from the classifier's cache (answers 5 minutes, failures 30 s).
+export interface ClassifierRunView {
+  outcome: "answered" | "timed_out" | "failed";
+  ms: number;
+  timeout_ms: number;
+  cached: boolean;
+}
+
 /// One `auto` routing decision, explained. The same shape is returned by
 /// `simulateRoute` and recorded in the `auto_route` span, so one component
 /// renders a hypothetical and a real decision alike.
@@ -1890,8 +1954,10 @@ export interface RouteExplainView {
   difficulty_source: IntentSource;
   tags: string[];
   tag_source: IntentSource;
-  /** Always 0 from a simulation: no classifier ran, so there is no timing. */
+  /** Milliseconds in the classifier; 0 when it was not asked. */
   classifier_ms: number;
+  /** How the classifier call went; absent when the classifier was not asked. */
+  classifier?: ClassifierRunView;
   tier_domains: string[];
   tier_floor: number;
   tier_floor_clamped: boolean;

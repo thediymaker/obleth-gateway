@@ -33,6 +33,10 @@ describe("evaluateTest", () => {
   it("tools warns when it answered but no tool call was recorded", () => {
     expect(evaluateTest("tools", { ok: true, content: "octopuses have 3 hearts" }, trace()).status).toBe("warn");
   });
+  it("does not claim no tool was called when the request was not traced", () => {
+    const result = evaluateTest("tools", { ok: true, content: "answer" }, trace({ traced: false }));
+    expect(result).toEqual({ status: "warn", detail: "answered; tool trace unavailable" });
+  });
   it("tools warns when the trace is unavailable", () => {
     expect(evaluateTest("tools", { ok: true, content: "answer" }, null).status).toBe("warn");
   });

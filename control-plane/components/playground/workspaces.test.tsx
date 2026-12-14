@@ -17,12 +17,12 @@ const models = [
   { model_name: "gamma", model_type: "chat", enabled: true, context_window: 8192, input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, tags: [] },
 ] as unknown as ModelRoute[];
 
-function lane(i: number, answer: string, metrics: { inputTokens: number; outputTokens: number; ttftMs: number; totalMs: number }) {
+function lane(i: number, answer: string, metrics: { inputTokens: number; outputTokens: number; ttftMs: number; totalMs: number }, extra: Record<string, unknown> = {}) {
   localStorage.setItem(`${KEY}:${i}`, JSON.stringify({
     activeTarget: null, targetStart: null,
     messages: [
       { id: `u${i}`, role: "user", content: "Which is faster?", promptId: "2:1:p" },
-      { id: `a${i}`, role: "assistant", content: answer, metrics, requestId: `req-${i}` },
+      { id: `a${i}`, role: "assistant", content: answer, metrics, requestId: `req-${i}`, ...extra },
     ],
   }));
 }
@@ -78,6 +78,23 @@ describe("UnifiedWorkspace", () => {
     expect(card("beta").textContent).toContain("Fewest tokens");
     expect(card("beta").textContent).toContain("Lowest cost");
     expect(card("beta").querySelector("a[href='/logs?requestId=req-1']")).not.toBeNull();
+  });
+
+  it("names the model Automatic routing chose, says how the request was read, and prices the answer by that model", async () => {
+    lane(0, "beta says", { inputTokens: 1000, outputTokens: 500, ttftMs: 300, totalMs: 1300 }, {
+      route: { model: "beta", why: "topics=coding+math; difficulty=2; from=classifier; candidates=3" },
+    });
+    await act(async () => {
+      root.render(<Harness initial={{ id: "s1", title: "t", mode: "compare", models: ["auto"], recipients: [0], generation: { systemPrompt: "" } }} />);
+    });
+    const answer = card("Automatic routing");
+    expect(answer.textContent).toContain("→ beta");
+    expect(answer.textContent).toContain("coding, math · difficulty 2 from the classifier · among 3 models");
+    // 1000 in × $1/M + 500 out × $2/M at beta's list price.
+    expect(answer.textContent).toContain("≈ $0.002");
+    // The dashboard's own requests are not traced: the link says where it goes.
+    const link = answer.querySelector<HTMLAnchorElement>("a[href='/logs?requestId=req-0']")!;
+    expect(link.textContent).toBe("Request log");
   });
 
   it("toggles who receives the next message from the Send to row", async () => {

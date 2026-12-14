@@ -9,6 +9,54 @@ struct GlobalCeiling {
     max_in_flight: usize,
 }
 
+/// The `app_settings` row that holds every Slurm cluster, as a JSON list.
+const SLURM_CLUSTERS_KEY: &str = crate::backup::SLURM_CLUSTERS_SETTING;
+
+fn decrypt_slurm_cluster(
+    mut cluster: obleth_config::SlurmSettings,
+) -> Result<obleth_config::SlurmSettings> {
+    if !cluster.slurm_jwt.is_empty() {
+        cluster.slurm_jwt = cipher().decrypt(&cluster.slurm_jwt)?;
+    }
+    if !cluster.hf_token.is_empty() {
+        cluster.hf_token = cipher().decrypt(&cluster.hf_token)?;
+    }
+    Ok(cluster)
+}
+
+/// Read the stored cluster list (tokens still encrypted) and hold its row
+/// lock until the transaction ends. The row is created empty when missing,
+/// so there is always a row to lock.
+async fn lock_slurm_clusters(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<Vec<obleth_config::SlurmSettings>> {
+    sqlx::query(
+        "insert into app_settings (key, value, updated_at) values ($1, '[]'::jsonb, now())
+         on conflict (key) do nothing",
+    )
+    .bind(SLURM_CLUSTERS_KEY)
+    .execute(&mut **tx)
+    .await?;
+    let stored: sqlx::types::Json<Vec<obleth_config::SlurmSettings>> =
+        sqlx::query_scalar("select value from app_settings where key = $1 for update")
+            .bind(SLURM_CLUSTERS_KEY)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(stored.0)
+}
+
+async fn write_slurm_clusters(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    clusters: &[obleth_config::SlurmSettings],
+) -> Result<()> {
+    sqlx::query("update app_settings set value = $2, updated_at = now() where key = $1")
+        .bind(SLURM_CLUSTERS_KEY)
+        .bind(sqlx::types::Json(clusters))
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
 impl Store {
     /// One `app_settings` row decoded as `T`, or `None` when it is unset.
     async fn get_setting<T>(&self, key: &str) -> Result<Option<T>>
@@ -217,37 +265,119 @@ impl Store {
         self.put_setting("usage_retention", settings).await
     }
 
-    /// Load the system-wide Slurm settings, or `None` if never configured. The
-    /// stored JWT and Hugging Face token are decrypted transparently
-    /// (legacy/empty values pass through).
-    pub async fn get_slurm_settings(&self) -> Result<Option<obleth_config::SlurmSettings>> {
-        let Some(mut settings) = self
-            .get_setting::<obleth_config::SlurmSettings>("slurm")
+    /// Every Slurm cluster, in the order they were added. The stored JWTs and
+    /// Hugging Face tokens are decrypted transparently (legacy/empty values
+    /// pass through).
+    pub async fn list_slurm_clusters(&self) -> Result<Vec<obleth_config::SlurmSettings>> {
+        let stored = self
+            .get_setting::<Vec<obleth_config::SlurmSettings>>(SLURM_CLUSTERS_KEY)
             .await?
-        else {
-            return Ok(None);
-        };
-        if !settings.slurm_jwt.is_empty() {
-            settings.slurm_jwt = cipher().decrypt(&settings.slurm_jwt)?;
-        }
-        if !settings.hf_token.is_empty() {
-            settings.hf_token = cipher().decrypt(&settings.hf_token)?;
-        }
-        Ok(Some(settings))
+            .unwrap_or_default();
+        stored.into_iter().map(decrypt_slurm_cluster).collect()
     }
 
-    /// Persist the system-wide Slurm settings. The JWT and Hugging Face token
-    /// are encrypted at rest with the same envelope cipher used for upstream
-    /// provider keys before they are written.
-    pub async fn put_slurm_settings(&self, settings: &obleth_config::SlurmSettings) -> Result<()> {
-        let mut to_store = settings.clone();
+    /// One Slurm cluster by name, or `None`.
+    pub async fn get_slurm_cluster(
+        &self,
+        name: &str,
+    ) -> Result<Option<obleth_config::SlurmSettings>> {
+        Ok(self
+            .list_slurm_clusters()
+            .await?
+            .into_iter()
+            .find(|c| c.name == name))
+    }
+
+    /// Add a cluster, or replace the one with the same name. The JWT and
+    /// Hugging Face token are encrypted at rest with the same envelope cipher
+    /// used for upstream provider keys before they are written.
+    pub async fn put_slurm_cluster(&self, cluster: &obleth_config::SlurmSettings) -> Result<()> {
+        let mut to_store = cluster.clone();
         if !to_store.slurm_jwt.is_empty() {
             to_store.slurm_jwt = cipher().encrypt(&to_store.slurm_jwt);
         }
         if !to_store.hf_token.is_empty() {
             to_store.hf_token = cipher().encrypt(&to_store.hf_token);
         }
-        self.put_setting("slurm", &to_store).await
+        self.edit_slurm_clusters(|clusters| {
+            match clusters.iter_mut().find(|c| c.name == to_store.name) {
+                Some(existing) => *existing = to_store,
+                None => clusters.push(to_store),
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Remove a cluster; `NotFound` when there is none by that name, and
+    /// `Conflict` while a deployment names it or a replica of it is not lost.
+    pub async fn delete_slurm_cluster(&self, name: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let mut clusters = lock_slurm_clusters(&mut tx).await?;
+        let Some(at) = clusters.iter().position(|c| c.name == name) else {
+            return Err(StoreError::NotFound);
+        };
+        let (deployments, replicas): (i64, i64) = sqlx::query_as(
+            "select (select count(*) from managed_models where cluster = $1),
+                    (select count(*) from model_replicas where cluster = $1 and state <> 'lost')",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+        if deployments > 0 || replicas > 0 {
+            return Err(StoreError::Conflict(format!(
+                "The cluster {name} is still in use: {deployments} deployment(s) run on it and \
+                 {replicas} replica(s) are recorded there. Move or delete the deployments and \
+                 wait for their jobs to end, then delete the cluster."
+            )));
+        }
+        clusters.remove(at);
+        write_slurm_clusters(&mut tx, &clusters).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Give a cluster a new name, carrying its deployments, replicas and
+    /// launch history with it. `NotFound` when there is no cluster `from`,
+    /// `Conflict` when `to` is taken.
+    pub async fn rename_slurm_cluster(&self, from: &str, to: &str) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let mut clusters = lock_slurm_clusters(&mut tx).await?;
+        if clusters.iter().any(|c| c.name == to) {
+            return Err(StoreError::Conflict(format!(
+                "There is already a cluster named {to}."
+            )));
+        }
+        let Some(cluster) = clusters.iter_mut().find(|c| c.name == from) else {
+            return Err(StoreError::NotFound);
+        };
+        cluster.name = to.to_string();
+        write_slurm_clusters(&mut tx, &clusters).await?;
+        for table in ["managed_models", "model_replicas", "deployment_launches"] {
+            sqlx::query(&format!(
+                "update {table} set cluster = $2 where cluster = $1"
+            ))
+            .bind(from)
+            .bind(to)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Change the stored cluster list under a row lock, so two saves of
+    /// different clusters cannot overwrite each other.
+    async fn edit_slurm_clusters(
+        &self,
+        edit: impl FnOnce(&mut Vec<obleth_config::SlurmSettings>) -> Result<()>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        let mut clusters = lock_slurm_clusters(&mut tx).await?;
+        edit(&mut clusters)?;
+        write_slurm_clusters(&mut tx, &clusters).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Load the persisted energy-accounting settings, or `None` if unset.
@@ -316,8 +446,8 @@ mod tests {
         store.put_named_networks(&before).await.expect("restore");
     }
 
-    #[tokio::test]
-    async fn slurm_settings_roundtrip() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn slurm_clusters_round_trip_and_keep_their_deployments_through_a_rename() {
         let Some(url) = crate::test_support::test_db_url() else {
             eprintln!("skipping: set OBLETH_TEST_DATABASE_URL to run");
             return;
@@ -325,8 +455,11 @@ mod tests {
         let _g = serial().lock().await;
         let store = Store::connect(&url).await.expect("connect");
         store.migrate().await.expect("migrate");
+        let tag = Uuid::new_v4().simple().to_string();
+        let (east, west) = (format!("east-{tag}"), format!("west-{tag}"));
 
         let settings = obleth_config::SlurmSettings {
+            name: east.clone(),
             enabled: true,
             slurmrestd_url: "http://slurm:6820".into(),
             slurmrestd_api_version: "v0.0.40".into(),
@@ -343,54 +476,116 @@ mod tests {
             },
             hf_token: "hf_secret_token".into(),
         };
-        store.put_slurm_settings(&settings).await.expect("put");
+        store.put_slurm_cluster(&settings).await.expect("put");
+        let other = obleth_config::SlurmSettings {
+            name: west.clone(),
+            ..Default::default()
+        };
+        store.put_slurm_cluster(&other).await.expect("put other");
 
-        // get round-trips the JWT back to plaintext
+        // A read round-trips the tokens back to plaintext, and a second
+        // cluster leaves the first as it was.
         let got = store
-            .get_slurm_settings()
+            .get_slurm_cluster(&east)
             .await
             .expect("get")
             .expect("present");
-        assert!(got.enabled);
-        assert_eq!(got.slurmrestd_url, settings.slurmrestd_url);
-        assert_eq!(got.slurm_user, settings.slurm_user);
-        assert_eq!(got.slurm_jwt, settings.slurm_jwt);
-        assert_eq!(got.node_aliases, settings.node_aliases);
-        assert_eq!(got.cluster_defaults, settings.cluster_defaults);
-        assert_eq!(got.hf_token, settings.hf_token);
+        assert_eq!(got, settings);
+        let names: Vec<String> = store
+            .list_slurm_clusters()
+            .await
+            .expect("list")
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        let at = |n: &String| names.iter().position(|x| x == n).expect("listed");
+        assert!(
+            at(&east) < at(&west),
+            "clusters keep the order they were added in"
+        );
 
-        // the JWT must be ciphertext at rest whenever a cipher is configured
+        // The tokens must be ciphertext at rest whenever a cipher is configured.
         let raw: sqlx::types::Json<serde_json::Value> =
-            sqlx::query("select value from app_settings where key = 'slurm'")
+            sqlx::query("select value from app_settings where key = 'slurm_clusters'")
                 .fetch_one(&store.pool)
                 .await
                 .expect("raw")
                 .try_get("value")
                 .expect("col");
-        let stored_jwt = raw
+        let stored = raw
             .0
-            .get("slurm_jwt")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default();
+            .as_array()
+            .and_then(|list| list.iter().find(|c| c["name"] == east.as_str()))
+            .cloned()
+            .expect("stored cluster");
         let cipher_on = std::env::var("OBLETH_ENCRYPTION_KEY")
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
         if cipher_on {
-            assert!(
-                stored_jwt.starts_with("enc:v1:"),
-                "jwt must be encrypted at rest, got {stored_jwt}"
-            );
-            assert_ne!(stored_jwt, settings.slurm_jwt);
-            let stored_hf = raw
-                .0
-                .get("hf_token")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default();
-            assert!(
-                stored_hf.starts_with("enc:v1:"),
-                "hf_token must be encrypted at rest"
-            );
+            for field in ["slurm_jwt", "hf_token"] {
+                let value = stored[field].as_str().unwrap_or_default();
+                assert!(
+                    value.starts_with("enc:v1:"),
+                    "{field} must be encrypted at rest, got {value}"
+                );
+            }
         }
+
+        // A deployment on the cluster keeps it from being deleted, and
+        // follows it through a rename.
+        let mut fixtures = crate::test_support::FixtureGuard::new(&store);
+        let model = store
+            .create_model(&NewModel::new(
+                format!("m-{tag}"),
+                crate::test_support::default_test_fields(),
+            ))
+            .await
+            .expect("model");
+        fixtures.track_model(model.id);
+        sqlx::query(
+            "insert into managed_models
+                (model_id, cluster, partition, gres, image, launch_command, serving_port)
+             values ($1, $2, '', '', '', 'x', 8000)",
+        )
+        .bind(model.id)
+        .bind(&east)
+        .execute(&store.pool)
+        .await
+        .expect("deployment");
+        assert!(matches!(
+            store.delete_slurm_cluster(&east).await,
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.rename_slurm_cluster(&east, &west).await,
+            Err(StoreError::Conflict(_))
+        ));
+        let renamed = format!("north-{tag}");
+        store
+            .rename_slurm_cluster(&east, &renamed)
+            .await
+            .expect("rename");
+        assert!(store.get_slurm_cluster(&east).await.expect("get").is_none());
+        let spec = store
+            .get_managed_model(model.id)
+            .await
+            .expect("spec")
+            .expect("present");
+        assert_eq!(spec.cluster, renamed);
+
+        store
+            .delete_managed_model(model.id)
+            .await
+            .expect("unmanage");
+        store.delete_slurm_cluster(&renamed).await.expect("delete");
+        store
+            .delete_slurm_cluster(&west)
+            .await
+            .expect("delete other");
+        assert!(matches!(
+            store.delete_slurm_cluster(&west).await,
+            Err(StoreError::NotFound)
+        ));
     }
 
     /// The settings helpers read back what they wrote, a second write

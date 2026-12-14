@@ -16,15 +16,17 @@ use chrono::{DateTime, Utc};
 use config::ProvisionerConfig;
 use domain::{Action, EndpointView, JobInfo, JobState, ReplicaState, ReplicaView};
 use futures::stream::{self, StreamExt};
-use obleth_client::{HttpObleth, ModelIdentity, OblethClient, ReplicaPatch, TickReport};
-use obleth_config::{ManagedBackoff, ManagedModelSpec};
-use obleth_provisioner::slurm::{SlurmClient, SlurmErrorKind, SlurmServer, Slurmrestd};
+use obleth_client::{HttpObleth, ModelIdentity, OblethClient, ReplicaPatch};
+use obleth_config::{ManagedBackoff, ManagedModelSpec, SlurmSettings};
+use obleth_provisioner::slurm::{
+    ClusterTickReport, SlurmClient, SlurmErrorKind, SlurmServer, Slurmrestd,
+};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-/// Outcome of one loop iteration, so the loop can log idle/active transitions
-/// without spamming a line every tick.
+/// Outcome of one tick on one cluster, so the loop can log idle/active
+/// transitions without spamming a line every tick.
 enum Tick {
     /// A reconcile tick ran; carries warnings for the operator and what it
     /// learned about slurmrestd.
@@ -51,9 +53,10 @@ const UNCERTAIN_SUBMIT_SECS: i64 = 180;
 /// timeout.
 const PROBE_REPLICAS_AT_ONCE: usize = 64;
 
-/// What the reconcile loop remembers between ticks. In memory on purpose: the
-/// provisioner is a singleton, and a restart only resets these streaks and
-/// clocks (worst case: a remedy waits one more window).
+/// What the reconcile loop remembers about one cluster between ticks. In
+/// memory on purpose: the provisioner is a singleton, and a restart only
+/// resets these streaks and clocks (worst case: a remedy waits one more
+/// window).
 #[derive(Default)]
 struct Memory {
     /// Self-heal: net failed health probes per healthy replica.
@@ -145,6 +148,29 @@ struct UncertainSubmit {
     api_key: Option<String>,
 }
 
+/// Everything the loop keeps for one cluster between ticks. Clusters share
+/// nothing: node names, job ids and ports mean something only within one.
+struct ClusterState {
+    mem: Memory,
+    /// Long-lived so its success cache survives across ticks: once a node
+    /// name is resolved (or aliased) the provisioner stops touching DNS for it.
+    resolver: resolve::HostResolver,
+    /// The last idle reason and tick error, so they are logged on change only.
+    last_idle: Option<&'static str>,
+    last_error: Option<String>,
+}
+
+impl Default for ClusterState {
+    fn default() -> Self {
+        Self {
+            mem: Memory::default(),
+            resolver: resolve::HostResolver::new(Duration::from_secs(RESOLVE_TTL_SECS)),
+            last_idle: None,
+            last_error: None,
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
@@ -162,13 +188,13 @@ async fn main() -> anyhow::Result<()> {
     let obleth = HttpObleth::new(&cfg, http.clone());
     tracing::info!(interval = cfg.interval_secs, "obleth-provisioner started");
 
-    // Track the last idle reason and tick error so we only log on transitions.
-    let mut last_idle: Option<&'static str> = None;
-    let mut last_error: Option<String> = None;
-    let mut mem = Memory::default();
-    // Long-lived so its success cache survives across ticks: once a node name is
-    // resolved (or aliased) the provisioner stops touching DNS for it.
-    let resolver = resolve::HostResolver::new(Duration::from_secs(RESOLVE_TTL_SECS));
+    let mut clusters: HashMap<String, ClusterState> = HashMap::new();
+    // How the last tick went on each cluster, sent with the next poll.
+    let mut reports: Vec<ClusterTickReport> = Vec::new();
+    // The last poll error and whether no cluster was configured, so each is
+    // logged on change only.
+    let mut last_sync_error: Option<String> = None;
+    let mut no_clusters = false;
     let (shutdown_tx, mut shutdown) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         wait_for_signal().await;
@@ -179,32 +205,28 @@ async fn main() -> anyhow::Result<()> {
     let mut overran = false;
     loop {
         let started = std::time::Instant::now();
-        match run_once(&cfg, &obleth, &http, &resolver, &mut mem).await {
-            Ok(Tick::Ran(warnings, server)) => {
-                obleth.set_last_tick(TickReport::ok().with_warnings(warnings).with_server(server));
-                if last_idle.take().is_some() || last_error.take().is_some() {
-                    tracing::info!("slurm active; reconciling managed models");
+        // Clusters and their connection details are read fresh each loop, so
+        // changes in the dashboard take effect without a restart. While the
+        // gateway cannot be reached nothing is ticked: no cluster's state is
+        // known to be current.
+        match obleth.sync_clusters(&reports).await {
+            Ok(list) => {
+                if last_sync_error.take().is_some() {
+                    tracing::info!("the gateway answers again");
                 }
-            }
-            Ok(Tick::Idle(reason)) => {
-                last_error = None;
-                obleth.set_last_tick(TickReport::idle(reason));
-                if last_idle != Some(reason) {
-                    tracing::info!(reason, "provisioner idle (no slurm work)");
-                    last_idle = Some(reason);
+                if list.is_empty() != no_clusters {
+                    no_clusters = list.is_empty();
+                    if no_clusters {
+                        tracing::info!("provisioner idle (no slurm cluster configured)");
+                    }
                 }
+                reports = tick_clusters(&cfg, &obleth, &http, list, &mut clusters).await;
             }
             Err(e) => {
-                // Reported to the gateway on the next settings fetch so the
-                // dashboard can show "reconcile failing since X" instead of a
-                // deceptively green heartbeat while every tick holds.
                 let error = format!("{e:#}");
-                obleth.set_last_tick(TickReport::error(&error));
-                if last_error.as_ref() != Some(&error) {
-                    tracing::warn!(%error, "tick failed; holding (no destructive action)");
-                    last_error = Some(error);
-                } else {
-                    tracing::debug!(%error, "tick failed again; still holding");
+                if last_sync_error.as_ref() != Some(&error) {
+                    tracing::warn!(%error, "could not read the clusters from the gateway; holding");
+                    last_sync_error = Some(error);
                 }
             }
         }
@@ -229,6 +251,98 @@ async fn main() -> anyhow::Result<()> {
         if !wait_next_tick(&mut ticks, &mut shutdown).await {
             tracing::info!("shutdown signal received; exiting after the completed tick");
             return Ok(());
+        }
+    }
+}
+
+/// Run one tick on every cluster at once and return how each went. A cluster
+/// keeps its state from tick to tick under its name; the state of a cluster
+/// that is no longer listed is dropped.
+async fn tick_clusters(
+    cfg: &ProvisionerConfig,
+    obleth: &HttpObleth,
+    http: &reqwest::Client,
+    list: Vec<SlurmSettings>,
+    clusters: &mut HashMap<String, ClusterState>,
+) -> Vec<ClusterTickReport> {
+    let mut work: Vec<(SlurmSettings, ClusterState)> = list
+        .into_iter()
+        .map(|settings| {
+            let state = clusters.remove(&settings.name).unwrap_or_default();
+            (settings, state)
+        })
+        .collect();
+    let reports = futures::future::join_all(work.iter_mut().map(|(settings, state)| {
+        use tracing::Instrument;
+        tick_cluster(cfg, obleth, http, settings, state)
+            .instrument(tracing::info_span!("cluster", name = %settings.name))
+    }))
+    .await;
+    clusters.clear();
+    clusters.extend(
+        work.into_iter()
+            .map(|(settings, state)| (settings.name, state)),
+    );
+    reports
+}
+
+/// Run one tick on one cluster, log what changed since its last one, and
+/// say how it went.
+async fn tick_cluster(
+    cfg: &ProvisionerConfig,
+    obleth: &HttpObleth,
+    http: &reqwest::Client,
+    settings: &SlurmSettings,
+    state: &mut ClusterState,
+) -> ClusterTickReport {
+    let scoped = obleth.for_cluster(&settings.name);
+    let report = |status: &str, detail: String| ClusterTickReport {
+        cluster: settings.name.clone(),
+        status: status.to_string(),
+        detail,
+        warnings: Vec::new(),
+        server: None,
+    };
+    match run_once(
+        cfg,
+        settings,
+        &scoped,
+        http,
+        &state.resolver,
+        &mut state.mem,
+    )
+    .await
+    {
+        Ok(Tick::Ran(warnings, server)) => {
+            if state.last_idle.take().is_some() || state.last_error.take().is_some() {
+                tracing::info!("slurm active; reconciling managed models");
+            }
+            ClusterTickReport {
+                warnings,
+                server: Some(server),
+                ..report("ok", String::new())
+            }
+        }
+        Ok(Tick::Idle(reason)) => {
+            state.last_error = None;
+            if state.last_idle != Some(reason) {
+                tracing::info!(reason, "provisioner idle (no slurm work)");
+                state.last_idle = Some(reason);
+            }
+            report("idle", reason.to_string())
+        }
+        Err(e) => {
+            // Reported to the gateway on the next poll so the dashboard can
+            // show "reconcile failing since X" instead of a deceptively green
+            // heartbeat while every tick holds.
+            let error = format!("{e:#}");
+            if state.last_error.as_ref() != Some(&error) {
+                tracing::warn!(%error, "tick failed; holding (no destructive action)");
+                state.last_error = Some(error.clone());
+            } else {
+                tracing::debug!(%error, "tick failed again; still holding");
+            }
+            report("error", error)
         }
     }
 }
@@ -282,26 +396,24 @@ async fn wait_for_signal() {
     }
 }
 
-/// Fetch the system-wide Slurm settings and, when Slurm is enabled and
-/// reachable, build a client from them and run one reconcile tick. Connection
-/// details are read fresh each tick so settings changes take effect without a
-/// restart.
+/// When the cluster is on and reachable, build a client from its settings
+/// and run one reconcile tick on it. `obleth` is the gateway narrowed to
+/// this cluster's deployments and replicas.
 async fn run_once(
     cfg: &ProvisionerConfig,
+    settings: &SlurmSettings,
     obleth: &dyn OblethClient,
     http: &reqwest::Client,
     resolver: &resolve::HostResolver,
     mem: &mut Memory,
 ) -> anyhow::Result<Tick> {
-    let settings = match obleth.get_slurm_settings().await? {
-        Some(s) => s,
-        None => return Ok(Tick::Idle("slurm not configured")),
-    };
     if !settings.enabled {
-        return Ok(Tick::Idle("slurm disabled in settings"));
+        return Ok(Tick::Idle("the cluster is off"));
     }
     if settings.slurmrestd_url.trim().is_empty() {
-        return Ok(Tick::Idle("slurm enabled but slurmrestd_url is empty"));
+        return Ok(Tick::Idle(
+            "the cluster is on but its slurmrestd URL is empty",
+        ));
     }
     // Refresh operator hostname→IP overrides from settings each tick, so edits in
     // the dashboard take effect without restarting the provisioner.
@@ -347,7 +459,7 @@ async fn run_once(
         if let Ok(fallback) = fallback {
             version_warning = Some(format!(
                 "slurmrestd doesn't serve the configured API version {}, so obleth uses {}, the \
-                 newest one it serves. Set the API version to auto in the Slurm settings.",
+                 newest one it serves. Set the API version to auto in the cluster's settings.",
                 settings.slurmrestd_api_version.trim(),
                 fallback.version()
             ));
@@ -1335,7 +1447,12 @@ async fn spawn_warmup(
     // paid on a DNS miss.
     let api_base = resolver.resolve_url_host(api_base).await;
     let model_name = identity.name.clone();
-    let prefer = identity.served_names();
+    // The names the replica was launched for: matched against the server's
+    // model list, and warmed directly when the server has none.
+    let mut prefer = identity.served_names();
+    if prefer.is_empty() {
+        prefer.push(identity.expected().to_string());
+    }
     let budget = Duration::from_secs(cfg.warmup_timeout_secs);
     tokio::spawn(async move {
         match warmup::warm_up_preferring(&http, &api_base, &prefer, budget, api_key.as_deref())

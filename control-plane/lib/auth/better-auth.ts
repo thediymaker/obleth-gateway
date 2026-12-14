@@ -8,6 +8,7 @@ import { admin, genericOAuth } from "better-auth/plugins";
 import { getDb } from "@/lib/db";
 import { oidcProviders } from "@/lib/auth/providers";
 import { requireActiveAccountForAdminApi } from "@/lib/auth/admin-access";
+import { ensurePersonalTenant } from "@/lib/auth/personal";
 
 export const SELF_ADMIN_REMOVAL_ERROR = "You cannot remove admin access from your own account";
 export const LAST_ADMIN_REMOVAL_ERROR = "Cannot remove the last active admin";
@@ -158,6 +159,28 @@ export function createAuth(
     // holds the address here, including the break-glass admin.
     account: { accountLinking: { enabled: false } },
     hooks: { before: adminApiBeforeHook },
+    databaseHooks: {
+      user: {
+        create: {
+          // With OIDC_AUTO_APPROVE, an account is approved as it is made. Only
+          // then: an administrator who later takes access away is not undone
+          // by the person's next sign-in. Sign-up with a password is off, so
+          // the accounts made here come from a provider.
+          before: async (user) =>
+            process.env.OIDC_AUTO_APPROVE === "true" ? { data: { ...user, status: "active" } } : undefined,
+        },
+      },
+      session: {
+        create: {
+          // An approved account's sign-in through a provider the gateway
+          // keeps a tenant per person for makes sure that tenant exists.
+          // Nothing else changes.
+          after: async (session) => {
+            await ensurePersonalTenant(session.userId);
+          },
+        },
+      },
+    },
     user: {
       additionalFields: {
         role: { type: "string", defaultValue: "user", input: false },

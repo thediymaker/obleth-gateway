@@ -51,21 +51,23 @@ end
 /// KEYS[3] = term-reserved key (in-flight; `period`, `tokens`, `cost`)
 /// ARGV[1] = capacity (burst ceiling, tokens)
 /// ARGV[2] = refill_per_ms
-/// ARGV[3] = requested tokens (also the term token reservation)
+/// ARGV[3] = requested tokens, taken from the per-minute bucket
 /// ARGV[4] = check_term (0|1)
 /// ARGV[5] = period_key (ignored when check_term is 0)
 /// ARGV[6] = term token cap ('' = uncapped)
 /// ARGV[7] = term cost cap in USD ('' = uncapped)
 /// ARGV[8] = estimated cost in USD to reserve
+/// ARGV[9] = tokens to reserve against the term cap (absent: ARGV[3])
 ///
 /// An estimate larger than the whole bucket can never fit, so it is admitted
 /// when the bucket is full and runs into the bounded debt (floor `-capacity`)
 /// instead of being rejected forever. Times are the Redis clock's.
 ///
 /// Returns `{status, remaining_tokens, term_tokens, term_cost_string}` where
-/// status is 1 (reserved), 0 (per-minute bucket exhausted), or -1 (term budget
-/// exhausted; nothing reserved). `term_tokens`/`term_cost` are the committed
-/// usage observed by the gate.
+/// status is 1 (reserved), 0 (per-minute bucket exhausted), -1 (term budget
+/// spent; nothing reserved) or -2 (what is left of the term budget is held by
+/// requests in flight; nothing reserved). `term_tokens`/`term_cost` are the
+/// committed usage observed by the gate.
 pub const RESERVE_WITH_TERM: &str = concat!(
     redis_clock!(),
     r#"
@@ -77,6 +79,9 @@ local rate   = tonumber(ARGV[2])
 local req    = tonumber(ARGV[3])
 local check_term = ARGV[4] == '1'
 local period = ARGV[5]
+-- what the request holds against the term cap while it runs: its estimate, or
+-- more for one that named no output cap (see `RedisStore::reserve_holding`)
+local hold = tonumber(ARGV[9]) or req
 
 local term_tokens = 0
 local term_cost   = '0'
@@ -104,9 +109,16 @@ if check_term then
   end
   local cap_tokens = ARGV[6]
   local cap_cost   = ARGV[7]
+  -- spent: the budget is used up, and stays so until the period rolls
+  if (cap_tokens ~= '' and term_tokens >= tonumber(cap_tokens))
+     or (cap_cost ~= '' and tonumber(term_cost) >= tonumber(cap_cost)) then
+    return { -1, 0, term_tokens, term_cost }
+  end
+  -- held: requests in flight hold what is left, and give back what they do
+  -- not use when they finish
   if (cap_tokens ~= '' and term_tokens + reserved_tokens >= tonumber(cap_tokens))
      or (cap_cost ~= '' and tonumber(term_cost) + reserved_cost >= tonumber(cap_cost)) then
-    return { -1, 0, term_tokens, term_cost }
+    return { -2, 0, term_tokens, term_cost }
   end
 end
 
@@ -141,7 +153,7 @@ end
 
 if allowed == 1 and check_term then
   redis.call('HSET', rkey, 'period', period)
-  redis.call('HINCRBY', rkey, 'tokens', req)
+  redis.call('HINCRBY', rkey, 'tokens', hold)
   redis.call('HINCRBYFLOAT', rkey, 'cost', ARGV[8])
   -- arm the TTL only on creation (PTTL -1); never refresh, see above.
   -- Emulates PEXPIRE ... NX so Redis 6.x deployments keep working.
@@ -193,6 +205,9 @@ return math.floor(tokens)
 /// Add observed usage to a tenant's cumulative term counters, rolling first.
 ///
 /// KEYS[1] = term-usage key
+/// KEYS[2] = once key (optional): a marker that this commit was applied, kept
+///           five minutes. With it, the same commit sent again changes
+///           nothing and returns the totals as they are.
 /// ARGV[1] = period_key
 /// ARGV[2] = add_tokens
 /// ARGV[3] = add_cost (USD)
@@ -201,6 +216,12 @@ return math.floor(tokens)
 pub const TERM_USAGE_ADD: &str = r#"
 local key    = KEYS[1]
 local period = ARGV[1]
+
+-- a commit sent again after an answer that never came is applied once
+if KEYS[2] and not redis.call('SET', KEYS[2], '1', 'NX', 'PX', 300000) then
+  local t = redis.call('HMGET', key, 'tokens', 'cost')
+  return { tonumber(t[1]) or 0, t[2] or '0' }
+end
 
 local stored = redis.call('HGET', key, 'period')
 if stored ~= period then
@@ -223,6 +244,7 @@ return { tokens, cost }
 /// KEYS[1] = term-usage key (committed)
 /// KEYS[2] = term-reserved key (in-flight, see `RESERVE_WITH_TERM`)
 /// ARGV[1] = period_key the reservation was made under
+/// KEYS[3] = once key (optional), as for `TERM_USAGE_ADD`
 /// ARGV[2] = estimated tokens (reservation to release)
 /// ARGV[3] = estimated cost USD (reservation to release)
 /// ARGV[4] = actual tokens
@@ -241,6 +263,12 @@ pub const TERM_RECONCILE: &str = r#"
 local key    = KEYS[1]
 local rkey   = KEYS[2]
 local period = ARGV[1]
+
+-- a commit sent again after an answer that never came is applied once
+if KEYS[3] and not redis.call('SET', KEYS[3], '1', 'NX', 'PX', 300000) then
+  local t = redis.call('HMGET', key, 'tokens', 'cost')
+  return { tonumber(t[1]) or 0, t[2] or '0' }
+end
 
 if redis.call('HGET', rkey, 'period') == period then
   local rt = redis.call('HINCRBY', rkey, 'tokens', -tonumber(ARGV[2]))

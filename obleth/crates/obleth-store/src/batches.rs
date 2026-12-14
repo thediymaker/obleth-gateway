@@ -858,6 +858,25 @@ impl Store {
         rows.iter().map(row_to_batch).collect()
     }
 
+    /// Items of runnable batches that could start now and no runner has
+    /// claimed, per batch model (the name the batch was created with). An
+    /// item waiting out a retry delay, or its owner's pause, is left out.
+    pub async fn ready_batch_items_by_model(&self) -> Result<Vec<(String, i64)>> {
+        let rows = sqlx::query(
+            "select b.model, count(*) as n
+             from batches b
+             join batch_items i on i.batch_id = b.id
+                 and i.status = 'pending' and i.next_attempt_at <= now()
+             where b.status = 'in_progress' and b.deadline_at > now()
+             group by b.model",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("model")?, r.try_get("n")?)))
+            .collect()
+    }
+
     /// Claim up to `limit` pending items of a batch for `instance`, leased
     /// for `lease_secs`. Items another runner holds are skipped, never
     /// waited on.
@@ -1296,6 +1315,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::test_support::{serial, test_db_url};
+    use std::collections::HashMap;
 
     fn uid(prefix: &str) -> String {
         format!("{prefix}_{}", Uuid::new_v4().simple())
@@ -1319,6 +1339,16 @@ mod tests {
         lines: usize,
         deadline: DateTime<Utc>,
     ) -> BatchRecord {
+        make_batch_for(store, owner, "m", lines, deadline).await
+    }
+
+    async fn make_batch_for(
+        store: &Store,
+        owner: JobOwner,
+        model: &str,
+        lines: usize,
+        deadline: DateTime<Utc>,
+    ) -> BatchRecord {
         let id = uid("batch");
         let input = uid("file");
         let items: Vec<NewBatchItem> = (0..lines)
@@ -1335,7 +1365,7 @@ mod tests {
                     id: &id,
                     tenant_id: owner.tenant_id,
                     key_id: owner.key_id.unwrap(),
-                    model: "m",
+                    model,
                     endpoint: "/v1/chat/completions",
                     input_file_id: &input,
                     completion_window: "24h",
@@ -1527,6 +1557,72 @@ mod tests {
             .any(|d| d.id == batch.id && d.status == "completed"));
         let b = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
         assert_eq!(b.completed, 1);
+    }
+
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn ready_items_count_only_unclaimed_work_that_can_start_now() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let (busy, done, late) = (uid("model"), uid("model"), uid("model"));
+        let hour = Utc::now() + chrono::Duration::hours(1);
+        let a = make_batch_for(&store, owner, &busy, 6, hour).await;
+        make_batch_for(&store, owner, &busy, 2, hour).await;
+        let cancelled = make_batch_for(&store, owner, &done, 3, hour).await;
+        store.cancel_batch(&cancelled.id, owner).await.unwrap();
+        make_batch_for(
+            &store,
+            owner,
+            &late,
+            4,
+            Utc::now() - chrono::Duration::seconds(1),
+        )
+        .await;
+        let ready = |store: Store| async move {
+            store
+                .ready_batch_items_by_model()
+                .await
+                .unwrap()
+                .into_iter()
+                .collect::<HashMap<String, i64>>()
+        };
+        let counts = ready(store.clone()).await;
+        assert_eq!(counts.get(&busy), Some(&8));
+        // A cancelled batch and one past its deadline have nothing to run.
+        assert_eq!((counts.get(&done), counts.get(&late)), (None, None));
+
+        // A claimed item is the runner's: counted by fairshare or the engine.
+        let claimed = store.claim_batch_items(&a.id, "gw-a", 2, 60).await.unwrap();
+        assert_eq!(ready(store.clone()).await.get(&busy), Some(&6));
+        // An item waiting out a retry delay cannot start yet.
+        assert!(store
+            .retry_batch_item(
+                &a.id,
+                claimed[0].line,
+                "gw-a",
+                600.0,
+                r#"{"code":"503"}"#,
+                false
+            )
+            .await
+            .unwrap());
+        assert_eq!(ready(store.clone()).await.get(&busy), Some(&6));
+        // One retried at once is ready again.
+        assert!(store
+            .retry_batch_item(
+                &a.id,
+                claimed[1].line,
+                "gw-a",
+                0.0,
+                r#"{"code":"503"}"#,
+                false
+            )
+            .await
+            .unwrap());
+        assert_eq!(ready(store).await.get(&busy), Some(&7));
     }
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.

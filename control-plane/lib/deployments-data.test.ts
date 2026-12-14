@@ -11,7 +11,7 @@ vi.mock("@/lib/obleth", () => ({
     listAllReplicas: vi.fn(),
     listReplicas: vi.fn(),
     capacityDiscovery: vi.fn(),
-    getSlurmSettings: vi.fn(),
+    getSlurmClusters: vi.fn(),
     usageByModel: vi.fn(),
   },
 }));
@@ -30,7 +30,7 @@ beforeEach(() => {
   client.listAllReplicas.mockResolvedValue([] as never);
   client.listReplicas.mockResolvedValue([{ id: "r1", model_id: "m1" }] as never);
   client.capacityDiscovery.mockResolvedValue({ models: [] } as never);
-  client.getSlurmSettings.mockResolvedValue({ enabled: true } as never);
+  client.getSlurmClusters.mockResolvedValue({ clusters: [{ name: "default", enabled: true }], provisioner: {} } as never);
   client.usageByModel.mockResolvedValue([{ model: "glm", requests: "40" }] as never);
 });
 

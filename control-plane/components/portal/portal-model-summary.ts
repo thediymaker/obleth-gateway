@@ -1,4 +1,20 @@
-import type { ModelRoute } from "@/lib/obleth";
+import type { ModelRoute, Tenant } from "@/lib/obleth";
+import { lifecycleStatus } from "@/lib/models-model";
+
+/**
+ * The models a tenant's portal shows, by the rule `/v1/models` lists them for
+ * the tenant's keys: enabled, listed, not a search provider, active or
+ * deprecated, and in the tenant's allowlist when it has one. Sorted by name.
+ */
+export function portalVisibleModels(models: ModelRoute[], tenant: Pick<Tenant, "allowed_models"> | null): ModelRoute[] {
+  const allowed = tenant?.allowed_models?.filter(Boolean) ?? [];
+  return models
+    .filter((model) => model.enabled && model.listed !== false && model.model_type !== "search")
+    // Staged models are not advertised yet; retired ones no longer are.
+    .filter((model) => ["active", "deprecated"].includes(lifecycleStatus(model)))
+    .filter((model) => allowed.length === 0 || allowed.includes(model.model_name))
+    .sort((a, b) => a.model_name.localeCompare(b.model_name));
+}
 
 /**
  * The only model fields a tenant portal user may see. Built server-side by an

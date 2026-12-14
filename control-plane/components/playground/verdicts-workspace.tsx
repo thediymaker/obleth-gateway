@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import Link from "next/link";
 import { Copy, ImagePlus, Loader2, Plus, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -436,7 +437,11 @@ export function VerdictsWorkspace({ session, update, models, loading }: {
                 <span>{model === "auto" ? "routed to " : ""}<span className="text-foreground">{result.model}</span></span>
                 <span>{result.latencyMs} ms</span>
                 {result.usage && <span>{result.usage.total_tokens} tokens</span>}
-                {result.requestId && <span title="Request id">{result.requestId}</span>}
+                {result.requestId && (
+                  <Link href={`/logs?requestId=${encodeURIComponent(result.requestId)}`} title="Open this request in Request logs" className="underline-offset-[3px] hover:text-foreground hover:underline">
+                    {result.requestId}
+                  </Link>
+                )}
               </div>
               <div className="space-y-3.5">
                 {Object.entries(result.verdicts).map(([id, verdict]) => (

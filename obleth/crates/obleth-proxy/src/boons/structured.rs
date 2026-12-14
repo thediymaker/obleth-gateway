@@ -103,19 +103,41 @@ fn render_schema_prompt(schema: Option<&str>) -> String {
     }
 }
 
-/// Insert an instruction section into the conversation: as a new system
-/// message after any leading system messages, or — for models that do not
-/// support system messages — prepended to the first user message.
+/// Insert an instruction section into the conversation: appended to the
+/// request's system message (a new leading one when it has none), or — for
+/// models that do not support system messages — prepended to the first user
+/// message.
+///
+/// Never a second system message: several chat templates accept a system
+/// message only at the start and answer HTTP 400 for another one, and
+/// boons add sections to the same request one after another.
 pub(super) fn inject_prompt_section(json: &mut Value, section: &str, supports_system: bool) {
     let Some(messages) = json.get_mut("messages").and_then(|m| m.as_array_mut()) else {
         return;
     };
     if supports_system {
-        let insert_at = messages
-            .iter()
-            .take_while(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
-            .count();
-        messages.insert(insert_at, json!({ "role": "system", "content": section }));
+        if let Some(existing) = messages
+            .iter_mut()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("system"))
+        {
+            match existing.get_mut("content") {
+                Some(Value::String(text)) if text.trim().is_empty() => {
+                    *text = section.to_string();
+                }
+                Some(Value::String(text)) => {
+                    text.push_str("\n\n");
+                    text.push_str(section);
+                }
+                Some(Value::Array(parts)) => {
+                    parts.push(json!({ "type": "text", "text": section }));
+                }
+                _ => {
+                    existing["content"] = Value::String(section.to_string());
+                }
+            }
+            return;
+        }
+        messages.insert(0, json!({ "role": "system", "content": section }));
         return;
     }
     // No system-message support: fold the section into the first user message.
@@ -283,7 +305,9 @@ mod tests {
     // ---- prompt injection ----
 
     #[test]
-    fn injects_after_existing_system_messages() {
+    fn appends_to_the_existing_system_message() {
+        // Several chat templates refuse a second system message, so the
+        // section joins the client's own one instead of following it.
         let mut req = json!({
             "messages": [
                 { "role": "system", "content": "be helpful" },
@@ -291,9 +315,52 @@ mod tests {
             ]
         });
         inject_prompt_section(&mut req, "SECTION", true);
-        assert_eq!(req["messages"][0]["content"], "be helpful");
-        assert_eq!(req["messages"][1]["content"], "SECTION");
-        assert_eq!(req["messages"][2]["role"], "user");
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "be helpful\n\nSECTION");
+        assert_eq!(messages[1]["role"], "user");
+    }
+
+    #[test]
+    fn appends_to_a_system_message_with_part_array() {
+        let mut req = json!({
+            "messages": [
+                { "role": "system", "content": [{ "type": "text", "text": "be helpful" }] },
+                { "role": "user", "content": "hi" }
+            ]
+        });
+        inject_prompt_section(&mut req, "SECTION", true);
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["content"][0]["text"], "be helpful");
+        assert_eq!(messages[0]["content"][1]["text"], "SECTION");
+    }
+
+    #[test]
+    fn two_sections_share_one_system_message() {
+        // An image tool's nudge and a JSON format section on the same request.
+        let mut req = json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        inject_prompt_section(&mut req, "ONE", true);
+        inject_prompt_section(&mut req, "TWO", true);
+        let messages = req["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[0]["content"], "ONE\n\nTWO");
+        assert_eq!(messages[1]["role"], "user");
+    }
+
+    #[test]
+    fn creates_a_leading_system_message_when_there_is_none() {
+        let mut req = json!({
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        inject_prompt_section(&mut req, "SECTION", true);
+        assert_eq!(req["messages"][0]["role"], "system");
+        assert_eq!(req["messages"][0]["content"], "SECTION");
+        assert_eq!(req["messages"][1]["role"], "user");
     }
 
     #[test]

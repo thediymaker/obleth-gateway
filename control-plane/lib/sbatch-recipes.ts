@@ -466,6 +466,8 @@ export async function resolveRecipeById(id: string): Promise<ParsedRecipe | null
 
 export interface DeployOverrides {
   api_model_name?: string;
+  /** The Slurm cluster to launch on; left out, the only one there is. */
+  cluster?: string;
   /** What kind of model it is (chat, embedding, …), when the launch knows
    *  better than the recipe, e.g. an engine recipe serving an embedding model. */
   model_type?: string;
@@ -575,6 +577,7 @@ export function buildManagedFromRecipe(
 
   const managedBody: PutManagedModel = {
     enabled: true,
+    ...(overrides.cluster ? { cluster: overrides.cluster } : {}),
     partition: overrideString(overrides.partition, placement(h.partition, d.partition)) ?? "",
     gres: overrideString(overrides.gres, placement(h.gres, d.gres)),
     nodes,

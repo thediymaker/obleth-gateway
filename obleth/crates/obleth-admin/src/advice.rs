@@ -385,10 +385,10 @@ async fn compute(state: &AdminState) -> Result<AdviceReport> {
         vision_describer: vision_describer.as_deref(),
         now_ms: now,
     });
-    let slurm = state.store.get_slurm_settings().await?.unwrap_or_default();
-    if slurm.enabled {
+    let clusters = state.store.list_slurm_clusters().await?;
+    if clusters.iter().any(|c| c.enabled) {
         let managed = state.store.list_managed_models().await?;
-        findings.extend(slurm_findings(&slurm, &managed, &models, now));
+        findings.extend(slurm_findings(&clusters, &managed, &models, now));
     }
     rank(&mut findings);
 
@@ -711,18 +711,27 @@ pub fn run_checks(inp: &Inputs<'_>) -> Vec<AdviceFinding> {
     out
 }
 
-/// Slurm findings: a token that expires within three days or has expired,
-/// and a managed model whose submits are paused. Pure, for tests.
+/// Slurm findings: for each cluster that is on, a token that expires within
+/// three days or has expired, and a managed model there whose submits are
+/// paused. With several clusters a token finding names its cluster. Pure,
+/// for tests.
 pub fn slurm_findings(
-    settings: &obleth_config::SlurmSettings,
+    clusters: &[obleth_config::SlurmSettings],
     managed: &[obleth_config::ManagedModelSpec],
     models: &[ModelRoute],
     now_ms: i64,
 ) -> Vec<AdviceFinding> {
     let mut out = Vec::new();
     let now = now_ms / 1000;
-    let exp = obleth_config::slurm::slurm_jwt_claims(&settings.slurm_jwt).and_then(|c| c.exp);
-    if let Some(exp) = exp {
+    let on = |name: &str| clusters.iter().any(|c| c.enabled && c.name == name);
+    for settings in clusters.iter().filter(|c| c.enabled) {
+        let token = if clusters.len() > 1 {
+            format!("The Slurm token for {}", settings.name)
+        } else {
+            "The Slurm token".to_string()
+        };
+        let exp = obleth_config::slurm::slurm_jwt_claims(&settings.slurm_jwt).and_then(|c| c.exp);
+        let Some(exp) = exp else { continue };
         let left = exp - now;
         if left <= obleth_provisioner::slurm::TOKEN_WARN_SECS {
             let at = chrono::DateTime::from_timestamp(exp, 0)
@@ -730,26 +739,26 @@ pub fn slurm_findings(
                 .unwrap_or_default();
             let (title, detail) = if left <= 0 {
                 (
-                    "The Slurm token has expired".to_string(),
-                    "slurmrestd refuses every request, so no Slurm deployment can start, and \
-                     running ones are not watched. Mint a new token with `scontrol token \
-                     lifespan=2592000` and save it in the Slurm settings."
+                    format!("{token} has expired"),
+                    "slurmrestd refuses every request, so no deployment on the cluster can \
+                     start, and running ones are not watched. Mint a new token with `scontrol \
+                     token lifespan=2592000` and save it in the cluster's settings."
                         .to_string(),
                 )
             } else {
                 (
                     format!(
-                        "The Slurm token expires in {}",
+                        "{token} expires in {}",
                         obleth_provisioner::slurm::plain_duration(left)
                     ),
-                    "When it expires slurmrestd refuses every request and Slurm deployments \
-                     stop being managed. Mint a new token with `scontrol token \
-                     lifespan=2592000` and save it in the Slurm settings."
+                    "When it expires slurmrestd refuses every request and the cluster's \
+                     deployments stop being managed. Mint a new token with `scontrol token \
+                     lifespan=2592000` and save it in the cluster's settings."
                         .to_string(),
                 )
             };
             out.push(AdviceFinding {
-                key: format!("slurm_token_expiry:{exp}"),
+                key: format!("slurm_token_expiry:{}:{exp}", settings.name),
                 check: "slurm_token".into(),
                 severity: "act".into(),
                 title,
@@ -766,7 +775,7 @@ pub fn slurm_findings(
             });
         }
     }
-    for m in managed.iter().filter(|m| m.enabled) {
+    for m in managed.iter().filter(|m| m.enabled && on(&m.cluster)) {
         let Some(reason) = m.paused_reason.as_deref() else {
             continue;
         };
@@ -1625,10 +1634,12 @@ mod tests {
             let enc = |b: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
             format!("{}.{}.s", enc("{}"), enc(&format!(r#"{{"exp":{exp}}}"#)))
         };
-        let settings = |jwt: String| obleth_config::SlurmSettings {
-            enabled: true,
-            slurm_jwt: jwt,
-            ..Default::default()
+        let settings = |jwt: String| {
+            vec![obleth_config::SlurmSettings {
+                enabled: true,
+                slurm_jwt: jwt,
+                ..Default::default()
+            }]
         };
         let none = slurm_findings(
             &settings(tok(1_700_000_000 + 10 * 86_400)),
@@ -1671,5 +1682,33 @@ mod tests {
         assert_eq!(f[0].title, "glm has stopped starting jobs on Slurm");
         assert!(f[0].detail.starts_with("Three launches"));
         assert_eq!(f[0].models, ["glm"]);
+
+        // With several clusters a token finding names its cluster, and a
+        // cluster that is off raises nothing: neither its token nor the
+        // deployments paused on it.
+        let expired = tok(1_700_000_000 - 5);
+        let clusters = vec![
+            obleth_config::SlurmSettings {
+                name: "east".into(),
+                enabled: true,
+                slurm_jwt: expired.clone(),
+                ..Default::default()
+            },
+            obleth_config::SlurmSettings {
+                name: "west".into(),
+                enabled: false,
+                slurm_jwt: expired,
+                ..Default::default()
+            },
+        ];
+        let on_west = obleth_config::ManagedModelSpec {
+            model_id: Uuid::new_v4(),
+            cluster: "west".into(),
+            paused_reason: Some("Paused.".into()),
+            ..Default::default()
+        };
+        let f = slurm_findings(&clusters, &[on_west], &[], now_ms);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].title, "The Slurm token for east has expired");
     }
 }

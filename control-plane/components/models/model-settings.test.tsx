@@ -80,6 +80,28 @@ afterEach(async () => {
 });
 
 describe("the model settings form", () => {
+  it("says a saved Max slots is on its way until the live pool reports it", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, enabled: false } } });
+    const pool = (size: number) => ({ algorithm: "hierarchical", max_in_flight: 64, global_in_flight: 8, global_queued: 8, groups: [], tenants: [], pools: [{ model: "m", cap: size, configured_cap: size, in_flight: 8, queued: 8, borrowed: 0, groups: [], tenants: [], keys: [] }] });
+    client.setQueryData(["fairshare-live"], pool(8));
+    const show = (m: ModelRoute) => act(async () => {
+      root.render(
+        <QueryClientProvider client={client}>
+          <ModelSettings model={m} summary={summary} checks={[]} mcpServers={[]} modelNames={["m"]} boonBlockers={{}} onStateChange={() => {}} />
+        </QueryClientProvider>,
+      );
+    });
+    const line = () => host.querySelector("#capacity")?.textContent ?? host.textContent ?? "";
+    await show({ ...model, model_name: "m", capacity_mode: "static", max_in_flight: 8 });
+    expect(line()).toContain("8 of 8 slots in use, 8 waiting right now.");
+    // Saved: the page comes back with 24, the scheduler still enforces 8.
+    await show({ ...model, model_name: "m", capacity_mode: "static", max_in_flight: 24 });
+    expect(line()).toContain("8 of 8 slots in use, 8 waiting right now · resizing to 24 with the model's next request.");
+    await act(async () => { client.setQueryData(["fairshare-live"], pool(24)); await new Promise((r) => setTimeout(r, 0)); });
+    expect(line()).toContain("8 of 24 slots in use, 8 waiting right now.");
+    expect(line()).not.toContain("resizing");
+  });
+
   it("shows a model's own session affinity values only while it is on", async () => {
     await render({ ...model, session_affinity: { enabled: true, max_held_percent: 50 } });
     const held = host.querySelector<HTMLInputElement>('[name="session_affinity_max_held_percent"]');

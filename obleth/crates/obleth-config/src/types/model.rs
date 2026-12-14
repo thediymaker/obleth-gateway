@@ -609,6 +609,65 @@ pub struct ResolvedEndpoint {
     /// `per_replica_max_in_flight`.
     #[serde(default)]
     pub max_in_flight: Option<usize>,
+    /// The provisioner registered it for a replica it launched. Launched
+    /// endpoints share load with each other and add to the model's own
+    /// `api_base`; an endpoint an operator added replaces it.
+    #[serde(default)]
+    pub launched: bool,
+    /// Tokens this endpoint holds, when that is less than the model's.
+    /// `None` means the model's `context_window`.
+    #[serde(default)]
+    pub context_window: Option<u64>,
+}
+
+/// Which of a model's upstreams take traffic.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServingUpstreams<'a> {
+    /// The model's own `api_base` is one of them.
+    pub base: bool,
+    /// The usable endpoints, in stored order.
+    pub endpoints: Vec<&'a ResolvedEndpoint>,
+    /// The upstreams are alike and share load: each request goes to the
+    /// least busy one, whatever the model's selection mode.
+    pub shared: bool,
+}
+
+/// The upstreams of a model that take traffic, from its `api_base` and its
+/// endpoints. An endpoint is usable when it is enabled and not unhealthy.
+///
+/// - A usable endpoint an operator added: the usable endpoints serve, in the
+///   model's selection mode, and the `api_base` does not.
+/// - Otherwise, usable endpoints of replicas the provisioner launched: they
+///   share load with each other and with the `api_base`, when the model has
+///   one.
+/// - No usable endpoint: the `api_base` alone.
+pub fn serving_upstreams<'a>(
+    api_base: &str,
+    endpoints: &'a [ResolvedEndpoint],
+) -> ServingUpstreams<'a> {
+    let usable: Vec<&ResolvedEndpoint> = endpoints
+        .iter()
+        .filter(|e| e.enabled && e.healthy)
+        .collect();
+    if usable.is_empty() {
+        return ServingUpstreams {
+            base: true,
+            endpoints: usable,
+            shared: false,
+        };
+    }
+    if usable.iter().any(|e| !e.launched) {
+        return ServingUpstreams {
+            base: false,
+            endpoints: usable,
+            shared: false,
+        };
+    }
+    ServingUpstreams {
+        base: !api_base.trim().is_empty(),
+        endpoints: usable,
+        shared: true,
+    }
 }
 
 /// Persisted upstream endpoint of a model (control-plane/API view). Several
@@ -634,6 +693,12 @@ pub struct ModelEndpoint {
     /// `per_replica_max_in_flight`.
     #[serde(default)]
     pub max_in_flight: Option<i64>,
+    /// The provisioner registered it for a replica it launched.
+    #[serde(default)]
+    pub launched: bool,
+    /// Tokens this endpoint holds, when that is less than the model's.
+    #[serde(default)]
+    pub context_window: Option<i64>,
     pub health_status: String,
     pub consecutive_failures: i64,
     pub alert_state: String,
@@ -1634,6 +1699,67 @@ impl ModelSessionAffinity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn upstream_endpoint(id: &str, launched: bool, healthy: bool) -> ResolvedEndpoint {
+        ResolvedEndpoint {
+            id: id.to_string(),
+            api_base: format!("http://{id}/v1"),
+            api_key: None,
+            priority: 100,
+            weight: 100,
+            enabled: true,
+            healthy,
+            max_in_flight: None,
+            launched,
+            context_window: None,
+        }
+    }
+
+    fn ids(serving: &ServingUpstreams<'_>) -> Vec<String> {
+        serving.endpoints.iter().map(|e| e.id.clone()).collect()
+    }
+
+    #[test]
+    fn launched_replicas_serve_beside_the_models_own_base() {
+        let endpoints = [
+            upstream_endpoint("a", true, true),
+            upstream_endpoint("b", true, false),
+            upstream_endpoint("c", true, true),
+        ];
+        let serving = serving_upstreams("http://base/v1", &endpoints);
+        assert!(serving.base && serving.shared);
+        assert_eq!(ids(&serving), ["a", "c"]);
+        // A model with no api_base is served by its replicas alone.
+        let serving = serving_upstreams(" ", &endpoints);
+        assert!(!serving.base && serving.shared);
+    }
+
+    #[test]
+    fn an_endpoint_an_operator_added_replaces_the_models_own_base() {
+        let endpoints = [
+            upstream_endpoint("mine", false, true),
+            upstream_endpoint("a", true, true),
+        ];
+        let serving = serving_upstreams("http://base/v1", &endpoints);
+        assert!(!serving.base && !serving.shared);
+        assert_eq!(ids(&serving), ["mine", "a"]);
+        // Unless it is down: the base serves again, beside the replicas.
+        let endpoints = [
+            upstream_endpoint("mine", false, false),
+            upstream_endpoint("a", true, true),
+        ];
+        let serving = serving_upstreams("http://base/v1", &endpoints);
+        assert!(serving.base && serving.shared);
+        assert_eq!(ids(&serving), ["a"]);
+    }
+
+    #[test]
+    fn a_model_with_no_usable_endpoint_is_served_from_its_base() {
+        let endpoints = [upstream_endpoint("a", true, false)];
+        let serving = serving_upstreams("http://base/v1", &endpoints);
+        assert!(serving.base && !serving.shared);
+        assert!(serving.endpoints.is_empty());
+    }
 
     #[test]
     fn catalog_urls_try_the_canonical_path_then_the_trailing_slash() {

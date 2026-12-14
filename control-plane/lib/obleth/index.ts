@@ -7,7 +7,7 @@
 import { keyQueryParams, type KeyListQuery } from "@/lib/key-query";
 import { cache as reactCache } from "react";
 import { keyWatchQuery, usageQs, OblethApiError, API_TIMEOUT_MS, type AuditOptions, auditActorHeaders, api, apiStream, seg, qs, logFilterQuery } from "./client";
-import type { WeeklyWindow, GuardrailsPolicy, CompressionPolicy, Tenant, ApiKey, CreatedKey, LifecycleStatus, SetModelStatus, ModelReasoning, ModelFamily, ModelFamilyWrite, ModelRoute, ModelWriteFields, ModelEndpoint, CapacityDiscoveryFields, CapacityDiscoveryView, CapacityServicesView, ManagedModelSpec, PutManagedModel, ClusterResources, ModelReplica, DeploymentLaunch, DeploymentLaunchesParams, AutotuneWorkload, AutotuneReport, ModelHealthSummary, ModelHealthDetail, ModelActivation, ValidateModelBody, ValidateModelResult, ModelHealthConfigBody, CacheStats, McpServer, UsageAgg, KeyStats, BudgetUsage, KeySource, KeyRejectionAgg, KeyWatchParams, KeyUsageSummary, UsageModelAgg, UsageDailyRow, UsageLogEntry, SpanEntry, UsageLogParams, UsageLogFacets, UsageLogHistogram, UsageFailureGroups, UsageRetentionView, KeyPrefixView, NamedNetwork, NetworkSettingsView, CompactUsageResult, ResyncReport, ModelSpeedPoint, UsageSpeedParams, UsageDailyParams, LiveStats, OverviewView, OverviewSummaryView, FairshareGroup, FairshareLiveView, FairshareHistoryView, TenantUsageTimePoint, ModelUsageTimePoint, UsageBreakdownEntry, UsageFilter, AuditParams, DailyStatsView, AuditEntry, AlertSettingsView, UpdateAlertSettings, SlurmSettingsView, UpdateSlurmSettings, SlurmHealthView, AutoRouterSettingsView, UpdateAutoRouterSettings, RouterReadinessView, SnoozedAdviceView, AdviceReportView, RouteExplainView, SimulateRouteRequest, BoonSettingsView, UpdateBoonSettings, CompressorStatusView, CharoSettingsView, EnergySettingsView, UpdateEnergySettings, EnergyTestQuery, EnergyTestResult, ModelManifest, ModelImportReport, RestoreReport, TestAlertResult, Recipe, KnowledgeCollection, KnowledgeDocument, KnowledgeHit, KnowledgeReindexResult, ModelKnowledgeCollections, KnowledgeSettingsView, UpdateKnowledgeSettings, AdminBatch, AdminBatchList, BatchListParams, BatchUsageView, VersionInfo } from "./types";
+import type { WeeklyWindow, GuardrailsPolicy, CompressionPolicy, Tenant, ApiKey, CreatedKey, LifecycleStatus, SetModelStatus, ModelReasoning, ModelFamily, ModelFamilyWrite, ModelRoute, ModelWriteFields, ModelEndpoint, CapacityDiscoveryFields, CapacityDiscoveryView, CapacityServicesView, ManagedModelSpec, PutManagedModel, ClusterResources, ModelReplica, DeploymentLaunch, DeploymentLaunchesParams, AutotuneWorkload, AutotuneReport, ModelHealthSummary, ModelHealthDetail, ModelActivation, ValidateModelBody, ValidateModelResult, ModelHealthConfigBody, CacheStats, McpServer, UsageAgg, KeyStats, BudgetUsage, KeySource, KeyRejectionAgg, KeyWatchParams, KeyUsageSummary, UsageModelAgg, UsageDailyRow, UsageLogEntry, SpanEntry, UsageLogParams, UsageLogFacets, UsageLogHistogram, UsageFailureGroups, UsageRetentionView, KeyPrefixView, NamedNetwork, NetworkSettingsView, CompactUsageResult, ResyncReport, ModelSpeedPoint, UsageSpeedParams, UsageDailyParams, LiveStats, OverviewView, OverviewSummaryView, FairshareGroup, FairshareLiveView, FairshareHistoryView, TenantUsageTimePoint, ModelUsageTimePoint, UsageBreakdownEntry, UsageFilter, AuditParams, DailyStatsView, AuditEntry, AlertSettingsView, UpdateAlertSettings, SlurmClusterView, SlurmClusters, SlurmClustersResponse, UpdateSlurmSettings, SlurmHealthView, AutoRouterSettingsView, UpdateAutoRouterSettings, RouterReadinessView, SnoozedAdviceView, AdviceReportView, RouteExplainView, SimulateRouteRequest, BoonSettingsView, UpdateBoonSettings, CompressorStatusView, CharoSettingsView, EnergySettingsView, UpdateEnergySettings, EnergyTestQuery, EnergyTestResult, ModelManifest, ModelImportReport, RestoreReport, TestAlertResult, Recipe, KnowledgeCollection, KnowledgeDocument, KnowledgeHit, KnowledgeReindexResult, ModelKnowledgeCollections, KnowledgeSettingsView, UpdateKnowledgeSettings, AdminBatch, AdminBatchList, BatchListParams, BatchUsageView, VersionInfo } from "./types";
 
 export * from "./types";
 export { API_TIMEOUT_MS, OblethApiError, seg } from "./client";
@@ -504,7 +504,8 @@ export const obleth = {
       method: "POST",
       headers: auditActorHeaders(options),
     }),
-  slurmResources: () => api<ClusterResources>(`/slurm/resources`),
+  /** A cluster's partitions, nodes, accounts and QoS. Without a name, the only cluster's. */
+  slurmResources: (cluster?: string) => api<ClusterResources>(`/slurm/resources${cluster ? `?cluster=${encodeURIComponent(cluster)}` : ""}`),
   listRecipes: () => api<Recipe[]>(`/recipes`),
   createRecipe: (
     body: { name: string; body: string; author?: string },
@@ -854,15 +855,31 @@ export const obleth = {
       method: "POST",
       body: JSON.stringify(query),
     }),
-  getSlurmSettings: reactCache(() => api<SlurmSettingsView>("/settings/slurm")),
-  setSlurmSettings: (body: UpdateSlurmSettings, options?: AuditOptions) =>
-    api<SlurmSettingsView>("/settings/slurm", {
+  /** Every Slurm cluster, each carrying the provisioner's state. */
+  getSlurmClusters: reactCache(async (): Promise<SlurmClusters> => {
+    const { clusters, provisioner: p } = await api<SlurmClustersResponse>("/slurm/clusters");
+    const provisioner = { provisioner_last_seen_secs: p.last_seen_secs, provisioner_running: p.running, provisioner_version: p.version, provisioner_git_sha: p.git_sha, provisioner_built_at: p.built_at };
+    return { clusters: clusters.map((c) => ({ ...c, ...provisioner })), provisioner: p };
+  }),
+  /** Save a cluster's settings; a name no cluster has adds one. */
+  setSlurmCluster: (name: string, body: UpdateSlurmSettings, options?: AuditOptions) =>
+    api<SlurmClusterView>(`/slurm/clusters/${seg(name)}`, {
       method: "PUT",
       headers: auditActorHeaders(options),
       body: JSON.stringify(body),
     }),
-  testSlurmConnection: () =>
-    api<SlurmHealthView>("/settings/slurm/test", { method: "POST" }),
+  /** Rename a cluster that is off; its deployments and replicas follow. */
+  renameSlurmCluster: (name: string, to: string, options?: AuditOptions) =>
+    api<SlurmClusterView>(`/slurm/clusters/${seg(name)}/rename`, {
+      method: "POST",
+      headers: auditActorHeaders(options),
+      body: JSON.stringify({ name: to }),
+    }),
+  /** Delete a cluster no deployment or replica uses. */
+  deleteSlurmCluster: (name: string, options?: AuditOptions) =>
+    api<unknown>(`/slurm/clusters/${seg(name)}`, { method: "DELETE", headers: auditActorHeaders(options) }),
+  testSlurmConnection: (name: string) =>
+    api<SlurmHealthView>(`/slurm/clusters/${seg(name)}/test`, { method: "POST" }),
   /** The config backup as the gateway's own response, to stream to the browser. */
   exportBackup: (options?: AuditOptions) =>
     apiStream("/backup/export", {

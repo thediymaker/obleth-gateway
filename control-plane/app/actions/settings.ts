@@ -359,32 +359,57 @@ async function setCharoSettingsAction(
   return { ok: true };
 }
 
-export async function setSlurmSettingsAction(
+/** The pages that show a cluster or gate on one being on. */
+function revalidateSlurm() {
+  revalidatePath("/deployments");
+  revalidatePath("/settings");
+  // The model-create dialog gates the Slurm option on a cluster being on.
+  revalidatePath("/models");
+}
+
+/**
+ * Save a cluster's settings; a name no cluster has adds one. With `renameTo`
+ * the cluster (which must be off) is renamed first.
+ */
+export async function setSlurmClusterAction(
+  name: string,
   body: UpdateSlurmSettings,
-): Promise<ActionResult> {
+  renameTo?: string,
+): Promise<ActionResult & { name?: string }> {
   const session = await requireAdmin();
   let warnings: string[] = [];
+  let saved = name;
   try {
-    const saved = await obleth.setSlurmSettings(body, { auditActor: session.email });
+    if (renameTo && renameTo !== name) saved = (await obleth.renameSlurmCluster(name, renameTo, { auditActor: session.email })).name;
+    const view = await obleth.setSlurmCluster(saved, body, { auditActor: session.email });
+    saved = view.name;
     // Plain sentences about what was saved, such as a token that expires soon.
-    // Older gateways don't send them.
-    warnings = Array.isArray(saved?.warnings) ? saved.warnings.filter((w) => typeof w === "string" && w.trim()) : [];
+    warnings = Array.isArray(view?.warnings) ? view.warnings.filter((w) => typeof w === "string" && w.trim()) : [];
+  } catch (e) {
+    if (saved !== name) revalidateSlurm();
+    return actionError(e);
+  }
+  revalidateSlurm();
+  return warnings.length ? { ok: true, warnings, name: saved } : { ok: true, name: saved };
+}
+
+export async function deleteSlurmClusterAction(name: string): Promise<ActionResult> {
+  const session = await requireAdmin();
+  try {
+    await obleth.deleteSlurmCluster(name, { auditActor: session.email });
   } catch (e) {
     return actionError(e);
   }
-  revalidatePath("/deployments");
-  revalidatePath("/settings");
-  // The model-create dialog gates the Slurm option on these settings.
-  revalidatePath("/models");
-  return warnings.length ? { ok: true, warnings } : { ok: true };
+  revalidateSlurm();
+  return { ok: true };
 }
 
-export async function testSlurmConnectionAction(): Promise<
+export async function testSlurmConnectionAction(name: string): Promise<
   (ActionResult & { health?: SlurmHealthView })
 > {
   await requireAdmin();
   try {
-    const health = await obleth.testSlurmConnection();
+    const health = await obleth.testSlurmConnection(name);
     return { ok: true, health };
   } catch (e) {
     return actionError(e);

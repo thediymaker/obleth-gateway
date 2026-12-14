@@ -3,7 +3,7 @@
 import { memo, useCallback, useDeferredValue, useMemo, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { MoreHorizontal } from "lucide-react";
+import { MoreHorizontal, X } from "lucide-react";
 import { assignUserAction, setUserStatusAction } from "@/app/actions/users";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -13,6 +13,7 @@ import { ListFooter, useRowLimit } from "@/components/ui/list-footer";
 import { Select } from "@/components/ui/select";
 import { lastUsed, reachLabel, reachOf, tenantHref, type Reach } from "@/lib/access-model";
 import type { AdminUser } from "@/lib/auth/users";
+import { LEVEL_LABEL, LEVEL_MEANS, type Level, type PersonTenant } from "@/lib/people";
 import { useLatestCallback } from "@/lib/use-latest-callback";
 import { cn } from "@/lib/utils";
 import { dateLabel } from "@/lib/format";
@@ -42,14 +43,35 @@ function signedIn(at: AdminUser["createdAt"]): string {
   return Number.isNaN(ms) ? "" : `signed in ${lastUsed(ms)}`;
 }
 
+type TenantChoice = { id: string; name: string };
+
+const LEVEL_OPTIONS = [
+  { value: "member", label: "Member" },
+  { value: "manager", label: "Manager" },
+];
+
+/** The tenants a person is in that an administrator can change: not their personal one. */
+function shared(access: PersonTenant[] | undefined): PersonTenant[] {
+  return (access ?? []).filter((t) => !t.personal);
+}
+
+/** A person's tenants in a few words: the first, and how many more. */
+function tenantsLabel(access: PersonTenant[] | undefined): string | undefined {
+  const list = access ?? [];
+  if (!list.length) return undefined;
+  return list.length === 1 ? list[0].name : `${list[0].name} +${list.length - 1}`;
+}
+
 /** One waiting account: pick a role and a tenant, then approve. "Not now" leaves it waiting. */
-function Approval({ user, tenants, onDone }: { user: AdminUser; tenants: { id: string; name: string }[]; onDone: (text: string | null, error?: boolean) => void }) {
+function Approval({ user, tenants, access, onDone }: { user: AdminUser; tenants: TenantChoice[]; access: PersonTenant[]; onDone: (text: string | null, error?: boolean) => void }) {
   const [role, setRole] = useState<string>(user.role);
-  const [tenantId, setTenantId] = useState(user.tenantId ?? "");
+  const [tenantId, setTenantId] = useState(shared(access)[0]?.id ?? "");
   const [later, setLater] = useState(false);
   const [pending, start] = useTransition();
   if (later) return null;
-  const noTenant = role === "user" && !tenantId;
+  const noTenant = role === "user" && !tenantId && access.length === 0;
+  // A tenant they are already in stays as it is; a new one they join as a member.
+  const joins = tenantId && !access.some((t) => t.id === tenantId) ? [{ id: tenantId, level: "member" }] : undefined;
   return (
     <div className="grid items-center gap-3 border-t border-border py-2.5 md:grid-cols-[minmax(0,1fr)_170px_200px_auto_auto]">
       <span className="flex min-w-0 flex-col">
@@ -65,7 +87,7 @@ function Approval({ user, tenants, onDone }: { user: AdminUser; tenants: { id: s
         disabled={pending}
         title={noTenant ? "Without a tenant they can sign in but reach nothing" : undefined}
         onClick={() => start(async () => {
-          const res = await assignUserAction({ id: user.id, role, tenantId });
+          const res = await assignUserAction({ id: user.id, role, tenants: joins, known: [] });
           onDone(res.ok ? `Approved ${user.email}${noTenant ? ". They have no tenant yet, so they can't reach anything." : "."}` : res.error, !res.ok);
         })}
       >
@@ -76,18 +98,24 @@ function Approval({ user, tenants, onDone }: { user: AdminUser; tenants: { id: s
   );
 }
 
-function ChangeDialog({ user, tenants, onClose, onDone }: { user: AdminUser; tenants: { id: string; name: string }[]; onClose: () => void; onDone: (text: string | null, error?: boolean) => void }) {
+type Row = { id: string; name: string; level: Exclude<Level, "owner">; was?: Level };
+
+function ChangeDialog({ user, tenants, access, complete, onClose, onDone }: { user: AdminUser; tenants: TenantChoice[]; access: PersonTenant[]; complete: boolean; onClose: () => void; onDone: (text: string | null, error?: boolean) => void }) {
   const [role, setRole] = useState<string>(user.role);
-  const [tenantId, setTenantId] = useState(user.tenantId ?? "");
+  const [rows, setRows] = useState<Row[]>(() => shared(access).map((t) => ({ id: t.id, name: t.name, level: t.level === "owner" ? "manager" : t.level, was: t.level })));
   const [error, setError] = useState<string | null>(null);
   const [pending, start] = useTransition();
-  const reach = reachOf({ role: role as AdminUser["role"], status: "active", tenantId: tenantId || null });
+  const personal = (access ?? []).filter((t) => t.personal);
+  const known = useMemo(() => shared(access).map((t) => t.id), [access]);
+  const reach = reachOf({ role: role as AdminUser["role"], status: "active", tenantId: null }, rows.length + personal.length > 0);
+  const free = tenants.filter((t) => !rows.some((r) => r.id === t.id));
+  const leaving = known.filter((id) => !rows.some((r) => r.id === id)).length;
   return (
     <Dialog open onOpenChange={(v) => { if (!v) onClose(); }}>
-      <DialogContent className="max-w-md">
+      <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>Change {user.email}</DialogTitle>
-          <DialogDescription>A user needs a tenant to use the portal; an admin can use the dashboard with or without one.</DialogDescription>
+          <DialogDescription>A user needs a tenant to use the portal; an admin can use the dashboard with or without one. A person can be in several tenants.</DialogDescription>
         </DialogHeader>
         <div className="flex flex-col gap-3">
           <div className="space-y-1.5">
@@ -95,10 +123,43 @@ function ChangeDialog({ user, tenants, onClose, onDone }: { user: AdminUser; ten
             <Select aria-label="Role" value={role} onValueChange={setRole} className="h-9 text-[13px]" options={ROLE_OPTIONS} />
           </div>
           <div className="space-y-1.5">
-            <span className="text-[12.5px] font-medium text-secondary-foreground">Tenant</span>
-            <Select aria-label="Tenant" value={tenantId} onValueChange={setTenantId} searchPlaceholder="Find a tenant" className="h-9 text-[13px]" options={[{ value: "", label: "No tenant" }, ...tenants.map((t) => ({ value: t.id, label: t.name }))]} />
+            <span className="text-[12.5px] font-medium text-secondary-foreground">Tenants</span>
+            {!complete ? (
+              <p role="status" className="text-[12.5px] text-muted-foreground">The gateway could not list who is in which tenant just now, so tenants can&apos;t be changed here. The role can.</p>
+            ) : (
+              <>
+                {rows.length === 0 && <p className="text-[12.5px] text-muted-foreground">In no tenant yet.</p>}
+                {rows.map((r) => (
+                  <div key={r.id} className="grid grid-cols-[minmax(0,1fr)_150px_32px] items-center gap-2">
+                    <span className="truncate text-[13px]">{r.name}</span>
+                    <Select
+                      aria-label={`What they are in ${r.name}`}
+                      value={r.level}
+                      onValueChange={(v) => setRows((prev) => prev.map((x) => (x.id === r.id ? { ...x, level: v as Row["level"] } : x)))}
+                      className="h-9 text-[13px]"
+                      // "Linked" is kept where it is and never offered anew.
+                      options={r.was === "linked" ? [{ value: "linked", label: "Linked" }, ...LEVEL_OPTIONS] : LEVEL_OPTIONS}
+                    />
+                    <button type="button" aria-label={`Take out of ${r.name}`} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground" onClick={() => setRows((prev) => prev.filter((x) => x.id !== r.id))}><X className="h-4 w-4" aria-hidden /></button>
+                  </div>
+                ))}
+                {free.length > 0 && (
+                  <Select
+                    aria-label="Add to a tenant"
+                    value=""
+                    onValueChange={(v) => { const t = free.find((x) => x.id === v); if (t) setRows((prev) => [...prev, { id: t.id, name: t.name, level: "member" }]); }}
+                    searchPlaceholder="Find a tenant"
+                    className="h-9 text-[13px]"
+                    options={[{ value: "", label: "Add to a tenant…" }, ...free.map((t) => ({ value: t.id, label: t.name }))]}
+                  />
+                )}
+                {personal.map((t) => <p key={t.id} className="text-[12.5px] text-muted-foreground">Also their personal tenant, {t.name}.</p>)}
+                <p className="text-[12px] text-muted-foreground">A member {LEVEL_MEANS.member}. A manager {LEVEL_MEANS.manager}.{rows.some((r) => r.level === "linked") ? ` Linked, as before: ${LEVEL_MEANS.linked}.` : ""}</p>
+                {leaving > 0 && <p role="status" className="text-[12.5px] font-medium">Taking them out of {leaving === 1 ? "a tenant" : `${leaving} tenants`} turns off the keys they made there.</p>}
+              </>
+            )}
           </div>
-          <p className="text-[12.5px] text-secondary-foreground">They&apos;ll reach: <b className="font-medium text-foreground">{reachLabel(reach, tenants.find((t) => t.id === tenantId)?.name)}</b></p>
+          <p className="text-[12.5px] text-secondary-foreground">They&apos;ll reach: <b className="font-medium text-foreground">{reachLabel(reach, rows.length ? (rows.length === 1 ? rows[0].name : `${rows[0].name} +${rows.length - 1}`) : personal[0]?.name)}</b></p>
           {error && <p role="alert" className="text-[12.5px] font-medium">{error}</p>}
         </div>
         <DialogFooter>
@@ -107,8 +168,8 @@ function ChangeDialog({ user, tenants, onClose, onDone }: { user: AdminUser; ten
             type="button"
             disabled={pending}
             onClick={() => start(async () => {
-              const res = await assignUserAction({ id: user.id, role, tenantId });
-              if (!res.ok) return setError(res.error);
+              const res = await assignUserAction({ id: user.id, role, tenants: complete ? rows.map((r) => ({ id: r.id, level: r.level })) : undefined, known });
+              if (!res.ok) { setError(res.error); onDone(null); return; }
               onDone(`Saved ${user.email}.`);
               onClose();
             })}
@@ -122,10 +183,11 @@ function ChangeDialog({ user, tenants, onClose, onDone }: { user: AdminUser; ten
 }
 
 /** One person's row. Memoised: typing in the search leaves it alone. */
-const UserRow = memo(function UserRow({ user: u, reach, tenantName: tname, isMe, lastAdmin, onChange, onTakeAway, onOpen }: {
+const UserRow = memo(function UserRow({ user: u, reach, access, isMe, lastAdmin, onChange, onTakeAway, onOpen }: {
   user: AdminUser;
   reach: Reach;
-  tenantName: string | undefined;
+  /** The tenants they are in. The same array between renders, so the row stays memoised. */
+  access: PersonTenant[];
   isMe: boolean;
   /** The only admin: their access cannot be taken away. */
   lastAdmin: boolean;
@@ -133,6 +195,7 @@ const UserRow = memo(function UserRow({ user: u, reach, tenantName: tname, isMe,
   onTakeAway: (u: AdminUser) => void;
   onOpen: (href: string) => void;
 }) {
+  const tname = access[0]?.name;
   return (
     <div className={cn("grid min-h-[50px] items-center gap-3.5 border-t border-border px-[18px] py-2 text-[13px]", COLS)}>
       <span className="flex min-w-0 flex-col">
@@ -141,18 +204,25 @@ const UserRow = memo(function UserRow({ user: u, reach, tenantName: tname, isMe,
       </span>
       <span><Pill>{u.role === "admin" ? "Admin" : "User"}</Pill></span>
       <span className="text-secondary-foreground">Active</span>
-      <span className="truncate">
-        {tname ? <Link href={tenantHref({ name: tname })} className="underline decoration-muted-foreground/40 underline-offset-[3px] hover:decoration-foreground">{tname}</Link> : <span className="text-muted-foreground">{u.tenantId ? "Deleted tenant" : "No tenant"}</span>}
+      <span className="flex min-w-0 flex-col">
+        {access.length === 0 && <span className="text-muted-foreground">No tenant</span>}
+        {access.slice(0, 2).map((t) => (
+          <span key={t.id} className="flex min-w-0 items-baseline gap-1.5">
+            <Link href={tenantHref({ name: t.name })} className="truncate underline decoration-muted-foreground/40 underline-offset-[3px] hover:decoration-foreground">{t.name}</Link>
+            <span className="shrink-0 text-[11.5px] text-muted-foreground">{t.personal ? "personal" : LEVEL_LABEL[t.level].toLowerCase()}</span>
+          </span>
+        ))}
+        {access.length > 2 && <span className="text-[11.5px] text-muted-foreground">and {access.length - 2} more</span>}
       </span>
-      <span className="min-w-0"><Pill inverted={reach === "nothing"} className="max-w-full truncate">{reachLabel(reach, tname)}</Pill></span>
+      <span className="min-w-0"><Pill inverted={reach === "nothing"} className="max-w-full truncate">{reachLabel(reach, tenantsLabel(access))}</Pill></span>
       <span className="font-mono text-[12px] text-muted-foreground">{joined(u.createdAt)}</span>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button type="button" aria-label={`Change ${u.email}`} className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-muted-foreground hover:bg-secondary hover:text-foreground"><MoreHorizontal className="h-4 w-4" /></button>
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end">
-          <DropdownMenuItem onSelect={() => onChange(u)}>Change role or tenant…</DropdownMenuItem>
-          {u.tenantId && tname && <DropdownMenuItem onSelect={() => onOpen(tenantHref({ name: tname }))}>Open {tname}</DropdownMenuItem>}
+          <DropdownMenuItem onSelect={() => onChange(u)}>Change role or tenants…</DropdownMenuItem>
+          {tname && <DropdownMenuItem onSelect={() => onOpen(tenantHref({ name: tname }))}>Open {tname}</DropdownMenuItem>}
           <DropdownMenuSeparator />
           <DropdownMenuItem disabled={isMe || lastAdmin} onSelect={() => onTakeAway(u)}>
             {isMe ? "Take access away (not your own)" : lastAdmin ? "Take access away (the only admin)" : "Take access away…"}
@@ -163,7 +233,18 @@ const UserRow = memo(function UserRow({ user: u, reach, tenantName: tname, isMe,
   );
 });
 
-export function UsersList({ users, tenants, me }: { users: AdminUser[]; tenants: { id: string; name: string }[]; me: string }) {
+const NO_TENANTS: PersonTenant[] = [];
+
+export function UsersList({ users, tenants, access, complete = true, me }: {
+  users: AdminUser[];
+  /** The tenants a person can be put in. */
+  tenants: TenantChoice[];
+  /** Each person's tenants, by user id. */
+  access: Record<string, PersonTenant[]>;
+  /** False when the gateway's memberships could not be read: tenants are then shown from links only and not changed. */
+  complete?: boolean;
+  me: string;
+}) {
   const router = useRouter();
   const { confirm, confirmElement } = useConfirm();
   const [, start] = useTransition();
@@ -172,19 +253,19 @@ export function UsersList({ users, tenants, me }: { users: AdminUser[]; tenants:
   const [tenant, setTenant] = useState("");
   const [changing, setChanging] = useState<AdminUser | null>(null);
   const [notice, setNotice] = useState<{ text: string; strong?: boolean } | null>(null);
-  const names = useMemo(() => new Map(tenants.map((t) => [t.id, t.name])), [tenants]);
+  const of = (u: AdminUser) => access[u.id] ?? NO_TENANTS;
 
   const waiting = users.filter((u) => u.status !== "active").sort((a, b) => String(b.createdAt ?? "").localeCompare(String(a.createdAt ?? "")));
   const active = users.filter((u) => u.status === "active");
   const admins = active.filter((u) => u.role === "admin");
-  const reach = (u: AdminUser): Reach => reachOf(u);
+  const reach = (u: AdminUser): Reach => reachOf(u, of(u).length > 0);
   const stranded = active.filter((u) => reach(u) === "nothing");
   // The search box stays responsive; the rows catch up when typing pauses.
   const q = useDeferredValue(query).trim().toLowerCase();
   const shown = active
     .filter((u) => show === "everyone" || (show === "admins" && u.role === "admin") || (show === "portal" && reach(u) === "portal") || (show === "none" && reach(u) === "nothing"))
-    .filter((u) => !tenant || u.tenantId === tenant)
-    .filter((u) => !q || `${u.email} ${names.get(u.tenantId ?? "") ?? ""}`.toLowerCase().includes(q))
+    .filter((u) => !tenant || of(u).some((t) => t.id === tenant))
+    .filter((u) => !q || `${u.email} ${of(u).map((t) => t.name).join(" ")}`.toLowerCase().includes(q))
     .sort((a, b) => Number(b.id === me) - Number(a.id === me) || Number(b.role === "admin") - Number(a.role === "admin") || a.email.localeCompare(b.email));
 
   const { visible, more, showMore } = useRowLimit(shown);
@@ -233,7 +314,7 @@ export function UsersList({ users, tenants, me }: { users: AdminUser[]; tenants:
             <h2 className="text-sm font-semibold">Waiting for approval · {waiting.length}</h2>
             <span className="text-[11.5px] text-muted-foreground">They signed in and can&apos;t do anything until approved</span>
           </div>
-          {waiting.map((u) => <Approval key={u.id} user={u} tenants={tenants} onDone={done} />)}
+          {waiting.map((u) => <Approval key={u.id} user={u} tenants={tenants} access={of(u)} onDone={done} />)}
           <p className="border-t border-border py-2.5 text-[11.5px] text-muted-foreground">A user needs a tenant to use the portal; an admin can use the dashboard with or without one.</p>
         </section>
       )}
@@ -258,20 +339,20 @@ export function UsersList({ users, tenants, me }: { users: AdminUser[]; tenants:
         <div className="overflow-x-auto">
           <div className="min-w-[860px]">
             <div className={cn("grid items-center gap-3.5 px-[18px] py-2.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-muted-foreground", COLS)}>
-              <span>Person</span><span>Role</span><span>Status</span><span>Tenant</span><span>Can reach</span><span>Joined</span><span />
+              <span>Person</span><span>Role</span><span>Status</span><span>Tenants</span><span>Can reach</span><span>Joined</span><span />
             </div>
             {shown.length === 0 && <p className="border-t border-border px-[18px] py-8 text-center text-[13px] text-muted-foreground">{active.length ? "Nobody matches these filters." : "Nobody is approved yet."}</p>}
-            {visible.map((u) => {
-              const tname = u.tenantId ? names.get(u.tenantId) : undefined;
-              return <UserRow key={u.id} user={u} reach={reach(u)} tenantName={tname} isMe={u.id === me} lastAdmin={u.role === "admin" && admins.length === 1} onChange={setChanging} onTakeAway={onTakeAway} onOpen={open} />;
-            })}
+            {visible.map((u) => (
+              <UserRow key={u.id} user={u} reach={reach(u)} access={of(u)} isMe={u.id === me} lastAdmin={u.role === "admin" && admins.length === 1} onChange={setChanging} onTakeAway={onTakeAway} onOpen={open} />
+            ))}
           </div>
         </div>
         <ListFooter shown={visible.length} total={shown.length} noun="people" more={more} onMore={showMore} action="Show more" />
-        <p className="border-t border-border px-[18px] py-3 text-[12.5px] text-muted-foreground">The ⋯ menu changes role and tenant, or takes access away (they go back to waiting for approval). You can&apos;t remove the last admin.</p>
+        <p className="border-t border-border px-[18px] py-3 text-[12.5px] text-muted-foreground">The ⋯ menu changes role and tenants, or takes access away (they go back to waiting for approval). You can&apos;t remove the last admin.</p>
       </section>
 
-      {changing && <ChangeDialog user={changing} tenants={tenants} onClose={() => setChanging(null)} onDone={done} />}
+      {!complete && <Notice strong>The gateway could not list who is in which tenant just now. Tenants below come from links only, and can&apos;t be changed until it answers.</Notice>}
+      {changing && <ChangeDialog user={changing} tenants={tenants} access={of(changing)} complete={complete} onClose={() => setChanging(null)} onDone={done} />}
     </div>
   );
 }

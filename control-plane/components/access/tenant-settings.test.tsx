@@ -10,7 +10,7 @@ vi.mock("@/app/actions", () => ({ saveTenantSettingsAction: vi.fn(async () => ({
 
 const tenant = (over: Partial<Tenant> = {}): Tenant => ({
   id: "t1", name: "rcusers", fairshare_group: "default", weight: 150, tokens_per_minute: 50000, max_in_flight: 8,
-  description: "", organization: "ASU", contact_email: "", status: "active", timezone: "America/Phoenix",
+  description: "", organization: "Example University", contact_email: "", status: "active", timezone: "America/Phoenix",
   active_from: "2026-08-17T07:00:00Z", active_until: null,
   weekly_windows: [1, 2, 3, 4, 5].map((day) => ({ day, start_min: 420, end_min: 1320 })),
   budget_tokens: null, budget_cost_usd: 300, budget_period: "monthly", budget_started_at: null,

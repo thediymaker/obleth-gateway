@@ -3,12 +3,12 @@ import type {
   FairshareHistoryPoint,
   FairshareHistoryView,
   FairshareLiveView,
+  GroupFairshareView,
   KeyFairshareView,
   ModelRoute,
   TenantFairshareView,
 } from "@/lib/obleth";
-import { isAboveShare, isWaitingBelowShare } from "@/lib/fairshare";
-import { isBenchmarkRoute } from "@/lib/overview-model";
+import { isAboveShare, isWaitingBelowShare, shareSlots, slotsAboveShare, wholeShares } from "@/lib/fairshare";
 import { poolOccupancy } from "@/lib/occupancy";
 import { clockSeconds, formatNumber } from "@/lib/format";
 
@@ -248,7 +248,7 @@ export function buildPoolRows(models: ModelRoute[], view: FairshareLiveView | un
   // says so instead of reading as idle capacity.
   const noServers = new Set(view?.models_without_servers ?? []);
   const rows = models
-    .filter((m) => m.enabled && !isBenchmarkRoute(m))
+    .filter((m) => m.enabled)
     .map<PoolRow>((m) => {
       const occ = poolOccupancy(m.model_name, m, view, discovery);
       const pool = byName.get(m.model_name);
@@ -274,26 +274,61 @@ export type Standing = "next" | "waiting" | "above" | "within";
 export interface PoolTenantRow {
   tenant: TenantFairshareView;
   standing: Standing;
+  /** Fair share in whole slots (see `wholeShares`): what the row, its bar and its badge show. */
+  share: number;
   /** Slots held above the fair share, whole slots. */
   above: number;
   /** 1-based place among waiting tenants, in the order freed slots go to them. */
   place: number | null;
 }
 
-/** Waiting tenants in the order freed slots reach them: least served against weight first. */
-export function nextInLine(tenants: TenantFairshareView[]): TenantFairshareView[] {
-  return tenants.filter((t) => t.queued > 0).sort((a, b) => a.share_score - b.share_score || b.queued - a.queued);
+/** Whether a tenant is held at its own per-model cap, so no freed slot can go to it. */
+export function heldAtCap(t: Pick<TenantFairshareView, "in_flight" | "max_in_flight">): boolean {
+  return t.max_in_flight != null && t.max_in_flight > 0 && t.in_flight >= t.max_in_flight;
 }
 
-export function poolTenantRows(tenants: TenantFairshareView[]): PoolTenantRow[] {
-  const line = nextInLine(tenants);
+/**
+ * One pool's waiting tenants in the order its scheduler hands them freed
+ * slots, read from the live view the way the gateway picks (`pick_tenant` in
+ * obleth-fairshare). Group, then tenant (the default): first the tenants
+ * under their share whose group is also under its share (whole slots, see
+ * {@link wholeShares}), then the rest, who only get slots no one under their
+ * share can take; within each, the group that has had the least for its
+ * weight (its `share_score`), then that group's tenant that has had the least
+ * for its own. Tenant only (`weighted`): the tenant's `share_score` alone. A
+ * tenant held at its own cap is left out, since no slot can go to it until
+ * one of its own requests finishes. Each grant moves the scores, so this is
+ * the order as of this moment, and with several gateways each orders its own
+ * queue.
+ */
+export function nextInLine(tenants: TenantFairshareView[], groups: GroupFairshareView[] = [], algorithm?: string): TenantFairshareView[] {
+  const waiting = tenants.filter((t) => t.queued > 0 && !heldAtCap(t));
+  const byScore = (a: TenantFairshareView, b: TenantFairshareView) => a.share_score - b.share_score || a.tenant_id.localeCompare(b.tenant_id);
+  if (algorithm === "weighted") return waiting.sort(byScore);
+  const shares = wholeShares(tenants);
+  const share = (t: TenantFairshareView) => shares.get(t.tenant_id) ?? 0;
+  const groupOf = (t: TenantFairshareView) => t.fairshare_group || "default";
+  const groupShare = new Map<string, number>();
+  const groupRunning = new Map<string, number>();
+  for (const t of tenants) {
+    groupShare.set(groupOf(t), (groupShare.get(groupOf(t)) ?? 0) + share(t));
+    groupRunning.set(groupOf(t), (groupRunning.get(groupOf(t)) ?? 0) + t.in_flight);
+  }
+  const under = (t: TenantFairshareView) => t.in_flight < share(t) && (groupRunning.get(groupOf(t)) ?? 0) < (groupShare.get(groupOf(t)) ?? 0);
+  const groupScore = new Map(groups.map((g) => [g.name, g.share_score]));
+  const scoreOf = (t: TenantFairshareView) => groupScore.get(groupOf(t)) ?? 0;
+  return waiting.sort((a, b) => Number(under(b)) - Number(under(a)) || scoreOf(a) - scoreOf(b) || byScore(a, b));
+}
+
+export function poolTenantRows(tenants: TenantFairshareView[], groups: GroupFairshareView[] = [], algorithm?: string): PoolTenantRow[] {
+  const line = nextInLine(tenants, groups, algorithm);
   const place = new Map(line.map((t, i) => [t.tenant_id, i + 1]));
   const standingOf = (t: TenantFairshareView): Standing =>
-    isWaitingBelowShare(t, tenants) ? "next" : t.queued > 0 ? "waiting" : isAboveShare(t) ? "above" : "within";
+    isWaitingBelowShare(t, tenants) ? "next" : t.queued > 0 ? "waiting" : isAboveShare(t, tenants) ? "above" : "within";
   const order: Record<Standing, number> = { next: 0, waiting: 1, above: 2, within: 3 };
   return tenants
     .filter((t) => t.in_flight > 0 || t.queued > 0)
-    .map((t) => ({ tenant: t, standing: standingOf(t), above: Math.max(0, Math.floor(t.in_flight - t.expected_slots)), place: place.get(t.tenant_id) ?? null }))
+    .map((t) => ({ tenant: t, standing: standingOf(t), share: shareSlots(t, tenants), above: slotsAboveShare(t, tenants), place: place.get(t.tenant_id) ?? null }))
     .sort((a, b) =>
       order[a.standing] - order[b.standing] ||
       (a.place ?? Infinity) - (b.place ?? Infinity) ||
@@ -316,7 +351,9 @@ export function whyWaiting(row: PoolTenantRow, rows: PoolTenantRow[]) {
 export interface WeightPreviewRow {
   model: string;
   cap: number;
+  /** Fair share now, whole slots. */
   from: number;
+  /** Fair share after the change, whole slots. */
   to: number;
   /** Other active tenants in the same group, who give up (or gain) the difference. */
   groupPeers: string[];
@@ -327,9 +364,11 @@ export interface WeightPreviewRow {
  * weight changed, everything else held still. A pool's slots split between
  * its active groups by group weight, then between each group's active
  * tenants by tenant weight, so a tenant's weight only moves slots inside its
- * own group. `from` is the gateway's own figure; `to` scales it by the ratio
- * of the recomputed shares, so the preview never disagrees with the page
- * about where things stand now.
+ * own group. Both sides are whole slots by the same rule as the pool page
+ * ({@link wholeShares}): `from` is the tenant's share now, from the
+ * gateway's own figures; `to` the same once the tenant's and its group
+ * peers' exact shares are scaled to the new weight, so the preview never
+ * disagrees with the page about where things stand now.
  */
 export function previewTenantWeight(view: FairshareLiveView | undefined, tenantId: string, weight: number): WeightPreviewRow[] {
   const rows: WeightPreviewRow[] = [];
@@ -338,13 +377,59 @@ export function previewTenantWeight(view: FairshareLiveView | undefined, tenantI
     if (!me || (me.in_flight === 0 && me.queued === 0)) continue;
     const active = pool.tenants.filter((t) => t.in_flight > 0 || t.queued > 0 || t.tenant_id === tenantId);
     const peers = active.filter((t) => t.fairshare_group === me.fairshare_group && t.tenant_id !== tenantId);
-    const groupTotal = (w: number) => peers.reduce((n, t) => n + t.weight, 0) + w;
-    const before = me.weight / Math.max(groupTotal(me.weight), 1);
-    const after = weight / Math.max(groupTotal(weight), 1);
+    const after = reweighted(pool.tenants, tenantId, weight);
     const cap = pool.configured_cap ?? pool.cap;
-    rows.push({ model: pool.model, cap, from: me.expected_slots, to: before > 0 ? me.expected_slots * (after / before) : me.expected_slots, groupPeers: peers.map((p) => p.name) });
+    rows.push({ model: pool.model, cap, from: shareSlots(me, pool.tenants), to: wholeShares(after).get(tenantId) ?? 0, groupPeers: peers.map((p) => p.name) });
   }
   return rows.sort((a, b) => Math.abs(b.to - b.from) - Math.abs(a.to - a.from) || a.model.localeCompare(b.model));
+}
+
+/**
+ * One pool's tenant rows with one tenant's weight changed, everything else
+ * held still: its group keeps its slots, which the tenant and the group's
+ * other active tenants split again by weight, and every other tenant keeps
+ * its exact share. Returns `tenants` itself when nothing changes.
+ */
+export function reweighted(tenants: TenantFairshareView[], tenantId: string, weight: number): TenantFairshareView[] {
+  const me = tenants.find((t) => t.tenant_id === tenantId);
+  if (!me || me.weight === weight) return tenants;
+  const isActive = (t: TenantFairshareView) => t.in_flight > 0 || t.queued > 0;
+  const peers = tenants.filter((t) => t.tenant_id !== tenantId && isActive(t) && t.fairshare_group === me.fairshare_group);
+  const peerWeight = peers.reduce((n, t) => n + t.weight, 0);
+  const groupBefore = Math.max(peerWeight + me.weight, 1);
+  const groupAfter = Math.max(peerWeight + weight, 1);
+  const inGroup = new Set(peers.map((p) => p.tenant_id));
+  return tenants.map((t) =>
+    t.tenant_id === tenantId
+      ? { ...t, weight, expected_slots: me.weight > 0 ? (me.expected_slots * weight * groupBefore) / (me.weight * groupAfter) : me.expected_slots }
+      : inGroup.has(t.tenant_id)
+        ? { ...t, expected_slots: (t.expected_slots * groupBefore) / groupAfter }
+        : t,
+  );
+}
+
+/**
+ * The live view with weights just saved on this page applied, until the
+ * scheduler reports them itself: it takes a tenant's new weight with that
+ * tenant's next request, a few seconds later on a busy pool. Pools are
+ * re-split as {@link reweighted} does; the aggregated rows only change weight.
+ */
+export function withSavedWeights(view: FairshareLiveView | undefined, saved: Record<string, number>): FairshareLiveView | undefined {
+  const ids = Object.keys(saved);
+  if (!view || ids.length === 0) return view;
+  const apply = (tenants: TenantFairshareView[]) => ids.reduce((rows, id) => reweighted(rows, id, saved[id]), tenants);
+  return {
+    ...view,
+    tenants: view.tenants.map((t) => (t.tenant_id in saved ? { ...t, weight: saved[t.tenant_id] } : t)),
+    pools: view.pools?.map((p) => ({ ...p, tenants: apply(p.tenants) })),
+  };
+}
+
+/** The saved weights the live view does not report yet; a tenant it no longer lists is dropped. */
+export function pendingWeights(view: FairshareLiveView | undefined, saved: Record<string, number>): Record<string, number> {
+  if (!view) return saved;
+  const rows = view.pools ? view.pools.flatMap((p) => p.tenants) : view.tenants;
+  return Object.fromEntries(Object.entries(saved).filter(([id, weight]) => rows.some((t) => t.tenant_id === id && t.weight !== weight)));
 }
 
 export interface GroupShareRow {
@@ -366,7 +451,6 @@ export function groupShares(groups: { name: string; weight: number; active: bool
   return groups.map((g) => ({ ...g, share: counted.includes(g) && total > 0 ? g.weight / total : 0 }));
 }
 
-/** The keys to show under a tenant: that tenant's, least served against weight first. */
 /**
  * How a key row is named. An end user of a key with per-end-user fairshare
  * reads as the key's name and the user the app named, since their row's id
@@ -377,8 +461,11 @@ export function keyRowLabel(k: KeyFairshareView): string {
   return k.end_user ? `${name} · ${k.end_user}` : name;
 }
 
+/** The keys to show under a tenant: that tenant's active ones, least served against weight first. */
 export function tenantKeys(keys: KeyFairshareView[] | undefined, tenantId: string): KeyFairshareView[] {
-  return (keys ?? []).filter((k) => k.tenant_id === tenantId).sort((a, b) => a.share_score - b.share_score);
+  // The scheduler keeps a key's row a while after its last request ends;
+  // only keys with requests running or waiting are active.
+  return (keys ?? []).filter((k) => k.tenant_id === tenantId && (k.in_flight > 0 || k.queued > 0)).sort((a, b) => a.share_score - b.share_score);
 }
 
 /** Across pools: how many a tenant has work in, and the one it uses most. */

@@ -6,7 +6,7 @@ use super::*;
 /// for each select and `returning`.
 pub(crate) const ENDPOINT_COLUMNS: &str =
     "id, model_id, name, api_base, api_key, priority, weight, enabled,
-     max_in_flight,
+     max_in_flight, launched, context_window,
      health_status, consecutive_failures, alert_state,
      last_checked_at, last_latency_ms, last_http_status, last_message,
      created_at, updated_at";
@@ -29,6 +29,12 @@ pub(crate) fn resolved_endpoint_from_row(row: &PgRow) -> Result<ResolvedEndpoint
             .unwrap_or(None)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| *n > 0),
+        launched: row.try_get("launched").unwrap_or(false),
+        context_window: row
+            .try_get::<Option<i64>, _>("context_window")
+            .unwrap_or(None)
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|n| *n > 0),
     })
 }
 
@@ -43,6 +49,8 @@ pub(crate) fn endpoint_from_row(row: &PgRow) -> Result<ModelEndpoint> {
         weight: row.try_get("weight")?,
         enabled: row.try_get("enabled")?,
         max_in_flight: row.try_get("max_in_flight").unwrap_or(None),
+        launched: row.try_get("launched").unwrap_or(false),
+        context_window: row.try_get("context_window").unwrap_or(None),
         health_status: row.try_get("health_status")?,
         consecutive_failures: row.try_get("consecutive_failures")?,
         alert_state: row.try_get("alert_state")?,
@@ -60,7 +68,8 @@ impl Store {
     /// decrypted upstream keys and current health, ordered by priority.
     pub async fn resolved_endpoints_for(&self, model_id: Uuid) -> Result<Vec<ResolvedEndpoint>> {
         let rows = sqlx::query(
-            "select id, api_base, api_key, priority, weight, enabled, health_status, max_in_flight
+            "select id, api_base, api_key, priority, weight, enabled, health_status, max_in_flight,
+                    launched, context_window
              from model_endpoints
              where model_id = $1
              order by priority asc, created_at asc",
@@ -222,6 +231,35 @@ impl Store {
                 .await?
             }
         }
+        .ok_or(StoreError::NotFound)?;
+        endpoint_from_row(&row)
+    }
+
+    /// Mark one endpoint of `model_id` as launched by the provisioner, or set
+    /// the tokens it holds. `None` leaves a value as it is; `Some(None)`
+    /// clears the endpoint's own context window.
+    pub async fn set_endpoint_placement(
+        &self,
+        model_id: Uuid,
+        id: Uuid,
+        launched: Option<bool>,
+        context_window: Option<Option<i64>>,
+    ) -> Result<ModelEndpoint> {
+        let row = sqlx::query(&format!(
+            "update model_endpoints set
+                    launched = coalesce($3, launched),
+                    context_window = case when $4 then $5 else context_window end,
+                    updated_at = now()
+             where id = $1 and model_id = $2
+             returning {ENDPOINT_COLUMNS}"
+        ))
+        .bind(id)
+        .bind(model_id)
+        .bind(launched)
+        .bind(context_window.is_some())
+        .bind(context_window.flatten())
+        .fetch_optional(&self.pool)
+        .await?
         .ok_or(StoreError::NotFound)?;
         endpoint_from_row(&row)
     }

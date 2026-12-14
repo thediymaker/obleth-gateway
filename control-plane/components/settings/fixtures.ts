@@ -1,5 +1,5 @@
 // Test fixtures shaped like prod's settings (2026-09-28).
-import type { AlertSettingsView, AutoRouterSettingsView, BoonSettingsView, CharoSettingsView, EnergySettingsView, KnowledgeSettingsView, ModelRoute, RouterReadinessView, SlurmSettingsView } from "@/lib/obleth";
+import type { AlertSettingsView, AutoRouterSettingsView, BoonSettingsView, CharoSettingsView, EnergySettingsView, KnowledgeSettingsView, ModelRoute, RouterReadinessView, SlurmClusters } from "@/lib/obleth";
 import type { SettingsData } from "./settings-page";
 
 export const alerts = (over: Partial<AlertSettingsView> = {}): AlertSettingsView => ({ slack_webhook_set: false, min_interval_secs: 300, email: null, ...over });
@@ -50,7 +50,7 @@ export function settingsData(over: Partial<SettingsData> = {}): SettingsData {
       networks: [{ name: "Campus", ranges: ["10.0.0.0/8"], ours: true }],
       client_address: { trusted_proxies: ["10.0.0.0/8"], trusted_proxies_default: false, walks_past_proxies: true, invalid_trusted_proxies: [], address_header: null, country_header: "cf-ipcountry", countries_admit: true },
     },
-    slurm: { enabled: false, provisioner_running: true } as SlurmSettingsView,
+    slurm: { clusters: [], provisioner: { running: true } } as unknown as SlurmClusters,
     models: [model("glm-5-3", { boons: ["vision", "image_generation", "speculation"], supports_function_calling: true }), model("north-mini-code"), model("flux-2", { model_type: "image" } as Partial<ModelRoute>)],
     version: { gateway: { version: "0.9.0", git_sha: "abcdef1234", built_at: null }, controlPlane: { version: "0.9.0", sha: null }, latest: null, updateAvailable: false },
     ...over,

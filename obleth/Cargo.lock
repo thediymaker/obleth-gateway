@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-admin"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1750,7 +1750,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-config"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -1768,7 +1768,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-fairshare"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "obleth-config",
  "rand 0.8.8",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-provisioner"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1800,7 +1800,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-proxy"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1851,7 +1851,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-redis"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "futures-util",
  "obleth-config",
@@ -1867,7 +1867,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-store"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-telemetry"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "clickhouse",
  "obleth-config",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "obleth-tokenizer"
-version = "2.14.0"
+version = "2.15.0"
 dependencies = [
  "serde_json",
 ]

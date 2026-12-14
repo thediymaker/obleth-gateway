@@ -13,7 +13,7 @@ import { PortalCard, PortalHeader, requestSnippets } from "@/components/portal/u
 import type { Tenant } from "@/lib/obleth";
 import { MODEL_TYPE_NAMES } from "@/lib/models-model";
 import { parseTagLevel, tagsInclude } from "@/lib/utils";
-import { compact, formatNumber } from "@/lib/format";
+import { compact, formatNumber, plural } from "@/lib/format";
 
 export type { PortalModelSummary };
 
@@ -66,7 +66,7 @@ export function PortalModels({
         minWidth="min-w-[760px]"
         columns={[{ label: "Model" }, { label: "Type" }, { label: "Context", align: "right" }, { label: "Can" }, { label: "Good at" }, { label: <span className="sr-only">Copy</span> }]}
         empty={models.length ? `No model matches “${query}”.` : "No models are on for your team right now."}
-        footer={shown.length > 0 && <span>{shown.length === models.length ? `${formatNumber(models.length)} models` : `${formatNumber(shown.length)} of ${formatNumber(models.length)} models`}</span>}
+        footer={shown.length > 0 && <span>{shown.length === models.length ? plural(models.length, "model") : `${formatNumber(shown.length)} of ${plural(models.length, "model")}`}</span>}
       >
         {shown.map((m) => <ModelRow key={m.id} model={m} />)}
       </DataTable>

@@ -67,7 +67,7 @@ export function evaluateTest(
       if (!content) return { status: "fail", detail: "empty reply" };
       return {
         status: "warn",
-        detail: trace ? "answered, but no tool call was recorded" : "answered; tool trace unavailable",
+        detail: trace && trace.traced !== false ? "answered, but no tool call was recorded" : "answered; tool trace unavailable",
       };
     case "vision":
       if (visionErr) return { status: "fail", detail: "vision boon errored" };

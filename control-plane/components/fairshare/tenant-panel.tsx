@@ -13,24 +13,23 @@ import { keyRowLabel, previewTenantWeight, tenantKeys, tenantPools } from "@/lib
 import { Sparkline } from "@/components/overview/ui";
 import { cn } from "@/lib/utils";
 import type { TenantSeriesRow } from "./hooks";
-import { formatNumber } from "@/lib/format";
+import { formatNumber, plural } from "@/lib/format";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 
-const slots = (n: number) => formatNumber(n >= 10 ? Math.round(n) : Math.round(n * 10) / 10);
 
 /** "Below share on chat-large", or "Below share in 3 pools". */
 export function belowShareLabel(models: (string | null)[]): string {
   const named = models.filter((m): m is string => !!m);
   if (named.length === 0) return "Below share";
-  return named.length === 1 ? `Below share on ${named[0]}` : `Below share in ${named.length} pools`;
+  return named.length === 1 ? `Below share on ${named[0]}` : `Below share in ${plural(named.length, "pool")}`;
 }
 
 /**
  * One tenant's fairshare: its weight (with what a change would do in every
  * pool it is active in), its per-model cap, and its keys.
  */
-export function TenantPanel({ tenant, view, keys, series, onClose }: {
+export function TenantPanel({ tenant, view, keys, series, onClose, onWeightSaved }: {
   tenant: TenantFairshareView | undefined;
   /** The whole snapshot, so the weight preview can see every pool. */
   view: FairshareLiveView | undefined;
@@ -38,6 +37,8 @@ export function TenantPanel({ tenant, view, keys, series, onClose }: {
   keys: KeyFairshareView[] | undefined;
   series: TenantSeriesRow[] | undefined;
   onClose: () => void;
+  /** A weight was saved: the page shows it until the scheduler reports it. */
+  onWeightSaved?: (tenantId: string, weight: number) => void;
 }) {
   return (
     <Sheet
@@ -47,7 +48,7 @@ export function TenantPanel({ tenant, view, keys, series, onClose }: {
       width="w-[min(520px,100vw)]"
       header={tenant && <Header tenant={tenant} view={view} keys={keys} />}
     >
-      {tenant && <Body key={tenant.tenant_id} tenant={tenant} view={view} keys={keys} series={series} />}
+      {tenant && <Body key={tenant.tenant_id} tenant={tenant} view={view} keys={keys} series={series} onWeightSaved={onWeightSaved} />}
     </Sheet>
   );
 }
@@ -80,7 +81,7 @@ function Header({ tenant, view, keys }: { tenant: TenantFairshareView; view: Fai
   );
 }
 
-function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; view: FairshareLiveView | undefined; keys: KeyFairshareView[] | undefined; series: TenantSeriesRow[] | undefined }) {
+function Body({ tenant, view, keys, series, onWeightSaved }: { tenant: TenantFairshareView; view: FairshareLiveView | undefined; keys: KeyFairshareView[] | undefined; series: TenantSeriesRow[] | undefined; onWeightSaved?: (tenantId: string, weight: number) => void }) {
   const queryClient = useQueryClient();
   const [draft, setDraft] = useState(String(tenant.weight));
   const [capDraft, setCapDraft] = useState(tenant.max_in_flight == null ? "" : String(tenant.max_in_flight));
@@ -95,14 +96,16 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
   const myKeys = tenantKeys(keys, tenant.tenant_id);
   const trend = useMemo(() => (series ?? []).filter((r) => r.tenant_id === tenant.tenant_id).sort((a, b) => a.bucket_ms - b.bucket_ms), [series, tenant.tenant_id]);
   const requests = trend.reduce((n, r) => n + Number(r.requests), 0);
-  const moved = preview.filter((p) => Math.abs(p.to - p.from) >= 0.5);
+  const moved = preview.filter((p) => p.to !== p.from);
   const alone = preview.filter((p) => p.groupPeers.length === 0).map((p) => p.model);
   const peers = [...new Set(moved.flatMap((p) => p.groupPeers))];
 
   const saveWeight = () => start(async () => {
     const result = await setWeightAction(tenant.tenant_id, weight);
     setStatus(result.ok ? { kind: "weight", ok: true, text: `Weight saved: ${weight}.` } : { kind: "weight", ok: false, text: `Could not save weight: ${result.error}` });
-    if (result.ok) await queryClient.invalidateQueries({ queryKey: ["fairshare-live"] });
+    if (!result.ok) return;
+    onWeightSaved?.(tenant.tenant_id, weight);
+    await queryClient.invalidateQueries({ queryKey: ["fairshare-live"] });
   });
   const capValue = capDraft.trim() === "" ? null : Number(capDraft);
   const validCap = capValue === null || (Number.isInteger(capValue) && capValue >= 1);
@@ -123,16 +126,22 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
           <button type="button" aria-label="Increase weight" onClick={() => setDraft(String((validWeight ? weight : tenant.weight) + (weight >= 100 ? 50 : 10)))} className="flex h-9 w-9 items-center justify-center rounded-lg border border-border hover:bg-accent"><Plus className="h-3.5 w-3.5" /></button>
           {changed && <span className="text-[12.5px] text-muted-foreground">was <span className="font-mono line-through">{tenant.weight}</span></span>}
         </div>
+        <div className="flex items-center gap-2">
+          <button type="button" disabled={!changed || pending} onClick={saveWeight} className="inline-flex h-9 items-center rounded-lg border border-foreground bg-foreground px-3.5 text-[13px] font-medium text-background hover:bg-foreground/90 disabled:opacity-40">Save weight</button>
+          {changed && <button type="button" onClick={() => setDraft(String(tenant.weight))} className="inline-flex h-9 items-center rounded-lg border border-border px-3.5 text-[13px] hover:bg-accent">Reset</button>}
+        </div>
+        {status?.kind === "weight" && <p role={status.ok ? "status" : "alert"} className="text-xs text-secondary-foreground">{status.text}</p>}
         {!validWeight && <p className="text-xs text-muted-foreground">Weight is a whole number of at least 1.</p>}
+        {/* Under the buttons, so they stay where they are when this appears as you type. */}
         {changed && (
-          <div className="overflow-hidden rounded-[10px] border border-border">
+          <div data-testid="weight-preview" className="overflow-hidden rounded-[10px] border border-border">
             <div className="bg-background/60 px-3.5 py-2.5 text-[12.5px] text-secondary-foreground">Fair share if every tenant in the pool is busy, after this change:</div>
             {preview.length === 0 && <div className="border-t border-border px-3.5 py-2.5 text-[12.5px] text-muted-foreground">Not active in any pool right now, so nothing moves until it is.</div>}
             {preview.map((p) => (
               <div key={p.model} className="grid grid-cols-[minmax(0,1fr)_7rem_3.5rem] gap-2.5 border-t border-border px-3.5 py-2 text-[13px]">
-                <span className="truncate">{p.model} <span className="text-muted-foreground">· {formatNumber(p.cap)} slots</span></span>
-                <span className="text-right font-mono text-xs"><span className="text-muted-foreground">{slots(p.from)} →</span> {slots(p.to)}</span>
-                <span className={cn("text-right font-mono text-xs", Math.abs(p.to - p.from) < 0.5 && "text-muted-foreground")}>{p.to - p.from >= 0 ? "+" : "−"}{slots(Math.abs(p.to - p.from))}</span>
+                <span className="truncate">{p.model} <span className="text-muted-foreground">· {plural(p.cap, "slot")}</span></span>
+                <span className="text-right font-mono text-xs"><span className="text-muted-foreground">{formatNumber(p.from)} →</span> {formatNumber(p.to)}</span>
+                <span className={cn("text-right font-mono text-xs", p.to === p.from && "text-muted-foreground")}>{p.to - p.from >= 0 ? "+" : "−"}{formatNumber(Math.abs(p.to - p.from))}</span>
               </div>
             ))}
             {preview.length > 0 && (
@@ -144,11 +153,6 @@ function Body({ tenant, view, keys, series }: { tenant: TenantFairshareView; vie
             )}
           </div>
         )}
-        <div className="flex items-center gap-2">
-          <button type="button" disabled={!changed || pending} onClick={saveWeight} aria-label="Apply weight" className="inline-flex h-9 items-center rounded-lg border border-foreground bg-foreground px-3.5 text-[13px] font-medium text-background hover:bg-foreground/90 disabled:opacity-40">Save weight</button>
-          {changed && <button type="button" onClick={() => setDraft(String(tenant.weight))} className="inline-flex h-9 items-center rounded-lg border border-border px-3.5 text-[13px] hover:bg-accent">Reset</button>}
-        </div>
-        {status?.kind === "weight" && <p role={status.ok ? "status" : "alert"} className="text-xs text-secondary-foreground">{status.text}</p>}
       </section>
 
       <section className="space-y-2">

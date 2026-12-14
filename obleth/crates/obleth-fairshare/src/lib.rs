@@ -716,6 +716,34 @@ impl FairShare {
         rx.await.ok()
     }
 
+    /// Requests waiting in each model's background pool, by model: across
+    /// every live replica in shared mode (this replica's queues plus the
+    /// views its peers last published), otherwise, or when the shared
+    /// backend does not answer, this replica's alone. Models with nothing
+    /// waiting are left out. `None` when the scheduler is gone.
+    pub async fn background_waiting(&self) -> Option<HashMap<String, usize>> {
+        let (local, peers) = match self
+            .with_peer_views(|respond| Ctl::BackgroundQueued { respond })
+            .await
+        {
+            Ok((local, peers)) => (local, peers.views),
+            Err(_) => (self.background_queued().await?, Vec::new()),
+        };
+        let mut out: HashMap<String, usize> = HashMap::new();
+        for ((model, _key), n) in local {
+            *out.entry(model).or_default() += n;
+        }
+        for pool in peers.iter().flat_map(|p| &p.view.pools) {
+            if pool.queued == 0 {
+                continue;
+            }
+            if let Some(PoolKey::Background(model)) = PoolKey::from_slot_id(&pool.pool) {
+                *out.entry(model).or_default() += pool.queued;
+            }
+        }
+        Some(out)
+    }
+
     /// Admit into the pool named by `req.model`. Callers holding a request
     /// that did not resolve to a route should use [`FairShare::admit_to`]
     /// with [`PoolKey::Unrouted`] instead.

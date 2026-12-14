@@ -96,7 +96,7 @@ async fn handle(
         &route,
         crate::proxy::variant_called(&route, name),
     ) {
-        return error_json(StatusCode::FORBIDDEN, "model not permitted for tenant");
+        return crate::proxy::model_not_permitted(state, &resolved, client);
     }
     let target = match crate::boons::helper_target(&route, "", None) {
         Ok(target) => target,
@@ -264,11 +264,7 @@ mod tests {
     }
 
     fn target(base: String) -> Target {
-        Target {
-            base,
-            api_key: Some("up-key".into()),
-            headers: HeaderMap::new(),
-        }
+        Target::single(base, Some("up-key".into()), HeaderMap::new())
     }
 
     #[tokio::test]

@@ -51,7 +51,15 @@ spec:
             httpGet: { path: /health, port: http }
             initialDelaySeconds: 60
             periodSeconds: 30
-          resources: {{- toYaml .Values.compressor.resources | nindent 12 }}
+          {{- /* A CPU request the values leave out: the whole limit under the HPA, whose
+                 utilization is measured against the request, and 1 core otherwise. */}}
+          {{- $resources := deepCopy .Values.compressor.resources }}
+          {{- if and $resources (not (hasKey ($resources.requests | default dict) "cpu")) }}
+          {{- $limit := dig "limits" "cpu" "" $resources | toString }}
+          {{- $cpu := ternary $limit "1" (and .Values.compressor.autoscaling.enabled (ne $limit "")) }}
+          {{- $_ := set $resources "requests" (merge (dict "cpu" $cpu) ($resources.requests | default dict)) }}
+          {{- end }}
+          resources: {{- toYaml $resources | nindent 12 }}
 ---
 apiVersion: v1
 kind: Service

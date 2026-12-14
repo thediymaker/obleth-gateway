@@ -9,26 +9,94 @@ export interface FairshareTenantSlots {
   expected_slots: number;
 }
 
-/** Whether a tenant's row in one pool holds at least a whole slot more than its fair share. */
-export function isAboveShare(t: FairshareTenantSlots): boolean {
-  return t.in_flight - t.expected_slots >= 1;
+const wholeSharesCache = new WeakMap<readonly FairshareTenantSlots[], Map<string, number>>();
+
+/**
+ * Every tenant's fair share of one pool in whole slots: the one rounding rule
+ * for every place the dashboard shows a share or compares slots with it.
+ *
+ * The gateway reports each share exactly (`expected_slots`, fractional), and
+ * the scheduler holds whole slots. The pool's slots (the exact shares added
+ * up) are split the way the scheduler splits a pool: each tenant gets the
+ * whole part of its exact share, every active tenant at least one slot while
+ * there are enough, and the slots left over go to the largest remainders
+ * (ties to the larger share, then by tenant id, so the split does not change
+ * from one poll to the next). The whole shares add up to the pool, so a
+ * tenant can only be short of its share while another holds more than its own.
+ */
+export function wholeShares(poolTenants: readonly FairshareTenantSlots[]): Map<string, number> {
+  const cached = wholeSharesCache.get(poolTenants);
+  if (cached) return cached;
+  const shares = new Map<string, number>(poolTenants.map((t) => [t.tenant_id, 0]));
+  const active = poolTenants.filter((t) => t.expected_slots > 0);
+  // The exact shares add up to the pool; the small epsilon absorbs float sums like 7.9999999.
+  const slots = Math.floor(active.reduce((n, t) => n + t.expected_slots, 0) + 1e-6);
+  const rows = active.map((t) => ({ id: t.tenant_id, exact: t.expected_slots, whole: Math.floor(t.expected_slots + 1e-9) }));
+  const remainder = (r: (typeof rows)[number]) => r.exact - r.whole;
+  if (slots >= rows.length) for (const r of rows) r.whole = Math.max(r.whole, 1);
+  let used = rows.reduce((n, r) => n + r.whole, 0);
+  // Paying for the at-least-one raises: take from the largest shares, never below one.
+  while (used > slots) {
+    const donor = rows.filter((r) => r.whole > 1).sort((a, b) => b.whole - a.whole || remainder(a) - remainder(b) || b.id.localeCompare(a.id))[0];
+    if (!donor) break;
+    donor.whole -= 1;
+    used -= 1;
+  }
+  const byRemainder = [...rows].sort((a, b) => remainder(b) - remainder(a) || b.exact - a.exact || a.id.localeCompare(b.id));
+  for (let i = 0; used < slots && i < byRemainder.length; i++, used++) byRemainder[i].whole += 1;
+  for (const r of rows) shares.set(r.id, r.whole);
+  wholeSharesCache.set(poolTenants, shares);
+  return shares;
+}
+
+/** A tenant's fair share of one pool in whole slots; see {@link wholeShares}. */
+export function shareSlots(t: FairshareTenantSlots, poolTenants: readonly FairshareTenantSlots[]): number {
+  return wholeShares(poolTenants).get(t.tenant_id) ?? 0;
+}
+
+/** Slots a tenant's row in one pool holds above its whole share, 0 when none. */
+export function slotsAboveShare(t: FairshareTenantSlots, poolTenants: readonly FairshareTenantSlots[]): number {
+  return Math.max(0, t.in_flight - shareSlots(t, poolTenants));
+}
+
+/** Whether a tenant's row in one pool holds more slots than its whole share. */
+export function isAboveShare(t: FairshareTenantSlots, poolTenants: readonly FairshareTenantSlots[]): boolean {
+  return slotsAboveShare(t, poolTenants) > 0;
 }
 
 /**
  * Whether a tenant's row in one pool is waiting below its fair share: it has
- * requests queued while it holds fewer slots than its share of that pool, and
- * another tenant in the same pool holds more than its own. Admission never
- * takes a slot back, so a tenant only waits short of its share while someone
- * else is borrowing. Without a borrower the wait is the pool or a cap being
- * full, which counts gathered from several gateways can blur by a slot or two.
- * Only meaningful inside one pool; see {@link belowShareInPools}.
+ * requests queued while it holds fewer slots than its whole share of that
+ * pool, and another tenant in the same pool holds more than its own.
+ * Admission never takes a slot back, so a tenant only waits short of its
+ * share while someone else is borrowing. Without a borrower the wait is the
+ * pool or a cap being full, which counts gathered from several gateways can
+ * blur by a slot or two. Only meaningful inside one pool; see
+ * {@link belowShareInPools}.
  */
 export function isWaitingBelowShare(t: FairshareTenantSlots, poolTenants: readonly FairshareTenantSlots[]): boolean {
   return (
     t.queued > 0 &&
-    t.in_flight < Math.floor(t.expected_slots) &&
-    poolTenants.some((o) => o.tenant_id !== t.tenant_id && isAboveShare(o))
+    t.in_flight < shareSlots(t, poolTenants) &&
+    poolTenants.some((o) => o.tenant_id !== t.tenant_id && isAboveShare(o, poolTenants))
   );
+}
+
+/**
+ * A tenant's fair share in whole slots across every pool it is in: its whole
+ * share of each pool, added up. A view without per-pool detail (an older
+ * gateway) reads its aggregated rows as one pool.
+ */
+export function tenantShareSlots(view: FairshareLiveView | undefined, tenantId: string): number {
+  if (!view) return 0;
+  if (!view.pools) {
+    const t = view.tenants.find((r) => r.tenant_id === tenantId);
+    return t ? shareSlots(t, view.tenants) : 0;
+  }
+  return view.pools.reduce((n, p) => {
+    const t = p.tenants.find((r) => r.tenant_id === tenantId);
+    return n + (t ? shareSlots(t, p.tenants) : 0);
+  }, 0);
 }
 
 /**
@@ -82,6 +150,8 @@ export interface BelowShare {
   /** The pool's model, or null when the view has no per-pool detail. */
   model: string | null;
   tenant: TenantFairshareView;
+  /** Its fair share of that pool, whole slots. */
+  share: number;
 }
 
 /**
@@ -93,9 +163,11 @@ export interface BelowShare {
  */
 export function belowShareInPools(view: FairshareLiveView | undefined, options: { background?: boolean } = {}): BelowShare[] {
   if (!view) return [];
-  if (!view.pools) return view.tenants.filter((t) => isWaitingBelowShare(t, view.tenants)).map((tenant) => ({ model: null, tenant }));
+  const short = (model: string | null, tenants: TenantFairshareView[]) =>
+    tenants.filter((t) => isWaitingBelowShare(t, tenants)).map((tenant) => ({ model, tenant, share: shareSlots(tenant, tenants) }));
+  if (!view.pools) return short(null, view.tenants);
   const pools = options.background === false ? view.pools.filter((p) => !isBackgroundPool(p.model)) : view.pools;
-  return pools.flatMap((p) => p.tenants.filter((t) => isWaitingBelowShare(t, p.tenants)).map((tenant) => ({ model: p.model, tenant })));
+  return pools.flatMap((p) => short(p.model, p.tenants));
 }
 
 /**
@@ -110,6 +182,6 @@ export function tenantsBelowShare(view: FairshareLiveView | undefined, options: 
 
 /** Tenants holding at least one slot above their fair share in some pool. */
 export function tenantsAboveShare(view: FairshareLiveView | undefined): Set<string> {
-  const rows = view?.pools ? view.pools.flatMap((p) => p.tenants) : view?.tenants ?? [];
-  return new Set(rows.filter(isAboveShare).map((t) => t.tenant_id));
+  const pools = view?.pools ? view.pools.map((p) => p.tenants) : [view?.tenants ?? []];
+  return new Set(pools.flatMap((tenants) => tenants.filter((t) => isAboveShare(t, tenants))).map((t) => t.tenant_id));
 }

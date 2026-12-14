@@ -8,6 +8,12 @@ import type { UsageLogEntry, SpanEntry } from "@/lib/obleth";
 //   boon:structured_repair, boon:tool_loop, boon:tool_loop:iter:<n>
 export interface TraceSummary {
   accountingAvailable?: boolean;
+  /**
+   * Whether the gateway recorded spans for the request. Without them the
+   * boon and tool fields say nothing either way. Absent on receipts kept
+   * from before this was recorded.
+   */
+  traced?: boolean;
   energyWh?: number;
   model: string;
   /** Canonical boon labels that actually fired (e.g. "vision", "tool_loop"). */
@@ -74,6 +80,7 @@ export function assembleTrace(
 
   return {
     accountingAvailable: log !== null,
+    traced: spans.length > 0,
     energyWh: log?.energy_wh,
     model: log?.model ?? "",
     boonsFired: [...fired],

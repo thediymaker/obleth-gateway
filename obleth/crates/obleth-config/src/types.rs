@@ -145,6 +145,11 @@ pub struct Tenant {
     /// exclude.
     #[serde(default)]
     pub synthetic: bool,
+    /// `standard`, or `personal` for the tenant made for one identity when
+    /// its issuer's tenant template names a tenant per person. A personal
+    /// tenant has one owner and takes no other members.
+    #[serde(default = "default_tenant_kind")]
+    pub kind: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -158,6 +163,15 @@ pub const BATCH_REQUEST_TYPE: &str = "batch";
 
 pub fn default_tenant_status() -> String {
     "active".to_string()
+}
+
+/// `Tenant::kind` of a tenant an administrator makes.
+pub const TENANT_KIND_STANDARD: &str = "standard";
+/// `Tenant::kind` of a tenant made for one identity.
+pub const TENANT_KIND_PERSONAL: &str = "personal";
+
+pub fn default_tenant_kind() -> String {
+    TENANT_KIND_STANDARD.to_string()
 }
 
 /// Default tenant timezone used when deserializing legacy records.
@@ -417,6 +431,27 @@ impl Admission {
     }
 }
 
+/// Settings a new tenant starts with, applied only when JIT creates the tenant.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct TenantDefaults {
+    #[serde(default)]
+    pub fairshare_group: Option<String>,
+    #[serde(default)]
+    pub weight: Option<i64>,
+    #[serde(default)]
+    pub tokens_per_minute: Option<i64>,
+    #[serde(default)]
+    pub max_in_flight: Option<i64>,
+    #[serde(default)]
+    pub budget_tokens: Option<i64>,
+    #[serde(default)]
+    pub budget_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub budget_period: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Option<Vec<String>>,
+}
+
 mod backup;
 mod model;
 mod settings;
@@ -434,6 +469,9 @@ pub struct ManagedModelSpec {
     #[schema(value_type = String)]
     pub model_id: Uuid,
     pub enabled: bool,
+    /// The Slurm cluster the deployment runs on, by name.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     pub partition: String,
     pub gres: String,
     pub nodes: i64,
@@ -537,12 +575,16 @@ fn default_startup_timeout_mins() -> i64 {
 fn default_handoff_mins() -> i64 {
     DEFAULT_HANDOFF_MINS
 }
+fn default_cluster() -> String {
+    crate::slurm::DEFAULT_CLUSTER_NAME.to_string()
+}
 
 impl Default for ManagedModelSpec {
     fn default() -> Self {
         Self {
             model_id: Uuid::nil(),
             enabled: true,
+            cluster: default_cluster(),
             partition: String::new(),
             gres: String::new(),
             nodes: 1,
@@ -604,6 +646,9 @@ pub struct ModelReplica {
     pub id: Uuid,
     #[schema(value_type = String)]
     pub model_id: Uuid,
+    /// The Slurm cluster the job was submitted to, by name.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     pub slurm_job_id: String,
     pub nodes: Option<String>,
     #[schema(value_type = Option<String>)]
@@ -652,6 +697,9 @@ pub struct DeploymentLaunch {
     #[schema(value_type = String)]
     pub model_id: Uuid,
     pub model_name: String,
+    /// The Slurm cluster the job was submitted to, by name.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
     /// `launcher_spec.recipe_id` at submit time, when launched from a recipe.
     pub recipe_id: Option<String>,
     pub slurm_job_id: String,
@@ -763,6 +811,14 @@ mod tests {
         let again: super::ResolvedKey =
             serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
         assert_eq!(again, key);
+    }
+
+    #[test]
+    fn tenant_defaults_default_is_empty() {
+        let d: crate::TenantDefaults = serde_json::from_str("{}").unwrap();
+        assert!(
+            d.fairshare_group.is_none() && d.budget_tokens.is_none() && d.allowed_models.is_none()
+        );
     }
 
     #[test]

@@ -44,16 +44,20 @@ impl Default for CharoSettings {
     }
 }
 
-/// System-wide Slurm provisioning settings, editable from the control plane and
-/// persisted in Postgres (single `slurm` row in `app_settings`). These hold the
-/// slurmrestd connection details the optional `obleth-provisioner` plugin uses;
-/// `enabled` is the master switch the dashboard toggles. The JWT is encrypted at
-/// rest in the store layer (same envelope cipher as upstream provider keys); it
-/// is masked in the public settings API and only returned in full on the
-/// provisioner-facing `resolved` route.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default, ToSchema)]
+/// One Slurm cluster obleth can start jobs on, editable from the control plane
+/// and persisted in Postgres (an entry of the `slurm_clusters` list in
+/// `app_settings`). It holds the slurmrestd connection details the optional
+/// `obleth-provisioner` plugin uses; `enabled` is the cluster's switch. The JWT
+/// is encrypted at rest in the store layer (same envelope cipher as upstream
+/// provider keys); it is masked in the public API and only returned in full
+/// on the provisioner-facing `sync` route.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
 pub struct SlurmSettings {
-    /// Master switch. When false the provisioner idles (no new provisioning).
+    /// The cluster's name: what deployments and replicas refer to it by.
+    #[serde(default = "default_slurm_cluster_name")]
+    pub name: String,
+    /// The cluster's switch. When false the provisioner leaves the cluster
+    /// alone: it starts nothing there and stops managing jobs that run there.
     #[serde(default)]
     pub enabled: bool,
     /// Base URL of `slurmrestd` (e.g. `http://slurm:6820`).
@@ -135,6 +139,26 @@ impl SlurmSettings {
                 (!host.is_empty() && !ip.is_empty()).then(|| (host.to_string(), ip.to_string()))
             })
             .collect()
+    }
+}
+
+fn default_slurm_cluster_name() -> String {
+    crate::slurm::DEFAULT_CLUSTER_NAME.to_string()
+}
+
+impl Default for SlurmSettings {
+    fn default() -> Self {
+        Self {
+            name: default_slurm_cluster_name(),
+            enabled: false,
+            slurmrestd_url: String::new(),
+            slurmrestd_api_version: default_slurm_api_version(),
+            slurm_user: String::new(),
+            slurm_jwt: String::new(),
+            node_aliases: Vec::new(),
+            cluster_defaults: ClusterDefaults::default(),
+            hf_token: String::new(),
+        }
     }
 }
 
@@ -362,7 +386,11 @@ impl Default for AutoRouterSettings {
         AutoRouterSettings {
             classifier_enabled: false,
             classifier_model: None,
-            classifier_timeout_ms: 250,
+            // Long enough for a general model to answer both questions: the
+            // classifier asks the default model for verdicts unless another is
+            // set, and one of 30B or so takes 0.3 to 1 s. At 250 ms nearly
+            // every classification timed out and routing fell back to rules.
+            classifier_timeout_ms: 1000,
             capacity_weight: 0.6,
             cost_weight: 0.4,
             tag_weight: 0.5,
@@ -1186,6 +1214,17 @@ mod tests {
         assert_eq!(s.capacity_weight, 0.6);
         assert_eq!(s.default_soft_cap, 8);
         assert!(!s.difficulty_enabled);
+        // A timeout an install saved stays what it saved.
+        assert_eq!(s.classifier_timeout_ms, 250);
+    }
+
+    /// A new install waits a second for the classifier: long enough for the
+    /// default model for verdicts, which it asks unless another is set.
+    #[test]
+    fn a_new_install_gives_the_classifier_a_second() {
+        assert_eq!(AutoRouterSettings::default().classifier_timeout_ms, 1000);
+        let s: AutoRouterSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.classifier_timeout_ms, 1000);
     }
 
     #[test]

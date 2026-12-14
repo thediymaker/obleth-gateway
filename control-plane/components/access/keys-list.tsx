@@ -2,7 +2,8 @@
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { fairshareLiveQuery } from "@/lib/live-queries";
 import { Plus } from "lucide-react";
 import { deleteKeysAction, setKeysDisabledAction, type KeyTarget } from "@/app/actions";
 import { BudgetDialog, bulkFailures, MoveDialog, NewKeySheet, type KeysByFilter } from "@/components/access/key-dialogs";
@@ -27,7 +28,7 @@ import {
 import type { KeyPageData } from "@/lib/key-page-data";
 import { logsHref } from "@/lib/log-links";
 import type { ApiKey, KeyStats, NamedNetwork, Tenant } from "@/lib/obleth";
-import { compact, formatNumber, money } from "@/lib/format";
+import { compact, formatNumber, money, plural } from "@/lib/format";
 import { cn, getJson } from "@/lib/utils";
 import { StatusDot } from "@/components/ui/status";
 import { Pill } from "@/components/ui/pill";
@@ -213,10 +214,14 @@ export function KeysList({
     window.history.replaceState(null, "", q ? `${pathname}?${q}` : pathname);
   }, [filters.tenantId, open, pathname]);
 
+  const queryClient = useQueryClient();
   const refresh = useCallback(() => {
     void live.refetch();
+    // A key's weight, cap or per-user fairshare changes the rows the
+    // scheduler's live view lists for it.
+    void queryClient.invalidateQueries({ queryKey: fairshareLiveQuery.queryKey });
     router.refresh();
-  }, [live, router]);
+  }, [live, router, queryClient]);
 
   const total = stats?.keys ?? null;
   const busiest = stats?.busiest;
@@ -268,7 +273,6 @@ export function KeysList({
     };
   }
 
-  const plural = (n: number) => `${formatNumber(n)} key${n === 1 ? "" : "s"}`;
 
   function bulkDisabled(disabled: boolean) {
     start(async () => {
@@ -276,14 +280,14 @@ export function KeysList({
       if (!t) return;
       if (disabled || allMatching) {
         const ok = await confirm({
-          title: `Turn ${disabled ? "off" : "on"} ${plural(t.count)}?`,
+          title: `Turn ${disabled ? "off" : "on"} ${plural(t.count, "key")}?`,
           description: `${allMatching ? `${t.words} ` : ""}${disabled ? "Requests with them are refused straight away. You can turn them back on." : "Requests with them are accepted again."}`,
           confirmLabel: `Turn ${disabled ? "off" : "on"}`,
         });
         if (!ok) return;
       }
       const res = await setKeysDisabledAction(t.target, disabled);
-      setNotice(`Turned ${disabled ? "off" : "on"} ${plural(res.done)}.${bulkFailures(res)}`);
+      setNotice(`Turned ${disabled ? "off" : "on"} ${plural(res.done, "key")}.${bulkFailures(res)}`);
       refresh();
     });
   }
@@ -294,13 +298,13 @@ export function KeysList({
       if (!t) return;
       const ok = await confirm({
         tone: "destructive",
-        title: `Delete ${plural(t.count)}?`,
+        title: `Delete ${plural(t.count, "key")}?`,
         description: `${t.words} Requests with them fail at once. This cannot be undone.`,
         confirmLabel: "Delete",
       });
       if (!ok) return;
       const res = await deleteKeysAction(t.target);
-      setNotice(`Deleted ${plural(res.done)}.${bulkFailures(res)}`);
+      setNotice(`Deleted ${plural(res.done, "key")}.${bulkFailures(res)}`);
       clearSelection();
       refresh();
     });
@@ -316,7 +320,7 @@ export function KeysList({
   }
 
   const line = stats
-    ? [`${plural(stats.keys)} across ${stats.tenants} tenant${stats.tenants === 1 ? "" : "s"}`, `${stats.used_recent} used today`, `${stats.disabled} off`, stats.identity ? `${stats.identity} identity key${stats.identity === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ")
+    ? [`${plural(stats.keys, "key")} across ${stats.tenants} tenant${stats.tenants === 1 ? "" : "s"}`, `${stats.used_recent} used today`, `${stats.disabled} off`, stats.identity ? `${stats.identity} identity key${stats.identity === 1 ? "" : "s"}` : null].filter(Boolean).join(" · ")
     : "Counts are not available right now";
   const tenantOptions = [{ value: "", label: "Any tenant" }, ...tenants.map((t) => ({ value: t.id, label: t.name }))];
   const selectedCount = allMatching ? allMatching.count : selected.size;
@@ -402,7 +406,7 @@ export function KeysList({
         <div className="overflow-x-auto">
           <div className="min-w-[1040px]">
             <div className={cn("grid items-center gap-3.5 px-[18px] py-2.5 text-[11px] font-semibold uppercase tracking-[0.07em] text-muted-foreground", COLS)}>
-              <input type="checkbox" aria-label={`Select the ${rows.length} keys shown`} checked={allShown || !!allMatching} onChange={toggleAll} className="accent-foreground" />
+              <input type="checkbox" aria-label={`Select the ${plural(rows.length, "key")} shown`} checked={allShown || !!allMatching} onChange={toggleAll} className="accent-foreground" />
               <span>Key</span><span>Tenant</span><span>Status</span><span>Last used</span><span className="text-right">Req · 30d</span><span className="text-right">Spend</span><span>Budget this period</span><span className="text-right">Weight</span>
             </div>
             {live.isError && <p role="alert" className="border-t border-border px-[18px] py-8 text-center text-[13px] text-muted-foreground">{live.error instanceof Error ? live.error.message : "The keys could not be read."}</p>}
@@ -414,7 +418,7 @@ export function KeysList({
         </div>
         <ListFooter shown={rows.length} noun="keys" more={live.hasNextPage} loading={live.isFetchingNextPage} onMore={() => live.fetchNextPage()} action="Load more" />
         <div className="flex flex-wrap justify-between gap-2 border-t border-border px-[18px] py-3 text-[12.5px] text-muted-foreground">
-          <span>{plural(rows.length)}{live.hasNextPage ? " so far" : ""} · click one to see and change it</span>
+          <span>{plural(rows.length, "key")}{live.hasNextPage ? " so far" : ""} · click one to see and change it</span>
           <span>Use is the last 30 days; budgets count their own period</span>
         </div>
       </section>

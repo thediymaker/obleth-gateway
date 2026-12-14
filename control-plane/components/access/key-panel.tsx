@@ -16,7 +16,7 @@ import { COUNTRIES_HINT, countriesText, countryName, NETWORKS_HINT, networksSumm
 import { lastUsed, tenantHref, type KeyRow } from "@/lib/access-model";
 import { logsHref } from "@/lib/log-links";
 import type { ApiKey, NamedNetwork, Tenant, UsageDailyRow } from "@/lib/obleth";
-import { compact, dateLabel, money } from "@/lib/format";
+import { compact, dateLabel, money, plural } from "@/lib/format";
 import { cn, getJson } from "@/lib/utils";
 import { StatusDot } from "@/components/ui/status";
 import { Pill } from "@/components/ui/pill";
@@ -30,11 +30,12 @@ const DAY_MS = 86_400_000;
 /** Share of a model's slots background work may fill, unless the gateway sets another. */
 const BACKGROUND_SHARE_PCT = 75;
 
+/** `budget_started_at` rides along as a hidden field the gateway stamps on save: it is never an edit, so it has no section. */
 function keyFieldSection(name: string): "key" | "tracing" | "end_user" | "background" | null {
   if (name === "tracing_enabled") return "tracing";
   if (name === "end_user_fairshare") return "end_user";
   if (name === "background") return "background";
-  if (["name", "description", "weight", "max_in_flight", "budget_tokens", "budget_cost_usd", "budget_period", "budget_started_at", "allowed_networks", "allowed_countries"].includes(name)) return "key";
+  if (["name", "description", "weight", "max_in_flight", "budget_tokens", "budget_cost_usd", "budget_period", "allowed_networks", "allowed_countries"].includes(name)) return "key";
   return null;
 }
 
@@ -97,7 +98,7 @@ function Use({ row }: { row: KeyRow }) {
       </div>
       <div className="flex h-12 items-end gap-[2px]" aria-hidden="true">
         {days.map((d) => (
-          <span key={d.day} title={`${d.day}: ${d.requests} requests${d.failed ? `, ${d.failed} failed` : ""}`} className="flex h-full flex-1 flex-col justify-end">
+          <span key={d.day} title={`${d.day}: ${plural(d.requests, "request")}${d.failed ? `, ${d.failed} failed` : ""}`} className="flex h-full flex-1 flex-col justify-end">
             {d.failed > 0 && <span className="block rounded-t-[2px] bg-foreground" style={{ height: `${(d.failed / max) * 100}%` }} />}
             <span className={cn("block bg-muted-foreground/70", !d.failed && "rounded-t-[2px]")} style={{ height: `${(Math.max(0, d.requests - d.failed) / max) * 100}%` }} />
           </span>

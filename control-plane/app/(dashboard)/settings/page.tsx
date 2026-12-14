@@ -28,7 +28,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ t
       safe(obleth.getUsageRetention(), null),
       safe(obleth.getKeyPrefix(), null),
       safe(obleth.getNetworkSettings(), null),
-      safe(obleth.getSlurmSettings(), null),
+      safe(obleth.getSlurmClusters(), null),
       safe(obleth.getRouterReadiness(), null),
       safe(obleth.gatewayVersion(), null),
       fetchLatestRelease(),

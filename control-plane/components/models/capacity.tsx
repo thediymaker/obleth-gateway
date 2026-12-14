@@ -22,7 +22,7 @@ import type {
   ModelRoute,
 } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
-import { dateTime } from "@/lib/format";
+import { dateTime, plural } from "@/lib/format";
 
 const CAPACITY_MODES = ["static", "tuned", "discovered"] as const;
 export type CapacityMode = (typeof CAPACITY_MODES)[number];
@@ -498,7 +498,7 @@ export function AutotuneButton({ model, disabled }: { model: ModelRoute; disable
             <div className="flex w-full items-center justify-end gap-2">
               <Button type="button" size="sm" variant="secondary" onClick={runProbe} disabled={running || pending}>Re-run</Button>
               <Button type="button" size="sm" onClick={apply} disabled={pending || report.knee_reason === "no_data"}>
-                {pending ? "Applying…" : `Apply ${report.recommended_max_in_flight} slots`}
+                {pending ? "Applying…" : `Apply ${plural(report.recommended_max_in_flight, "slot")}`}
               </Button>
             </div>
           )}

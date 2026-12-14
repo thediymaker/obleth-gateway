@@ -22,7 +22,8 @@ use std::time::Duration;
 ///
 /// `api_base` is the OpenAI root the planner registered for the endpoint
 /// (e.g. `http://gpu7:8000/v1`). We first `GET {api_base}/models` to learn the
-/// served model id (avoids having to parse it out of the launch command), then
+/// served model id (avoids having to parse it out of the launch command); a
+/// server without a model list is warmed under the first `prefer` name. Then
 /// `POST {api_base}/chat/completions` with `max_tokens: 1` to force a real
 /// forward pass. `budget` bounds each HTTP call — set it generously, since the
 /// whole point is to absorb a slow cold first token.
@@ -38,7 +39,8 @@ pub async fn warm_up(
 }
 
 /// [`warm_up`], warming the listed model whose id is one of `prefer` (the
-/// model the replica was launched for) when the server lists several.
+/// model the replica was launched for) when the server lists several, and
+/// the first of `prefer` when the server lists none or has no `/models`.
 /// `api_key` is the replica's own API key, sent as a bearer token on both
 /// requests when it has one.
 pub async fn warm_up_preferring(
@@ -55,30 +57,25 @@ pub async fn warm_up_preferring(
     let base = api_base.trim_end_matches('/');
 
     // 1. Discover the served model id. Inference servers expose exactly the
-    //    model(s) they are serving here; we warm the first one.
-    let models_url = format!("{base}/models");
-    let models: serde_json::Value = with_key(http.get(&models_url))
-        .timeout(budget)
-        .send()
-        .await
-        .context("warmup: GET /models failed")?
-        .error_for_status()
-        .context("warmup: /models returned an error status")?
-        .json()
-        .await
-        .context("warmup: /models body was not JSON")?;
-    let ids: Vec<&str> = models
-        .get("data")
-        .and_then(|d| d.as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|m| m.get("id").and_then(|x| x.as_str()))
-        .collect();
-    let model_id = ids
+    //    model(s) they are serving here; we warm the one the replica was
+    //    launched for, or the first. A server with no model list (no
+    //    `/models` route, as on some custom servers and the repository's
+    //    benchmark backend) is warmed under the name it was launched for,
+    //    as the probe accepts such a server on its health path alone.
+    let listed = match served_model_ids(http, base, budget, &with_key).await {
+        Ok(ids) => ids,
+        Err(e) if !prefer.is_empty() => {
+            tracing::debug!(error = %format!("{e:#}"), "warmup: no model list; using the launched name");
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
+    let model_id = listed
         .iter()
-        .copied()
         .find(|id| crate::probe::names_match(id, prefer))
-        .or_else(|| ids.first().copied())
+        .or_else(|| listed.first())
+        .or_else(|| prefer.first())
+        .cloned()
         .context("warmup: /models response had no data[0].id")?;
 
     // 2. Fire a minimal completion. `max_tokens: 1` keeps the generation
@@ -100,6 +97,34 @@ pub async fn warm_up_preferring(
         .error_for_status()
         .context("warmup: /chat/completions returned an error status")?;
     Ok(())
+}
+
+/// The model ids `GET {base}/models` lists; an error when the server does
+/// not answer it with a model list.
+async fn served_model_ids(
+    http: &reqwest::Client,
+    base: &str,
+    budget: Duration,
+    with_key: &impl Fn(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
+) -> anyhow::Result<Vec<String>> {
+    let models: serde_json::Value = with_key(http.get(format!("{base}/models")))
+        .timeout(budget)
+        .send()
+        .await
+        .context("warmup: GET /models failed")?
+        .error_for_status()
+        .context("warmup: /models returned an error status")?
+        .json()
+        .await
+        .context("warmup: /models body was not JSON")?;
+    Ok(models
+        .get("data")
+        .and_then(|d| d.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.get("id").and_then(|x| x.as_str()))
+        .map(str::to_string)
+        .collect())
 }
 
 #[cfg(test)]
@@ -211,6 +236,55 @@ mod tests {
             !hits.iter().any(|p| p.ends_with("/chat/completions")),
             "must not fire a completion when discovery failed; got {hits:?}"
         );
+    }
+
+    /// A server with no `/models` route (the repository's benchmark backend,
+    /// llama.cpp builds without it, custom servers) answers 404 there: the
+    /// warmup still fires its completion, for the model the replica was
+    /// launched for.
+    #[tokio::test]
+    async fn warm_up_without_a_models_route_warms_the_launched_model() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let seen = seen_task.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                    seen.lock().unwrap().push(request.clone());
+                    let (status, json) = if request.starts_with("GET ") {
+                        (404, "")
+                    } else {
+                        (200, r#"{"choices":[{"message":{"content":""}}]}"#)
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                        json.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        let http = reqwest::Client::new();
+        warm_up_preferring(
+            &http,
+            &format!("http://{addr}/v1"),
+            &["org/launched-model".to_string(), "launched".to_string()],
+            Duration::from_secs(5),
+            None,
+        )
+        .await
+        .expect("warmup without /models");
+        let seen = seen.lock().unwrap();
+        let chat = seen
+            .iter()
+            .find(|r| r.starts_with("POST /v1/chat/completions"))
+            .expect("a completion was fired");
+        assert!(chat.contains(r#""model":"org/launched-model""#), "{chat}");
     }
 
     /// A replica started with an API key is warmed with it: both requests

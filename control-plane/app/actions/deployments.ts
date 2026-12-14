@@ -214,10 +214,13 @@ export async function removeDeploymentAction(modelId: string, deleteModel: boole
  * choose (a recipe can be launched more than once); placement overrides win
  * over the recipe's. Returns the new model's name, for its page.
  */
-/** The cluster defaults recipes fill {{cluster.*}} from; empty when unreadable. */
-async function clusterValues(): Promise<ClusterValues> {
+/** The defaults of one cluster (the only one, when none is named) that
+ *  recipes fill {{cluster.*}} from; empty when unreadable. */
+async function clusterValues(cluster?: string): Promise<ClusterValues> {
   try {
-    return clusterValuesFrom((await obleth.getSlurmSettings()).cluster_defaults);
+    const { clusters } = await obleth.getSlurmClusters();
+    const picked = cluster ? clusters.find((c) => c.name === cluster) : clusters.length === 1 ? clusters[0] : undefined;
+    return clusterValuesFrom(picked?.cluster_defaults);
   } catch {
     return clusterValuesFrom(null);
   }
@@ -229,7 +232,7 @@ export async function launchRecipeAction(recipeId: string, overrides: DeployOver
   if (!recipe) return { ok: false, error: "That recipe no longer exists." };
   if (!recipe.valid) return { ok: false, error: recipe.error ?? "The recipe can't be read." };
   try {
-    const { createBody, managedBody } = buildManagedFromRecipe(recipe, overrides, await clusterValues());
+    const { createBody, managedBody } = buildManagedFromRecipe(recipe, overrides, await clusterValues(overrides.cluster));
     const models = await obleth.listModels();
     if (models.some((m) => m.model_name === createBody.model_name || m.aliases?.includes(createBody.model_name) || m.variants?.some((v) => v.name === createBody.model_name))) {
       return { ok: false, error: `A model called ${createBody.model_name} already exists. Pick another name.` };
@@ -254,14 +257,14 @@ export async function launchRecipeAction(recipeId: string, overrides: DeployOver
 }
 
 /** Save a filled-in launch as a recipe under Saved, with its values as defaults. */
-export async function saveRecipeFromFormAction(recipeId: string, form: DeployForm, as: Omit<SaveAs, "basedOn" | "clusterResolved">): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
+export async function saveRecipeFromFormAction(recipeId: string, form: DeployForm, as: Omit<SaveAs, "basedOn" | "clusterResolved">, cluster?: string): Promise<{ ok: true; id: string } | { ok: false; error: string }> {
   const session = await requireAdmin();
   const [text, recipe] = await Promise.all([resolveRecipeText(recipeId), resolveRecipeById(recipeId)]);
   if (!text || !recipe?.header) return { ok: false, error: "That recipe no longer exists." };
   const name = as.name.trim();
   if (!name) return { ok: false, error: "Name the recipe." };
   try {
-    const cv = await clusterValues();
+    const cv = await clusterValues(cluster);
     const body = savedRecipeText(text, form, { ...as, name, basedOn: recipeId, clusterResolved: inputDefaults(recipe.header.inputs, cv, form.slurm.nodes) });
     const check = parseRecipe("saved", body);
     if (!check.valid) return { ok: false, error: `The saved recipe wouldn't be valid: ${check.error}` };
@@ -311,7 +314,7 @@ export async function saveRecipeFromDeploymentAction(modelId: string, name: stri
     const live = spec.script_body ?? "";
     const changedSince = !!ls.script_digest && !!live && scriptDigest(live) !== ls.script_digest;
     const script = changedSince ? retokenizeName(live, model.model_name) : ls.script;
-    return await saveRecipeFromFormAction(ls.recipe_id, form, { name, model: model_, ...(script !== undefined ? { script } : {}) });
+    return await saveRecipeFromFormAction(ls.recipe_id, form, { name, model: model_, ...(script !== undefined ? { script } : {}) }, spec.cluster);
   } catch (e) {
     return actionError(e);
   }

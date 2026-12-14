@@ -1,5 +1,5 @@
 import type { AdminBatch, BatchStatus } from "@/lib/obleth";
-import { duration, formatNumber } from "@/lib/format";
+import { duration, formatNumber, plural } from "@/lib/format";
 
 /** Statuses that still have work ahead of them. */
 const ACTIVE: BatchStatus[] = ["validating", "in_progress", "finalizing", "cancelling"];
@@ -87,7 +87,7 @@ export function batchState(b: AdminBatch, now: number): BatchState {
       return {
         label: "Running",
         tone: "running",
-        detail: eta != null ? `About ${duration(eta * 1000)} left at this pace` : `${formatNumber(remaining)} requests to go`,
+        detail: eta != null ? `About ${duration(eta * 1000)} left at this pace` : `${plural(remaining, "request")} to go`,
       };
     }
     case "finalizing":

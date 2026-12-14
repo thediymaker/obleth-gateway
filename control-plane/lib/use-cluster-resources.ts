@@ -6,8 +6,9 @@ import type { ClusterResources } from "@/lib/obleth";
 const EMPTY: ClusterResources = { partitions: [], nodes: [], accounts: [], qos: [] };
 
 /**
- * Best-effort live view of the configured Slurm cluster's partitions, QoS, and
- * accounts, used to populate the placement field suggestions. Fetches the
+ * Best-effort live view of one Slurm cluster's partitions, QoS, and accounts
+ * (the only cluster's, when none is named), used to populate the placement
+ * field suggestions. Fetches the
  * `/api/live/slurm/resources` proxy; any failure (slurm disabled, version skew,
  * permission gap) leaves the fields as plain free-text inputs.
  *
@@ -15,11 +16,11 @@ const EMPTY: ClusterResources = { partitions: [], nodes: [], accounts: [], qos: 
  * consumers on a page — the recipe gallery and the managed-model config form —
  * share a single cached request rather than each firing its own fetch.
  */
-export function useClusterResources(): ClusterResources {
+export function useClusterResources(cluster?: string): ClusterResources {
   const { data } = useQuery({
-    queryKey: ["slurm", "resources"],
+    queryKey: ["slurm", "resources", cluster ?? ""],
     queryFn: async (): Promise<ClusterResources> => {
-      const r = await fetch("/api/live/slurm/resources").catch(() => null);
+      const r = await fetch(`/api/live/slurm/resources${cluster ? `?cluster=${encodeURIComponent(cluster)}` : ""}`).catch(() => null);
       if (!r) return { ...EMPTY, error: "obleth couldn't reach the gateway to read the cluster." };
       const d = await r.json().catch(() => null);
       // A newer gateway sends what it could read plus a sentence about what it

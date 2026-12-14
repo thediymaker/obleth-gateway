@@ -26,6 +26,7 @@ import { ReadNotice } from "@/components/ui/read-state";
 import { Pill } from "@/components/ui/pill";
 import { Notice } from "@/components/ui/notice";
 import { Switch } from "@/components/ui/switch";
+import { plural } from "@/lib/format";
 
 type NavId = "overview" | SettingsSectionId | "lifecycle" | "activity";
 
@@ -310,7 +311,7 @@ export function ModelPage({
             {lifecycleLabel(model) && <Pill inverted={lifecycleStatus(model) === "retired"}>{lifecycleLabel(model)}</Pill>}
             {status === "down" ? <Pill inverted>{STATUS_LABELS.down}</Pill> : <Pill><StatusMark status={status} /></Pill>}
             <Pill>{MODEL_TYPE_NAMES[model.model_type] ?? model.model_type}{textual ? ` · ${contextLabel(model.context_window)} context` : ""}</Pill>
-            <Pill>{model.capacity_mode === "discovered" ? "Discovered capacity" : model.capacity_mode === "tuned" ? "Tuned capacity" : model.max_in_flight ? `${model.max_in_flight} slots` : "No slot cap"}</Pill>
+            <Pill>{model.capacity_mode === "discovered" ? "Discovered capacity" : model.capacity_mode === "tuned" ? "Tuned capacity" : model.max_in_flight ? plural(model.max_in_flight, "slot") : "No slot cap"}</Pill>
             {chat && <Pill>{model.auto_eligible ? "Eligible for auto" : "Not picked by auto"}</Pill>}
             <Pill>{RUNS_LABELS[runs]}</Pill>
             {(model.aliases?.length ?? 0) > 0 && <span className="text-[12.5px] text-muted-foreground">also answers to <span className="font-mono">{model.aliases.join(", ")}</span></span>}

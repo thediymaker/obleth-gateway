@@ -8,6 +8,8 @@ pub struct CreateTenant {
     pub weight: Option<i64>,
     pub tokens_per_minute: Option<i64>,
     pub max_in_flight: Option<i64>,
+    /// The fairshare group, `default` when left out. A name that is not a
+    /// group yet starts one at weight 100.
     pub fairshare_group: Option<String>,
     /// Mark the tenant synthetic at creation (benchmark/test traffic).
     #[serde(default)]
@@ -96,6 +98,8 @@ pub struct UpdateGroupWeight {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct UpdateTenantGroup {
+    /// The group to move to. A name that is not a group yet starts one at
+    /// weight 100.
     pub fairshare_group: String,
 }
 
@@ -120,16 +124,27 @@ pub(crate) async fn create_tenant(
     headers: HeaderMap,
     Json(body): Json<CreateTenant>,
 ) -> Result<Json<Tenant>> {
-    let mut tenant = state
+    let group = body
+        .fairshare_group
+        .as_deref()
+        .map(validate_group_name)
+        .transpose()?;
+    let (mut tenant, made) = state
         .store
-        .create_tenant(
+        .create_tenant_in_group(
             &body.name,
             validate_weight(body.weight.unwrap_or(100))?,
             body.tokens_per_minute.unwrap_or(0),
             body.max_in_flight,
-            body.fairshare_group.as_deref(),
+            group,
         )
-        .await?;
+        .await
+        .map_err(|e| match e {
+            // The store's sentence names the taken name; no `store:` prefix.
+            obleth_store::StoreError::Conflict(message) => AdminError::Conflict(message),
+            e => e.into(),
+        })?;
+    audit_group_made(&state, &headers, made).await?;
     if body.synthetic == Some(true) {
         tenant = state.store.set_tenant_synthetic(tenant.id, true).await?;
     }
@@ -674,10 +689,9 @@ pub(crate) async fn set_tenant_group(
     headers: HeaderMap,
     Json(body): Json<UpdateTenantGroup>,
 ) -> Result<Json<Tenant>> {
-    let tenant = state
-        .store
-        .update_tenant_fairshare_group(id, &body.fairshare_group)
-        .await?;
+    let group = validate_group_name(&body.fairshare_group)?;
+    let (tenant, made) = state.store.move_tenant_to_group(id, group).await?;
+    audit_group_made(&state, &headers, made).await?;
     sync_tenant_keys(&state, id).await?;
     state
         .audit(
@@ -689,6 +703,38 @@ pub(crate) async fn set_tenant_group(
         )
         .await?;
     Ok(Json(tenant))
+}
+
+/// A fairshare group name from a tenant write: not blank. A name that is
+/// not a group yet starts one (see `Store::create_tenant_in_group`).
+fn validate_group_name(name: &str) -> Result<&str> {
+    if name.trim().is_empty() {
+        return Err(AdminError::BadRequest(
+            "fairshare_group must name a group; leave it out for `default`".into(),
+        ));
+    }
+    Ok(name)
+}
+
+/// Audit a group a tenant write started, as `POST /api/v1/fairshare/groups`
+/// would have.
+async fn audit_group_made(
+    state: &AdminState,
+    headers: &HeaderMap,
+    made: Option<FairshareGroup>,
+) -> Result<()> {
+    if let Some(group) = made {
+        state
+            .audit(
+                headers,
+                "create_fairshare_group",
+                "fairshare_group",
+                &group.name,
+                serde_json::to_value(&group).unwrap_or_default(),
+            )
+            .await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -13,6 +13,11 @@ export function formatNumber(n: number): string {
   return Number.isFinite(n) ? GROUPED.format(n) : "0";
 }
 
+/** A count with its noun, in the right number: "1 request", "2 requests". Pass the plural when it is not the noun plus "s". */
+export function plural(n: number, one: string, many = `${one}s`): string {
+  return `${formatNumber(n)} ${n === 1 ? one : many}`;
+}
+
 /** Up to one decimal with separators: "1,234.5". For kWh, kg and the like. */
 export function oneDecimal(n: number): string {
   return Number.isFinite(n) ? ONE_DECIMAL.format(n) : "0";

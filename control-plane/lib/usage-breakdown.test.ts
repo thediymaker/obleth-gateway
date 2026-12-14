@@ -62,9 +62,11 @@ describe("toBreakdownRows", () => {
     expect(out.map((r) => r.label)).toEqual(["chem-202", "physics-101"]);
   });
 
-  it("falls back to a truncated id when a tenant name is unknown", () => {
+  it("calls a tenant that no longer exists \"Deleted team\", never its raw id", () => {
     const out = toBreakdownRows([makeRow()], "tenant", lookups({ tenantNames: new Map() }));
-    expect(out[0].label).toBe(T1.slice(0, 8));
+    expect(out[0].label).toBe("Deleted team");
+    const nil = toBreakdownRows([makeRow({ tenant_id: "00000000-0000-0000-0000-000000000000" })], "tenant", lookups({ tenantNames: new Map() }));
+    expect(nil[0].label).toBe("Deleted team");
   });
 
   it("key grouping shows the key name with its prefix as sublabel", () => {

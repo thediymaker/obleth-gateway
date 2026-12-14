@@ -2,6 +2,7 @@
 //! traffic, served only when no interactive request waits and only up to a
 //! share of the pool and of the global ceiling.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -607,6 +608,68 @@ async fn background_queue_counts_and_the_pools_only_snapshot_match_the_full_one(
 
 /// The background pool's requests and the slots they hold, from the live
 /// view: `(in_flight, slots)`.
+/// What autoscalers read: background requests waiting per model, this
+/// gateway's alone outside shared mode.
+#[tokio::test]
+async fn background_waiting_counts_this_gateways_queue_by_model() {
+    let fs = local(1024);
+    let t = Uuid::new_v4();
+    let mut held = Vec::new();
+    for _ in 0..6 {
+        held.push(admit_now(&fs, background(), bg_req(t, 8, 0.75)).await);
+    }
+    let waiting = [
+        waiter(&fs, background(), bg_req(t, 8, 0.75).key(Uuid::new_v4(), 1)),
+        waiter(&fs, background(), bg_req(t, 8, 0.75).key(Uuid::new_v4(), 1)),
+    ];
+    for w in &waiting {
+        still_waiting(w).await;
+    }
+    let by_model = fs.background_waiting().await.expect("scheduler alive");
+    assert_eq!(by_model, HashMap::from([("m".to_string(), 2)]));
+    drop(held);
+}
+
+/// In shared mode the count covers every gateway: this one's queue plus
+/// what the others last published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn background_waiting_counts_every_gateways_queue() {
+    let cluster = InMemoryCluster::new();
+    let gws = gateways(&cluster, 2, 4096);
+    for fs in &gws {
+        wait_for_shared(fs).await;
+    }
+    let t = Uuid::new_v4();
+    let mut held = Vec::new();
+    for i in 0..6 {
+        held.push(admit_now(&gws[i % 2], background(), bg_req(t, 8, 0.75)).await);
+    }
+    let mut waiting = Vec::new();
+    for i in 0..5 {
+        waiting.push(waiter(
+            &gws[usize::from(i < 2)],
+            background(),
+            bg_req(t, 8, 0.75),
+        ));
+    }
+    for w in &waiting {
+        still_waiting(w).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let by_model = gws[0].background_waiting().await.expect("scheduler alive");
+        if by_model.get("m") == Some(&5) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both gateways' waiters counted: {by_model:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(held);
+}
+
 async fn bg_load(fs: &FairShare) -> (usize, usize) {
     let snap = fs.snapshot().await.expect("snapshot");
     snap.pools

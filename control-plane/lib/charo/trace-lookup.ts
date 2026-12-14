@@ -8,7 +8,10 @@ import { obleth } from "@/lib/obleth";
 export async function lookupTrace(requestId: string): Promise<TraceSummary | null> {
   const [spans, logs] = await Promise.all([
     obleth.getRequestSpans(requestId).catch(() => []),
-    obleth.usageLogs({ requestId, limit: 1 }).catch(() => []),
+    // The dashboard's own requests are recorded as internal traffic, which
+    // usage reads leave out unless asked: without this the receipt never finds
+    // its row, so no cost and no answering model.
+    obleth.usageLogs({ requestId, limit: 1, includeInternal: true }).catch(() => []),
   ]);
   return spans.length > 0 || logs.length > 0 ? assembleTrace(logs[0] ?? null, spans) : null;
 }

@@ -15,9 +15,12 @@ export interface BreakdownRow extends UsageDailyRow {
   sublabel: string;
 }
 
+/** What a tenant that no longer exists is called wherever its usage is listed. */
+export const DELETED_TEAM = "Deleted team";
+
 /// Label rollup rows for display. Day rows stay chronological; every other
 /// grouping sorts by frozen spend, highest first.
-/// Name lookups degrade to a truncated raw id (deleted tenants/keys).
+/// Name lookups degrade to "Deleted team" for a tenant and a truncated raw id for a key.
 export function toBreakdownRows(
   rows: UsageDailyRow[],
   groupBy: BreakdownGroup,
@@ -31,7 +34,7 @@ export function toBreakdownRows(
         label = r.day;
         break;
       case "tenant":
-        label = lookups.tenantNames.get(r.tenant_id) ?? r.tenant_id.slice(0, 8);
+        label = lookups.tenantNames.get(r.tenant_id) ?? DELETED_TEAM;
         break;
       case "key":
         label = lookups.keyNames.get(r.key_id) || r.key_id.slice(0, 8);

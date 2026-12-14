@@ -16,6 +16,9 @@ use serde_json::Value;
 pub struct CostEstimate {
     pub input_tokens: u32,
     pub estimated_output_tokens: u32,
+    /// The request named no output cap (`max_tokens`, `max_completion_tokens`),
+    /// so `estimated_output_tokens` is a guess from its input, not a ceiling.
+    pub open_ended: bool,
 }
 
 impl CostEstimate {
@@ -23,6 +26,18 @@ impl CostEstimate {
     pub fn total(&self) -> u32 {
         self.input_tokens
             .saturating_add(self.estimated_output_tokens)
+    }
+
+    /// Tokens to hold against a cumulative budget while the request runs. A
+    /// request that names an output cap holds its estimate. One that names
+    /// none may write as much as one naming the largest cap, so it holds as
+    /// much: its small guess let requests in parallel pass a cap together.
+    pub fn budget_hold(&self) -> u32 {
+        if self.open_ended {
+            self.input_tokens.saturating_add(MAX_OUTPUT_CEILING)
+        } else {
+            self.total()
+        }
     }
 }
 
@@ -33,10 +48,11 @@ pub trait Tokenizer: Send + Sync {
     /// Estimate cost from a parsed OpenAI-style chat/completions body.
     fn estimate_request(&self, body: &Value) -> CostEstimate {
         let input_tokens = count_prompt_tokens(self, body);
-        let estimated_output_tokens = estimate_output_tokens(body, input_tokens);
+        let (estimated_output_tokens, open_ended) = estimate_output_tokens(body, input_tokens);
         CostEstimate {
             input_tokens,
             estimated_output_tokens,
+            open_ended,
         }
     }
 }
@@ -165,7 +181,8 @@ fn count_content<T: Tokenizer + ?Sized>(tk: &T, content: &Value) -> u32 {
     }
 }
 
-fn estimate_output_tokens(body: &Value, input_tokens: u32) -> u32 {
+/// The output tokens to assume, and whether the request left them open.
+fn estimate_output_tokens(body: &Value, input_tokens: u32) -> (u32, bool) {
     // A request may carry both names for the cap. Which one a model server
     // honours is its own choice, so the reservation covers the larger.
     if let Some(max) = ["max_tokens", "max_completion_tokens"]
@@ -175,10 +192,13 @@ fn estimate_output_tokens(body: &Value, input_tokens: u32) -> u32 {
     {
         // Clamp in u64 first: casting a value above u32::MAX truncates it
         // (u32::MAX + 1 would become a zero-token reservation).
-        return max.min(MAX_OUTPUT_CEILING as u64) as u32;
+        return (max.min(MAX_OUTPUT_CEILING as u64) as u32, false);
     }
     // No explicit cap: assume output proportional to input, bounded.
-    input_tokens.clamp(DEFAULT_OUTPUT_CEILING, MAX_OUTPUT_CEILING)
+    (
+        input_tokens.clamp(DEFAULT_OUTPUT_CEILING, MAX_OUTPUT_CEILING),
+        true,
+    )
 }
 
 #[cfg(test)]
@@ -204,11 +224,33 @@ mod tests {
     #[test]
     fn the_larger_of_two_caps_is_estimated() {
         let body = json!({"prompt": "abc", "max_tokens": 1, "max_completion_tokens": 4000});
-        assert_eq!(estimate_output_tokens(&body, 1), 4000);
+        assert_eq!(estimate_output_tokens(&body, 1), (4000, false));
         let body = json!({"prompt": "abc", "max_tokens": 64, "max_completion_tokens": 8});
-        assert_eq!(estimate_output_tokens(&body, 1), 64);
+        assert_eq!(estimate_output_tokens(&body, 1), (64, false));
         let body = json!({"prompt": "abc", "max_completion_tokens": 12});
-        assert_eq!(estimate_output_tokens(&body, 1), 12);
+        assert_eq!(estimate_output_tokens(&body, 1), (12, false));
+    }
+
+    /// A request that names no output cap holds as much against a budget as
+    /// one that names the largest: its guess of 512 let 32 requests in
+    /// parallel take a 5,000-token cap to 379%. One that names a cap holds
+    /// its estimate, and the per-minute estimate is the same as before.
+    #[test]
+    fn a_request_without_an_output_cap_holds_the_ceiling_against_a_budget() {
+        let tk = HeuristicTokenizer::new();
+        let open =
+            tk.estimate_request(&json!({"messages": [{"role": "user", "content": "hello"}]}));
+        assert!(open.open_ended);
+        assert_eq!(open.total(), open.input_tokens + DEFAULT_OUTPUT_CEILING);
+        assert_eq!(open.budget_hold(), open.input_tokens + MAX_OUTPUT_CEILING);
+        let capped = tk.estimate_request(
+            &json!({"messages": [{"role": "user", "content": "hello"}], "max_tokens": 300}),
+        );
+        assert!(!capped.open_ended);
+        assert_eq!(capped.budget_hold(), capped.total());
+        assert_eq!(capped.total(), capped.input_tokens + 300);
+        // An estimate made without a request (a verdict, a search) is not open-ended.
+        assert_eq!(CostEstimate::default().budget_hold(), 0);
     }
 
     #[test]

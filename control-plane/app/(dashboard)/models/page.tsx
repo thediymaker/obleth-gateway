@@ -22,7 +22,7 @@ export default async function ModelsPage({ searchParams }: { searchParams: Promi
     safe(obleth.listModels(), []),
     safe<CacheStats | undefined>(obleth.cacheStats(), undefined),
     safe<ModelHealthSummary[]>(obleth.modelHealth(), []),
-    safe(obleth.getSlurmSettings(), null),
+    safe(obleth.getSlurmClusters(), null),
     safe(obleth.listManagedModels(), []),
     // Null when the gateway can't list them (one from before families), so the page can say so.
     safe<ModelFamily[] | null>(obleth.listModelFamilies(), null),
@@ -36,7 +36,7 @@ export default async function ModelsPage({ searchParams }: { searchParams: Promi
       health={health}
       managed={managed}
       cacheStats={cacheStats}
-      slurmEnabled={slurm?.enabled ?? false}
+      slurmEnabled={slurm?.clusters.some((c) => c.enabled) ?? false}
       initialAdd={add}
       families={families}
     />

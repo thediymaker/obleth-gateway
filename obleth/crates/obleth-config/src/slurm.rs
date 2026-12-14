@@ -16,6 +16,33 @@ pub const SUPPORTED_SLURM_API_VERSIONS: &[&str] = &[
     "v0.0.40", "v0.0.41", "v0.0.42", "v0.0.43", "v0.0.44", "v0.0.45",
 ];
 
+/// The name of the cluster a single-cluster setup has, and the cluster a
+/// deployment runs on when none is named.
+pub const DEFAULT_CLUSTER_NAME: &str = "default";
+
+/// Longest cluster name.
+pub const CLUSTER_NAME_MAX: usize = 40;
+
+/// A cluster name as stored: trimmed and lower-cased. `Err` holds a plain
+/// sentence when it is not 1 to 40 lowercase letters, digits, `-` or `_`,
+/// starting with a letter or digit. Names appear in URLs and Redis keys.
+pub fn clean_cluster_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim().to_ascii_lowercase();
+    let ok_char = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_';
+    let starts_ok = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    if !starts_ok || name.len() > CLUSTER_NAME_MAX || !name.chars().all(ok_char) {
+        return Err(format!(
+            "A cluster name is 1 to {CLUSTER_NAME_MAX} letters, digits, - or _, starting with a \
+             letter or digit; \"{}\" is not.",
+            raw.trim()
+        ));
+    }
+    Ok(name)
+}
+
 /// True when the configured version asks for automatic selection.
 pub fn is_auto_api_version(v: &str) -> bool {
     let v = v.trim();
@@ -535,5 +562,24 @@ mod tests {
             redact_launcher_spec(&serde_json::json!(null)),
             serde_json::json!(null)
         );
+    }
+
+    #[test]
+    fn cluster_names_are_lowercased_and_held_to_safe_characters() {
+        assert_eq!(clean_cluster_name("  Sol ").as_deref(), Ok("sol"));
+        assert_eq!(clean_cluster_name("phx_2-gpu").as_deref(), Ok("phx_2-gpu"));
+        for bad in [
+            "",
+            " ",
+            "-sol",
+            "_sol",
+            "so l",
+            "sol/x",
+            "söl",
+            &"a".repeat(41),
+        ] {
+            let err = clean_cluster_name(bad).unwrap_err();
+            assert!(err.starts_with("A cluster name is 1 to 40"), "{bad}: {err}");
+        }
     }
 }

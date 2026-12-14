@@ -1,6 +1,6 @@
 import type { AdviceFindingView, AdviceFixView, AdviceJudgmentView, AdviceLogsView, AdviceReportView, SnoozedAdviceView } from "@/lib/obleth";
 import { logsHref } from "@/lib/log-links";
-import { ago, dateLabel, percent } from "@/lib/format";
+import { ago, dateLabel, percent, plural } from "@/lib/format";
 
 const BOON_LABEL: Record<string, string> = {
   vision: "the vision boon",
@@ -22,7 +22,7 @@ export function adviceLogsHref(logs: AdviceLogsView): string {
 /** What the Apply button does, in words. */
 export function fixLabel(fix: AdviceFixView): string {
   const what = BOON_LABEL[fix.boon] ?? `the ${fix.boon} boon`;
-  return fix.models.length === 1 ? `Turn on ${what} for ${fix.models[0]}` : `Turn on ${what} for ${fix.models.length} models`;
+  return fix.models.length === 1 ? `Turn on ${what} for ${fix.models[0]}` : `Turn on ${what} for ${plural(fix.models.length, "model")}`;
 }
 
 /** The confirmation an Apply asks for. */

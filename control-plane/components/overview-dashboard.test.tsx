@@ -125,6 +125,44 @@ describe("OverviewDashboard", () => {
     expect(link?.textContent).toBe("Open the pool");
   });
 
+  it("keeps a below-share row steady while the tenant reads below and at its share by turns", () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    try {
+      const row = (o: object) => ({ tenant_id: "t1", name: "research", fairshare_group: "default", weight: 100, served_tokens: 0, share_score: 0, weight_share: 0.5, ...o });
+      const at = (short: boolean) => ({
+        ...fairshare, global_in_flight: 8, global_queued: 2,
+        tenants: [],
+        pools: [{ model: "beta", cap: 8, in_flight: 8, queued: 2, borrowed: 0, groups: [], keys: [], tenants: [
+          row({ in_flight: short ? 2 : 4, queued: 2, expected_slots: 4 }),
+          row({ tenant_id: "t2", name: "ops", in_flight: short ? 6 : 4, queued: 0, expected_slots: 4 }),
+        ] }],
+      }) as unknown as FairshareLiveView;
+      const shown = () => (host.textContent ?? "").includes("research is waiting below its fair share on beta");
+      const client = new QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false, staleTime: Infinity } } });
+      act(() => {
+        root.render(
+          <QueryClientProvider client={client}>
+            <OverviewDashboard initialModels={models} initialWindow={window} initialContext={{ audit: [], readiness: null, tenantNames: {} }} initialHealth={[healthy("b", "beta")]} initialFairshare={at(true)} />
+          </QueryClientProvider>,
+        );
+      });
+      // Polls every 2 s; the tenant reads below its share on every other one.
+      // react-query tells its observers on a zero-delay timer, so let that run too.
+      const poll = (short: boolean) => act(() => { vi.advanceTimersByTime(1999); client.setQueryData(["fairshare-live"], at(short)); vi.advanceTimersByTime(1); });
+      expect(shown()).toBe(true);
+      poll(false);
+      expect(shown()).toBe(true);
+      poll(true);
+      poll(false);
+      expect(shown()).toBe(true);
+      // Gone for longer than the hold: the row leaves.
+      act(() => { vi.advanceTimersByTime(10_500); });
+      expect(shown()).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("puts a failing model at the top, and Hide for 1 hour tucks it away in this browser", () => {
     render([{ ...healthy("a", "alpha"), status: "unhealthy", consecutive_failures: 5, last_http_status: 503 } as ModelHealthSummary, healthy("b", "beta")]);
     expect(host.textContent).toContain("1 needs attention");

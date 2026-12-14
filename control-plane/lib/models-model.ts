@@ -16,7 +16,7 @@ import type {
   ReasoningMode,
   UsageModelAgg,
 } from "@/lib/obleth";
-import { healthState, isBenchmarkRoute, type HealthState } from "@/lib/overview-model";
+import { healthState, type HealthState } from "@/lib/overview-model";
 import { dateLabel, money, perMillion } from "@/lib/format";
 import { poolOccupancy } from "@/lib/occupancy";
 import { parseTagLevel, TAG_LEVEL_LABELS } from "@/lib/utils";
@@ -239,11 +239,9 @@ export interface ModelFilters {
   group: TypeGroup | "all";
   status: StatusFilter;
   runs: RunsOn | "all";
-  /** Benchmark and mock routes stay out of the way unless asked for. */
-  benchmarks: boolean;
 }
 
-export const EMPTY_FILTERS: ModelFilters = { query: "", group: "all", status: "all", runs: "all", benchmarks: false };
+export const EMPTY_FILTERS: ModelFilters = { query: "", group: "all", status: "all", runs: "all" };
 
 /** Name, alias, variant, upstream, description or tag: every word of the query must match one of them. */
 export function matchesQuery(model: ModelRoute, query: string): boolean {
@@ -257,7 +255,6 @@ export function matchesQuery(model: ModelRoute, query: string): boolean {
 
 export function filterRows(rows: ModelRow[], f: ModelFilters): ModelRow[] {
   return rows.filter((r) => {
-    if (!f.benchmarks && isBenchmarkRoute(r.model)) return false;
     if (f.group !== "all" && r.group !== f.group) return false;
     if (f.runs !== "all" && r.runs !== f.runs) return false;
     if (f.status === "attention" && !(r.status === "down" || (r.cap > 0 && r.queued > 0))) return false;
@@ -984,4 +981,15 @@ export function familyMemberOptions(
     if (name && !options.some((o) => o.value === name)) options.push({ value: name, label: `${name} (not a chat model)` });
   }
   return options.sort((a, b) => a.value.localeCompare(b.value));
+}
+
+/** What a model's Endpoints card says about where its requests go. */
+export function endpointsDescription(endpoints: { launched?: boolean }[], apiBase: string): string {
+  if (endpoints.length === 0) return "Requests go to the API base above. Add an endpoint to spread them over more upstreams.";
+  if (endpoints.every((e) => e.launched)) {
+    return apiBase.trim()
+      ? "Replicas obleth launched serve this model beside the API base above. Each request goes to the least busy of them."
+      : "Replicas obleth launched serve this model. Each request goes to the least busy one.";
+  }
+  return "More upstreams serving this model. Changes here apply at once.";
 }

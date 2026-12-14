@@ -1,9 +1,9 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
-const mocks = vi.hoisted(() => ({ guard: vi.fn(), chat: vi.fn(), images: vi.fn() }));
+const mocks = vi.hoisted(() => ({ guard: vi.fn(), chat: vi.fn(), images: vi.fn(), usageLogs: vi.fn(async (_params: { includeInternal?: boolean }) => [] as unknown[]) }));
 vi.mock("@/lib/auth/guard", () => ({ guardAdmin: mocks.guard }));
 vi.mock("@/lib/charo/gateway", () => ({ gatewayChat: mocks.chat, gatewayImages: mocks.images }));
-vi.mock("@/lib/obleth", () => ({ obleth: { listModels: async () => [], getRequestSpans: async () => [], usageLogs: async () => [] } }));
+vi.mock("@/lib/obleth", () => ({ obleth: { listModels: async () => [], getRequestSpans: async () => [], usageLogs: mocks.usageLogs } }));
 import { POST } from "./route";
 const request = (body: unknown) => new NextRequest("http://localhost/api/charo/chat", { method: "POST", body: JSON.stringify(body) });
 beforeEach(() => { vi.clearAllMocks(); mocks.guard.mockResolvedValue(null); });
@@ -60,4 +60,21 @@ it("streams each token as it arrives from a CRLF-framed upstream, before the ups
   finish();
   while (true) { const { value, done } = await reader.read(); if (done) break; seen += dec.decode(value); }
   expect(seen).toContain("event: done");
+});
+it("says which model auto chose and how it read the request, as the reply starts", async () => {
+  mocks.chat.mockResolvedValue(new Response('data: {"choices":[{"delta":{"content":"answer"}}]}\n\ndata: [DONE]\n\n', { headers: {
+    "Content-Type": "text/event-stream", "x-obleth-request-id": "request-2",
+    "x-obleth-auto-model": "beta", "x-obleth-auto-why": "topics=coding; difficulty=2; from=classifier; candidates=3",
+  } }));
+  const text = await (await POST(request({ model: "auto", bare: true, messages: [{ role: "user", content: "hi" }] }))).text();
+  expect(text).toContain('event: request\ndata: {"requestId":"request-2","route":{"model":"beta","why":"topics=coding; difficulty=2; from=classifier; candidates=3"}}');
+  expect(text.indexOf("event: request")).toBeLessThan(text.indexOf("event: token"));
+});
+it("finds the answer's receipt among internal traffic, where the dashboard's own requests are recorded", async () => {
+  mocks.usageLogs.mockImplementation(async (params) => params.includeInternal ? [{ model: "beta", cost_usd: 0.0042, status_code: 200 }] : []);
+  mocks.chat.mockResolvedValue(new Response('data: {"choices":[{"delta":{"content":"answer"}}]}\n\ndata: [DONE]\n\n', { headers: { "Content-Type": "text/event-stream", "x-obleth-request-id": "request-3" } }));
+  const text = await (await POST(request({ model: "auto", bare: true, messages: [{ role: "user", content: "hi" }] }))).text();
+  expect(text).toContain('"costUsd":0.0042');
+  expect(text).toContain('"model":"beta"');
+  expect(text).toContain('"traced":false');
 });

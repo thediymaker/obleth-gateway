@@ -130,6 +130,26 @@ impl Candidate {
     }
 }
 
+/// The tags the classifier is offered for an `auto` request: every tag a
+/// candidate the caller may use carries, once each, sorted. The candidates
+/// come from a query with no order, and the classifier's cache key hashes the
+/// menu in order, so the menu is sorted: the same models give the same menu
+/// from one registry refresh to the next. The data plane and the admin route
+/// simulator both build the menu here, so a dry run asks the classifier
+/// exactly what a real request would and shares its cache entry.
+pub fn union_candidate_tags(
+    candidates: &[Candidate],
+    allowed_models: Option<&[String]>,
+) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|c| allowed_models.is_none_or(|allowed| allowed.contains(&c.model.model_name)))
+        .flat_map(|c| c.model.tags.iter().cloned())
+        .collect::<std::collections::BTreeSet<String>>()
+        .into_iter()
+        .collect()
+}
+
 /// Compute each candidate's effective per-topic strength. Runs at registry
 /// refresh (every 15s), never on the request path: deriving cost quantiles
 /// per request would be an O(n log n) sort in the hot path.
@@ -1109,6 +1129,7 @@ fn narrate(
         tags: desired_tags.to_vec(),
         tag_source: intent.source,
         classifier_ms: 0,
+        classifier: None,
         tier_domains: ev.tier_domains,
         tier_floor: ev.tier_floor,
         tier_floor_clamped: ev.tier_floor_clamped,
@@ -1800,6 +1821,38 @@ mod tests {
             healthy: true,
             levels: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_classifier_menu_does_not_depend_on_candidate_order() {
+        // The classifier's cache key hashes the menu in order, and the
+        // candidates come from an unordered query, so two snapshots of the
+        // same models (the data plane's and a dry run's) may list them
+        // differently. The menu must come out the same.
+        let tagged = |name: &str, tags: &[&str]| {
+            let mut m = model(name);
+            m.tags = tags.iter().map(|t| t.to_string()).collect();
+            healthy(m)
+        };
+        let a = tagged("a", &["math", "coding"]);
+        let b = tagged("b", &["writing", "coding"]);
+        let c = tagged("c", &["vision"]);
+        let one = [a.clone(), b.clone(), c.clone()];
+        let other = [c, b, a];
+        assert_eq!(
+            union_candidate_tags(&one, None),
+            union_candidate_tags(&other, None)
+        );
+        assert_eq!(
+            union_candidate_tags(&other, None),
+            vec!["coding", "math", "vision", "writing"]
+        );
+        // Only models the caller may use contribute their tags.
+        let allowed = ["b".to_string()];
+        assert_eq!(
+            union_candidate_tags(&one, Some(&allowed)),
+            vec!["coding", "writing"]
+        );
     }
 
     fn level_of(c: &Candidate, domain: &str) -> u8 {

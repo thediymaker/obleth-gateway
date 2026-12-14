@@ -4,6 +4,7 @@
 //! a Prometheus metrics endpoint. Wires Postgres (config SoT), Redis (hot cache
 //! + budgets), ClickHouse (usage ledger) and the fairshare scheduler together.
 
+mod backlog;
 mod batches;
 mod completion;
 mod crash_guard;
@@ -31,6 +32,7 @@ mod state;
 mod sticky;
 mod tool_slots;
 mod upstream_failure;
+mod upstream_load;
 mod verdicts;
 
 mod boons;
@@ -561,6 +563,8 @@ async fn main() -> anyhow::Result<()> {
             cfg.crash_guard,
             Some(capacity_discovery.clone()),
         ),
+        capacity_discovery: capacity_discovery.clone(),
+        upstream_load: Default::default(),
         batches: objects.map(|o| batches::Batches::new(store.clone(), o)),
     };
     tracing::info!(
@@ -589,6 +593,9 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
+    // Background work waiting at the gateway, exported per upstream model so
+    // autoscalers can count it with the engines' load.
+    backlog::spawn(app_state.clone());
 
     match store.all_resolved_models().await {
         Ok(models) => {
@@ -768,7 +775,14 @@ async fn main() -> anyhow::Result<()> {
                 let st = st.clone();
                 Box::pin(async move { proxy::classify_for_simulate(&st, prompt, tags).await })
                     as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = router::Classified> + Send>,
+                        Box<
+                            dyn std::future::Future<
+                                    Output = (
+                                        router::Classified,
+                                        Option<router::route_explain::ClassifierRun>,
+                                    ),
+                                > + Send,
+                        >,
                     >
             }
         })),
@@ -803,6 +817,7 @@ async fn main() -> anyhow::Result<()> {
             owners.spawn();
             owners
         },
+        jwt_issuers: cfg.jwt_issuers.clone(),
     };
     obleth_admin::advice::spawn_output_stats_refresher(
         admin_state.clickhouse.clone(),

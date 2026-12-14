@@ -910,7 +910,7 @@ impl Store {
             .collect::<std::result::Result<_, _>>()?;
         let endpoint_rows = sqlx::query(
             "select model_id, id, api_base, api_key, priority, weight, enabled, health_status,
-                    max_in_flight
+                    max_in_flight, launched, context_window
              from model_endpoints
              where model_id = any($1)
              order by priority asc, created_at asc",
@@ -1258,7 +1258,7 @@ mod tests {
             replacement: "gemma4-31b-it".into(),
             retire_at: Some(at("2026-10-19T00:00:00Z")),
             changed_at: Some(at("2026-10-05T16:00:00Z")),
-            note: "Ask rc@asu.edu.".into(),
+            note: "Ask help@example.edu.".into(),
             redirect: true,
         };
         let updated = store

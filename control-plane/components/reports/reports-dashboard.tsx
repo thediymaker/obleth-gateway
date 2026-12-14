@@ -42,7 +42,7 @@ import {
   type Split,
   type TableGroup,
 } from "@/lib/reports-model";
-import { toBreakdownRows } from "@/lib/usage-breakdown";
+import { DELETED_TEAM, toBreakdownRows } from "@/lib/usage-breakdown";
 import { cn, getJson } from "@/lib/utils";
 import { ReadNotice, readFailed, ReadFailedNote, readProblem } from "@/components/ui/read-state";
 import { axisTick, barCursor, chartGrid, seriesCurrent, seriesPrevious } from "@/lib/chart-style";
@@ -142,7 +142,7 @@ export function ReportsDashboard({ tenants, keys, models, retentionDays = null, 
   const prevSuccess = before && before.requests ? (before.succeeded / before.requests) * 100 : null;
 
   const labelFor = useCallback(
-    (r: UsageDailyRow) => (split === "tenant" ? names.tenantNames.get(r.tenant_id) ?? "Deleted team" : r.model || "(unknown)"),
+    (r: UsageDailyRow) => (split === "tenant" ? names.tenantNames.get(r.tenant_id) ?? DELETED_TEAM : r.model || "(unknown)"),
     [split, names],
   );
   const chart = useMemo(
@@ -322,7 +322,7 @@ export function ReportsDashboard({ tenants, keys, models, retentionDays = null, 
               <>
                 {teamRank.slice(0, 6).map((r) => (
                   <button key={r.tenant_id} type="button" onClick={() => { setTenantId(r.tenant_id); setKeyId(""); }} className="grid w-full grid-cols-[minmax(0,1fr)_120px_72px_40px] items-center gap-3 border-t border-border/70 py-2 text-left text-[13px] first:border-t-0 hover:text-foreground">
-                    <span className="truncate">{names.tenantNames.get(r.tenant_id) ?? "Deleted team"}</span>
+                    <span className="truncate">{names.tenantNames.get(r.tenant_id) ?? DELETED_TEAM}</span>
                     <Meter value={r.cost_usd} max={teamRank[0].cost_usd || 1} />
                     <span className="text-right font-mono text-[12px]">{money(r.cost_usd)}</span>
                     <span className="text-right text-[12px] text-muted-foreground">{teamSpend ? `${Math.round((r.cost_usd / teamSpend) * 100)}%` : "—"}</span>

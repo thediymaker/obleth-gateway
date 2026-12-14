@@ -2,6 +2,7 @@
 
 import { useMemo, useState, useTransition } from "react";
 import { Plus } from "lucide-react";
+import type { Level } from "@/lib/people";
 import { createPortalKey, deletePortalKey, disablePortalKey } from "@/app/actions/portal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -19,21 +20,43 @@ import type { ApiKey, KeyUsageSummary } from "@/lib/obleth";
 import type { ActionResult } from "@/lib/action-result";
 import { describeIdentityKey } from "@/lib/key-kind";
 import { ago, compact, formatNumber, money } from "@/lib/format";
+import { useNow } from "@/lib/use-mounted";
 
 /**
  * The tenant's own keys. Every action names a key by id only: the server
  * action takes the tenant from the session and checks the key is its own.
  */
+/** Which keys the page lists, said to the person it lists them for. */
+const WHOSE_KEYS: Record<Level, string> = {
+  linked: "Your team's keys for calling the gateway.",
+  member: "The keys you made for calling the gateway. Only you and this tenant's managers see them.",
+  manager: "Every key in this tenant, yours and the ones its members made.",
+  owner: "Your keys for calling the gateway.",
+};
+
 export function PortalKeys({
+  tenantId,
   keys,
   keyUsage,
   gatewayBase,
   defaultModel,
+  level = "linked",
+  madeBy = {},
+  unreadable = false,
 }: {
+  /** The tenant these keys are in: every action here names it. */
+  tenantId: string;
+  /** The keys this person sees, which are the ones they may turn off or delete. */
   keys: ApiKey[];
   keyUsage: KeyUsageSummary[];
   gatewayBase: string;
   defaultModel: string;
+  /** What the person is in the tenant: it decides which keys they were given. */
+  level?: Level;
+  /** Who made a key, by key id, for someone who sees other people's keys. */
+  madeBy?: Record<string, string>;
+  /** The gateway could not say who made which key, so none are shown. */
+  unreadable?: boolean;
 }) {
   const [secret, setSecret] = useState<{ secret: string; name: string } | null>(null);
   const [making, setMaking] = useState(false);
@@ -42,17 +65,19 @@ export function PortalKeys({
   const [pending, start] = useTransition();
   const { confirm, confirmElement } = useConfirm();
 
+  // A manager sees other people's keys, so each row says whose it is.
+  const showMaker = level === "manager";
   const usageByKey = useMemo(() => new Map(keyUsage.map((u) => [u.key_id, u])), [keyUsage]);
   const on = keys.filter((k) => !k.disabled).length;
   const sum = (pick: (u: KeyUsageSummary) => number) => keyUsage.reduce((n, u) => n + Number(pick(u) ?? 0), 0);
   const snippets = requestSnippets(gatewayBase, defaultModel);
-  const now = Date.now();
+  const now = useNow(30_000);
 
   function make(formData: FormData) {
     const name = String(formData.get("name") ?? "");
     setMakeError(null);
     start(async () => {
-      const result = await createPortalKey(name);
+      const result = await createPortalKey(tenantId, name);
       if (result.ok) {
         setSecret({ secret: result.secret, name: name.trim() });
         setMaking(false);
@@ -76,7 +101,7 @@ export function PortalKeys({
       description: "Requests with it are refused straight away. Only an administrator can turn it back on.",
       confirmLabel: "Turn off",
     });
-    if (ok) run(key, () => disablePortalKey(key.id));
+    if (ok) run(key, () => disablePortalKey(tenantId, key.id));
   }
 
   async function remove(key: ApiKey) {
@@ -86,15 +111,17 @@ export function PortalKeys({
       description: "Requests with it fail at once. Its past requests stay in your usage. This cannot be undone.",
       confirmLabel: "Delete",
     });
-    if (ok) run(key, () => deletePortalKey(key.id));
+    if (ok) run(key, () => deletePortalKey(tenantId, key.id));
   }
 
   return (
     <div className="flex flex-col gap-5">
       {confirmElement}
       <PortalHeader title="Keys" action={<Button type="button" size="sm" className="h-9" onClick={() => { setMakeError(null); setMaking(true); }}><Plus className="h-4 w-4" />Make key</Button>}>
-        Your team&apos;s keys for calling the gateway. A key works with any OpenAI-compatible client.
+        {WHOSE_KEYS[level]} A key works with any OpenAI-compatible client.
       </PortalHeader>
+
+      {unreadable && <Notice strong>The gateway could not say who made which key, so no keys are shown. Try again in a moment.</Notice>}
 
       {secret && <SecretBanner title={`${secret.name || "Your new key"}: copy it now, it is shown only once.`} secret={secret.secret} env="OBLETH_API_KEY" onDone={() => setSecret(null)} />}
 
@@ -114,10 +141,10 @@ export function PortalKeys({
 
       <DataTable
         label="Keys"
-        minWidth="min-w-[760px]"
-        columns={[{ label: "Key" }, { label: "State" }, { label: "Requests · 24h", align: "right" }, { label: "Tokens · 24h", align: "right" }, { label: "Spend · 24h", align: "right" }, { label: "Last used" }, { label: <span className="sr-only">Actions</span> }]}
+        minWidth={showMaker ? "min-w-[900px]" : "min-w-[760px]"}
+        columns={[{ label: "Key" }, ...(showMaker ? [{ label: "Made by" }] : []), { label: "State" }, { label: "Requests · 24h", align: "right" as const }, { label: "Tokens · 24h", align: "right" }, { label: "Spend · 24h", align: "right" }, { label: "Last used" }, { label: <span className="sr-only">Actions</span> }]}
         empty="No keys yet. Make one to send your first request."
-        footer={keys.length > 0 && <span>{formatNumber(keys.length)} key{keys.length === 1 ? "" : "s"} in your team</span>}
+        footer={keys.length > 0 && <span>{formatNumber(keys.length)} key{keys.length === 1 ? "" : "s"}{level === "member" ? " of yours" : " in your team"}</span>}
       >
         {keys.map((k) => {
           const u = usageByKey.get(k.id);
@@ -133,11 +160,12 @@ export function PortalKeys({
                 </RowTitle>
                 {rowErrors[k.id] && <p role="alert" className="mt-1 text-xs font-medium text-foreground">{rowErrors[k.id]}</p>}
               </Cell>
+              {showMaker && <Cell className="max-w-[16rem] truncate text-muted-foreground" title={madeBy[k.id]}>{madeBy[k.id] ?? "not recorded"}</Cell>}
               <Cell><StatusText glyph={k.disabled ? "off" : "on"}>{k.disabled ? "Off" : "On"}</StatusText></Cell>
               <Cell align="right" mono>{formatNumber(Number(u?.requests ?? 0))}</Cell>
               <Cell align="right" mono>{compact(Number(u?.total_tokens ?? 0))}</Cell>
               <Cell align="right" mono>{money(Number(u?.cost_usd ?? 0))}</Cell>
-              <Cell className="whitespace-nowrap text-muted-foreground">{ago(u?.last_used_ms, now)}</Cell>
+              <Cell className="whitespace-nowrap text-muted-foreground">{now === null ? "" : ago(u?.last_used_ms, now)}</Cell>
               <Cell>
                 <span className="flex justify-end gap-1">
                   {/* Turning a key back on is an administrator's call. */}

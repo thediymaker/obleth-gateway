@@ -3,13 +3,13 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { launchRecipeAction, retryDeploymentAction, rollDeploymentAction, setModelStatusAction, setDeploymentEnabledAction, setDeploymentReplicasAction, setSlurmSettingsAction, testSlurmConnectionAction } from "@/app/actions";
+import { launchRecipeAction, retryDeploymentAction, rollDeploymentAction, setModelStatusAction, setDeploymentEnabledAction, setDeploymentReplicasAction, setSlurmClusterAction, testSlurmConnectionAction } from "@/app/actions";
 import { DeploymentsList } from "./deployments-list";
 import { ManagedPage } from "./managed-page";
 import { NewDeployment } from "./new-deployment";
 import type { RecipeCard } from "@/components/recipes/recipe-card";
 import type { DeploymentData, DeploymentsData } from "@/lib/deployments-data";
-import type { ManagedModelSpec, ModelReplica, ModelRoute } from "@/lib/obleth";
+import type { ManagedModelSpec, ModelReplica, ModelRoute, SlurmClusterView } from "@/lib/obleth";
 
 vi.mock("@/app/actions", () => ({
   launchRecipeAction: vi.fn(async () => ({ ok: true, name: "glm-own" })),
@@ -26,7 +26,8 @@ vi.mock("@/app/actions", () => ({
   setModelStatusAction: vi.fn(async () => ({ ok: true })),
   deleteTemplateAction: vi.fn(async () => ({ ok: true })),
   saveTemplateAction: vi.fn(async () => ({ ok: true })),
-  setSlurmSettingsAction: vi.fn(async () => ({ ok: true })),
+  setSlurmClusterAction: vi.fn(async () => ({ ok: true })),
+  deleteSlurmClusterAction: vi.fn(async () => ({ ok: true })),
   testSlurmConnectionAction: vi.fn(async () => ({ ok: true })),
 }));
 const push = vi.fn();
@@ -40,13 +41,15 @@ const spec = (over: Partial<ManagedModelSpec> = {}): ManagedModelSpec => ({
 });
 const replica = (over: Partial<ModelReplica>): ModelReplica => ({ id: Math.random().toString(36).slice(2), model_id: "m1", slurm_job_id: "42", nodes: "gh-007", endpoint_id: null, state: "pending", last_message: null, created_at: new Date(Date.now() - 60_000).toISOString(), updated_at: new Date().toISOString(), ...over });
 
+const clusterView = (over: Partial<SlurmClusterView>): SlurmClusterView => ({ name: "default", deployments: 1, enabled: true, provisioner_running: true, provisioner_last_seen_secs: 4, ...over }) as SlurmClusterView;
+
 function data(over: Partial<DeploymentsData> = {}): DeploymentsData {
   return {
     models: [model({}), model({ id: "m2", model_name: "glm-5-3-flash", capacity_source: "kubernetes" }), model({ id: "m3", model_name: "static-proxy" })],
     specs: [spec()],
     replicas: [replica({ state: "healthy" }), replica({ last_message: "PENDING — Resources" })],
     discovery: { enabled: true, interval_secs: 15, namespaces: ["aibrix-system-llm"], default_service: "", replicas: 3, models: [{ model_id: "m2", model_name: "glm-5-3-flash", enabled: true, static_max_in_flight: null, enforced_max_in_flight: 160, cluster_in_flight: 38, in_flight: 38, status: { model_name: "glm-5-3-flash", source: "kubernetes", namespaces: [], namespace: "aibrix-system-llm", service: "glm-5-3-flash", ready_replicas: 0, per_replica_max_in_flight: 16, per_replica_source: "configured", headroom: 1, derived_max_in_flight: 0, effective_max_in_flight: 0, state: "discovered", last_refresh: null, last_success: null, reason: null } }] },
-    slurm: { enabled: true, provisioner_running: true, provisioner_last_seen_secs: 4 } as DeploymentsData["slurm"],
+    clusters: [clusterView({})],
     ...over,
   };
 }
@@ -54,7 +57,7 @@ function data(over: Partial<DeploymentsData> = {}): DeploymentsData {
 /** One deployment's page data, from the same fixtures as the fleet. */
 function one(over: Partial<DeploymentsData> = {}, id = "m1"): DeploymentData {
   const d = data(over);
-  return { model: d.models.find((m) => m.id === id)!, spec: d.specs.find((s) => s.model_id === id) ?? null, replicas: d.replicas.filter((r) => r.model_id === id), discovery: d.discovery, slurm: d.slurm, failed: d.failed };
+  return { model: d.models.find((m) => m.id === id)!, spec: d.specs.find((s) => s.model_id === id) ?? null, replicas: d.replicas.filter((r) => r.model_id === id), discovery: d.discovery, slurm: d.clusters?.[0] ?? null, failed: d.failed };
 }
 
 let root: Root;
@@ -68,7 +71,7 @@ beforeEach(() => {
   vi.mocked(launchRecipeAction).mockClear();
   vi.mocked(setDeploymentEnabledAction).mockClear();
   vi.mocked(setDeploymentReplicasAction).mockClear();
-  vi.mocked(setSlurmSettingsAction).mockClear();
+  vi.mocked(setSlurmClusterAction).mockClear();
   push.mockClear();
   host = document.createElement("div");
   document.body.appendChild(host);
@@ -148,58 +151,99 @@ describe("the Deployments list", () => {
 
 describe("the Slurm connection", () => {
   const slurm = {
-    enabled: true, slurmrestd_url: "http://slurm:6820", slurmrestd_api_version: "v0.0.40", slurm_user: "obleth", jwt_set: true, jwt_last4: "a1b2",
+    name: "default", deployments: 1, enabled: true, slurmrestd_url: "http://slurm:6820", slurmrestd_api_version: "v0.0.40", slurm_user: "obleth", jwt_set: true, jwt_last4: "a1b2",
     node_aliases: [{ host: "gh-007", ip: "10.0.0.7" }], provisioner_running: true, provisioner_last_seen_secs: 4, provisioner_tick_status: "ok",
-  } as DeploymentsData["slurm"];
+  } as SlurmClusterView;
 
   it("keeps the stored JWT unless a new one is typed, and sends the whole connection", async () => {
-    await render(<DeploymentsList initial={data({ slurm })} recipes={[]} tab="deployments" slurmSheet />);
-    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection"]')!;
+    await render(<DeploymentsList initial={data({ clusters: [slurm] })} recipes={[]} tab="deployments" slurmSheet="1" />);
+    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection: default"]')!;
     expect(sheet.textContent).toContain("A JWT ending a1b2 is set");
     expect(sheet.textContent).toContain("Provisioner checked in just now");
     await type(sheet.querySelector<HTMLInputElement>('input[name="user"]')!, "svc-obleth");
     await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
     await act(async () => button("Save changes").click());
-    expect(setSlurmSettingsAction).toHaveBeenCalledWith({ enabled: true, slurmrestd_url: "http://slurm:6820", slurmrestd_api_version: "v0.0.40", slurm_user: "svc-obleth", node_aliases: [{ host: "gh-007", ip: "10.0.0.7" }], cluster_defaults: { cache_dir: "", images_dir: "", log_dir: "", setup: "", images: {} } });
+    expect(setSlurmClusterAction).toHaveBeenCalledWith("default", { enabled: true, slurmrestd_url: "http://slurm:6820", slurmrestd_api_version: "v0.0.40", slurm_user: "svc-obleth", node_aliases: [{ host: "gh-007", ip: "10.0.0.7" }], cluster_defaults: { cache_dir: "", images_dir: "", log_dir: "", setup: "", images: {} } });
   });
 
   it("saves cluster defaults with the connection, and never sends an untouched token", async () => {
-    const withDefaults = { ...slurm, cluster_defaults: { cache_dir: "/scratch/hf", images_dir: "/scratch/images", log_dir: "", setup: "", images: { vllm: "vllm.sif" } }, hf_token_set: true, hf_token_last4: "9f3c" } as DeploymentsData["slurm"];
-    await render(<DeploymentsList initial={data({ slurm: withDefaults })} recipes={[]} tab="deployments" slurmSheet />);
+    const withDefaults = { ...slurm, cluster_defaults: { cache_dir: "/scratch/hf", images_dir: "/scratch/images", log_dir: "", setup: "", images: { vllm: "vllm.sif" } }, hf_token_set: true, hf_token_last4: "9f3c" } as SlurmClusterView;
+    await render(<DeploymentsList initial={data({ clusters: [withDefaults] })} recipes={[]} tab="deployments" slurmSheet="1" />);
     await act(async () => button("Cluster defaults").click());
-    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection"]')!;
+    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection: default"]')!;
     expect(sheet.textContent).toContain("A token ending 9f3c is set");
     await type(sheet.querySelector<HTMLInputElement>('input[aria-label="Ollama image"]')!, "ollama.sif");
     await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
     await act(async () => button("Save changes").click());
-    const body = vi.mocked(setSlurmSettingsAction).mock.calls[0][0];
+    const body = vi.mocked(setSlurmClusterAction).mock.calls[0][1];
     expect(body.cluster_defaults).toEqual({ cache_dir: "/scratch/hf", images_dir: "/scratch/images", log_dir: "", setup: "", images: { vllm: "vllm.sif", ollama: "ollama.sif" } });
     expect(body).not.toHaveProperty("hf_token");
   });
 
   it("asks before turning Slurm off while jobs run", async () => {
-    await render(<DeploymentsList initial={data({ slurm })} recipes={[]} tab="deployments" slurmSheet />);
+    await render(<DeploymentsList initial={data({ clusters: [slurm] })} recipes={[]} tab="deployments" slurmSheet="1" />);
     const off = document.querySelector<HTMLInputElement>('[role="dialog"] input[name="enabled"]')!;
     await act(async () => off.click());
     await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
     await act(async () => button("Save changes").click());
-    expect(document.body.textContent).toContain("Turn Slurm off?");
-    expect(setSlurmSettingsAction).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("Turn default off?");
+    expect(setSlurmClusterAction).not.toHaveBeenCalled();
     await act(async () => button("Turn off").click());
-    expect(setSlurmSettingsAction).toHaveBeenCalledWith(expect.objectContaining({ enabled: false }));
+    expect(setSlurmClusterAction).toHaveBeenCalledWith("default", expect.objectContaining({ enabled: false }));
+  });
+});
+
+describe("several Slurm clusters", () => {
+  const two = () => data({
+    clusters: [clusterView({}), clusterView({ name: "spare", deployments: 0, enabled: false, slurmrestd_url: "http://spare:6820", node_aliases: [] })],
+    specs: [spec({ cluster: "default" })],
+  });
+
+  it("shows each cluster with its own replicas and connection", async () => {
+    await render(<DeploymentsList initial={two()} recipes={[]} tab="deployments" />);
+    const main = document.querySelector('section[aria-label="Slurm cluster default"]')!;
+    const spare = document.querySelector('section[aria-label="Slurm cluster spare"]')!;
+    expect(main.textContent).toContain("1 of 2 replicas serving");
+    expect(spare.textContent).toContain("This cluster is turned off");
+    await act(async () => [...spare.querySelectorAll("button")].find((b) => b.textContent === "Slurm connection")!.click());
+    expect(document.querySelector('[role="dialog"][aria-label="Slurm connection: spare"]')).not.toBeNull();
+    // Off and unused, so it can be renamed or removed.
+    expect(document.querySelector<HTMLInputElement>('[role="dialog"] input[name="name"]')!.readOnly).toBe(false);
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Remove this cluster");
+  });
+
+  it("renames a cluster that is off", async () => {
+    await render(<DeploymentsList initial={two()} recipes={[]} tab="deployments" slurmSheet="spare" />);
+    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection: spare"]')!;
+    await type(sheet.querySelector<HTMLInputElement>('input[name="name"]')!, "Burst");
+    await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
+    await act(async () => button("Save changes").click());
+    expect(setSlurmClusterAction).toHaveBeenCalledWith("spare", expect.objectContaining({ slurmrestd_url: "http://spare:6820" }), "burst");
+  });
+
+  it("won't add a cluster under a name another has", async () => {
+    await render(<DeploymentsList initial={two()} recipes={[]} tab="deployments" />);
+    await act(async () => button("Add Slurm cluster").click());
+    const sheet = document.querySelector('[role="dialog"][aria-label="Add a Slurm cluster"]')!;
+    expect(sheet.querySelector<HTMLInputElement>('input[name="name"]')!.value).toBe("cluster-2");
+    await type(sheet.querySelector<HTMLInputElement>('input[name="name"]')!, "spare");
+    await act(async () => { await new Promise((r) => requestAnimationFrame(r)); });
+    await act(async () => button("Save changes").click());
+    expect(document.body.textContent).toContain("There is already a cluster named spare.");
+    expect(setSlurmClusterAction).not.toHaveBeenCalled();
   });
 });
 
 describe("what the Slurm connection reports", () => {
   it("shows the API version, the token's user and expiry, plaintext storage, and test problems as sentences", async () => {
     const slurm = {
-      enabled: true, slurmrestd_url: "http://slurm:6820", slurmrestd_api_version: "auto", slurm_user: "obleth", jwt_set: true, jwt_last4: "a1b2", node_aliases: [],
+      name: "default", deployments: 1, enabled: true, slurmrestd_url: "http://slurm:6820", slurmrestd_api_version: "auto", slurm_user: "obleth", jwt_set: true, jwt_last4: "a1b2", node_aliases: [],
       provisioner_running: true, provisioner_last_seen_secs: 4, provisioner_tick_status: "ok", resolved_api_version: "v0.0.44", available_api_versions: ["v0.0.42", "v0.0.43", "v0.0.44"],
       jwt_user: "obleth", jwt_expires_in_secs: 1200, stored_encrypted: false, provisioner_warnings: ["2 cancels failed: timeout"],
-    } as unknown as DeploymentsData["slurm"];
+    } as unknown as SlurmClusterView;
     vi.mocked(testSlurmConnectionAction).mockResolvedValueOnce({ ok: true, health: { jwt: { set: true, expired: false, expires_at: null }, ping: { ok: false, status_code: 404, latency_ms: 3, error: null }, problems: ["slurmrestd doesn't serve v0.0.40. Set API version to auto."] } } as never);
-    await render(<DeploymentsList initial={data({ slurm })} recipes={[]} tab="deployments" slurmSheet />);
-    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection"]')!;
+    await render(<DeploymentsList initial={data({ clusters: [slurm] })} recipes={[]} tab="deployments" slurmSheet="1" />);
+    const sheet = document.querySelector('[role="dialog"][aria-label="Slurm connection: default"]')!;
     expect(sheet.textContent).toContain("Automatic picked v0.0.44. slurmrestd serves v0.0.42, v0.0.43, v0.0.44.");
     expect(sheet.textContent).toContain("The Slurm token for obleth expires in 20 minutes");
     expect(sheet.textContent).toContain("Mint a new token with scontrol token lifespan=2592000 and paste it here.");
@@ -344,7 +388,7 @@ describe("what a deployment's page reports from a newer gateway", () => {
   });
 
   it("says no provisioner has run yet, and how to start one", async () => {
-    await render(<ManagedPage modelId="m1" initial={one({ slurm: { enabled: true, provisioner_running: false, provisioner_last_seen_secs: null } as DeploymentsData["slurm"], replicas: [] })} changes={[]} />);
+    await render(<ManagedPage modelId="m1" initial={one({ clusters: [clusterView({ enabled: true, provisioner_running: false, provisioner_last_seen_secs: null })], replicas: [] })} changes={[]} />);
     expect(host.textContent).toContain("No provisioner has run yet, so nothing will be launched.");
     expect(host.textContent).toContain("obleth-provisioner.service");
     expect(host.textContent).not.toContain("next pass");
@@ -380,6 +424,26 @@ describe("a new deployment", () => {
     await act(async () => button("Launch 2 replicas").click());
     expect(launchRecipeAction).toHaveBeenCalledWith("glm-5.2-multiuser", expect.objectContaining({ api_model_name: "glm-own", partition: "gh200", inputs: { cache: "/scratch/hf", context: "1048576", fa: "true" }, target_replicas: 2 }));
     expect(push).toHaveBeenCalledWith("/deployments/glm-own");
+  });
+
+  it("launches on the cluster it was opened for", async () => {
+    await render(<NewDeployment recipes={[recipe]} takenNames={[]} slurmOn slurm={clusterView({ name: "spare" })} clusters={["default", "spare"]} initialRecipe="glm-5.2-multiuser" cluster={cluster} />);
+    expect(host.querySelector('[role="group"][aria-label="Cluster"] button[aria-pressed="true"]')!.textContent).toBe("spare");
+    await act(async () => button("Choose where it runs →").click());
+    await act(async () => button("Review the script →").click());
+    await act(async () => button("Launch 2 replicas").click());
+    expect(launchRecipeAction).toHaveBeenCalledWith("glm-5.2-multiuser", expect.objectContaining({ cluster: "spare" }));
+  });
+
+  it("says when the QoS picked can be preempted", async () => {
+    const client = await render(<NewDeployment recipes={[recipe]} takenNames={[]} slurmOn initialRecipe="glm-5.2-multiuser" cluster={cluster} />);
+    await act(async () => {
+      client.setQueryData(["slurm", "resources", ""], { partitions: [], nodes: [], accounts: [], qos: ["public", "private"], qos_info: [{ name: "public", preempted_by: [] }, { name: "private", preempted_by: ["lab"], grace_secs: 30 }] });
+    });
+    await act(async () => button("Choose where it runs →").click());
+    expect(host.textContent).not.toContain("Slurm can stop jobs");
+    await act(async () => button("private · preemptible").click());
+    expect(host.textContent).toContain("Slurm can stop jobs in private to make room for lab. A job gets 30 seconds of warning.");
   });
 
   it("won't go on while a required value has no cluster default", async () => {

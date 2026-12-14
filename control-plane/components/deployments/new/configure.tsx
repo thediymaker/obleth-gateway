@@ -8,13 +8,14 @@ import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/select";
 import { engineName } from "@/components/deployments/new/picker";
 import { changedPaths, formToYaml, getField, setField, yamlToForm, type DeployForm, type FieldPath, type Problem, type Source } from "@/lib/deploy-form";
-import { accountsFor, formatTimeLimit, gresCount, mbLabel, memToMb, parseTimeLimit, partitionFits, walltimeChoices, walltimeLabel, type PartitionFit } from "@/lib/deployments-model";
+import { accountsFor, formatTimeLimit, gresCount, mbLabel, memToMb, parseTimeLimit, type PartitionFit, partitionFits, preemption, qosOptions, walltimeChoices, walltimeLabel } from "@/lib/deployments-model";
 import type { Learned, Suggestion } from "@/lib/launch-learning";
 import type { ClusterResources } from "@/lib/obleth";
 import { inputDefault, inputSource, type ClusterValues, type RecipeInput } from "@/lib/recipe-inputs";
 import { cn } from "@/lib/utils";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
+import { plural } from "@/lib/format";
 
 const SOURCE_LABEL: Record<Source, string> = { recipe: "Recipe", cluster: "Cluster default", learned: "Learned", changed: "Changed", default: "Slurm default" };
 
@@ -172,6 +173,7 @@ export function Configure(props: ConfigureProps) {
   const fits = useMemo(() => partitionFits(resources, need), [resources, need.gpus, need.cpus, need.memMb]); // eslint-disable-line react-hooks/exhaustive-deps
   const fit = fits.find((f) => f.name === form.slurm.partition);
   const takes = form.slurm.partition ? accountsFor(resources, form.slurm.partition) : null;
+  const preempt = preemption(resources, form.slurm.qos);
   const flags = p.inputs.filter((i) => i.type === "flag");
   const settings = p.inputs.filter((i) => i.type !== "flag" && i.type !== "path");
   const paths = p.inputs.filter((i) => i.type === "path");
@@ -241,12 +243,15 @@ export function Configure(props: ConfigureProps) {
                 {suggestionsAt("slurm.account").map((s) => <Hint key={s.title} s={s} onApply={apply} />)}
               </Row>
               <Row label="QoS" hint="Sets the longest walltime and how many jobs can queue." source={sourceOf("slurm.qos")} saved={saved} problem={problemAt("slurm.qos")}>
-                {resources.qos.length ? (
-                  <Seg label="QoS" value={form.slurm.qos} onChange={(v) => set("slurm.qos", v)} options={[{ value: "", label: "Default" }, ...[...new Set([form.slurm.qos, ...resources.qos])].filter(Boolean).map((q) => ({ value: q, label: q }))]} />
+                {resources.qos.length > 6 ? (
+                  <Select aria-label="QoS" value={form.slurm.qos} onValueChange={(v) => set("slurm.qos", v)} className="h-9 w-72 text-[13px]" options={[{ value: "", label: "The default QoS" }, ...qosOptions(resources, form.slurm.qos)]} />
+                ) : resources.qos.length ? (
+                  <Seg label="QoS" value={form.slurm.qos} onChange={(v) => set("slurm.qos", v)} options={[{ value: "", label: "Default" }, ...qosOptions(resources, form.slurm.qos)]} />
                 ) : (
                   <input aria-label="QoS" value={form.slurm.qos} onChange={(e) => set("slurm.qos", e.target.value)} placeholder="The default QoS" className={cn(input, "w-72 font-mono text-[12.5px]")} />
                 )}
                 {learned.prefillWhy["slurm.qos"] && props.learnedPaths.has("slurm.qos") && <Why>{learned.prefillWhy["slurm.qos"]}</Why>}
+                {preempt && <p className="text-[12.5px] leading-snug text-secondary-foreground">{preempt.text}{form.serving.keep_running < 2 ? <> <span className="font-medium text-foreground">With one replica the model is down until the new job serves.</span> <button type="button" onClick={() => set("serving.keep_running", 2)} className="underline underline-offset-2 hover:text-foreground">Keep 2 running</button></> : null}</p>}
                 {suggestionsAt("slurm.qos").map((s) => <Hint key={s.title} s={s} onApply={apply} />)}
               </Row>
               <Row label="Walltime" hint="Slurm ends each job at this limit, and obleth starts another to keep the count. With one replica the model is down until the new job serves, so keep two or pick the longest walltime." source={sourceOf("slurm.time_limit")} saved={saved} problem={problemAt("slurm.time_limit")}>
@@ -333,9 +338,9 @@ function PartitionCard({ f, on, nodes, onPick }: { f: PartitionFit; on: boolean;
   const idle = f.idleFitting;
   return (
     <button type="button" aria-pressed={on} onClick={onPick} className={cn("flex flex-col gap-1 rounded-lg px-3.5 py-3 text-left", on ? "border-[1.5px] border-foreground bg-secondary/60" : "border border-border hover:border-muted-foreground/60", !f.fits && "opacity-60")}>
-      <span className="flex justify-between gap-2"><b className="text-[13.5px] font-semibold">{f.name}</b><span className="text-[11.5px]">{f.fits ? (f.nodes.filter((n) => n.fits).length >= nodes ? "Fits" : `Has ${f.nodes.filter((n) => n.fits).length} of ${nodes} nodes`) : "Won't fit"}</span></span>
+      <span className="flex justify-between gap-2"><b className="text-[13.5px] font-semibold">{f.name}</b><span className="text-[11.5px]">{f.fits ? (f.nodes.filter((n) => n.fits).length >= nodes ? "Fits" : `Has ${f.nodes.filter((n) => n.fits).length} of ${plural(nodes, "node")}`) : "Won't fit"}</span></span>
       <span className="text-xs text-muted-foreground">{f.shape || "no node details"}</span>
-      <span className="text-xs text-secondary-foreground">{f.fits ? `${f.nodes.length} nodes${idle != null ? ` · ${idle} idle` : ""}${f.maxMinutes ? ` · max ${walltimeLabel(f.maxMinutes)}` : ""}` : f.reason}</span>
+      <span className="text-xs text-secondary-foreground">{f.fits ? `${plural(f.nodes.length, "node")}${idle != null ? ` · ${idle} idle` : ""}${f.maxMinutes ? ` · max ${walltimeLabel(f.maxMinutes)}` : ""}` : f.reason}</span>
     </button>
   );
 }

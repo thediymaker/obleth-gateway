@@ -3,7 +3,7 @@
 import { memo, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
 import { modelTypeLabel, RANGE_LABEL, type FleetTile, type OverviewRange } from "@/lib/overview-model";
-import { clock, compact, formatMs, formatNumber } from "@/lib/format";
+import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { HealthGlyph, Meter, Panel, PanelLink } from "./ui";
 import { Pill } from "@/components/ui/pill";
@@ -140,7 +140,7 @@ export function RightNow({ capacity, fleet, onOpen }: { capacity: LiveCapacity; 
       <div className="flex flex-col gap-2.5 px-[18px] pt-4">
         <div className="flex items-baseline gap-2.5">
           <span className="text-[40px] font-semibold leading-none tabular-nums">{formatNumber(capacity.inFlight)}</span>
-          <span className="text-[13px] text-muted-foreground">in flight of {formatNumber(capacity.slots)} slots</span>
+          <span className="text-[13px] text-muted-foreground">in flight of {plural(capacity.slots, "slot")}</span>
           <span className="ml-auto font-mono text-[13px]">{pct}%</span>
         </div>
         <Meter value={capacity.inFlight} max={capacity.slots} className="h-2" />

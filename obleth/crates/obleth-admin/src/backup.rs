@@ -245,14 +245,32 @@ fn backup_destinations(data: &BackupData) -> Vec<Destination> {
     // Settings documents are opaque JSON here; pick out the fields the gateway
     // sends credentials to (webhook path, Slurm JWT, model upstream keys).
     for setting in &data.app_settings {
-        // Same rule as the Slurm settings form: a disabled configuration may
-        // carry a URL this host can't resolve; it is checked when enabled and
-        // before every test ping.
-        let slurm_enabled = setting.value.get("enabled").and_then(|v| v.as_bool()) == Some(true);
+        // Same rule as the Slurm cluster form: a cluster that is off may
+        // carry a URL this host can't resolve; it is checked when turned on
+        // and before every test ping. Older backups hold one cluster as the
+        // `slurm` row.
+        let clusters = match setting.key.as_str() {
+            obleth_store::SLURM_CLUSTERS_SETTING => setting.value.clone(),
+            obleth_store::LEGACY_SLURM_SETTING => {
+                obleth_store::legacy_slurm_setting_as_clusters(&setting.value)
+            }
+            _ => serde_json::Value::Null,
+        };
+        for cluster in clusters.as_array().into_iter().flatten() {
+            if cluster.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
+                continue;
+            }
+            if let Some(url) = cluster.get("slurmrestd_url").and_then(|v| v.as_str()) {
+                let name = cluster.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                out.push(literal(
+                    format!("Slurm cluster '{name}' slurmrestd_url"),
+                    url,
+                ));
+            }
+        }
         let fields: &[(&str, bool)] = match setting.key.as_str() {
             "alerts" => &[("/slack_webhook_url", false)],
             "energy" => &[("/prometheus_url", false)],
-            "slurm" if slurm_enabled => &[("/slurmrestd_url", false)],
             "boons" => &[("/speculation/verify_url_template", true)],
             _ => &[],
         };
@@ -343,7 +361,7 @@ mod tests {
         assert!(!contains_ciphertext(&data));
         data.app_settings.push(setting(
             "slurm",
-            serde_json::json!({ "host": "sol", "slurm_jwt": "enc:v1:abc", "hf_token": "" }),
+            serde_json::json!({ "host": "login1", "slurm_jwt": "enc:v1:abc", "hf_token": "" }),
         ));
         assert!(contains_ciphertext(&data));
         let counts = entity_counts(&data);
@@ -384,7 +402,19 @@ mod tests {
                         "enabled": true, "slurmrestd_url": "http://100.100.100.200:6820"
                     }),
                 ),
-                "setting 'slurm' slurmrestd_url",
+                "Slurm cluster 'default' slurmrestd_url",
+            ),
+            (
+                setting(
+                    "slurm_clusters",
+                    serde_json::json!([
+                        { "name": "east", "enabled": false,
+                          "slurmrestd_url": "http://169.254.169.254:6820" },
+                        { "name": "west", "enabled": true,
+                          "slurmrestd_url": "http://100.100.100.200:6820" },
+                    ]),
+                ),
+                "Slurm cluster 'west' slurmrestd_url",
             ),
             (
                 setting(

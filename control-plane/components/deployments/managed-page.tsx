@@ -1,6 +1,7 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useState, useTransition } from "react";
+import { useMounted } from "@/lib/use-mounted";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
@@ -33,7 +34,10 @@ import {
   jobEndLine,
   pauseOf,
   pendingReason,
+  DEFAULT_CLUSTER,
+  preemption,
   provisionerHealth,
+  qosOptions,
   refusalAdvice,
   scaleDownVictim,
   START_PROVISIONER,
@@ -56,7 +60,7 @@ import { logsHref } from "@/lib/log-links";
 import { modelHref } from "@/lib/models-model";
 import type { AuditEntry, ManagedModelSpec, ModelReplica } from "@/lib/obleth";
 import { PORT_WINDOW } from "@/lib/managed-model-schema";
-import { clock, clockOrDate, compact, duration } from "@/lib/format";
+import { clock, clockOrDate, compact, duration, plural } from "@/lib/format";
 import { sbatchLines, stripSbatchDirectives, type PlacementKey, type SbatchLine } from "@/lib/sbatch-directives";
 import { useClusterResources } from "@/lib/use-cluster-resources";
 import { useLatestCallback } from "@/lib/use-latest-callback";
@@ -122,16 +126,18 @@ function ReplicaCard({ r, letter, spec, onRestart, pending, stale }: { r: ModelR
   const phase = replicaPhase(r);
   const at = STEPS.findIndex((s) => s.phase === phase);
   const slurm = slurmStatus(r.last_message);
-  const now = Date.now();
+  // How long it has been serving and when its job ends read the clock and the viewer's zone: only in the browser.
+  const mounted = useMounted();
+  const now = mounted ? Date.now() : null;
   const requeued = wasRequeued(r);
   // Loading counts from when Slurm started the job, not from the submit.
   const loadingFrom = r.job_started_at ?? null;
-  const since = now - new Date(phase === "serving" ? r.job_started_at ?? r.updated_at : phase === "running" ? loadingFrom ?? r.created_at : r.created_at).getTime();
+  const since = now === null ? 0 : now - new Date(phase === "serving" ? r.job_started_at ?? r.updated_at : phase === "running" ? loadingFrom ?? r.created_at : r.created_at).getTime();
   const why = phase === "queued" && !requeued ? pendingReason(slurm.reason) : null;
   const blocked = !!why?.blocks;
   const giveUp = spec.startup_timeout_mins;
-  const slow = phase === "running" && since > (giveUp && giveUp > 0 ? Math.min(giveUp, SLOW_LOAD_MINS) : SLOW_LOAD_MINS) * 60_000;
-  const end = phase === "serving" ? jobEndLine(r.job_ends_at, spec.handoff_mins, now) : null;
+  const slow = now !== null && phase === "running" && since > (giveUp && giveUp > 0 ? Math.min(giveUp, SLOW_LOAD_MINS) : SLOW_LOAD_MINS) * 60_000;
+  const end = now !== null && phase === "serving" ? jobEndLine(r.job_ends_at, spec.handoff_mins, now) : null;
   const label = phase === "serving" ? "Serving" : phase === "draining" ? "Stopping" : phase === "queued" ? (blocked ? "Can't start" : "Queued") : "Loading";
   return (
     <section aria-label={`Replica ${letter}`} className={cn("flex flex-col gap-2.5 rounded-xl border bg-card px-4 py-3.5", blocked ? "border-[1.5px] border-foreground" : phase === "queued" ? "border-muted-foreground/60" : "border-border")}>
@@ -139,8 +145,12 @@ function ReplicaCard({ r, letter, spec, onRestart, pending, stale }: { r: ModelR
         <div className="min-w-0">
           <p className="text-sm font-semibold">Replica {letter} <span className="font-mono text-[12px] font-normal text-muted-foreground">job {r.slurm_job_id || "—"} · {r.nodes || "no node yet"}{r.port ? ` · port ${r.port}` : ""}</span></p>
           <p className="mt-0.5 text-[12.5px] text-secondary-foreground">
-            {phase === "serving" ? `Serving for ${duration(since)}` : phase === "draining" ? "Stopping. It is out of rotation, and its job is cancelled once its requests finish." : phase === "queued" ? `Waiting in the queue for ${duration(since)}` : loadingFrom ? `Loading for ${duration(since)}` : `Submitted ${duration(since)} ago, now loading`}
-            {stale ? ` (last confirmed ${duration(now - new Date(r.updated_at).getTime())} ago)` : ""}
+            {now === null ? null : (
+              <>
+                {phase === "serving" ? `Serving for ${duration(since)}` : phase === "draining" ? "Stopping. It is out of rotation, and its job is cancelled once its requests finish." : phase === "queued" ? `Waiting in the queue for ${duration(since)}` : loadingFrom ? `Loading for ${duration(since)}` : `Submitted ${duration(since)} ago, now loading`}
+                {stale ? ` (last confirmed ${duration(now - new Date(r.updated_at).getTime())} ago)` : ""}
+              </>
+            )}
           </p>
         </div>
         {blocked ? (
@@ -243,7 +253,7 @@ function ScriptAndPlacement({ spec }: { spec: ManagedModelSpec }) {
           <span className="text-xs text-muted-foreground">Each job writes its output there as &lt;job name&gt;-&lt;job id&gt;.out. Left blank, the output goes to the job&apos;s working folder, /tmp on the node it ran on, which you can only read from that node.</span>
         </Setting>
       </SettingsCard>
-      <SettingsCard id="placement" title="Placement" description="Where Slurm runs each replica and what each job asks for. Choices come from the cluster.">
+      <SettingsCard id="placement" title="Placement" description={`Where Slurm runs each replica and what each job asks for. Choices come from ${spec.cluster && spec.cluster !== DEFAULT_CLUSTER ? `the cluster ${spec.cluster}` : "the cluster"}.`}>
         <PlacementFields spec={spec} value={place} set={set} />
       </SettingsCard>
     </>
@@ -279,7 +289,7 @@ function SbatchNotice({ lines, place, onMove }: { lines: SbatchLine[]; place: Pl
 }
 
 function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: Placement; set: (key: PlacementKey, v: string) => void }) {
-  const resources = useClusterResources();
+  const resources = useClusterResources(spec.cluster);
   const { partition, gres, cpus_per_task: cpus, mem, time_limit: time, account, qos } = value;
   const nodes = Number(value.nodes) || 1;
   const fits = useMemo(() => partitionFits(resources, { gpus: gresCount(gres), cpus: cpus ? Number(cpus) : null, memMb: memToMb(mem) }), [resources, gres, cpus, mem]);
@@ -287,6 +297,7 @@ function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: 
   const minutes = parseTimeLimit(time);
   const partitions = [...new Set([partition, spec.partition, ...resources.partitions.map((p) => p.name)])].filter(Boolean);
   const pick = (list: string[], current: string) => [...new Set([current, ...list])].filter(Boolean);
+  const preempt = preemption(resources, qos);
   const box = "flex flex-col gap-1 text-[12px] text-muted-foreground";
   const accountList = (partition ? accountsFor(resources, partition) : null) ?? resources.accounts;
 
@@ -299,7 +310,7 @@ function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: 
           ) : (
             <TextField name="slurm_partition" label="Partition" value={partition} onChange={(e) => set("partition", e.target.value)} mono className="w-56" />
           )}
-          {fit && <span className={cn("text-xs", fit.fits ? "text-muted-foreground" : "font-medium text-foreground")}>{!fit.known ? "obleth couldn't read this partition's nodes, so it can't check that a replica fits." : fit.fits ? `Nodes have ${fit.shape.replace(/ · /g, ", ").replace(/ per node$/, "")}. ${fit.nodes.length} nodes${fit.idleFitting != null ? `, ${fit.idleFitting} of them free or asleep and big enough` : ""}.${fit.maxMinutes ? ` The longest walltime is ${walltimeLabel(fit.maxMinutes)}.` : ""}` : `One replica won't fit: ${fit.reason}.`}</span>}
+          {fit && <span className={cn("text-xs", fit.fits ? "text-muted-foreground" : "font-medium text-foreground")}>{!fit.known ? "obleth couldn't read this partition's nodes, so it can't check that a replica fits." : fit.fits ? `Nodes have ${fit.shape.replace(/ · /g, ", ").replace(/ per node$/, "")}. ${plural(fit.nodes.length, "node")}${fit.idleFitting != null ? `, ${fit.idleFitting} of them free or asleep and big enough` : ""}.${fit.maxMinutes ? ` The longest walltime is ${walltimeLabel(fit.maxMinutes)}.` : ""}` : `One replica won't fit: ${fit.reason}.`}</span>}
           {!partition && <span className="text-xs text-muted-foreground">Blank uses the cluster&apos;s default partition.</span>}
         </div>
       </Setting>
@@ -322,11 +333,12 @@ function PlacementFields({ spec, value, set }: { spec: ManagedModelSpec; value: 
             <TextField name="slurm_account" label="Account" value={account} onChange={(e) => set("account", e.target.value)} placeholder="Default account" mono className="w-48" />
           )}
           {resources.qos.length ? (
-            <div className="w-40"><Select name="slurm_qos" aria-label="QoS" value={qos} onValueChange={(v) => set("qos", v)} className="h-9 text-[13px]" options={[{ value: "", label: "Default QoS" }, ...pick(resources.qos, qos).map((a) => ({ value: a, label: a }))]} /></div>
+            <div className="w-40"><Select name="slurm_qos" aria-label="QoS" value={qos} onValueChange={(v) => set("qos", v)} className="h-9 text-[13px]" options={[{ value: "", label: "Default QoS" }, ...qosOptions(resources, qos)]} /></div>
           ) : (
             <TextField name="slurm_qos" label="QoS" value={qos} onChange={(e) => set("qos", e.target.value)} placeholder="Default QoS" mono className="w-40" />
           )}
         </div>
+        {preempt && <span className="text-xs leading-snug text-secondary-foreground">{preempt.text}{spec.target_replicas < 2 ? " With one replica the model is down until the new job serves; keep two running to stay up." : ""}</span>}
       </Setting>
       <Setting id="set-walltime" label="Walltime per job" hint={spec.handoff_mins ? `Slurm ends each job at this limit. obleth starts a replacement ${spec.handoff_mins} minutes before, and stops the old job once the new one serves.` : "Slurm ends each job at this limit, and obleth then submits a new one. With one replica, the model is down from when the job ends until the new one is healthy. Keep two replicas, or pick the longest walltime."} fields={["slurm_time_limit"]} was={{ field: "slurm_time_limit" }}>
         <div className="flex flex-wrap items-center gap-1.5">
@@ -394,7 +406,7 @@ const DeploymentSettings = memo(function DeploymentSettings({ modelId, name, spe
   onSaved: () => void;
   onDirty: (sections: string[]) => void;
 }) {
-  const resources = useClusterResources();
+  const resources = useClusterResources(spec.cluster);
   const surge = spec.startup_timeout_mins !== undefined;
   const validate = useCallback((d: FormData): string | null => {
     const partition = String(d.get("slurm_partition") ?? "");
@@ -477,6 +489,7 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
   // Save as recipe can tell an edited script and keep it.
   const keepsScriptEdits = typeof spec.launcher_spec?.script_digest === "string";
   const prov = provisionerHealth(data.slurm);
+  const preemptible = !!preemption(useClusterResources(spec.cluster), spec.qos);
   const provisionerOk = prov.kind === "ok";
   const replicasUnread = !!data.failed?.includes("replicas");
   // A gateway that reports a startup timeout replaces a replica before
@@ -564,7 +577,7 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
 
   function restartAll() {
     start(async () => {
-      const ok = await confirm({ title: `Restart all ${current.length} replicas at once?`, description: "Each job is cancelled now and a new one submitted with the saved settings. Nothing serves until the new ones are healthy.", confirmLabel: "Restart all" });
+      const ok = await confirm({ title: `Restart all ${plural(current.length, "replica")} at once?`, description: "Each job is cancelled now and a new one submitted with the saved settings. Nothing serves until the new ones are healthy.", confirmLabel: "Restart all" });
       if (!ok) return;
       for (const r of current) await restartReplicaAction(r.id);
       setNotice({ text: `Restarting ${current.length} replica${current.length === 1 ? "" : "s"}.` });
@@ -617,7 +630,8 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
           <div className="flex flex-wrap items-center gap-2">
             {row && <StateMark state={row.view.state} />}
             {row?.view.why && <span className="text-[12.5px] text-secondary-foreground">{row.view.why}</span>}
-            <Pill>Slurm · launched by obleth</Pill>
+            <Pill>{spec.cluster && spec.cluster !== DEFAULT_CLUSTER ? `Slurm · ${spec.cluster}` : "Slurm"} · launched by obleth</Pill>
+            {preemptible && <Pill>Preemptible</Pill>}
             {engine && <Pill>from {engine}</Pill>}
             <span className="text-[12.5px] text-muted-foreground">{row?.where}{spec.account || spec.qos ? ` · ${[spec.account, spec.qos].filter(Boolean).join(" / ")}` : ""}</span>
           </div>
@@ -664,7 +678,7 @@ export function ManagedPage({ modelId, initial, changes }: { modelId: string; in
       {!provisionerOk && (
         <Notice strong>
           {prov.kind === "unread" ? <>obleth couldn&apos;t read the Slurm settings just now, so it can&apos;t tell whether the provisioner is running. It tries again every 10 seconds.</>
-            : prov.kind === "off" ? <>Slurm is turned off in its <Link href="/deployments?slurm=1" className="underline underline-offset-2">connection settings</Link>, so nothing is launched or replaced.</>
+            : prov.kind === "off" ? <>{spec.cluster && spec.cluster !== DEFAULT_CLUSTER ? `The cluster ${spec.cluster}` : "Slurm"} is turned off in its <Link href={`/deployments?slurm=${encodeURIComponent(data.slurm?.name ?? "1")}`} className="underline underline-offset-2">connection settings</Link>, so nothing is launched or replaced.</>
             : prov.kind === "never" ? <>No provisioner has run yet, so nothing will be launched. {START_PROVISIONER}</>
             : prov.kind === "stopped" ? <>The provisioner hasn&apos;t checked in{prov.lastSeenSecs != null ? ` for ${duration(prov.lastSeenSecs * 1000)}` : ""}. What you see may be out of date, and nothing is launched or replaced until it&apos;s back. {START_PROVISIONER}</>
             : <>The provisioner&apos;s passes are failing{prov.lastOkSecs != null ? `, and its last good pass was ${duration(prov.lastOkSecs * 1000)} ago` : ""}, so the replica states below are frozen and nothing is replaced.{prov.detail ? <> It says: <span className="font-mono text-[12px]">{prov.detail}</span>.</> : null} <Link href="/deployments?slurm=1" className="underline underline-offset-2">Test the Slurm connection</Link> to see why.</>}

@@ -434,6 +434,7 @@ pub(crate) async fn simulate_route(
     features.needs_response_schema |= body.needs_response_schema;
 
     let mut classified = Classified::default();
+    let mut classifier_run = None;
     if body.classify {
         if let Some(classify) = state.classify.as_ref() {
             let settings = state
@@ -442,24 +443,13 @@ pub(crate) async fn simulate_route(
                 .await?
                 .unwrap_or_default();
             if settings.classifier_active() {
-                // Same menu the data plane offers: only tags a candidate the
-                // tenant may use actually carries.
-                let mut menu: Vec<String> = Vec::new();
-                for c in &candidates {
-                    if let Some(allowed) = allowed.as_deref() {
-                        if !allowed.iter().any(|m| m == &c.model.model_name) {
-                            continue;
-                        }
-                    }
-                    for t in &c.model.tags {
-                        if !menu.contains(t) {
-                            menu.push(t.clone());
-                        }
-                    }
-                }
+                // Same menu the data plane offers, built by the same function:
+                // only tags a candidate the tenant may use actually carries.
+                let menu =
+                    obleth_config::routing::union_candidate_tags(&candidates, allowed.as_deref());
                 if !menu.is_empty() {
                     if let Some(prompt) = classifier_prompt(&json, body.classify_system) {
-                        classified = classify(prompt, menu).await;
+                        (classified, classifier_run) = classify(prompt, menu).await;
                     }
                 }
             }
@@ -495,7 +485,7 @@ pub(crate) async fn simulate_route(
         None => rand::thread_rng().gen_range(0.0..1.0),
     };
 
-    Ok(Json(explain_selection(
+    let mut explain = explain_selection(
         &candidates,
         &features,
         &busyness,
@@ -506,7 +496,14 @@ pub(crate) async fn simulate_route(
         &weights,
         uniform,
         &intent,
-    )))
+    );
+    // Whether the classifier answered, timed out or failed, and how long it
+    // took: a dry run that fell back to the heuristics says why.
+    if let Some(run) = classifier_run {
+        explain.classifier_ms = run.ms;
+        explain.classifier = Some(run);
+    }
+    Ok(Json(explain))
 }
 
 #[cfg(test)]

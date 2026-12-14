@@ -60,13 +60,16 @@ export function TraceCard({
     <div className="space-y-0.5 font-mono text-[10.5px] leading-relaxed text-muted-foreground/70">
       {requestId && <Link className="inline-block text-foreground underline" href={`/logs?requestId=${encodeURIComponent(requestId)}`}>Inspect request</Link>}
       <div className="flex flex-wrap gap-x-1.5">
-        {trace.boonsFired.length === 0 && notFired.length === 0 && <span>boons none</span>}
-        {trace.boonsFired.map((b) => (
-          <span key={b} className="text-secondary-foreground">✓ {label(b)}</span>
-        ))}
-        {notFired.map((b) => (
-          <span key={b} className="text-muted-foreground/50">{label(b)}</span>
-        ))}
+        {/* Without spans nothing is known about boons: say so rather than "none". */}
+        {trace.traced === false ? <span>boons not traced</span> : <>
+          {trace.boonsFired.length === 0 && notFired.length === 0 && <span>boons none</span>}
+          {trace.boonsFired.map((b) => (
+            <span key={b} className="text-secondary-foreground">✓ {label(b)}</span>
+          ))}
+          {notFired.map((b) => (
+            <span key={b} className="text-muted-foreground/50">{label(b)}</span>
+          ))}
+        </>}
         {trace.toolLoopIters > 0 && (
           <span>
             · {trace.toolLoopIters} tool turn{trace.toolLoopIters === 1 ? "" : "s"}: {trace.toolsCalled.join(", ")}

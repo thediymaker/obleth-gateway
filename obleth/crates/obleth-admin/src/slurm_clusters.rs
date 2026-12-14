@@ -1,22 +1,24 @@
-//! System-wide Slurm provisioning settings.
+//! The Slurm clusters obleth can start jobs on.
 //!
-//! Holds the slurmrestd connection details the optional `obleth-provisioner`
-//! plugin uses, persisted in Postgres (the `slurm` row in `app_settings`) so an
-//! operator can configure Slurm from the dashboard instead of env vars. The JWT
-//! is encrypted at rest by the store layer; it is **masked** on the public
-//! `GET`/`PUT` routes and only returned in full on the provisioner-facing
-//! `resolved` route (which the admin token already gates).
+//! Each cluster holds the slurmrestd connection details the optional
+//! `obleth-provisioner` plugin uses, persisted in Postgres (the
+//! `slurm_clusters` list in `app_settings`) so an operator can configure Slurm
+//! from the dashboard instead of env vars. A JWT is encrypted at rest by the
+//! store layer; it is **masked** on the public routes and only returned in
+//! full on the provisioner-facing `sync` route (which the admin token already
+//! gates).
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use obleth_config::slurm as slurm_values;
 use obleth_config::{ClusterDefaults, NodeAlias, SlurmSettings};
 use obleth_provisioner::slurm::{
-    self as slurm_client, SlurmErrorKind, SlurmServer, Slurmrestd, SLURM_SERVER_HEADER,
+    self as slurm_client, ClusterTickReport, SlurmErrorKind, SlurmServer, Slurmrestd,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -50,11 +52,37 @@ impl Default for SlurmHttp {
 /// How long one slurmrestd call from the gateway may take.
 const SLURM_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Masked view of the saved Slurm settings for the dashboard. The JWT and the
+/// Every cluster, with the state of the provisioner that works them.
+#[derive(Debug, Serialize, ToSchema)]
+pub struct SlurmClustersView {
+    pub clusters: Vec<SlurmClusterView>,
+    pub provisioner: ProvisionerView,
+}
+
+/// Whether the provisioner process is running, and which build it is. The
+/// provisioner is a separate plugin process: when it isn't running, a cluster
+/// can be on yet nothing ever launches, so the dashboard surfaces this.
+#[derive(Debug, Default, Serialize, ToSchema)]
+pub struct ProvisionerView {
+    /// Seconds since the provisioner last polled the gateway, or null if it
+    /// has not been seen since this gateway process started.
+    pub last_seen_secs: Option<i64>,
+    /// True when the provisioner has polled within the freshness window.
+    pub running: bool,
+    /// Build identity the provisioner last reported on its poll. The
+    /// provisioner is deployed as its own image, so this can drift from the
+    /// gateway version. Null until it has reported.
+    pub version: Option<String>,
+    pub git_sha: Option<String>,
+    pub built_at: Option<String>,
+}
+
+/// Masked view of one saved cluster for the dashboard. The JWT and the
 /// Hugging Face token are never returned; their presence and last 4 chars are
 /// surfaced instead.
 #[derive(Debug, Serialize, ToSchema)]
-pub struct SlurmSettingsView {
+pub struct SlurmClusterView {
+    pub name: String,
     pub enabled: bool,
     pub slurmrestd_url: String,
     pub slurmrestd_api_version: String,
@@ -64,30 +92,18 @@ pub struct SlurmSettingsView {
     /// Operator-supplied node hostname → IP overrides. Echoed back in full (no
     /// secret) so the dashboard can render and edit the list.
     pub node_aliases: Vec<NodeAlias>,
-    /// Cluster-wide paths, setup lines and engine images for job scripts.
+    /// The cluster's paths, setup lines and engine images for job scripts.
     pub cluster_defaults: ClusterDefaults,
     /// Whether a Hugging Face token is stored.
     pub hf_token_set: bool,
     pub hf_token_last4: Option<String>,
-    /// Seconds since the provisioner last polled the gateway, or null if it has
-    /// not been seen since this gateway process started. The provisioner is a
-    /// separate plugin process — when it isn't running, Slurm can be "enabled"
-    /// here yet nothing ever launches, so the dashboard surfaces this.
-    pub provisioner_last_seen_secs: Option<i64>,
-    /// True when the provisioner has polled within the freshness window.
-    pub provisioner_running: bool,
-    /// Build identity the provisioner last reported on its poll. The provisioner
-    /// is deployed as its own image, so this can drift from the gateway version;
-    /// surfacing it makes a stale provisioner deployment obvious. Null until it
-    /// has reported (or for an older provisioner that doesn't send it).
-    pub provisioner_version: Option<String>,
-    pub provisioner_git_sha: Option<String>,
-    pub provisioner_built_at: Option<String>,
-    /// Outcome of the provisioner's last reconcile tick: `ok`, `idle`, or
-    /// `error`. The heartbeat above only proves the *process* is alive — a
-    /// provisioner can poll green for days while every tick fails against
-    /// slurmrestd and holds all replica state frozen. Null until reported (or
-    /// for an older provisioner that doesn't send it).
+    /// Deployments that run on this cluster.
+    pub deployments: usize,
+    /// Outcome of the provisioner's last reconcile tick on this cluster:
+    /// `ok`, `idle`, or `error`. The provisioner's heartbeat only proves the
+    /// *process* is alive — it can poll green for days while every tick fails
+    /// against slurmrestd and holds all replica state frozen. Null until
+    /// reported.
     pub provisioner_tick_status: Option<String>,
     /// Idle reason or error text for a non-`ok` tick status.
     pub provisioner_tick_detail: Option<String>,
@@ -130,11 +146,12 @@ pub struct ProvisionerBuild {
     pub built_at: Option<String>,
 }
 
-impl SlurmSettingsView {
+impl SlurmClusterView {
     fn from_settings(s: &SlurmSettings) -> Self {
         let jwt = s.slurm_jwt.trim();
         let hf_token = s.hf_token.trim();
-        SlurmSettingsView {
+        SlurmClusterView {
+            name: s.name.clone(),
             enabled: s.enabled,
             slurmrestd_url: s.slurmrestd_url.clone(),
             slurmrestd_api_version: s.slurmrestd_api_version.clone(),
@@ -145,13 +162,10 @@ impl SlurmSettingsView {
             cluster_defaults: s.cluster_defaults.clone(),
             hf_token_set: !hf_token.is_empty(),
             hf_token_last4: last4(hf_token),
-            // Filled in by the GET handler, which has the heartbeat; the masked
-            // view itself only knows the persisted settings.
-            provisioner_last_seen_secs: None,
-            provisioner_running: false,
-            provisioner_version: None,
-            provisioner_git_sha: None,
-            provisioner_built_at: None,
+            // Filled in by the list handler, which has the deployments and
+            // the provisioner's reports; the masked view itself only knows
+            // the persisted settings.
+            deployments: 0,
             provisioner_tick_status: None,
             provisioner_tick_detail: None,
             provisioner_last_ok_secs: None,
@@ -168,6 +182,25 @@ impl SlurmSettingsView {
         }
         .with_token(s)
         .with_server(s, None)
+    }
+
+    /// Fill in what the provisioner's last tick on this cluster reported.
+    fn with_tick(mut self, s: &SlurmSettings, tick: Option<ProvisionerTick>, now: i64) -> Self {
+        let Some(tick) = tick else { return self };
+        self.provisioner_last_ok_secs = tick.last_ok_at.map(|t| (now - t).max(0));
+        self.provisioner_held_secs =
+            (tick.status != "ok" && tick.since > 0).then(|| (now - tick.since).max(0));
+        self.provisioner_tick_detail = tick.detail;
+        self.provisioner_tick_status = Some(tick.status);
+        self.provisioner_warnings = tick.warnings;
+        self.with_server(s, tick.server.as_ref())
+    }
+
+    /// Fill in the warnings about the saved settings.
+    fn with_warnings(mut self, s: &SlurmSettings, stored_encrypted: bool) -> Self {
+        self.stored_encrypted = stored_encrypted;
+        self.warnings = settings_warnings(s, Utc::now().timestamp(), stored_encrypted);
+        self
     }
 
     /// Fill the token's expiry and user.
@@ -213,7 +246,7 @@ fn settings_warnings(s: &SlurmSettings, now: i64, stored_encrypted: bool) -> Vec
     if jwt.is_empty() {
         if s.enabled {
             out.push(
-                "Slurm is on but no token is saved, so slurmrestd will refuse requests unless it \
+                "The cluster is on but no token is saved, so slurmrestd will refuse requests unless it \
                  trusts this host. Paste the output of `scontrol token lifespan=2592000`."
                     .to_string(),
             );
@@ -264,8 +297,9 @@ fn last4(secret: &str) -> Option<String> {
     })
 }
 
-/// The provisioner's last reconcile-tick outcome, stored as JSON in Redis
-/// alongside the heartbeat and echoed back on the settings view. `last_ok_at`
+/// The provisioner's last reconcile-tick outcome on one cluster, stored in
+/// Redis alongside the heartbeat (a JSON map by cluster name) and echoed back
+/// on the cluster's view. `last_ok_at`
 /// and `since` (start of the current non-`ok` streak) are maintained across
 /// writes so the dashboard can say "reconcile failing since X" and the gateway
 /// can alert once the streak passes `HELD_ALERT_SECS`.
@@ -599,17 +633,47 @@ fn api_health(
     }
 }
 
+/// The provisioner's last tick on every cluster, by cluster name. Best-effort:
+/// a Redis hiccup shouldn't fail a page, just leave the status unknown.
+async fn stored_ticks(state: &AdminState) -> HashMap<String, ProvisionerTick> {
+    state
+        .redis
+        .get_provisioner_tick_status()
+        .await
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// A cluster name from a request path, as stored.
+fn path_name(raw: &str) -> Result<String> {
+    slurm_values::clean_cluster_name(raw).map_err(AdminError::BadRequest)
+}
+
 #[utoipa::path(
-    get, path = "/api/v1/settings/slurm", tag = "settings",
-    responses((status = 200, body = SlurmSettingsView))
+    get, path = "/api/v1/slurm/clusters", tag = "slurm",
+    responses((status = 200, body = SlurmClustersView))
 )]
-pub async fn get_slurm_settings(
+pub async fn list_slurm_clusters(
     State(state): State<AdminState>,
-) -> Result<Json<SlurmSettingsView>> {
-    let settings = state.store.get_slurm_settings().await?.unwrap_or_default();
-    let mut view = SlurmSettingsView::from_settings(&settings);
-    // Best-effort: a Redis hiccup shouldn't fail the settings page, just leave
-    // the status unknown (rendered as "never"/"not detected").
+) -> Result<Json<SlurmClustersView>> {
+    let clusters = state.store.list_slurm_clusters().await?;
+    let managed = state.store.list_managed_models().await?;
+    let mut ticks = stored_ticks(&state).await;
+    let now = Utc::now().timestamp();
+    let stored_encrypted = state.store.cipher_enabled();
+    let clusters = clusters
+        .iter()
+        .map(|c| {
+            let mut view = SlurmClusterView::from_settings(c)
+                .with_tick(c, ticks.remove(&c.name), now)
+                .with_warnings(c, stored_encrypted);
+            view.deployments = managed.iter().filter(|m| m.cluster == c.name).count();
+            view
+        })
+        .collect();
+
     let last_seen = state
         .redis
         .get_provisioner_heartbeat()
@@ -617,55 +681,46 @@ pub async fn get_slurm_settings(
         .ok()
         .flatten()
         .unwrap_or(0);
-    let (secs, running) =
-        provisioner_status(last_seen, Utc::now().timestamp(), PROVISIONER_FRESH_SECS);
-    view.provisioner_last_seen_secs = secs;
-    view.provisioner_running = running;
-    if let Some(build) = state
+    let (last_seen_secs, running) = provisioner_status(last_seen, now, PROVISIONER_FRESH_SECS);
+    let build = state
         .redis
         .get_provisioner_version()
         .await
         .ok()
         .flatten()
         .and_then(|json| serde_json::from_str::<ProvisionerBuild>(&json).ok())
-    {
-        view.provisioner_version = build.version;
-        view.provisioner_git_sha = build.git_sha;
-        view.provisioner_built_at = build.built_at;
-    }
-    if let Some(tick) = state
-        .redis
-        .get_provisioner_tick_status()
-        .await
-        .ok()
-        .flatten()
-        .and_then(|json| serde_json::from_str::<ProvisionerTick>(&json).ok())
-    {
-        let now = Utc::now().timestamp();
-        view.provisioner_last_ok_secs = tick.last_ok_at.map(|t| (now - t).max(0));
-        view.provisioner_held_secs =
-            (tick.status != "ok" && tick.since > 0).then(|| (now - tick.since).max(0));
-        view.provisioner_tick_detail = tick.detail;
-        view.provisioner_tick_status = Some(tick.status);
-        view.provisioner_warnings = tick.warnings;
-        view = view.with_server(&settings, tick.server.as_ref());
-    }
-    view.stored_encrypted = state.store.cipher_enabled();
-    view.warnings = settings_warnings(&settings, Utc::now().timestamp(), view.stored_encrypted);
-    Ok(Json(view))
+        .unwrap_or_default();
+    Ok(Json(SlurmClustersView {
+        clusters,
+        provisioner: ProvisionerView {
+            last_seen_secs,
+            running,
+            version: build.version,
+            git_sha: build.git_sha,
+            built_at: build.built_at,
+        },
+    }))
 }
 
 #[utoipa::path(
-    put, path = "/api/v1/settings/slurm", tag = "settings",
+    put, path = "/api/v1/slurm/clusters/{name}", tag = "slurm",
+    params(("name" = String, Path, description = "The cluster's name; a new name adds a cluster")),
     request_body = UpdateSlurmSettings,
-    responses((status = 200, body = SlurmSettingsView))
+    responses((status = 200, body = SlurmClusterView))
 )]
-pub async fn put_slurm_settings(
+pub async fn put_slurm_cluster(
     State(state): State<AdminState>,
+    Path(name): Path<String>,
     headers: HeaderMap,
     Json(body): Json<UpdateSlurmSettings>,
-) -> Result<Json<SlurmSettingsView>> {
-    let existing = state.store.get_slurm_settings().await?.unwrap_or_default();
+) -> Result<Json<SlurmClusterView>> {
+    let name = path_name(&name)?;
+    let stored = state.store.get_slurm_cluster(&name).await?;
+    let created = stored.is_none();
+    let existing = stored.unwrap_or_else(|| SlurmSettings {
+        name: name.clone(),
+        ..Default::default()
+    });
 
     // Partial update: an omitted field keeps its stored value.
     let enabled = body.enabled.unwrap_or(existing.enabled);
@@ -680,17 +735,17 @@ pub async fn put_slurm_settings(
     if enabled {
         if slurmrestd_url.is_empty() {
             return Err(AdminError::BadRequest(
-                "Enter the slurmrestd URL before turning Slurm on.".into(),
+                "Enter the slurmrestd URL before turning the cluster on.".into(),
             ));
         }
         if slurm_user.is_empty() {
             return Err(AdminError::BadRequest(
-                "Enter the Slurm user before turning Slurm on.".into(),
+                "Enter the Slurm user before turning the cluster on.".into(),
             ));
         }
         // The provisioner and status probes send the JWT to this URL; hold it
         // to the same destination policy as registered upstreams. The test
-        // route re-checks before every ping, so a disabled draft is safe.
+        // route re-checks before every ping, so a draft that is off is safe.
         state.ssrf.validate(&slurmrestd_url).await?;
     }
 
@@ -759,6 +814,7 @@ pub async fn put_slurm_settings(
     let hf_token = resolve_hf_token(body.hf_token.as_deref(), &existing.hf_token);
 
     let settings = SlurmSettings {
+        name: name.clone(),
         enabled,
         slurmrestd_url,
         slurmrestd_api_version: api_version,
@@ -776,14 +832,19 @@ pub async fn put_slurm_settings(
         slurm_client::forget_resolved_api_versions();
     }
 
-    state.store.put_slurm_settings(&settings).await?;
+    state.store.put_slurm_cluster(&settings).await?;
     state
         .audit(
             &headers,
-            "set_slurm_settings",
-            "settings",
-            "slurm",
+            if created {
+                "add_slurm_cluster"
+            } else {
+                "set_slurm_cluster"
+            },
+            "slurm_cluster",
+            &name,
             serde_json::json!({
+                "name": name,
                 "enabled": settings.enabled,
                 "slurmrestd_url": settings.slurmrestd_url,
                 "slurmrestd_api_version": settings.slurmrestd_api_version,
@@ -803,41 +864,142 @@ pub async fn put_slurm_settings(
             }),
         )
         .await?;
-    // Turning Slurm off stops the provisioner from managing jobs that are
-    // still running; say who did it.
+    // Turning a cluster off stops the provisioner from managing jobs that are
+    // still running there; say who did it.
     if existing.enabled && !settings.enabled {
-        let live = state
-            .store
-            .all_replicas()
-            .await
-            .map(|rs| rs.iter().filter(|r| r.state != "lost").count())
-            .unwrap_or(0);
+        let live = live_replicas_on(&state, &name).await;
         if live > 0 {
             state.alerts.issue(
-                "slurm_turned_off",
-                "Slurm was turned off with replicas running",
+                format!("slurm_turned_off:{name}"),
+                format!("The Slurm cluster {name} was turned off with replicas running"),
                 format!(
-                    "{} turned Slurm off while {live} replica{} were running. The provisioner \
-                     stops managing them: their jobs keep running until they end or are \
-                     cancelled on the cluster. Turn Slurm back on to manage them again.",
+                    "{} turned the Slurm cluster {name} off while {live} replica{} were running \
+                     there. The provisioner stops managing them: their jobs keep running until \
+                     they end or are cancelled on the cluster. Turn the cluster back on to manage \
+                     them again.",
                     audit_actor(&headers),
                     if live == 1 { "" } else { "s" }
                 ),
             );
         }
     }
-    let mut view = SlurmSettingsView::from_settings(&settings);
-    view.stored_encrypted = state.store.cipher_enabled();
-    view.warnings = settings_warnings(&settings, Utc::now().timestamp(), view.stored_encrypted);
-    Ok(Json(view))
+    Ok(Json(
+        SlurmClusterView::from_settings(&settings)
+            .with_warnings(&settings, state.store.cipher_enabled()),
+    ))
+}
+
+/// Replicas recorded on a cluster that are not lost. Best-effort: 0 when
+/// they cannot be read.
+async fn live_replicas_on(state: &AdminState, cluster: &str) -> usize {
+    state
+        .store
+        .all_replicas()
+        .await
+        .map(|rs| {
+            rs.iter()
+                .filter(|r| r.cluster == cluster && r.state != "lost")
+                .count()
+        })
+        .unwrap_or(0)
 }
 
 #[utoipa::path(
-    post, path = "/api/v1/settings/slurm/test", tag = "settings",
+    delete, path = "/api/v1/slurm/clusters/{name}", tag = "slurm",
+    params(("name" = String, Path, description = "The cluster's name")),
+    responses(
+        (status = 204),
+        (status = 409, description = "A deployment or a replica still uses the cluster")
+    )
+)]
+pub async fn delete_slurm_cluster(
+    State(state): State<AdminState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<axum::http::StatusCode> {
+    let name = path_name(&name)?;
+    state.store.delete_slurm_cluster(&name).await?;
+    state
+        .audit(
+            &headers,
+            "delete_slurm_cluster",
+            "slurm_cluster",
+            &name,
+            serde_json::json!({ "name": name }),
+        )
+        .await?;
+    Ok(axum::http::StatusCode::NO_CONTENT)
+}
+
+/// The new name for a cluster.
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct RenameSlurmCluster {
+    pub name: String,
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/slurm/clusters/{name}/rename", tag = "slurm",
+    params(("name" = String, Path, description = "The cluster's current name")),
+    request_body = RenameSlurmCluster,
+    responses(
+        (status = 200, body = SlurmClusterView),
+        (status = 409, description = "The cluster is on, or the new name is taken")
+    )
+)]
+pub async fn rename_slurm_cluster(
+    State(state): State<AdminState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(body): Json<RenameSlurmCluster>,
+) -> Result<Json<SlurmClusterView>> {
+    let from = path_name(&name)?;
+    let to = path_name(&body.name)?;
+    let Some(existing) = state.store.get_slurm_cluster(&from).await? else {
+        return Err(AdminError::NotFound);
+    };
+    // The provisioner keeps what it knows about a cluster's jobs under the
+    // cluster's name, and records new jobs under it. A cluster that is off
+    // has no tick that could record a job under the old name.
+    if existing.enabled {
+        return Err(AdminError::Conflict(format!(
+            "Turn the cluster {from} off before renaming it, then turn it back on. Its jobs keep \
+             running while it is off."
+        )));
+    }
+    if from != to {
+        state.store.rename_slurm_cluster(&from, &to).await?;
+        state
+            .audit(
+                &headers,
+                "rename_slurm_cluster",
+                "slurm_cluster",
+                &to,
+                serde_json::json!({ "name": to, "from": from }),
+            )
+            .await?;
+    }
+    let renamed = SlurmSettings {
+        name: to,
+        ..existing
+    };
+    Ok(Json(
+        SlurmClusterView::from_settings(&renamed)
+            .with_warnings(&renamed, state.store.cipher_enabled()),
+    ))
+}
+
+#[utoipa::path(
+    post, path = "/api/v1/slurm/clusters/{name}/test", tag = "slurm",
+    params(("name" = String, Path, description = "The cluster's name")),
     responses((status = 200, body = SlurmHealthView))
 )]
-pub async fn test_slurm_settings(State(state): State<AdminState>) -> Result<Json<SlurmHealthView>> {
-    let settings = state.store.get_slurm_settings().await?.unwrap_or_default();
+pub async fn test_slurm_cluster(
+    State(state): State<AdminState>,
+    Path(name): Path<String>,
+) -> Result<Json<SlurmHealthView>> {
+    let Some(settings) = state.store.get_slurm_cluster(&path_name(&name)?).await? else {
+        return Err(AdminError::NotFound);
+    };
     let url = settings.slurmrestd_url.trim().to_string();
     if url.is_empty() {
         return Err(AdminError::BadRequest(
@@ -950,31 +1112,52 @@ pub async fn test_slurm_settings(State(state): State<AdminState>) -> Result<Json
     }))
 }
 
+/// What the provisioner sends on its once-per-loop poll: how its last tick
+/// went on each cluster.
+#[derive(Debug, Default, Deserialize, ToSchema)]
+pub struct ProvisionerSync {
+    #[serde(default)]
+    #[schema(value_type = Vec<Object>)]
+    pub ticks: Vec<ClusterTickReport>,
+}
+
+/// Longest tick detail kept, and the most and longest warnings per cluster.
+const TICK_DETAIL_MAX: usize = 2000;
+const TICK_WARNINGS_MAX: usize = 16;
+
+fn bounded(text: &str) -> String {
+    text.chars().take(TICK_DETAIL_MAX).collect()
+}
+
 #[utoipa::path(
-    get, path = "/api/v1/settings/slurm/resolved", tag = "settings",
-    responses((status = 200, body = SlurmSettings))
+    post, path = "/api/v1/slurm/sync", tag = "slurm",
+    request_body = ProvisionerSync,
+    responses((status = 200, body = [SlurmSettings]))
 )]
-pub async fn get_slurm_settings_resolved(
+pub async fn sync_slurm_clusters(
     State(state): State<AdminState>,
     headers: HeaderMap,
-) -> Result<Json<SlurmSettings>> {
-    // Provisioner-facing: returns the decrypted JWT in full. Still behind the
-    // admin token, which already grants full read/write — so this exposes nothing
-    // a holder couldn't otherwise obtain; it just keeps the UI GET secret-free.
+    Json(body): Json<ProvisionerSync>,
+) -> Result<Json<Vec<SlurmSettings>>> {
+    // Provisioner-facing: returns every cluster with its decrypted JWT. Still
+    // behind the admin token, which already grants full read/write — so this
+    // exposes nothing a holder couldn't otherwise obtain; it just keeps the
+    // dashboard's reads secret-free.
     //
-    // This route is hit only by the provisioner, once per reconcile tick, so we
-    // treat each call as a heartbeat: record the time so the dashboard can show
-    // whether the provisioner process is actually running. Best-effort — a Redis
-    // error must not stop the provisioner from fetching its settings.
+    // This route is hit only by the provisioner, once per loop, so we treat
+    // each call as a heartbeat: record the time so the dashboard can show
+    // whether the provisioner process is actually running. Best-effort — a
+    // Redis error must not stop the provisioner from fetching its clusters.
+    let now = Utc::now().timestamp();
     if let Err(e) = state
         .redis
-        .set_provisioner_heartbeat(Utc::now().timestamp(), PROVISIONER_HEARTBEAT_TTL_SECS)
+        .set_provisioner_heartbeat(now, PROVISIONER_HEARTBEAT_TTL_SECS)
         .await
     {
         tracing::warn!(error = %e, "failed to record provisioner heartbeat");
     }
     // The provisioner reports its build identity via headers; persist it next to
-    // the heartbeat (same TTL) so the Slurm tab can show which provisioner build
+    // the heartbeat (same TTL) so the dashboard can show which provisioner build
     // is running. Only stored when a version header is present.
     let header_str = |name: &str| {
         headers
@@ -999,54 +1182,56 @@ pub async fn get_slurm_settings_resolved(
             }
         }
     }
-    let settings = state.store.get_slurm_settings().await?.unwrap_or_default();
-    // The provisioner also reports its previous tick's outcome. Merge it with
-    // the stored streak state (best-effort, like the heartbeat) and raise an
-    // alert when reconciliation has been failing long enough that replica
-    // state on the dashboard is effectively frozen. Gated on `enabled`: a
-    // deliberately disabled Slurm idles the provisioner forever and must not
-    // page anyone.
-    if let Some(status) = header_str("x-obleth-provisioner-tick-status") {
-        let detail = header_str("x-obleth-provisioner-tick-detail");
-        let prev = state
-            .redis
-            .get_provisioner_tick_status()
-            .await
-            .ok()
-            .flatten()
-            .and_then(|json| serde_json::from_str::<ProvisionerTick>(&json).ok());
-        let (mut tick, transition) =
-            merge_tick(prev.as_ref(), &status, detail, Utc::now().timestamp());
-        tick.warnings = header_str("x-obleth-provisioner-tick-warnings")
-            .and_then(|w| serde_json::from_str::<Vec<String>>(&w).ok())
-            .unwrap_or_default();
-        if let Some(server) = header_str(SLURM_SERVER_HEADER)
-            .and_then(|json| serde_json::from_str::<SlurmServer>(&json).ok())
-        {
-            tick.server = Some(server);
-        }
-        if settings.enabled {
-            match transition {
-                TickTransition::Held => state.alerts.issue(
-                    "slurm_reconcile_held",
-                    "Slurm reconciliation is failing",
-                    format!(
-                        "The provisioner is running but has not completed a reconcile tick for {} minute(s) (status `{}`): {}. \
-                         Replica states shown on model pages are frozen at their last reconciled values until this clears.",
-                        (Utc::now().timestamp() - tick.since).max(0) / 60,
-                        tick.status,
-                        tick.detail.as_deref().unwrap_or("no detail reported"),
-                    ),
-                ),
-                TickTransition::Recovered => state.alerts.issue(
-                    "slurm_reconcile_recovered",
-                    "Slurm reconciliation recovered",
-                    "The provisioner completed a reconcile tick after a held period; replica states are live again.".to_string(),
-                ),
-                TickTransition::None => {}
+    let clusters = state.store.list_slurm_clusters().await?;
+    // Merge each cluster's report with its stored streak state (best-effort,
+    // like the heartbeat) and raise an alert when reconciliation has been
+    // failing long enough that replica state on the dashboard is effectively
+    // frozen. Gated on `enabled`: a cluster that is deliberately off idles
+    // forever and must not page anyone. Reports for clusters that no longer
+    // exist are dropped.
+    if !body.ticks.is_empty() {
+        let mut ticks = stored_ticks(&state).await;
+        ticks.retain(|name, _| clusters.iter().any(|c| &c.name == name));
+        for report in body.ticks {
+            let Some(cluster) = clusters.iter().find(|c| c.name == report.cluster) else {
+                continue;
+            };
+            let name = &cluster.name;
+            let detail = Some(bounded(&report.detail)).filter(|d| !d.is_empty());
+            let (mut tick, transition) = merge_tick(ticks.get(name), &report.status, detail, now);
+            tick.warnings = report
+                .warnings
+                .iter()
+                .take(TICK_WARNINGS_MAX)
+                .map(|w| bounded(w))
+                .collect();
+            if let Some(server) = report.server {
+                tick.server = Some(server);
             }
+            if cluster.enabled {
+                match transition {
+                    TickTransition::Held => state.alerts.issue(
+                        format!("slurm_reconcile_held:{name}"),
+                        format!("Slurm reconciliation is failing on {name}"),
+                        format!(
+                            "The provisioner is running but has not completed a reconcile tick on the cluster {name} for {} minute(s) (status `{}`): {}. \
+                             Replica states shown for that cluster are frozen at their last reconciled values until this clears.",
+                            (now - tick.since).max(0) / 60,
+                            tick.status,
+                            tick.detail.as_deref().unwrap_or("no detail reported"),
+                        ),
+                    ),
+                    TickTransition::Recovered => state.alerts.issue(
+                        format!("slurm_reconcile_recovered:{name}"),
+                        format!("Slurm reconciliation recovered on {name}"),
+                        format!("The provisioner completed a reconcile tick on the cluster {name} after a held period; its replica states are live again."),
+                    ),
+                    TickTransition::None => {}
+                }
+            }
+            ticks.insert(name.clone(), tick);
         }
-        if let Ok(json) = serde_json::to_string(&tick) {
+        if let Ok(json) = serde_json::to_string(&ticks) {
             if let Err(e) = state
                 .redis
                 .set_provisioner_tick_status(&json, PROVISIONER_HEARTBEAT_TTL_SECS)
@@ -1056,7 +1241,7 @@ pub async fn get_slurm_settings_resolved(
             }
         }
     }
-    Ok(Json(settings))
+    Ok(Json(clusters))
 }
 
 #[cfg(test)]
@@ -1075,7 +1260,7 @@ mod tests {
     #[test]
     fn jwt_last4_counts_chars_not_bytes() {
         let view = |jwt: &str| {
-            SlurmSettingsView::from_settings(&SlurmSettings {
+            SlurmClusterView::from_settings(&SlurmSettings {
                 slurm_jwt: jwt.into(),
                 ..Default::default()
             })
@@ -1103,7 +1288,7 @@ mod tests {
             slurm_release: Some("25.05.1".into()),
         };
         let view = |s: &SlurmSettings, r: Option<&SlurmServer>| {
-            SlurmSettingsView::from_settings(s).with_server(s, r)
+            SlurmClusterView::from_settings(s).with_server(s, r)
         };
         // A pin the server dropped: the provisioner fell back, and says so.
         let v = view(&settings("v0.0.40"), Some(&server));
@@ -1142,7 +1327,7 @@ mod tests {
 
     #[test]
     fn hf_token_is_masked_in_the_view() {
-        let v = SlurmSettingsView::from_settings(&SlurmSettings {
+        let v = SlurmClusterView::from_settings(&SlurmSettings {
             hf_token: "hf_abcdefWXYZ".into(),
             ..Default::default()
         });
@@ -1150,7 +1335,7 @@ mod tests {
         assert_eq!(v.hf_token_last4.as_deref(), Some("WXYZ"));
         let json = serde_json::to_string(&v).unwrap();
         assert!(!json.contains("hf_abcdef"), "full token leaked: {json}");
-        let unset = SlurmSettingsView::from_settings(&SlurmSettings::default());
+        let unset = SlurmClusterView::from_settings(&SlurmSettings::default());
         assert!(!unset.hf_token_set);
         assert_eq!(unset.hf_token_last4, None);
     }

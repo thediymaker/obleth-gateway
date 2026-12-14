@@ -22,7 +22,7 @@ const mocks = vi.hoisted(() => ({
   history: undefined as FairshareHistoryView | undefined,
   tail: undefined as FairshareHistoryView | undefined,
   queryKeys: [] as string[][],
-  routes: [] as Array<{ id: string; model_name: string; upstream_model: string; api_base: string; enabled: boolean; max_in_flight: number | null }>,
+  routes: [] as Array<{ id: string; model_name: string; upstream_model: string; api_base: string; enabled: boolean; max_in_flight: number | null }> | undefined,
   isError: false,
   save: vi.fn(),
   cap: vi.fn(),
@@ -42,7 +42,7 @@ vi.mock("@tanstack/react-query", () => ({
       : queryKey[0] === "fairshare-history-tail" ? mocks.tail
       : queryKey[0] === "model-routes" ? mocks.routes
       : undefined;
-    return { data, isError: mocks.isError, isFetching: false, isPending: false, isSuccess: data !== undefined, dataUpdatedAt: 1_700_000_000_000 };
+    return { data, isError: mocks.isError, isFetching: false, isPending: data === undefined && !mocks.isError, isSuccess: data !== undefined, dataUpdatedAt: 1_700_000_000_000 };
   },
 }));
 vi.mock("recharts", async (original) => ({
@@ -155,6 +155,17 @@ describe("all pools", () => {
     mocks.isError = true;
     await render();
     expect(host.querySelector('[role="alert"]')!.textContent).toContain("Can't refresh the scheduler state. Last updated");
+  });
+
+  it("keeps loading until the model pools are known, instead of reading zero pools", async () => {
+    mocks.routes = undefined;
+    await render();
+    expect(host.textContent).toContain("Loading scheduler");
+    expect(host.textContent).not.toContain("0 model pools");
+    expect(host.querySelector('[aria-label="Model pools"]')).toBeNull();
+    mocks.routes = [route("llama")];
+    await render();
+    expect(host.textContent).toMatch(/across 1 model pool/);
   });
 });
 
@@ -275,6 +286,42 @@ describe("one pool", () => {
     expect(tip).toContain("number 1 in line");
   });
 
+  it("shows, draws and counts one whole share per tenant", async () => {
+    const tenants = [
+      tenant("research-computing", { in_flight: 3, queued: 0, expected_slots: 2.6 }),
+      tenant("lab", { fairshare_group: "teaching", in_flight: 5, queued: 2, expected_slots: 5.4 }),
+    ];
+    mocks.view = { ...mocks.view!, tenants, pools: [{ model: "llama", cap: 8, in_flight: 8, queued: 2, borrowed: 0, groups: [], tenants, keys: [] }] };
+    await render("llama");
+    const row = [...host.querySelectorAll('[aria-label="Who holds the slots"] li')].find((li) => li.textContent?.includes("research-computing"))!;
+    expect(row.textContent).toContain("3 running · fair share 3");
+    expect(row.textContent).toContain("Within share");
+    // No hatched above-share segment on a tenant holding exactly its share.
+    expect(row.querySelector('[class*="repeating-linear-gradient"]')).toBeNull();
+    const tiles = host.textContent ?? "";
+    expect(tiles).toContain("Above fair share0");
+    expect(tiles).toContain("Below fair share0 tenants");
+  });
+
+  it("keeps the rows in place while the pointer is over them, and re-sorts when it leaves", async () => {
+    await render("llama");
+    const list = () => host.querySelector('[aria-label="Who holds the slots"] ul')!;
+    const names = () => [...list().querySelectorAll("li")].map((li) => li.querySelector("button")?.textContent ?? "");
+    expect(names()[0]).toContain("below-share");
+    await act(async () => list().dispatchEvent(new MouseEvent("mouseover", { bubbles: true, relatedTarget: document.body })));
+    // The next poll swaps who is short and who borrows.
+    const swapped = [
+      tenant("below-share", { in_flight: 12, queued: 0, expected_slots: 6, share_score: 2 }),
+      tenant("over-share", { in_flight: 1, queued: 3, expected_slots: 6, share_score: 0.1 }),
+    ];
+    mocks.view = { ...mocks.view!, tenants: swapped, pools: [{ ...mocks.view!.pools![0], tenants: swapped }] };
+    await render("llama");
+    expect(names()[0]).toContain("below-share");
+    expect(list().textContent).toContain("12 running");
+    await act(async () => list().dispatchEvent(new MouseEvent("mouseout", { bubbles: true, relatedTarget: document.body })));
+    expect(names()[0]).toContain("over-share");
+  });
+
   it("keeps what you can do behind the Full badge's (?)", async () => {
     mocks.view!.pools![0] = { ...mocks.view!.pools![0], in_flight: 16 };
     mocks.view!.model_in_flight = { llama: 16 };
@@ -320,13 +367,52 @@ describe("tenant panel", () => {
     expect(panel()!.textContent).toContain("llama");
     expect(panel()!.textContent).toContain("over-share");
     mocks.save.mockResolvedValueOnce({ ok: false, error: "offline" });
-    await click("Apply weight");
+    await click("Save weight");
     expect(mocks.save).toHaveBeenCalledWith("below-share", 300);
     expect(panel()!.textContent).toContain("Could not save weight: offline");
     expect(input.value).toBe("300");
-    await click("Apply weight");
+    await click("Save weight");
     expect(mocks.invalidate).toHaveBeenCalledWith({ queryKey: ["fairshare-live"] });
     expect(panel()!.textContent).toContain("Weight saved: 300.");
+  });
+
+  it("names the weight button by its text and shows the preview under it, so typing moves no button", async () => {
+    await render();
+    await act(async () => button("below-share", host.querySelector('[aria-label="Tenants right now"]')!).click());
+    const save = button("Save weight", panel()!);
+    expect(save.hasAttribute("aria-label")).toBe(false);
+    expect(panel()!.querySelector('[data-testid="weight-preview"]')).toBeNull();
+    await type("Fairshare weight", "300");
+    const preview = panel()!.querySelector('[data-testid="weight-preview"]')!;
+    expect(save.compareDocumentPosition(preview) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it("lists only the keys with requests running or waiting, so a finished key's row does not linger", async () => {
+    mocks.view = { ...mocks.view!, keys: [
+      ...mocks.view!.keys!,
+      // The key's whole-key row once per-user fairshare is on: its last requests have finished.
+      { key_id: "k3", tenant_id: "below-share", name: "docs-search", weight: 100, max_in_flight: null, in_flight: 0, queued: 0, served_tokens: 90, share_score: 0.9, weight_share: 0, expected_slots: 0 },
+    ] };
+    await render();
+    await act(async () => button("below-share", host.querySelector('[aria-label="Tenants right now"]')!).click());
+    expect(panel()!.textContent).toContain("alice");
+    expect(panel()!.textContent).not.toContain("docs-search");
+    expect(panel()!.textContent).toContain("2 keys active");
+  });
+
+  it("shows a saved weight at once, before the scheduler reports it", async () => {
+    await render("llama");
+    await act(async () => button("below-share", host.querySelector('[aria-label="Who holds the slots"]')!).click());
+    await type("Fairshare weight", "300");
+    await click("Save weight");
+    expect(mocks.save).toHaveBeenCalledWith("below-share", 300);
+    // The next poll still has the old weight: the scheduler takes the new one
+    // with the tenant's next request.
+    await render("llama");
+    const row = [...host.querySelectorAll('[aria-label="Who holds the slots"] li')].find((li) => li.textContent?.includes("below-share"))!;
+    expect(row.textContent).toContain("weight 300");
+    expect(panel()!.textContent).not.toContain("was");
+    expect(button("Save weight").hasAttribute("disabled")).toBe(true);
   });
 
   it("sets and clears the per-model cap", async () => {

@@ -217,7 +217,7 @@ mod tests {
             replacement: "gemma4-31b-it".into(),
             retire_at: Some(at("2026-10-19T00:00:00Z")),
             changed_at: Some(at("2026-10-05T16:00:00Z")),
-            note: "Ask rc@asu.edu.".into(),
+            note: "Ask help@example.edu.".into(),
             redirect: false,
         }
     }
@@ -265,7 +265,7 @@ mod tests {
         let n = notice(ModelStatus::Retired, deprecated(), false);
         assert_eq!(
             retired_message(&n),
-            "The model `glm-4-5v` was retired on 2026-10-19. Use `gemma4-31b-it` instead. Ask rc@asu.edu."
+            "The model `glm-4-5v` was retired on 2026-10-19. Use `gemma4-31b-it` instead. Ask help@example.edu."
         );
         let bare = notice(
             ModelStatus::Retired,

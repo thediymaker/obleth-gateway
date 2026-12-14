@@ -1,8 +1,8 @@
 import type { DeploymentData } from "@/lib/deployments-data";
-import type { CapacityDiscoveryModelView, ClusterResources, ManagedModelSpec, ModelReplica, ModelRoute, SlurmSettingsView } from "@/lib/obleth";
+import type { CapacityDiscoveryModelView, ClusterResources, ManagedModelSpec, ModelReplica, ModelRoute, SlurmClusterView } from "@/lib/obleth";
 import { STATUS_LABELS } from "@/lib/models-model";
 import { type StatusGlyph } from "@/components/ui/status";
-import { clockOrDate } from "@/lib/format";
+import { clockOrDate, plural } from "@/lib/format";
 
 /**
  * The Deployments pages' pure logic: which models are deployments, what state
@@ -180,7 +180,7 @@ export function managedState(spec: SpecForState, replicas: Pick<ModelReplica, "s
     return { state: "stopped", why: `launches paused, ${when}${c.healthy ? ` · ${c.healthy} still serving` : ""}`, attention: true };
   }
   if (!pausesOnFailures(spec) && spec.max_job_failures > 0 && c.lost >= spec.max_job_failures) {
-    return { state: "stopped", why: `${c.lost} jobs ended${c.healthy ? ` · ${c.healthy} still serving` : ""}`, attention: true };
+    return { state: "stopped", why: `${plural(c.lost, "job")} ended${c.healthy ? ` · ${c.healthy} still serving` : ""}`, attention: true };
   }
   const queued = replicas.filter((r) => replicaPhase(r) === "queued");
   const blocked = queued.map((r) => slurmStatus(r.last_message).reason).filter((x): x is string => !!x && !!pendingReason(x)?.blocks);
@@ -283,6 +283,25 @@ export interface DeploymentRow {
 export function slurmPlacement(s: Pick<ManagedModelSpec, "partition" | "gres" | "mem" | "cpus_per_task" | "time_limit">): string {
   const mem = s.mem === "0" ? "all memory" : s.mem || null;
   return [s.partition, s.gres || null, s.cpus_per_task ? `${s.cpus_per_task} CPU` : null, mem, s.time_limit ? walltimeLabel(parseTimeLimit(s.time_limit)) : null].filter(Boolean).join(" · ");
+}
+
+/** Whether Slurm may stop a QoS's jobs for other work, and what to tell someone picking it. Null when it can't, or the cluster doesn't say. */
+export function preemption(resources: Pick<ClusterResources, "qos_info">, qos: string | null | undefined): { by: string[]; graceSecs: number | null; text: string } | null {
+  const info = qos ? resources.qos_info?.find((q) => q.name === qos) : undefined;
+  if (!info?.preempted_by.length) return null;
+  const by = info.preempted_by;
+  const who = by.length <= 3 ? by.join(", ") : `${by.slice(0, 2).join(", ")} and ${by.length - 2} more`;
+  const grace = info.grace_secs ? ` A job gets ${roughDuration(info.grace_secs)} of warning.` : "";
+  return {
+    by,
+    graceSecs: info.grace_secs ?? null,
+    text: `Slurm can stop jobs in ${qos} to make room for ${who}.${grace} obleth takes a stopped replica out of rotation and launches another, which waits in the queue like any job.`,
+  };
+}
+
+/** A QoS as a menu option: its name, marked when its jobs can be preempted. */
+export function qosOptions(resources: Pick<ClusterResources, "qos" | "qos_info">, current: string): { value: string; label: string }[] {
+  return [...new Set([current, ...resources.qos])].filter(Boolean).map((q) => ({ value: q, label: preemption(resources, q) ? `${q} · preemptible` : q }));
 }
 
 /**
@@ -400,7 +419,7 @@ export function deploymentsLine(rows: DeploymentRow[]): string {
   const starting = slurm.filter((r) => r.view.state === "starting").length;
   const attention = rows.filter((r) => r.view.attention).length;
   return [
-    k8s.length ? `${k8s.length} on Kubernetes, ${k8s.reduce((n, r) => n + r.ready, 0)} replicas ready` : null,
+    k8s.length ? `${k8s.length} on Kubernetes, ${plural(k8s.reduce((n, r) => n + r.ready, 0), "replica")} ready` : null,
     slurm.length ? `${slurm.length} on Slurm${starting ? `, ${starting} starting` : ""}` : null,
     attention ? `${attention} need${attention === 1 ? "s" : ""} you` : null,
   ].filter(Boolean).join(" · ") || "Nothing deployed yet";
@@ -642,7 +661,7 @@ export function roughDuration(secs: number): string {
  * The stored Slurm token's expiry as a sentence, and whether it needs someone
  * (expired, or expires within 3 days). Null when the gateway doesn't say.
  */
-export function tokenExpiry(s: Pick<SlurmSettingsView, "jwt_set"> & Partial<Pick<SlurmSettingsView, "jwt_expires_at" | "jwt_expires_in_secs" | "jwt_user">>, now = Date.now()): { text: string; attention: boolean; expired: boolean } | null {
+export function tokenExpiry(s: Pick<SlurmClusterView, "jwt_set"> & Partial<Pick<SlurmClusterView, "jwt_expires_at" | "jwt_expires_in_secs" | "jwt_user">>, now = Date.now()): { text: string; attention: boolean; expired: boolean } | null {
   if (!s.jwt_set) return null;
   const at = s.jwt_expires_at ? new Date(s.jwt_expires_at) : null;
   const secs = s.jwt_expires_in_secs ?? (at && !Number.isNaN(at.getTime()) ? (at.getTime() - now) / 1000 : null);
@@ -651,6 +670,31 @@ export function tokenExpiry(s: Pick<SlurmSettingsView, "jwt_set"> & Partial<Pick
   const when = at && !Number.isNaN(at.getTime()) ? ` (${clockOrDate(at, now)})` : "";
   if (secs <= 0) return { text: `The Slurm token${who} has expired${at ? ` at ${clockOrDate(at, now)}` : ""}, so obleth can't launch or check jobs.`, attention: true, expired: true };
   return { text: `The Slurm token${who} expires in ${roughDuration(secs)}${when}.`, attention: secs < 3 * 86_400, expired: false };
+}
+
+/** The name a gateway's first cluster gets, and what a deployment saved before clusters had names runs on. */
+export const DEFAULT_CLUSTER = "default";
+
+/** The cluster a deployment runs on: the one it names, else the only one there is. */
+export function clusterNamed(clusters: SlurmClusterView[], name: string | null | undefined): SlurmClusterView | null {
+  return clusters.find((c) => c.name === (name ?? DEFAULT_CLUSTER)) ?? (name == null && clusters.length === 1 ? clusters[0] : null);
+}
+
+/** A cluster nobody has saved yet, for the form that adds one. */
+export function newCluster(name: string): SlurmClusterView {
+  return {
+    name, deployments: 0, enabled: false, slurmrestd_url: "", slurmrestd_api_version: "auto", slurm_user: "", jwt_set: false, jwt_last4: null,
+    node_aliases: [], cluster_defaults: { cache_dir: "", images_dir: "", log_dir: "", setup: "", images: {} }, hf_token_set: false, hf_token_last4: null,
+    provisioner_last_seen_secs: null, provisioner_running: false, provisioner_version: null, provisioner_git_sha: null, provisioner_built_at: null,
+    provisioner_tick_status: null, provisioner_tick_detail: null, provisioner_last_ok_secs: null, provisioner_held_secs: null,
+  };
+}
+
+/** A name for the next cluster that none of these has. */
+export function nextClusterName(clusters: SlurmClusterView[]): string {
+  const taken = new Set(clusters.map((c) => c.name));
+  if (!taken.has(DEFAULT_CLUSTER)) return DEFAULT_CLUSTER;
+  for (let n = 2; ; n += 1) if (!taken.has(`cluster-${n}`)) return `cluster-${n}`;
 }
 
 export type ProvisionerHealth =
@@ -666,7 +710,7 @@ export type ProvisionerHealth =
  * provisioner that checks in while its passes fail leaves replica states
  * frozen, so that counts as failing once it has gone on for a minute.
  */
-export function provisionerHealth(s: SlurmSettingsView | null | undefined): ProvisionerHealth {
+export function provisionerHealth(s: SlurmClusterView | null | undefined): ProvisionerHealth {
   if (!s) return { kind: "unread" };
   if (!s.enabled) return { kind: "off" };
   if (!s.provisioner_running) return s.provisioner_last_seen_secs == null ? { kind: "never" } : { kind: "stopped", lastSeenSecs: s.provisioner_last_seen_secs };

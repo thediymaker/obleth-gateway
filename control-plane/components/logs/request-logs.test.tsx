@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RequestLogs } from "./request-logs";
+import type { KeyOption } from "@/lib/logs-model";
 import type { UsageLogEntry } from "@/lib/obleth";
 
 vi.mock("next/link", () => ({ default: ({ href, children, ...rest }: { href: string; children: React.ReactNode }) => <a href={href} {...rest}>{children}</a> }));
@@ -53,7 +54,9 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function render() {
+const KEYS: KeyOption[] = [{ id: "k-1", name: "canvas-tutor", prefix: "sk-ct9", tenantId: "t-cs" }];
+
+async function render(keys: KeyOption[] = KEYS, settle: () => Promise<unknown> = () => new Promise((r) => setTimeout(r, 0))) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   await act(async () => {
     root.render(
@@ -61,12 +64,12 @@ async function render() {
         <RequestLogs
           tenants={[{ id: "t-cs", name: "cs-teaching" }]}
           models={["glm-5-3", "kimi-k2-7-code"]}
-          keys={[{ id: "k-1", name: "canvas-tutor", prefix: "sk-ct9", tenantId: "t-cs" }]}
+          keys={keys}
         />
       </QueryClientProvider>,
     );
   });
-  await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  await act(async () => { await settle(); });
 }
 
 const type = (el: HTMLInputElement, value: string) => {
@@ -137,6 +140,65 @@ describe("the request log", () => {
     // ↓ moves to the next request in the list.
     await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })));
     expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Too many requests");
+  });
+
+  it("keeps a request open when the list moves on without it", async () => {
+    await render();
+    await act(async () => (host.querySelectorAll("tbody tr")[0] as HTMLElement).click());
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Answered in 2.4 s");
+    // The next read of the list (here, for a filter) no longer has the row.
+    const box = host.querySelector<HTMLInputElement>('input[aria-label="Search requests"]')!;
+    await act(async () => type(box, "status:error"));
+    await act(async () => box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(host.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(host.querySelector("tbody")!.textContent).toContain("502");
+    const panel = document.querySelector('[role="dialog"]')!;
+    expect(panel.textContent).toContain("Answered in 2.4 s");
+    // Off the list, it has no neighbours to step to.
+    expect(panel.querySelector<HTMLButtonElement>('button[aria-label="Newer request"]')!.disabled).toBe(true);
+    expect(panel.querySelector<HTMLButtonElement>('button[aria-label="Older request"]')!.disabled).toBe(true);
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" })));
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Answered in 2.4 s");
+  });
+
+  it("holds the live list still while a request is open, and resumes when it closes", async () => {
+    vi.useFakeTimers();
+    try {
+      const reads = () => calls.filter((c) => c.startsWith("/api/live/usage/logs?")).length;
+      await render(KEYS, () => vi.advanceTimersByTimeAsync(0));
+      const before = reads();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+      expect(reads()).toBeGreaterThan(before);
+
+      await act(async () => (host.querySelectorAll("tbody tr")[0] as HTMLElement).click());
+      const held = reads();
+      await act(async () => { await vi.advanceTimersByTimeAsync(16_000); });
+      expect(reads()).toBe(held);
+      expect(document.querySelector('[role="dialog"]')!.textContent).toContain("Answered in 2.4 s");
+
+      await act(async () => document.querySelector<HTMLButtonElement>('[role="dialog"] button[aria-label="Close"]')!.click());
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_100); });
+      expect(reads()).toBeGreaterThan(held);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("finds any key in the Key menu, however many there are", async () => {
+    const many: KeyOption[] = Array.from({ length: 1200 }, (_, i) => ({ id: `k-${i}`, name: `class-${String(i).padStart(4, "0")}`, prefix: `sk-${i}`, tenantId: "t-cs" }));
+    await render([...many, { id: "k-late", name: "zlee379-opencode-testing", prefix: "sk_b1b5", tenantId: "t-cs" }]);
+    await act(async () => host.querySelector('button[aria-label="Key"]')!.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })));
+    const menu = document.querySelector('[role="menu"]')!;
+    // The menu draws the first hundred (after "Any key") and says so.
+    expect(menu.querySelectorAll('[role="menuitem"]')).toHaveLength(100);
+    expect(menu.textContent).toContain("First 100 of 1,202. Type to find the rest.");
+    await act(async () => type(menu.querySelector<HTMLInputElement>('input[aria-label="Find a key"]')!, "zlee"));
+    const found = [...menu.querySelectorAll<HTMLElement>('[role="menuitem"]')];
+    expect(found.map((o) => o.textContent)).toEqual(["zlee379-opencode-testingsk_b1b5 · cs-teaching"]);
+    await act(async () => found[0].click());
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    expect(calls.some((c) => c.startsWith("/api/live/usage/logs?") && c.includes("key_id=k-late"))).toBe(true);
   });
 
   it("filters to a request's session from the panel", async () => {

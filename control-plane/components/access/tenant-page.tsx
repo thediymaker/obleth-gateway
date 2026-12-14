@@ -9,6 +9,7 @@ import { deleteTenantAction, setTenantStatusAction } from "@/app/actions";
 import { TenantSettings } from "@/components/access/tenant-settings";
 import { BudgetBar, TENANT_STATUS_LABEL, tenantGlyph } from "@/components/access/ui";
 import { useFairshareLive } from "@/components/fairshare/hooks";
+import { tenantShareSlots } from "@/lib/fairshare";
 import { Meter, Panel } from "@/components/overview/ui";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -25,7 +26,7 @@ import {
   type TenantDay,
   type TenantOverviewData,
 } from "@/lib/access-model";
-import type { AdminUser } from "@/lib/auth/users";
+import { TenantPeople, type TenantPersonView } from "@/components/access/tenant-people";
 import { logsHref } from "@/lib/log-links";
 import type { ApiKey, BudgetUsage, Tenant } from "@/lib/obleth";
 import { compact, dateLabel, dateTime, formatDate, money } from "@/lib/format";
@@ -37,6 +38,7 @@ import { Notice } from "@/components/ui/notice";
 import { Tile } from "@/components/ui/tile";
 import { jumpTo, SettingsNav, type FindItem, type NavItem } from "@/components/ui/settings-nav";
 import { SectionLabel } from "@/components/ui/section-label";
+import { useMounted } from "@/lib/use-mounted";
 
 type NavId = "overview" | "profile" | "limits" | "hours" | "budget" | "models" | "guardrails" | "compression" | "advanced" | "keys" | "people" | "activity";
 
@@ -146,13 +148,19 @@ export function TenantPage({
   tenants,
   keys,
   people,
+  candidates,
+  peopleComplete,
   budgets,
   models,
 }: {
   tenant: Tenant;
   tenants: Tenant[];
   keys: ApiKey[];
-  people: AdminUser[];
+  people: TenantPersonView[];
+  /** Accounts not in this tenant yet. */
+  candidates: { id: string; email: string }[];
+  /** Whether the gateway's memberships could be read. */
+  peopleComplete: boolean;
   budgets: BudgetUsage[];
   models: string[];
 }) {
@@ -163,7 +171,10 @@ export function TenantPage({
   const [deleting, setDeleting] = useState(false);
   const [dirty, setDirty] = useState<string[]>([]);
   // Only this tenant's row: the rest of the view changing does not re-render the page.
-  const fairshare = useFairshareLive({ select: (view) => view.tenants.find((t) => t.tenant_id === tenant.id) ?? null });
+  const fairshare = useFairshareLive({ select: (view) => {
+    const row = view.tenants.find((t) => t.tenant_id === tenant.id);
+    return row ? { ...row, share: tenantShareSlots(view, tenant.id) } : null;
+  } });
   const overview = useQuery({
     queryKey: ["tenant-overview", tenant.id],
     queryFn: () => getJson<TenantOverviewData>(`/api/live/tenants/${tenant.id}/overview`),
@@ -172,6 +183,8 @@ export function TenantPage({
   const data = overview.data;
 
   const usage = budgets.find((b) => b.scope === "tenant" && b.id === tenant.id);
+  // The pace, the month and the reset date come from the viewer's clock and zone: shown in the browser only.
+  const mounted = useMounted();
   const budget = budgetView(usage);
   const live = fairshare.data;
   const share = groupShare(tenants, tenant.id, tenant.fairshare_group, tenant.weight);
@@ -315,13 +328,13 @@ export function TenantPage({
                 detail={data?.failed24h ? `${pct(failShare)}${data.topFailure ? ` · mostly ${data.topFailure.status_code} on ${data.topFailure.model}` : ""}` : data ? "none" : null}
               />
               <div className={cn("flex min-w-0 flex-col gap-1 rounded-xl border bg-card px-4 py-3", budget && budget.share >= 0.8 ? "border-muted-foreground" : "border-border")}>
-                <SectionLabel>Budget{usage?.period === "monthly" ? ` · ${formatDate(new Date(), { month: "long" })}` : ""}</SectionLabel>
+                <SectionLabel>Budget{usage?.period === "monthly" && mounted ? ` · ${formatDate(new Date(), { month: "long" })}` : ""}</SectionLabel>
                 {budget ? (
                   <>
                     <span className="truncate text-[15px] font-semibold leading-[30px]">{budget.label}</span>
                     <BudgetBar share={budget.share} />
                     <span className="truncate text-xs text-muted-foreground">
-                      {[budget.pace, budget.resetsAt ? `resets ${dateLabel(budget.resetsAt)}` : null].filter(Boolean).join(" · ") || " "}
+                      {[mounted ? budget.pace : null, mounted && budget.resetsAt ? `resets ${dateLabel(budget.resetsAt)}` : null].filter(Boolean).join(" · ") || " "}
                     </span>
                   </>
                 ) : (
@@ -335,7 +348,7 @@ export function TenantPage({
                 label="Running now"
                 value={live ? live.in_flight : "—"}
                 href="/fairshare"
-                detail={live ? `fair share ${Math.round(live.expected_slots)}${live.queued ? ` · ${live.queued} waiting` : ""}` : fairshare.isLoading ? null : "not seen by the gateway"}
+                detail={live ? `fair share ${live.share}${live.queued ? ` · ${live.queued} waiting` : ""}` : fairshare.isLoading ? null : "not seen by the gateway"}
               />
               <Tile
                 label="Tokens · 30 days"
@@ -384,7 +397,7 @@ export function TenantPage({
                 <div className="grid grid-cols-[minmax(0,1fr)_96px_64px_64px] gap-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-muted-foreground">
                   <span>Key</span><span>Last used</span><span className="text-right">Req 30d</span><span className="text-right">Spend</span>
                 </div>
-                {keys.length === 0 && <p className="border-t border-border py-3 text-[12.5px] text-muted-foreground">No keys yet. People linked here can make their own in the portal.</p>}
+                {keys.length === 0 && <p className="border-t border-border py-3 text-[12.5px] text-muted-foreground">No keys yet. People in this tenant can make their own in the portal.</p>}
                 {sortedKeys.slice(0, 6).map((k) => {
                   const u = usageByKey.get(k.id);
                   return (
@@ -411,18 +424,10 @@ export function TenantPage({
 
             <section id="people" aria-label="People" className="scroll-mt-24 rounded-xl border border-border bg-card">
               <header className="flex items-center justify-between px-[18px] pb-2 pt-4">
-                <h2 className="text-sm font-semibold">People <span className="font-normal text-muted-foreground">· {people.length ? `${people.length} can use the portal` : "none linked"}</span></h2>
-                <Link href="/users" className="text-[12.5px] text-secondary-foreground hover:text-foreground">Link a user ›</Link>
+                <h2 className="text-sm font-semibold">People <span className="font-normal text-muted-foreground">· {people.length ? `${people.length} can use the portal` : "nobody yet"}</span></h2>
+                <Link href="/users" className="text-[12.5px] text-secondary-foreground hover:text-foreground">All users ›</Link>
               </header>
-              <div className="px-[18px] pb-2">
-                {people.map((p) => (
-                  <div key={p.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-border py-2 text-[13px] first:border-t-0">
-                    <span className="truncate">{p.email}</span>
-                    <Pill>{p.role}</Pill>
-                  </div>
-                ))}
-                <p className="border-t border-border py-2.5 text-xs text-muted-foreground">People linked here make and manage their own keys in the portal.</p>
-              </div>
+              <TenantPeople tenantId={tenant.id} tenantName={tenant.name} personal={tenant.kind === "personal"} people={people} candidates={candidates} complete={peopleComplete} />
             </section>
           </div>
 

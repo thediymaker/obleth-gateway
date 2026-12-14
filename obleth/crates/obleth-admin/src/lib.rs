@@ -16,6 +16,7 @@ pub mod capacity_discovery;
 mod endpoints;
 pub mod energy_probe;
 mod error;
+mod identities;
 mod keys;
 mod keys_page;
 pub mod knowledge;
@@ -24,6 +25,7 @@ pub mod live_catalog;
 pub mod live_load;
 mod managed;
 mod mcp;
+mod members;
 pub mod model_health;
 mod models;
 mod models_io;
@@ -35,8 +37,8 @@ pub mod replica_settings;
 pub mod rewarm;
 pub mod router_readiness;
 mod settings;
+pub mod slurm_clusters;
 pub mod slurm_resources;
-pub mod slurm_settings;
 pub mod ssrf;
 mod sync;
 mod targets;
@@ -206,7 +208,7 @@ pub struct AdminState {
     /// [`usage_cache::USAGE_CACHE_TTL`].
     pub usage_cache: Arc<usage_cache::UsageCache>,
     /// The client the Slurm connection test and resource reads share.
-    pub slurm_http: slurm_settings::SlurmHttp,
+    pub slurm_http: slurm_clusters::SlurmHttp,
     /// How the gateway finds a request's client (`Config::client_address`),
     /// shown on the network settings.
     pub client_address: obleth_config::network::ClientAddressSettings,
@@ -216,6 +218,8 @@ pub struct AdminState {
     /// Who owns each client network and which addresses are Tor exits, for
     /// the key-watch feeds (`Config::network_owners`).
     pub network_owners: network_owners::NetworkOwners,
+    /// JWT issuers the gateway accepts, from the same config as the data plane.
+    pub jwt_issuers: Vec<obleth_config::JwtIssuerConfig>,
 }
 
 impl AdminState {
@@ -254,15 +258,23 @@ impl AdminState {
 }
 
 /// A boxed call into the data plane's classifier: `(prompt, available_tags)`
-/// to what it said ([`obleth_config::routing::Classified`]). Timeout and
-/// caching live behind the closure, in the classifier itself; an unanswered
-/// question comes back as no answer, for the heuristics to settle.
+/// to what it said ([`obleth_config::routing::Classified`]) and how the call
+/// went (`None` when the classifier was not asked). Timeout and caching live
+/// behind the closure, in the classifier itself; an unanswered question comes
+/// back as no answer, for the heuristics to settle.
 pub type ClassifyFn = std::sync::Arc<
     dyn Fn(
             String,
             Vec<String>,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = obleth_config::routing::Classified> + Send>,
+            Box<
+                dyn std::future::Future<
+                        Output = (
+                            obleth_config::routing::Classified,
+                            Option<obleth_config::routing::route_explain::ClassifierRun>,
+                        ),
+                    > + Send,
+            >,
         > + Send
         + Sync,
 >;
@@ -616,16 +628,24 @@ pub fn router(state: AdminState) -> Router {
             get(get_network_settings).put(put_network_settings),
         )
         .route(
-            "/api/v1/settings/slurm",
-            get(slurm_settings::get_slurm_settings).put(slurm_settings::put_slurm_settings),
+            "/api/v1/slurm/clusters",
+            get(slurm_clusters::list_slurm_clusters),
         )
         .route(
-            "/api/v1/settings/slurm/test",
-            post(slurm_settings::test_slurm_settings),
+            "/api/v1/slurm/clusters/:name",
+            put(slurm_clusters::put_slurm_cluster).delete(slurm_clusters::delete_slurm_cluster),
         )
         .route(
-            "/api/v1/settings/slurm/resolved",
-            get(slurm_settings::get_slurm_settings_resolved),
+            "/api/v1/slurm/clusters/:name/rename",
+            post(slurm_clusters::rename_slurm_cluster),
+        )
+        .route(
+            "/api/v1/slurm/clusters/:name/test",
+            post(slurm_clusters::test_slurm_cluster),
+        )
+        .route(
+            "/api/v1/slurm/sync",
+            post(slurm_clusters::sync_slurm_clusters),
         )
         .route(
             "/api/v1/slurm/resources",
@@ -642,6 +662,26 @@ pub fn router(state: AdminState) -> Router {
             // limit; raise it for this route only.
             post(backup::restore_backup)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/tenants/:id/members",
+            get(members::list_members)
+                .put(members::put_member)
+                .delete(members::delete_member),
+        )
+        .route(
+            "/api/v1/tenants/:id/owned-keys",
+            get(members::list_owned_keys).post(members::create_owned_key),
+        )
+        .route("/api/v1/members", get(members::all_members))
+        .route("/api/v1/member-counts", get(members::member_counts))
+        .route(
+            "/api/v1/identities",
+            get(identities::identities_by_email).post(identities::provision_identity),
+        )
+        .route(
+            "/api/v1/identities/memberships",
+            get(identities::memberships),
         )
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),

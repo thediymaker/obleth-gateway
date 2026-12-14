@@ -40,7 +40,7 @@ use crate::proxy::UpstreamUsage;
 use crate::state::AppState;
 use crate::upstream_failure::{payload_failure, stream_cut_error, DEFAULT_FAILURE_STATUS};
 
-/// Visible marker prefix shown inline before a gateway tool runs.
+/// Glyph of the marker shown before a gateway search runs.
 const SEARCH_GLYPH: &str = "\u{1f50e}";
 
 /// Token/latency stats the driver reports back so the proxy can settle the
@@ -406,7 +406,7 @@ pub fn run(
                     &id,
                     &model_name,
                     created,
-                    &marker_text(&c.name, &c.arguments),
+                    &marker_text(&c.name, &c.arguments, &tool_servers, web_search.is_some()),
                 )));
             }
             let pending: Vec<super::tool_loop::PendingCall> = calls
@@ -944,39 +944,84 @@ fn assistant_message(content: &str, calls: &[ToolAccum]) -> Value {
     })
 }
 
-/// The short, human-visible marker shown inline before a gateway tool runs.
-fn marker_text(name: &str, arguments: &str) -> String {
-    let query = serde_json::from_str::<Value>(arguments)
-        .ok()
-        .and_then(|v| {
-            v.get("query")
-                .or_else(|| v.get("q"))
-                .and_then(|q| q.as_str())
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| {
-            let trimmed = arguments.trim();
-            if trimmed.is_empty() || trimmed == "{}" {
-                String::new()
-            } else {
-                let mut s = trimmed.replace('\n', " ");
-                if s.len() > 120 {
-                    // The cut falls on a character's edge at or before 120 bytes.
-                    let mut end = 120;
-                    while !s.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    s.truncate(end);
-                    s.push('…');
-                }
-                s
-            }
-        });
-    if query.is_empty() {
-        format!("\n\n{SEARCH_GLYPH} Running `{name}`…\n\n")
+/// Longest detail (a query, prompt or address) a marker shows, in characters.
+const MARKER_DETAIL_CHARS: usize = 120;
+
+/// The short, human-visible marker shown inline before a gateway tool runs:
+/// one line per kind of tool, with at most one plain-text detail taken from a
+/// known argument. The call's raw arguments never appear, so a tool that is
+/// neither a search, a fetch nor an image shows only its name.
+///
+/// `servers` maps the MCP tools the request was granted to their servers;
+/// `search_boon` says whether `web_search` is the web-search boon's tool
+/// (without the boon that name may belong to an MCP server).
+fn marker_text(
+    name: &str,
+    arguments: &str,
+    servers: &HashMap<String, String>,
+    search_boon: bool,
+) -> String {
+    let args = serde_json::from_str::<Value>(arguments).unwrap_or(Value::Null);
+    let with_detail = |label: String, detail: Option<&str>| match detail.and_then(marker_detail) {
+        Some(detail) => format!("{label}: {detail}"),
+        None => label,
+    };
+    let string_arg = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| args.get(*k).and_then(Value::as_str))
+            .map(str::to_string)
+    };
+    // A boon's tool name owned by a granted MCP server is that server's tool.
+    let gateway = |synthetic| super::tool_loop::gateway_owns(servers, name, synthetic);
+    let line = if name == super::tool_loop::RETRIEVE_ORIGINAL_TOOL
+        && gateway(super::tool_loop::COMPRESSION_SYNTHETIC_SERVER)
+    {
+        "\u{1f4c4} Fetching a compressed passage in full".to_string()
+    } else if name == super::image_gen::GENERATE_IMAGE_TOOL
+        && gateway(super::image_gen::IMAGE_SYNTHETIC_SERVER)
+    {
+        with_detail(
+            "\u{1f3a8} Generating an image".into(),
+            string_arg(&["prompt"]).as_deref(),
+        )
+    } else if name == super::web_search::WEB_SEARCH_TOOL
+        && search_boon
+        && gateway(super::web_search::SEARCH_SYNTHETIC_SERVER)
+    {
+        with_detail(
+            format!("{SEARCH_GLYPH} Searching the web"),
+            string_arg(&["query", "q"]).as_deref(),
+        )
+    } else if let Some(server) = servers.get(name) {
+        if let Some(query) = string_arg(&["query", "q"]) {
+            with_detail(
+                format!("{SEARCH_GLYPH} Searching with `{name}`"),
+                Some(&query),
+            )
+        } else if let Some(url) = string_arg(&["url", "uri"]) {
+            with_detail(format!("\u{1f310} Fetching with `{name}`"), Some(&url))
+        } else {
+            format!("\u{1f527} Calling `{name}` on {server}")
+        }
     } else {
-        format!("\n\n{SEARCH_GLYPH} Searching `{name}`: {query}\n\n")
+        format!("\u{2699}\u{fe0f} Running `{name}`")
+    };
+    format!("\n\n{line}\n\n")
+}
+
+/// A marker's detail on one line: whitespace collapsed, cut to
+/// [`MARKER_DETAIL_CHARS`]. `None` when nothing is left.
+fn marker_detail(text: &str) -> Option<String> {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.is_empty() {
+        return None;
     }
+    if flat.chars().count() <= MARKER_DETAIL_CHARS {
+        return Some(flat);
+    }
+    let mut cut: String = flat.chars().take(MARKER_DETAIL_CHARS).collect();
+    cut.push('\u{2026}');
+    Some(cut)
 }
 
 /// The opening `chat.completion.chunk` of an OpenAI stream: the assistant role
@@ -1256,18 +1301,126 @@ mod tests {
         assert!(msg["content"].is_null());
     }
 
-    #[test]
-    fn marker_uses_query_when_present() {
-        let m = marker_text("searxng_web_search", "{\"query\":\"latest NVDA price\"}");
-        assert!(m.contains("searxng_web_search"));
-        assert!(m.contains("latest NVDA price"));
+    fn servers(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(tool, server)| (tool.to_string(), server.to_string()))
+            .collect()
     }
 
     #[test]
-    fn marker_without_query_falls_back() {
-        let m = marker_text("do_thing", "{}");
-        assert!(m.contains("Running"));
-        assert!(m.contains("do_thing"));
+    fn marker_for_the_web_search_boon_names_the_query() {
+        let m = marker_text(
+            "web_search",
+            "{\"query\":\"latest NVDA price\"}",
+            &HashMap::new(),
+            true,
+        );
+        assert_eq!(m, "\n\n🔎 Searching the web: latest NVDA price\n\n");
+    }
+
+    #[test]
+    fn marker_for_an_image_names_the_prompt_never_the_arguments() {
+        let m = marker_text(
+            "generate_image",
+            "{\"prompt\": \"A rooftop weather station\\nat dusk\", \"size\": \"1024x1024\"}",
+            &HashMap::new(),
+            false,
+        );
+        assert_eq!(
+            m,
+            "\n\n🎨 Generating an image: A rooftop weather station at dusk\n\n"
+        );
+        let bare = marker_text(
+            "generate_image",
+            "{\"size\": \"1024x1024\"}",
+            &HashMap::new(),
+            false,
+        );
+        assert_eq!(bare, "\n\n🎨 Generating an image\n\n");
+    }
+
+    #[test]
+    fn marker_for_an_mcp_search_names_the_tool_and_query() {
+        let m = marker_text(
+            "searxng_web_search",
+            "{\"query\":\"latest NVDA price\"}",
+            &servers(&[("searxng_web_search", "searxng")]),
+            false,
+        );
+        assert_eq!(
+            m,
+            "\n\n🔎 Searching with `searxng_web_search`: latest NVDA price\n\n"
+        );
+    }
+
+    #[test]
+    fn marker_for_an_mcp_fetch_names_the_address() {
+        let m = marker_text(
+            "fetch",
+            "{\"url\":\"https://example.org/notes\",\"max_length\":5000}",
+            &servers(&[("fetch", "mcp-fetch")]),
+            false,
+        );
+        assert_eq!(
+            m,
+            "\n\n🌐 Fetching with `fetch`: https://example.org/notes\n\n"
+        );
+    }
+
+    #[test]
+    fn marker_for_another_mcp_tool_names_tool_and_server_only() {
+        let m = marker_text(
+            "list_jobs",
+            "{\"user\":\"jdoe\",\"state\":\"RUNNING\"}",
+            &servers(&[("list_jobs", "slurm")]),
+            false,
+        );
+        assert_eq!(m, "\n\n🔧 Calling `list_jobs` on slurm\n\n");
+        assert!(!m.contains("jdoe"));
+    }
+
+    #[test]
+    fn marker_for_other_tools_never_shows_arguments() {
+        let m = marker_text(
+            "retrieve_original",
+            "{\"ref\":\"abc123\"}",
+            &HashMap::new(),
+            false,
+        );
+        assert_eq!(m, "\n\n📄 Fetching a compressed passage in full\n\n");
+        // `web_search` without the boon and without a server is not a search
+        // the gateway runs: no query is shown.
+        let m = marker_text("web_search", "{\"query\":\"x\"}", &HashMap::new(), false);
+        assert_eq!(m, "\n\n⚙️ Running `web_search`\n\n");
+        let m = marker_text("do_thing", "{\"secret\":\"s3\"}", &HashMap::new(), false);
+        assert_eq!(m, "\n\n⚙️ Running `do_thing`\n\n");
+    }
+
+    #[test]
+    fn marker_for_a_boon_named_tool_owned_by_an_mcp_server_names_that_server() {
+        // The server's tool runs, so the marker says so rather than claiming
+        // the gateway draws or fetches a compressed passage.
+        let owned = servers(&[("generate_image", "art"), ("retrieve_original", "docs")]);
+        let m = marker_text("generate_image", "{\"prompt\":\"a cat\"}", &owned, false);
+        assert_eq!(m, "\n\n🔧 Calling `generate_image` on art\n\n");
+        let m = marker_text("retrieve_original", "{\"ref\":\"abc\"}", &owned, false);
+        assert_eq!(m, "\n\n🔧 Calling `retrieve_original` on docs\n\n");
+    }
+
+    #[test]
+    fn marker_detail_is_one_short_line() {
+        let long = "word ".repeat(80);
+        let m = marker_text(
+            "web_search",
+            &json!({ "query": format!("a\n\nb {long}") }).to_string(),
+            &HashMap::new(),
+            true,
+        );
+        let line = m.trim();
+        assert!(!line.contains('\n'));
+        assert!(line.starts_with("🔎 Searching the web: a b word"));
+        assert!(line.chars().count() <= 160, "{line}");
     }
 
     fn reader(chunks: Vec<&'static str>, idle: Option<Duration>) -> TurnReader {

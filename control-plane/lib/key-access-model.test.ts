@@ -112,7 +112,7 @@ describe("named and private networks", () => {
   it("carries each network's name, and notes private networks with none", () => {
     const [row] = keyAccessRows(
       [
-        src({ network: "10.139.121.0/24", client_country: "", network_name: "Research computing" }),
+        src({ network: "10.30.121.0/24", client_country: "", network_name: "Research computing" }),
         src({ network: "10.4.58.0/24", client_country: "", network_name: "Campus" }),
         src({ network: "172.31.20.0/24", client_country: "" }),
         src({ network: "203.0.113.0/24", client_country: "JP" }),
@@ -122,7 +122,7 @@ describe("named and private networks", () => {
     );
     expect(row.names).toEqual(["Campus", "Research computing"]);
     expect(row.unnamedPrivate).toBe(true);
-    expect(row.places.find((p) => p.network === "10.139.121.0/24")).toMatchObject({ name: "Research computing", private: true });
+    expect(row.places.find((p) => p.network === "10.30.121.0/24")).toMatchObject({ name: "Research computing", private: true });
     expect(row.places.find((p) => p.network === "203.0.113.0/24")).toMatchObject({ name: null, private: false });
     expect(filterKeyAccess([row], "research", "requests", false)).toHaveLength(1);
   });
@@ -153,7 +153,7 @@ describe("named and private networks", () => {
   });
 
   it("calls a private place a private address, not an unknown country", () => {
-    expect(placeLabel("", "10.139.120.0/24")).toBe("Private address");
+    expect(placeLabel("", "10.30.120.0/24")).toBe("Private address");
     expect(placeLabel("", "203.0.113.0/24")).toBe("Unknown");
     expect(placeLabel("JP", "10.42.1.0/24")).toBe("Japan");
   });

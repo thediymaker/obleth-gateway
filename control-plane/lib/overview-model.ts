@@ -10,7 +10,7 @@ import type {
 import { belowShareInPools, countsScope } from "@/lib/fairshare";
 import { modelHref } from "@/lib/model-links";
 import { poolOccupancy } from "@/lib/occupancy";
-import { ago, clock, formatNumber } from "@/lib/format";
+import { ago, clock, formatNumber, plural } from "@/lib/format";
 
 /** The Overview's one time control. Every tile, chart and table follows it. */
 export type OverviewRange = "1h" | "24h" | "7d";
@@ -92,11 +92,6 @@ export function healthState(row: ModelHealthSummary | undefined, now = Date.now(
   return "unknown";
 }
 
-export function isBenchmarkRoute(model: Pick<ModelRoute, "model_name" | "upstream_model" | "api_base">) {
-  const s = [model.model_name, model.upstream_model, model.api_base].join(" ").toLowerCase();
-  return s.includes("benchmark") || s.includes("mock-model") || s.includes("mock-backend");
-}
-
 export interface FleetTile {
   id: string;
   name: string;
@@ -129,7 +124,7 @@ export function buildFleet(
   const healthById = new Map(health.map((h) => [h.model_id, h]));
   const usageByName = new Map(usage.map((u) => [u.model, u]));
   const tiles = models
-    .filter((m) => m.enabled && !isBenchmarkRoute(m))
+    .filter((m) => m.enabled)
     .map<FleetTile>((m) => {
       const row = healthById.get(m.id);
       const state = healthState(row, now);
@@ -179,8 +174,6 @@ export interface AttentionItem {
   actions: { label: string; href: string; primary?: boolean }[];
 }
 
-const plural = (n: number, one: string, many = `${one}s`) => `${formatNumber(n)} ${n === 1 ? one : many}`;
-
 /**
  * What the Overview says needs a person, most urgent first: failing models,
  * full pools that are queuing, then tenants waiting below their fair share,
@@ -212,7 +205,7 @@ export function buildAttention(fleet: FleetTile[], fairshare: FairshareLiveView 
       badge: "Full",
       urgent: true,
       title: `${t.name} is at capacity and queuing`,
-      detail: `${formatNumber(t.inFlight)} of ${formatNumber(t.cap)} slots in use · ${formatNumber(t.queued)} queued`,
+      detail: `${formatNumber(t.inFlight)} of ${plural(t.cap, "slot")} in use · ${formatNumber(t.queued)} queued`,
       actions: [{ label: "Open the pool", href: `/fairshare?pool=${encodeURIComponent(t.name)}`, primary: true }, { label: "Capacity", href: modelHref(t.name, "capacity") }],
     });
   }
@@ -233,13 +226,13 @@ export function buildAttention(fleet: FleetTile[], fairshare: FairshareLiveView 
   }
   // Background work waits whenever its share of a model is full, by design:
   // the pool page shows it, Needs attention does not.
-  for (const { model, tenant: t } of belowShareInPools(fairshare, { background: false })) {
+  for (const { model, tenant: t, share } of belowShareInPools(fairshare, { background: false })) {
     items.push({
       key: model === null ? `share:${t.tenant_id}` : `share:${model}:${t.tenant_id}`,
       badge: "Below share",
       urgent: false,
       title: `${t.name || "A tenant"} is waiting below its fair share${model === null ? "" : ` on ${model}`}`,
-      detail: `${plural(t.queued, "request")} queued${here} while it holds ${plural(t.in_flight, "slot")} against a fair share of ${formatNumber(Math.floor(t.expected_slots))}`,
+      detail: `${plural(t.queued, "request")} queued${here} while it holds ${plural(t.in_flight, "slot")} against a fair share of ${formatNumber(share)}`,
       actions: model === null
         ? [{ label: "Open Fairshare", href: "/fairshare" }]
         : [{ label: "Open the pool", href: `/fairshare?pool=${encodeURIComponent(model)}`, primary: true }],

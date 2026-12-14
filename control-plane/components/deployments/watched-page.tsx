@@ -18,10 +18,13 @@ import { poolOccupancy } from "@/lib/occupancy";
 import { getJson } from "@/lib/utils";
 import { Pill } from "@/components/ui/pill";
 import { Tile } from "@/components/ui/tile";
+import { useNow } from "@/lib/use-mounted";
 
-function secsAgo(iso: string | null | undefined): string {
+/** How long ago, from the browser's clock: empty until the page is in the browser. */
+function secsAgo(iso: string | null | undefined, now: number | null): string {
   if (!iso) return "never";
-  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
+  if (now === null) return "";
+  const s = Math.max(0, Math.round((now - new Date(iso).getTime()) / 1000));
   return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.round(s / 60)} min ago` : `${Math.round(s / 3600)} h ago`;
 }
 
@@ -38,6 +41,7 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
 export function WatchedPage({ modelId, initial, changes }: { modelId: string; initial: DeploymentData; changes: AuditEntry[] }) {
   const live = useQuery({ queryKey: deploymentKey(modelId), queryFn: () => getJson<DeploymentData>(`/api/live/deployments/${encodeURIComponent(modelId)}`), initialData: initial, refetchInterval: 15_000 });
   const fairshare = useFairshareLive();
+  const now = useNow(5_000);
   const data = live.data ?? initial;
   const row = useMemo(() => deploymentRow(data), [data]);
   const model = data.model;
@@ -77,7 +81,7 @@ export function WatchedPage({ modelId, initial, changes }: { modelId: string; in
       )}
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label="Ready replicas" value={row?.ready ?? "—"} detail={status ? `read ${secsAgo(status.last_success)}` : "not seen by discovery"} />
+        <Tile label="Ready replicas" value={row?.ready ?? "—"} detail={status ? `read ${secsAgo(status.last_success, now)}` : "not seen by discovery"} />
         <Tile label="Pool now" value={<>{inFlight} <span className="text-[13px] font-normal text-muted-foreground">of {cap}</span></>} meter={[inFlight, cap]} detail={queued ? `${queued} waiting` : "none waiting"} />
         <Tile label="Requests · 24h" value={day.data ? compact(day.data.requests) : "—"} href={day.data?.requests ? logsHref({ model: model.model_name, window: "24h" }) : undefined} detail={day.data?.requests ? "see them" : null} />
         <Tile
@@ -95,7 +99,7 @@ export function WatchedPage({ modelId, initial, changes }: { modelId: string; in
           <div className="px-[18px] pb-2 pt-1.5">
             <Row label="Service"><span className="font-mono text-[12px]">{status?.service ?? model.capacity_service ?? "—"}</span></Row>
             <Row label="Namespace"><span className="font-mono text-[12px]">{status?.namespace ?? model.capacity_namespace ?? (status?.namespaces ?? []).join(", ")}</span></Row>
-            <Row label="Ready endpoints">{status?.ready_replicas ?? 0}, read {secsAgo(status?.last_success)}</Row>
+            <Row label="Ready endpoints">{status?.ready_replicas ?? 0}, read {secsAgo(status?.last_success, now)}</Row>
             <Row label="Per replica">{status?.per_replica_max_in_flight ?? "differs by replica"} at once{status?.per_replica_source ? ` (${status.per_replica_source})` : ""}</Row>
             <Row label="Headroom">× {status?.headroom ?? model.capacity_headroom ?? 1}</Row>
             <Row label="Pool"><b className="font-medium text-foreground">{status?.ready_replicas != null && status.per_replica_max_in_flight != null ? `${status.ready_replicas} × ${status.per_replica_max_in_flight}${status.headroom !== 1 ? ` × ${status.headroom}` : ""} = ` : ""}{status?.effective_max_in_flight ?? cap} slots</b></Row>

@@ -1,23 +1,23 @@
 "use client";
 
 import { useCallback, useState, useTransition } from "react";
-import { setSlurmSettingsAction, testSlurmConnectionAction } from "@/app/actions";
+import { deleteSlurmClusterAction, setSlurmClusterAction, testSlurmConnectionAction } from "@/app/actions";
 import { Setting, TextField } from "@/components/models/fields";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { MINT_TOKEN, START_PROVISIONER, tokenExpiry } from "@/lib/deployments-model";
 import { cn } from "@/lib/utils";
-import type { NodeAlias, SlurmHealthView, SlurmSettingsView, UpdateSlurmSettings } from "@/lib/obleth";
+import type { NodeAlias, SlurmHealthView, SlurmClusterView, UpdateSlurmSettings } from "@/lib/obleth";
 import { StatusDot } from "@/components/ui/status";
-import { dateTime, secsAgo } from "@/lib/format";
+import { dateTime, plural, secsAgo } from "@/lib/format";
 import { Notice } from "@/components/ui/notice";
 import { Sheet } from "@/components/ui/sheet";
 import { type SaveResult, SettingsForm } from "@/components/ui/settings-form";
 import { Tabs } from "@/components/ui/tabs";
 import { Switch } from "@/components/ui/switch";
 
-const FIELDS = ["enabled", "url", "api_version", "user", "jwt", "aliases", "cache_dir", "images_dir", "images", "log_dir", "setup", "hf_token", "hf_clear"];
-const LABELS: Record<string, string> = { enabled: "Slurm", url: "slurmrestd URL", api_version: "API version", user: "Slurm user", jwt: "JWT", aliases: "Node addresses", cache_dir: "Weight cache", images_dir: "Images folder", images: "Image per engine", log_dir: "Job logs", setup: "Load before launch", hf_token: "Hugging Face token", hf_clear: "Hugging Face token" };
+const FIELDS = ["name", "enabled", "url", "api_version", "user", "jwt", "aliases", "cache_dir", "images_dir", "images", "log_dir", "setup", "hf_token", "hf_clear"];
+const LABELS: Record<string, string> = { name: "Name", enabled: "Slurm", url: "slurmrestd URL", api_version: "API version", user: "Slurm user", jwt: "JWT", aliases: "Node addresses", cache_dir: "Weight cache", images_dir: "Images folder", images: "Image per engine", log_dir: "Job logs", setup: "Load before launch", hf_token: "Hugging Face token", hf_clear: "Hugging Face token" };
 const ENGINES: { id: string; label: string; placeholder: string }[] = [
   { id: "vllm", label: "vLLM", placeholder: "vllm.sif" },
   { id: "sglang", label: "SGLang", placeholder: "sglang.sif" },
@@ -31,7 +31,7 @@ export function cleanJwt(raw: string): string {
 }
 
 /** The API version setting in words: what is set, what it resolved to, and what slurmrestd serves. */
-export function apiVersionLine(s: Pick<SlurmSettingsView, "slurmrestd_api_version"> & Partial<Pick<SlurmSettingsView, "resolved_api_version" | "available_api_versions" | "slurm_release">>): string | null {
+export function apiVersionLine(s: Pick<SlurmClusterView, "slurmrestd_api_version"> & Partial<Pick<SlurmClusterView, "resolved_api_version" | "available_api_versions" | "slurm_release">>): string | null {
   const set = (s.slurmrestd_api_version || "auto").trim();
   const auto = set === "auto";
   const served = s.available_api_versions?.length ? `slurmrestd serves ${s.available_api_versions.join(", ")}${s.slurm_release ? ` (Slurm ${s.slurm_release})` : ""}.` : null;
@@ -41,7 +41,7 @@ export function apiVersionLine(s: Pick<SlurmSettingsView, "slurmrestd_api_versio
 }
 
 /** What the provisioner is doing, in one line, from what it last reported. */
-export function provisionerLine(s: SlurmSettingsView): { glyph: "on" | "half" | "off"; text: string; detail?: string } {
+export function provisionerLine(s: SlurmClusterView): { glyph: "on" | "half" | "off"; text: string; detail?: string } {
   if (!s.provisioner_running) {
     return {
       glyph: "off",
@@ -61,9 +61,17 @@ export function provisionerLine(s: SlurmSettingsView): { glyph: "on" | "half" | 
   return { glyph: "on", text: `Provisioner checked in ${secsAgo(s.provisioner_last_seen_secs)}${s.provisioner_tick_status === "idle" ? ", with nothing to do" : ""}${version}` };
 }
 
-/** How obleth reaches slurmrestd to launch models as jobs. Moved here from Settings. */
-export function SlurmConnection({ settings, replicas, onClose, onSaved }: { settings: SlurmSettingsView; replicas: number; onClose: () => void; onSaved: () => void }) {
+/**
+ * How obleth reaches one cluster's slurmrestd to launch models as jobs. `isNew`
+ * is a cluster nobody has saved yet: the first save adds it under the name typed,
+ * which none of the `taken` names may be.
+ */
+export function SlurmConnection({ settings, isNew = false, taken = [], replicas, onClose, onSaved }: { settings: SlurmClusterView; isNew?: boolean; taken?: string[]; replicas: number; onClose: () => void; onSaved: (name: string) => void }) {
   const { confirm, confirmElement } = useConfirm();
+  const [removing, startRemove] = useTransition();
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  // A cluster keeps its name while it's on: its jobs are tracked under it.
+  const canRename = isNew || !settings.enabled;
   const [enabled, setEnabled] = useState(settings.enabled);
   const [aliases, setAliases] = useState<NodeAlias[]>(settings.node_aliases);
   const [tab, setTab] = useState<"connection" | "defaults">("connection");
@@ -98,33 +106,48 @@ export function SlurmConnection({ settings, replicas, onClose, onSaved }: { sett
     if (hf) body.hf_token = hf;
     else if (data.get("hf_clear") === "on") body.hf_token = "";
     if (body.enabled && (!body.slurmrestd_url || !body.slurm_user)) return { ok: false, error: "Slurm needs a slurmrestd URL and a user to turn on.", saved: [] };
-    const res = await setSlurmSettingsAction(body);
+    const name = String(data.get("name") ?? settings.name).trim().toLowerCase();
+    if (!name) return { ok: false, error: "Give the cluster a name.", saved: [] };
+    if (isNew && taken.includes(name)) return { ok: false, error: `There is already a cluster named ${name}.`, saved: [] };
+    const res = isNew || name === settings.name ? await setSlurmClusterAction(name, body) : await setSlurmClusterAction(settings.name, body, name);
     if (!res.ok) return { ok: false, error: res.error, saved: [] };
     setHealth(null);
     setSaveWarnings(res.warnings ?? []);
-    onSaved();
+    onSaved(res.name ?? name);
     return { ok: true };
-  }, [onSaved]);
+  }, [isNew, onSaved, settings.name, taken]);
 
   const confirmSave = useCallback(async (data: FormData) => {
     if (settings.enabled && data.get("enabled") !== "on") {
       return confirm({
-        title: "Turn Slurm off?",
-        description: `obleth stops launching and replacing jobs.${replicas ? ` The ${replicas} jobs running now keep their nodes and keep using the account until their walltime ends, and their state on Deployments stops updating. To release them, pause those deployments first and wait for their jobs to stop.` : ""}`,
+        title: `Turn ${settings.name} off?`,
+        description: `obleth stops launching and replacing jobs on this cluster.${replicas ? ` ${replicas === 1 ? "The job running now keeps its node and keeps using the account until its walltime ends, and its state on Deployments stops updating. To release it, pause its deployment first and wait for the job to stop." : `The ${replicas} jobs running now keep their nodes and keep using the account until their walltime ends, and their state on Deployments stops updating. To release them, pause those deployments first and wait for their jobs to stop.`}` : ""}`,
         confirmLabel: "Turn off",
       });
     }
     return true;
-  }, [confirm, replicas, settings.enabled]);
+  }, [confirm, replicas, settings.enabled, settings.name]);
 
   const sectionOf = useCallback((n: string) => (FIELDS.includes(n) ? "slurm" : null), []);
   const labelOf = useCallback((n: string) => LABELS[n] ?? n, []);
+
+  async function remove() {
+    const ok = await confirm({ title: `Remove ${settings.name}?`, description: "obleth forgets this cluster's address, token and defaults. No deployment uses it.", confirmLabel: "Remove" });
+    if (!ok) return;
+    setRemoveError(null);
+    startRemove(async () => {
+      const res = await deleteSlurmClusterAction(settings.name);
+      if (!res.ok) return setRemoveError(res.error);
+      onSaved(settings.name);
+      onClose();
+    });
+  }
 
   function test() {
     setHealth(null);
     setTestError(null);
     startTest(async () => {
-      const res = await testSlurmConnectionAction();
+      const res = await testSlurmConnectionAction(settings.name);
       if (res.ok) setHealth(res.health ?? null);
       else setTestError(res.error);
     });
@@ -133,7 +156,7 @@ export function SlurmConnection({ settings, replicas, onClose, onSaved }: { sett
   return (
     <>
       {confirmElement}
-      <Sheet open onClose={onClose} title="Slurm connection" width="w-[min(620px,100vw)]" description="How obleth reaches slurmrestd to launch models as jobs, keep them at a replica count, and route to them once healthy.">
+      <Sheet open onClose={onClose} title={isNew ? "Add a Slurm cluster" : `Slurm connection: ${settings.name}`} width="w-[min(620px,100vw)]" description="How obleth reaches slurmrestd to launch models as jobs, keep them at a replica count, and route to them once healthy.">
         <div className="flex flex-col gap-3 px-6 pb-4">
           {settings.enabled && (
             <div className="flex flex-col gap-1 rounded-lg border border-border px-3 py-2.5 text-[12.5px]">
@@ -144,7 +167,11 @@ export function SlurmConnection({ settings, replicas, onClose, onSaved }: { sett
           <div className="flex flex-wrap items-center gap-3">
             <Button type="button" variant="outline" size="sm" disabled={testing || !settings.slurmrestd_url} onClick={test}>{testing ? "Testing…" : "Test the connection"}</Button>
             <span className="text-xs text-muted-foreground">{settings.slurmrestd_url ? "Uses what's saved." : "Save a URL first."}</span>
+            {!isNew && settings.deployments === 0 && !settings.enabled && (
+              <button type="button" onClick={() => void remove()} disabled={removing} className="ml-auto text-xs text-muted-foreground underline underline-offset-[3px] hover:text-foreground">{removing ? "Removing…" : "Remove this cluster"}</button>
+            )}
           </div>
+          {removeError && <Notice strong onDismiss={() => setRemoveError(null)}>{removeError}</Notice>}
           {testError && <Notice strong onDismiss={() => setTestError(null)}>{testError}</Notice>}
           {health && <HealthResult health={health} />}
           {saveWarnings.map((w) => <Notice key={w} strong onDismiss={() => setSaveWarnings((x) => x.filter((y) => y !== w))}>{w}</Notice>)}
@@ -157,8 +184,11 @@ export function SlurmConnection({ settings, replicas, onClose, onSaved }: { sett
           <Tabs label="Slurm settings" value={tab} onChange={setTab} className="px-6" tabs={[{ value: "connection", label: "Connection" }, { value: "defaults", label: "Cluster defaults" }]} />
           {/* Both tabs stay in the form (hidden, not unmounted) so one save covers them. */}
           <div hidden={tab !== "connection"}>
-          <Setting label="Slurm" hint="On, models with a Slurm deployment are launched and kept running." fields={["enabled"]} was={{ field: "enabled", checkbox: true }} className="px-6">
-            <Switch name="enabled" label="Launch models on Slurm" checked={enabled} onChange={setEnabled} />
+          <Setting label="Name" hint={canRename ? "What deployments call this cluster. Letters, digits, - and _." : "What deployments call this cluster. Turn the cluster off to rename it."} fields={["name"]} className="px-6">
+            <TextField name="name" label="Cluster name" defaultValue={settings.name} placeholder="default" autoComplete="off" mono className="w-56" readOnly={!canRename} />
+          </Setting>
+          <Setting label="Slurm" hint="On, models with a deployment on this cluster are launched and kept running." fields={["enabled"]} was={{ field: "enabled", checkbox: true }} className="px-6">
+            <Switch name="enabled" label="Launch models on this cluster" checked={enabled} onChange={setEnabled} />
             {!enabled && settings.enabled && <span className="text-xs font-medium">Running jobs keep their nodes; nothing new is launched or replaced.</span>}
           </Setting>
           <Setting label="slurmrestd" hint="The REST daemon's address, and the API version obleth speaks to it. Leave the version on auto unless you need a particular one; obleth supports v0.0.40 to v0.0.45." fields={["url", "api_version"]} className="px-6">

@@ -1,5 +1,6 @@
 use crate::domain::{
     AssociationInfo, ClusterResources, JobInfo, JobState, JobSubmit, NodeInfo, PartitionInfo,
+    QosInfo,
 };
 use async_trait::async_trait;
 use obleth_config::slurm as slurm_values;
@@ -326,8 +327,8 @@ fn no_answer(base: &str, what: &str, e: &reqwest::Error) -> SlurmApiError {
 // ---------------------------------------------------------------------------
 
 /// What the provisioner learned about the slurmrestd it talks to, reported
-/// with each tick so every gateway replica shows the same values on the Slurm
-/// settings sheet. The URL and user say which settings it belongs to.
+/// with each tick so every gateway replica shows the same values on the
+/// cluster's settings sheet. The URL and user say which settings it belongs to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlurmServer {
     pub url: String,
@@ -343,9 +344,28 @@ pub struct SlurmServer {
     pub slurm_release: Option<String>,
 }
 
-/// The header the provisioner's settings fetch carries [`SlurmServer`] in,
-/// as JSON.
-pub const SLURM_SERVER_HEADER: &str = "x-obleth-provisioner-slurm";
+/// How the provisioner's last tick on one cluster went, as it reports it to
+/// the gateway on its next poll. This is what lets the dashboard distinguish
+/// "process alive and reconciling" from "process alive but every tick
+/// failing/holding" — without it, a week of `slurm job lookup failed; holding
+/// tick` looks identical to a healthy provisioner.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClusterTickReport {
+    /// The cluster's name.
+    pub cluster: String,
+    /// `ok` | `idle` | `error`.
+    pub status: String,
+    /// Idle reason or error text; empty for `ok`.
+    #[serde(default)]
+    pub detail: String,
+    /// Things an operator should know even when the tick worked, as plain
+    /// sentences ("2 cancels failed: ...", "The Slurm token expires in 2 days.").
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// What a tick that reached slurmrestd learned about it.
+    #[serde(default)]
+    pub server: Option<SlurmServer>,
+}
 
 /// The API versions a slurmrestd serves and the one obleth uses with it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -566,6 +586,8 @@ pub const PORT_COMMENT_KEY: &str = "obleth-port=";
 /// Insert a bash block that binds the first free port in the replica's window,
 /// exports `OBLETH_SERVING_PORT`, and records the port in the job's comment
 /// (a job's owner may update it) so the provisioner probes exactly that port.
+/// Where a plain shell has no `scontrol` on its PATH (a site that adds Slurm's
+/// tools in the login profile), the update is tried again from a login shell.
 /// Inserted after the shebang line if one is present, otherwise prepended.
 fn inject_port_preamble(script: &str, port_base: i64, span: i64) -> String {
     let span = span.max(1);
@@ -580,7 +602,8 @@ fn inject_port_preamble(script: &str, port_base: i64, span: i64) -> String {
          \x20 if ! (exec 3<>/dev/tcp/127.0.0.1/$__p) 2>/dev/null; then export OBLETH_SERVING_PORT=$__p; break; fi\n\
          done\n\
          export OBLETH_SERVING_PORT=${{OBLETH_SERVING_PORT:-{base}}}\n\
-         scontrol update JobId=\"${{SLURM_JOB_ID:-}}\" Comment=\"{key}$OBLETH_SERVING_PORT\" >/dev/null 2>&1 || true\n",
+         __c=\"scontrol update JobId=${{SLURM_JOB_ID:-}} Comment={key}$OBLETH_SERVING_PORT\"\n\
+         $__c >/dev/null 2>&1 || bash -lc \"$__c\" >/dev/null 2>&1 || true\n",
         base = port_base,
         last = port_base + span - 1,
         key = PORT_COMMENT_KEY,
@@ -1548,8 +1571,8 @@ impl SlurmClient for Slurmrestd {
     }
 
     async fn discover_resources(&self) -> anyhow::Result<ClusterResources> {
-        // Three independent reads, sent together: against a slow or down
-        // slurmrestd the page waits one timeout, not three.
+        // Independent reads, sent together: against a slow or down
+        // slurmrestd the page waits one timeout, not one per read.
         let assoc_url = self.url("slurmdb", "associations");
         let rb = if self.user.is_empty() {
             self.http.get(&assoc_url)
@@ -1559,10 +1582,11 @@ impl SlurmClient for Slurmrestd {
                 .query(&[("user", self.user.as_str())])
         };
         let what = "reading your accounts from the accounting database";
-        let (partitions, nodes, associations) = tokio::join!(
+        let (partitions, nodes, associations, qos) = tokio::join!(
             self.get_json(self.url("slurm", "partitions"), "reading partitions"),
             self.get_json(self.url("slurm", "nodes"), "reading nodes"),
             self.send(rb, what),
+            self.get_json(self.url("slurmdb", "qos"), "reading the QoS list"),
         );
         let mut out = ClusterResources::default();
         let mut failed: Vec<String> = Vec::new();
@@ -1602,6 +1626,12 @@ impl SlurmClient for Slurmrestd {
                 failed.push(error_from_response(status, &body, what, &self.version).message)
             }
             Err(e) => failed.push(e.message),
+        }
+        // What each QoS allows is extra: a site that hides the list loses the
+        // preemption notes, not the launcher's choices.
+        match qos {
+            Ok(v) => out.qos_info = parse_qos_info(&v, &out.qos),
+            Err(e) => tracing::debug!(error = %e.message, "the QoS list could not be read"),
         }
         if !failed.is_empty() {
             for f in &failed {
@@ -1897,6 +1927,62 @@ pub fn parse_association_list(v: &serde_json::Value) -> Vec<AssociationInfo> {
             out.push(info);
         }
     }
+    out
+}
+
+/// A slurmrestd number object (`{set, infinite, number}`) or a bare number,
+/// when it is set and finite.
+fn set_number(v: Option<&serde_json::Value>) -> Option<i64> {
+    let v = v?;
+    if let Some(n) = v.as_i64() {
+        return Some(n);
+    }
+    let set = v.get("set").and_then(|x| x.as_bool()).unwrap_or(false);
+    let infinite = v.get("infinite").and_then(|x| x.as_bool()).unwrap_or(false);
+    (set && !infinite)
+        .then(|| v.get("number").and_then(|x| x.as_i64()))
+        .flatten()
+}
+
+/// The QoS named in `wanted`, each with the QoS that may preempt it. Slurm
+/// records preemption on the preemptor (its `preempt.list` names the QoS it
+/// can preempt), so the whole list is read to find who can preempt whom.
+pub fn parse_qos_info(v: &serde_json::Value, wanted: &[String]) -> Vec<QosInfo> {
+    let all: &[serde_json::Value] = v
+        .get("qos")
+        .and_then(|x| x.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    fn name_of(q: &serde_json::Value) -> &str {
+        q.get("name").and_then(|x| x.as_str()).unwrap_or("")
+    }
+    let mut out = Vec::new();
+    for q in all {
+        let name = name_of(q);
+        if name.is_empty() || !wanted.iter().any(|w| w == name) {
+            continue;
+        }
+        let mut preempted_by: Vec<String> = all
+            .iter()
+            .filter(|p| {
+                str_list(p.get("preempt").and_then(|x| x.get("list")))
+                    .iter()
+                    .any(|n| n == name)
+            })
+            .map(|p| name_of(p).to_string())
+            .filter(|n| !n.is_empty())
+            .collect();
+        preempted_by.sort();
+        preempted_by.dedup();
+        let limits = q.get("limits");
+        out.push(QosInfo {
+            name: name.to_string(),
+            preempted_by,
+            grace_secs: set_number(limits.and_then(|l| l.get("grace_time"))).filter(|n| *n > 0),
+            max_wall_mins: set_number(limits.and_then(|l| l.pointer("/max/wall_clock/per/job"))),
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
@@ -2510,6 +2596,38 @@ mod tests {
     }
 
     #[test]
+    fn a_qos_names_the_qos_that_may_preempt_it() {
+        let num = |n: i64| serde_json::json!({"set": true, "infinite": false, "number": n});
+        let v = serde_json::json!({"qos": [
+            {"name": "normal", "preempt": {"list": ["spot"], "mode": ["DISABLED"]},
+             "limits": {"grace_time": 0, "max": {"wall_clock": {"per": {"job": {"set": false, "infinite": true, "number": 0}}}}}},
+            {"name": "lab", "preempt": {"list": ["spot", "other"]}},
+            {"name": "spot", "preempt": {"list": []},
+             "limits": {"grace_time": 30, "max": {"wall_clock": {"per": {"job": num(10080)}}}}},
+            {"name": "other", "preempt": {"list": []}},
+        ]});
+        let wanted = vec!["normal".to_string(), "spot".to_string()];
+        let info = parse_qos_info(&v, &wanted);
+        assert_eq!(
+            info,
+            vec![
+                QosInfo {
+                    name: "normal".into(),
+                    ..Default::default()
+                },
+                QosInfo {
+                    name: "spot".into(),
+                    preempted_by: vec!["lab".into(), "normal".into()],
+                    grace_secs: Some(30),
+                    max_wall_mins: Some(10080),
+                },
+            ]
+        );
+        // A site that hides the list yields nothing, not an error.
+        assert!(parse_qos_info(&serde_json::json!({}), &wanted).is_empty());
+    }
+
+    #[test]
     fn parse_partitions_reads_name_and_nodes() {
         let v = serde_json::json!({"partitions":[
             {"name":"arm","nodes":{"total":1,"configured":"gpu[01-02]"},
@@ -2821,8 +2939,12 @@ mod tests {
     fn port_block_reports_the_port_in_the_job_comment() {
         let j = job_submit_from_spec(&spec(), "m", "obleth-", 8000, 4);
         assert!(j.script.contains(
-            "scontrol update JobId=\"${SLURM_JOB_ID:-}\" Comment=\"obleth-port=$OBLETH_SERVING_PORT\" >/dev/null 2>&1 || true"
+            "__c=\"scontrol update JobId=${SLURM_JOB_ID:-} Comment=obleth-port=$OBLETH_SERVING_PORT\"\n"
         ));
+        // Tried again from a login shell, for a site whose plain shell has no scontrol.
+        assert!(j
+            .script
+            .contains("$__c >/dev/null 2>&1 || bash -lc \"$__c\" >/dev/null 2>&1 || true\n"));
     }
 
     #[test]

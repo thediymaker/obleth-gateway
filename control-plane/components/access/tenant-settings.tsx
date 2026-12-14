@@ -7,12 +7,13 @@ import { BudgetBar } from "@/components/access/ui";
 import { WeekGrid } from "@/components/access/week-grid";
 import { SelectField, Setting, TextArea, TextField } from "@/components/models/fields";
 import { clockIn, groupShare, isTimeZone, PERIOD_OPTIONS, utcToZoned, zonedToUtc, type BudgetView } from "@/lib/access-model";
-import { dateLabel, money } from "@/lib/format";
+import { dateLabel, money, plural } from "@/lib/format";
 import type { Tenant } from "@/lib/obleth";
 import { SettingsCard } from "@/components/ui/settings-card";
 import { SettingsForm } from "@/components/ui/settings-form";
 import { Switch } from "@/components/ui/switch";
 import { ToggleChip } from "@/components/ui/toggle-chip";
+import { useMounted } from "@/lib/use-mounted";
 
 /** The save call that owns each field; null for fields that never save. */
 export function tenantFieldSection(name: string): TenantSettingsSection | null {
@@ -72,13 +73,14 @@ export const SECTION_CARD: Record<TenantSettingsSection, string> = {
   synthetic: "advanced",
 };
 
-const ZONES: string[] = (() => {
+/** The zones this runtime knows; the server's list and the browser's differ, so the form reads it in the browser only. */
+function knownZones(): string[] {
   try {
     return (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.("timeZone") ?? [];
   } catch {
     return [];
   }
-})();
+}
 
 function WeightField({ tenant, tenants, group }: { tenant: Tenant; tenants: Tenant[]; group: string }) {
   const [weight, setWeight] = useState(String(tenant.weight));
@@ -118,7 +120,7 @@ function DateRange({ tenant, zone }: { tenant: Tenant; zone: string }) {
         <TextField name="active_from_local" label="Open from" type="datetime-local" value={shownFrom} onChange={(e) => setFrom(e.target.value)} className="w-[200px]" />
         <span className="text-muted-foreground">to</span>
         <TextField name="active_until_local" label="Open until" type="datetime-local" value={shownUntil} onChange={(e) => setUntil(e.target.value)} className="w-[200px]" />
-        {daysLeft !== null && <span className="text-xs text-muted-foreground">{daysLeft > 0 ? `${daysLeft} days left` : "ended"}</span>}
+        {daysLeft !== null && <span className="text-xs text-muted-foreground">{daysLeft > 0 ? `${plural(daysLeft, "day")} left` : "ended"}</span>}
       </div>
     </Setting>
   );
@@ -199,10 +201,12 @@ function ModelsField({ tenant, models }: { tenant: Tenant; models: string[] }) {
 
 function ScheduleFields({ tenant }: { tenant: Tenant }) {
   const [zone, setZone] = useState(tenant.timezone || "UTC");
+  const mounted = useMounted();
   const zones = useMemo(() => {
-    const list = ZONES.length ? ZONES : ["UTC"];
+    const known = mounted ? knownZones() : [];
+    const list = known.length ? known : ["UTC"];
     return [...new Set([tenant.timezone || "UTC", ...list])].map((z) => ({ value: z, label: z }));
-  }, [tenant.timezone]);
+  }, [tenant.timezone, mounted]);
   const valid = isTimeZone(zone) ? zone : "UTC";
   return (
     <>
@@ -267,7 +271,7 @@ export function TenantSettings({
           <TextArea name="description" label="Description" rows={2} defaultValue={tenant.description} placeholder="What this tenant is for" className="font-sans text-[13px]" />
         </Setting>
         <Setting id="set-contact" label="Contact" hint="Who to write to about its use." fields={["contact_email"]} was={{ field: "contact_email" }}>
-          <TextField name="contact_email" label="Contact email" type="email" defaultValue={tenant.contact_email} placeholder="name@asu.edu" className="max-w-sm" />
+          <TextField name="contact_email" label="Contact email" type="email" defaultValue={tenant.contact_email} placeholder="name@example.edu" className="max-w-sm" />
         </Setting>
       </SettingsCard>
 
@@ -277,7 +281,7 @@ export function TenantSettings({
             <TextField name="fairshare_group" label="Fairshare group" required maxLength={64} list="fairshare-groups" value={group} onChange={(e) => setGroup(e.target.value.trim() || e.target.value)} mono className="w-56" />
             <datalist id="fairshare-groups">{groups.map((g) => <option key={g} value={g} />)}</datalist>
             <span className="text-xs text-muted-foreground">
-              {groups.includes(group) ? `${tenants.filter((t) => t.fairshare_group === group).length} tenants · type a new name to start a group` : "a new group, made at weight 100 when you save"}
+              {groups.includes(group) ? `${plural(tenants.filter((t) => t.fairshare_group === group).length, "tenant")} · type a new name to start a group` : "a new group, made at weight 100 when you save"}
             </span>
           </div>
         </Setting>

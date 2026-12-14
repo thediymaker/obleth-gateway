@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { authClient } from "@/lib/auth/client";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
 import {
   BookOpen,
   Rocket,
@@ -128,6 +128,32 @@ export function AppShell({
   const router = useRouter();
   const [collapsed, setCollapsed] = useState(false);
   const [hydrated, setHydrated] = useState(false);
+  const main = useRef<HTMLElement>(null);
+  const shownPath = useRef(pathname);
+  const poppedTo = useRef<string | null>(null);
+  const leftAt = useRef(new Map<string, number>());
+
+  // The page scrolls inside <main>, so neither the router's scroll-to-top nor the browser's own
+  // restoring on back and forward reaches it. A page opened by a link starts at the top; one
+  // reached with back or forward goes to where it was left; a query-string change (a filter, a
+  // tab, an open side panel) keeps the pathname and so keeps the scroll.
+  useEffect(() => {
+    const onPop = () => { poppedTo.current = window.location.pathname; };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  useEffect(() => {
+    if (shownPath.current === pathname) return;
+    shownPath.current = pathname;
+    const back = poppedTo.current === pathname;
+    poppedTo.current = null;
+    main.current?.scrollTo({ top: back ? leftAt.current.get(pathname) ?? 0 : 0 });
+  }, [pathname]);
+  // Only a scroll on the page still shown counts: the scroll event of a page being replaced
+  // would otherwise be kept under the new page's name.
+  const rememberScroll = (e: UIEvent<HTMLElement>) => {
+    if (shownPath.current === pathname) leftAt.current.set(pathname, e.currentTarget.scrollTop);
+  };
 
   useEffect(() => {
     const stored = localStorage.getItem(SIDEBAR_STORAGE_KEY);
@@ -249,7 +275,7 @@ export function AppShell({
               </DropdownMenuContent>
             </DropdownMenu>
           </header>
-          <main className={cn("min-h-0 flex-1", pathname.startsWith("/playground") ? "overflow-auto" : "overflow-y-auto p-4 sm:p-6 lg:p-8")}>{children}</main>
+          <main ref={main} onScroll={rememberScroll} className={cn("min-h-0 flex-1", pathname.startsWith("/playground") ? "overflow-auto" : "overflow-y-auto p-4 sm:p-6 lg:p-8")}>{children}</main>
           <StatusFooter />
         </div>
       </div>

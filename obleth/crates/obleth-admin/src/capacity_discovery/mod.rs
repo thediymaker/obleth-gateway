@@ -365,6 +365,19 @@ impl CapacityDiscovery {
             .unwrap_or_default()
     }
 
+    /// The pool size in force for `model`, when it is a discovered model.
+    /// Reads one number under the lock, for the request path.
+    pub fn effective_cap(&self, model: &str) -> Option<usize> {
+        Some(
+            self.inner
+                .status
+                .read()
+                .ok()?
+                .get(model)?
+                .effective_max_in_flight,
+        )
+    }
+
     /// Ready servers of `model` on the last pass: `None` when the model is
     /// not discovered or its count was not read. Reads one number under the
     /// lock; the request path calls this, so it copies no status.
@@ -912,14 +925,35 @@ fn endpoints_outcome(t: &DiscoveryTarget) -> Outcome {
             enabled: true,
             healthy: t.healthy,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
         }];
         &legacy
     } else {
         &t.endpoints
     };
-    let mut serving: Vec<&ResolvedEndpoint> =
-        all.iter().filter(|e| e.enabled && e.healthy).collect();
-    if t.endpoint_selection_mode == "failover" {
+    let upstreams = obleth_config::serving_upstreams(&t.api_base, all);
+    let mut serving: Vec<&ResolvedEndpoint> = upstreams.endpoints;
+    // The model's own api_base, serving beside the replicas obleth launched,
+    // counts as one more server at the model's per-replica value.
+    let own_base;
+    if upstreams.shared {
+        if upstreams.base && t.healthy {
+            own_base = ResolvedEndpoint {
+                id: String::new(),
+                api_base: t.api_base.clone(),
+                api_key: None,
+                priority: 0,
+                weight: 1,
+                enabled: true,
+                healthy: true,
+                max_in_flight: None,
+                launched: false,
+                context_window: None,
+            };
+            serving.push(&own_base);
+        }
+    } else if t.endpoint_selection_mode == "failover" {
         // Only the endpoint in use takes traffic; the rest are standbys.
         serving.sort_by_key(|e| e.priority);
         serving.truncate(1);
@@ -971,8 +1005,24 @@ fn endpoints_outcome(t: &DiscoveryTarget) -> Outcome {
     }
 }
 
+/// Replicas obleth launched that serve beside a kubernetes-source model's
+/// Service: how many, and the requests they take at once together.
+fn launched_beside_service(t: &DiscoveryTarget, per_replica: usize) -> (usize, usize) {
+    let upstreams = obleth_config::serving_upstreams(&t.api_base, &t.endpoints);
+    if !upstreams.shared {
+        return (0, 0);
+    }
+    let capacity = upstreams
+        .endpoints
+        .iter()
+        .map(|e| e.max_in_flight.filter(|v| *v > 0).unwrap_or(per_replica))
+        .fold(0usize, usize::saturating_add);
+    (upstreams.endpoints.len(), capacity)
+}
+
 /// The `kubernetes` source, from the EndpointSlices read this pass, and the
-/// namespace the Service was found in.
+/// namespace the Service was found in. Replicas obleth launched for the
+/// model are counted on top of the Service's.
 fn kubernetes_outcome(
     t: &DiscoveryTarget,
     plan: &KubePlan,
@@ -995,7 +1045,13 @@ fn kubernetes_outcome(
             Some(Ok(slices)) if slices.is_empty() => continue,
             Some(Ok(slices)) => {
                 let count = kube::count_endpoints(slices);
-                let outcome = if count.ready == 0 {
+                let (launched, launched_capacity) = launched_beside_service(t, per_replica);
+                let ready = count.ready + launched;
+                let capacity = count
+                    .ready
+                    .saturating_mul(per_replica)
+                    .saturating_add(launched_capacity);
+                let outcome = if ready == 0 {
                     Outcome::NoReplicas {
                         reason: format!(
                             "Service {service} in {ns} has no ready endpoint ({} listed)",
@@ -1004,9 +1060,11 @@ fn kubernetes_outcome(
                     }
                 } else {
                     Outcome::Observed {
-                        ready: count.ready,
-                        per_replica: Some(per_replica),
-                        capacity: count.ready.saturating_mul(per_replica),
+                        ready,
+                        // One number only while every server takes the same.
+                        per_replica: (capacity == ready.saturating_mul(per_replica))
+                            .then_some(per_replica),
+                        capacity,
                         per_source: PER_REPLICA_CONFIGURED.into(),
                     }
                 };

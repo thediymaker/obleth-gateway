@@ -42,6 +42,33 @@ pub struct Rejection {
     pub models: Vec<String>,
 }
 
+/// How one intent-classifier call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassifierOutcome {
+    /// The brain answered at least one of its questions.
+    Answered,
+    /// No answer within `classifier_timeout_ms`; the heuristics decided.
+    TimedOut,
+    /// The call failed, or the brain's first tokens were not answer labels;
+    /// the heuristics decided.
+    Failed,
+}
+
+/// One intent-classifier call, as a routing decision reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ClassifierRun {
+    pub outcome: ClassifierOutcome,
+    /// How long the call took, in milliseconds; for a timeout, how long it
+    /// was waited for. For a cached result, the original call's.
+    pub ms: u32,
+    /// The `classifier_timeout_ms` the call ran under.
+    pub timeout_ms: u64,
+    /// The result came from the classifier's cache rather than a new call:
+    /// answers are kept 5 minutes, failures 30 seconds.
+    pub cached: bool,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct RouteExplain {
     pub chosen: Option<String>,
@@ -49,11 +76,17 @@ pub struct RouteExplain {
     pub difficulty_source: IntentSource,
     pub tags: Vec<String>,
     pub tag_source: IntentSource,
-    /// Milliseconds spent in the intent classifier. Only the proxy call site
-    /// knows the real timing, so `explain_selection` always emits `0` and the
-    /// data plane overwrites it before the span is recorded. A `0` here from
-    /// the simulate endpoint is expected, not a bug.
+    /// Milliseconds spent in the intent classifier. Only the call sites know
+    /// the real timing, so `explain_selection` always emits `0`; the data
+    /// plane overwrites it before the span is recorded, and the simulate
+    /// endpoint when it asked the classifier.
     pub classifier_ms: u32,
+    /// What became of the classifier call, when one was made: answered, timed
+    /// out or failed, how long it took and the timeout it ran under. Absent
+    /// when the classifier was not asked (off, unconfigured, a blank prompt,
+    /// or a request routed on the heuristics by policy).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<ClassifierRun>,
     /// Domains the tier filter reasoned over: the request's intent tags, or the
     /// single synthetic `*` domain when it had none. Empty only when tiering was
     /// off and nothing needed it.

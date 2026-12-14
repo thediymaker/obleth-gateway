@@ -146,6 +146,25 @@ describe("keys", () => {
     expect(document.querySelector<HTMLInputElement>('input[name="background"]')!.checked).toBe(true);
   });
 
+  it("refreshes the scheduler's live view when per-user fairshare is switched", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidate = vi.spyOn(client, "invalidateQueries");
+    await act(async () =>
+      root.render(
+        <QueryClientProvider client={client}>
+          <KeysList tenants={[tenant("t1", "Research"), tenant("t2", "Teaching")]} first={{ filters: EMPTY_KEY_FILTERS, sort: "last-used", page: page([key], null) }} usageWindow={WINDOW} stats={STATS} initial={{}} />
+        </QueryClientProvider>,
+      ),
+    );
+    await click("Open alice");
+    await act(async () => document.querySelector<HTMLInputElement>('input[name="end_user_fairshare"]')!.click());
+    // The save bar reads the form on the next animation frame.
+    await act(async () => { await new Promise((r) => requestAnimationFrame(() => r(null))); });
+    await click("Save changes");
+    await settle();
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["fairshare-live"] });
+  });
+
   it("shows background priority off for an ordinary key", async () => {
     await render();
     await click("Open alice");
@@ -214,7 +233,7 @@ describe("keys", () => {
     mocks.setDisabled.mockResolvedValue({ done: 1234, failed: [] });
     await render([keyNamed("a")], "c1");
     answer = (url) => (url.pathname === "/api/live/keys/count" ? { keys: 1234, tenants: 2 } : page([keyNamed("a")], "c1"));
-    await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="Select the 1 keys shown"]')!.click());
+    await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="Select the 1 key shown"]')!.click());
     expect(host.querySelector('[aria-label="Selected keys"]')!.textContent).toContain("1 selected");
     await click("Select every matching key");
     await settle();

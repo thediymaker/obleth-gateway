@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   acceptsImages,
+  endpointsDescription,
   awaitingFirstPass,
   buildModelRows,
   contextLabel,
@@ -145,9 +146,8 @@ describe("finding a model in the list", () => {
     expect(names("nothing-like-it")).toEqual([]);
   });
 
-  it("hides benchmark routes unless asked", () => {
-    expect(filterRows(rows, EMPTY_FILTERS).map((r) => r.name)).not.toContain("benchmark-endpoint-1");
-    expect(filterRows(rows, { ...EMPTY_FILTERS, benchmarks: true }).map((r) => r.name)).toContain("benchmark-endpoint-1");
+  it("lists a model whatever its name, upstream or address says", () => {
+    expect(filterRows(rows, EMPTY_FILTERS).map((r) => r.name)).toContain("benchmark-endpoint-1");
   });
 
   it("filters by type, status and where it runs", () => {
@@ -161,7 +161,7 @@ describe("finding a model in the list", () => {
     const sorted = sortRows(filterRows(rows, EMPTY_FILTERS), "busiest").map((r) => r.name);
     expect(sorted[0]).toBe("flux-2");
     expect(sorted.at(-1)).toBe("gemma4");
-    expect(sortRows(filterRows(rows, EMPTY_FILTERS), "name").map((r) => r.name)).toEqual(["flux-2", "gemma4", "glm-5-3", "kimi-k2-7-code"]);
+    expect(sortRows(filterRows(rows, EMPTY_FILTERS), "name").map((r) => r.name)).toEqual(["benchmark-endpoint-1", "flux-2", "gemma4", "glm-5-3", "kimi-k2-7-code"]);
   });
 });
 
@@ -464,5 +464,17 @@ describe("model families", () => {
     ];
     expect(familyMemberOptions(models)).toEqual([{ value: "a-old", label: "a-old (deprecated)" }, { value: "b-chat", label: "b-chat" }]);
     expect(familyMemberOptions(models, ["gone"]).map((o) => o.value)).toEqual(["a-old", "b-chat", "gone"]);
+  });
+});
+
+describe("endpointsDescription", () => {
+  it("says launched replicas serve beside the API base and share load", () => {
+    expect(endpointsDescription([{ launched: true }, { launched: true }], "http://base/v1")).toMatch(/beside the API base above.*least busy/);
+    expect(endpointsDescription([{ launched: true }], " ")).toBe("Replicas obleth launched serve this model. Each request goes to the least busy one.");
+  });
+
+  it("keeps the wording for endpoints an operator added, and for none", () => {
+    expect(endpointsDescription([{ launched: true }, {}], "http://base/v1")).toMatch(/^More upstreams/);
+    expect(endpointsDescription([], "http://base/v1")).toMatch(/^Requests go to the API base above/);
   });
 });

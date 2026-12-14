@@ -115,4 +115,8 @@ pub struct AppState {
     /// Keeps one request from taking down every server of a model; see
     /// [`crate::crash_guard`].
     pub crash_guard: crate::crash_guard::CrashGuard,
+    /// Discovered pool sizes, for sharing load across a model's upstreams.
+    pub capacity_discovery: obleth_admin::capacity_discovery::CapacityDiscovery,
+    /// Requests in flight at each upstream, in this process.
+    pub upstream_load: crate::upstream_load::UpstreamLoad,
 }

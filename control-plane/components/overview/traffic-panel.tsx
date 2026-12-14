@@ -23,9 +23,9 @@ function timeLabel(t: number, range: OverviewRange) {
 
 interface Row { t: number; label: string; cur: number | null; prev: number | null; errors: number; platform: number; caller: number; peak: boolean }
 
-function TrafficTooltip({ active, payload, measure, range, split }: { active?: boolean; payload?: { payload: Row }[]; measure: Measure; range: OverviewRange; split: boolean }) {
+function TrafficTooltip({ active, payload, measure, range, split, show = true }: { active?: boolean; payload?: { payload: Row }[]; measure: Measure; range: OverviewRange; split: boolean; show?: boolean }) {
   const row = payload?.[0]?.payload;
-  if (!active || !row) return null;
+  if (!show || !active || !row) return null;
   const fmt = (v: number | null) => (v === null ? "—" : measure === "latency" ? formatMs(v) : formatNumber(v));
   const end = timeLabel(row.t + RANGE_BUCKET_MS[range], range);
   return (
@@ -53,6 +53,9 @@ function TrafficTooltip({ active, payload, measure, range, split }: { active?: b
  */
 export const TrafficPanel = memo(function TrafficPanel({ series, range, hasErrors, split = false }: { series: SeriesPoint[]; range: OverviewRange; hasErrors: boolean; split?: boolean }) {
   const [measure, setMeasure] = useState<Measure>("requests");
+  // The two charts share one hover through `syncId`, and each would draw its own tooltip for it;
+  // only the chart under the pointer draws one.
+  const [hovered, setHovered] = useState<"traffic" | "failed" | null>(null);
   const rows = useMemo<Row[]>(() => {
     const errs = series.map((p) => p.errors).filter((e) => e > 0).sort((a, b) => a - b);
     const median = errs.length ? errs[Math.floor(errs.length / 2)] : 0;
@@ -94,13 +97,13 @@ export const TrafficPanel = memo(function TrafficPanel({ series, range, hasError
           <div className="flex h-[228px] items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">No traffic in this window</div>
         ) : (
           <>
-            <div className="h-[200px]">
+            <div className="h-[200px]" onMouseEnter={() => setHovered("traffic")} onMouseLeave={() => setHovered(null)}>
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={rows} syncId="overview-traffic" margin={{ top: 8, right: 4, left: 0, bottom: 0 }}>
                   <CartesianGrid {...chartGrid} vertical={false} />
                   <XAxis dataKey="label" hide />
                   <YAxis tick={axisTick} axisLine={false} tickLine={false} width={44} allowDecimals={false} tickFormatter={measure === "latency" ? (v: number) => formatMs(v) : compact} />
-                  <Tooltip cursor={timeCursor} content={<TrafficTooltip measure={measure} range={range} split={split} />} />
+                  <Tooltip cursor={timeCursor} content={<TrafficTooltip measure={measure} range={range} split={split} show={hovered === "traffic"} />} />
                   <Area type="monotone" dataKey="cur" name="This window" stroke="none" fill={seriesCurrent} fillOpacity={0.07} isAnimationActive={false} connectNulls={measure !== "latency"} />
                   <Line type="monotone" dataKey="prev" name="Previous" stroke={seriesPrevious} strokeWidth={2} strokeDasharray="5 4" dot={false} activeDot={activeDot} isAnimationActive={false} connectNulls={measure !== "latency"} />
                   <Line type="monotone" dataKey="cur" name="This window" stroke={seriesCurrent} strokeWidth={2} dot={false} activeDot={activeDot} isAnimationActive={false} connectNulls={measure !== "latency"} />
@@ -121,12 +124,12 @@ export const TrafficPanel = memo(function TrafficPanel({ series, range, hasError
                 {!hasErrors ? "Needs a newer gateway" : peak ? <>Peak <span className="text-foreground">{formatNumber(peak.errors)}</span> at {peak.label} · {formatNumber(totalErrors)} total</> : `${formatNumber(totalErrors)} total`}
               </span>
             </div>
-            <div className="h-[72px]">
+            <div className="h-[72px]" onMouseEnter={() => setHovered("failed")} onMouseLeave={() => setHovered(null)}>
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={rows} syncId="overview-traffic" margin={{ top: 4, right: 4, left: 0, bottom: 0 }} barCategoryGap={2}>
                   <XAxis dataKey="label" tick={axisTick} axisLine={false} tickLine={false} minTickGap={48} height={20} />
                   <YAxis width={44} tick={false} axisLine={false} tickLine={false} allowDecimals={false} tickFormatter={compact} />
-                  <Tooltip cursor={barCursor} content={<TrafficTooltip measure={measure} range={range} split={split} />} />
+                  <Tooltip cursor={barCursor} content={<TrafficTooltip measure={measure} range={range} split={split} show={hovered === "failed"} />} />
                   <Bar dataKey="platform" name="Failed on the platform" stackId="failed" fill={seriesCurrent} isAnimationActive={false} minPointSize={0} />
                   <Bar dataKey="caller" name="Failed from callers" stackId="failed" fill={seriesCurrent} fillOpacity={CALLER_OPACITY} radius={[2, 2, 0, 0]} isAnimationActive={false} minPointSize={0} />
                 </BarChart>

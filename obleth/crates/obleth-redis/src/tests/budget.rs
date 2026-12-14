@@ -359,7 +359,7 @@ async fn leaked_reservation_expires_and_stops_blocking_the_scope() {
         .reserve_with_term(&scope, 0, 0, 1, Some(token_gate("l:0", 100)), 0.0)
         .await
         .unwrap();
-    assert!(matches!(out, ReserveOutcome::TermExhausted { .. }));
+    assert!(matches!(out, ReserveOutcome::TermHeld { .. }));
 
     expire_reservations_now(&store, &scope).await;
 
@@ -452,12 +452,19 @@ async fn term_reservation_counts_toward_the_cap() {
         .await
         .unwrap();
     assert!(matches!(out, ReserveOutcome::Reserved { .. }));
-    // 50 + 50 >= 100: rejected although only 50 is committed.
+    // 50 + 50 >= 100: rejected although only 50 is committed, and as held,
+    // since the budget itself is not spent.
     let out = store
         .reserve_with_term(&scope, 0, 0, 1, Some(token_gate("l:0", 100)), 0.0)
         .await
         .unwrap();
-    assert!(matches!(out, ReserveOutcome::TermExhausted { .. }));
+    assert_eq!(
+        out,
+        ReserveOutcome::TermHeld {
+            used_tokens: 50,
+            used_cost: 0.0
+        }
+    );
     let reserved_cost: f64 = reserved_field(&store, &scope, "cost")
         .await
         .unwrap()
@@ -620,9 +627,128 @@ async fn concurrent_reservations_at_cap_minus_one_admit_only_one() {
         .count();
     let rejected = outcomes
         .iter()
-        .filter(|o| matches!(o, ReserveOutcome::TermExhausted { .. }))
+        .filter(|o| matches!(o, ReserveOutcome::TermHeld { .. }))
         .count();
     assert_eq!((admitted, rejected), (1, 1), "{outcomes:?}");
+}
+
+/// A budget whose rest is held by requests in flight is told apart from a
+/// spent one: the first frees up when they finish, the second does not.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn a_held_budget_is_told_apart_from_a_spent_one() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let scope = Uuid::new_v4();
+    let reserve =
+        |tokens| store.reserve_with_term(&scope, 0, 0, tokens, Some(token_gate("l:0", 100)), 0.0);
+    assert!(matches!(
+        reserve(100).await.unwrap(),
+        ReserveOutcome::Reserved { .. }
+    ));
+    assert!(matches!(
+        reserve(1).await.unwrap(),
+        ReserveOutcome::TermHeld { .. }
+    ));
+    // The request in flight ends having used 30: 70 are free again.
+    store
+        .term_reconcile(&scope, "l:0", 100, 0.0, 30, 0.0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reserve(70).await.unwrap(),
+        ReserveOutcome::Reserved { .. }
+    ));
+    // That one uses all 70: the budget is spent, whatever is in flight.
+    store
+        .term_reconcile(&scope, "l:0", 70, 0.0, 70, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        reserve(1).await.unwrap(),
+        ReserveOutcome::TermExhausted {
+            used_tokens: 100,
+            used_cost: 0.0
+        }
+    );
+}
+
+/// A request can hold more against the term cap than it takes from the
+/// per-minute bucket: the bucket loses the estimate, the cap the hold, and
+/// settlement gives the hold back.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn a_hold_above_the_estimate_leaves_the_per_minute_bucket_alone() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let scope = Uuid::new_v4();
+    let reserve = || {
+        store.reserve_holding(
+            &scope,
+            1_000,
+            0,
+            600,
+            Some(token_gate("l:0", 20_000)),
+            8_300,
+            0.0,
+        )
+    };
+    assert_eq!(
+        reserve().await.unwrap(),
+        ReserveOutcome::Reserved { remaining: 400 }
+    );
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("8300")
+    );
+    store
+        .term_reconcile(&scope, "l:0", 8_300, 0.0, 450, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        term_field(&store, &scope, "tokens").await.as_deref(),
+        Some("450")
+    );
+}
+
+/// The measured case: 32 requests at once that named no output cap, on a key
+/// capped at 5,000 tokens. Each reserved about 600 and wrote far more, so all
+/// were admitted and the cap reached 379%. Holding the largest output an
+/// estimate assumes, the first holds the whole cap and the others wait for it.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn requests_in_parallel_without_an_output_cap_cannot_pass_a_cap_together() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let scope = Uuid::new_v4();
+    let outcomes = futures_util::future::join_all((0..32).map(|_| {
+        store.reserve_holding(
+            &scope,
+            0,
+            0,
+            600,
+            Some(token_gate("l:0", 5_000)),
+            8_280,
+            0.0,
+        )
+    }))
+    .await;
+    let admitted = outcomes
+        .iter()
+        .filter(|o| matches!(o, Ok(ReserveOutcome::Reserved { .. })))
+        .count();
+    let held = outcomes
+        .iter()
+        .filter(|o| matches!(o, Ok(ReserveOutcome::TermHeld { .. })))
+        .count();
+    assert_eq!((admitted, held), (1, 31), "{outcomes:?}");
 }
 
 /// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
@@ -692,4 +818,126 @@ async fn estimate_larger_than_capacity_is_admitted_against_a_full_bucket() {
         reserve(tenant, 150).await,
         ReserveOutcome::RateLimited { .. }
     ));
+}
+
+/// A commit named with an id is applied once however often it arrives: an
+/// answer that never came does not say whether Redis ran the command, so the
+/// gateway sends it again, and the budget must not count it twice.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn a_commit_sent_again_is_applied_once() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let scope = Uuid::new_v4();
+    store
+        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("l:0", 100)), 0.4)
+        .await
+        .unwrap();
+    let commit = Uuid::new_v4();
+    let send = || store.term_reconcile_once(&scope, "l:0", 40, 0.4, 30, 0.3, Some(&commit));
+    assert_eq!(send().await.unwrap(), (30, 0.3));
+    // The same commit again: nothing is released or added a second time.
+    assert_eq!(send().await.unwrap(), (30, 0.3));
+    assert_eq!(
+        term_field(&store, &scope, "tokens").await.as_deref(),
+        Some("30")
+    );
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("0")
+    );
+    // Another request's commit is its own.
+    let other = Uuid::new_v4();
+    assert_eq!(
+        store
+            .term_usage_add_once(&scope, "l:0", 5, 0.0, Some(&other))
+            .await
+            .unwrap()
+            .0,
+        35
+    );
+    assert_eq!(
+        store
+            .term_usage_add_once(&scope, "l:0", 5, 0.0, Some(&other))
+            .await
+            .unwrap()
+            .0,
+        35
+    );
+    // The marker lasts five minutes, longer than the gateway keeps trying.
+    let mut conn = store.conn.clone();
+    let ttl: i64 = conn
+        .pttl(RedisStore::term_commit_key(&scope, &commit))
+        .await
+        .unwrap();
+    assert!(ttl > 290_000 && ttl <= 300_000, "PTTL={ttl}");
+    // A commit without an id is added every time, as before.
+    store.term_usage_add(&scope, "l:0", 5, 0.0).await.unwrap();
+    assert_eq!(
+        store.term_usage_add(&scope, "l:0", 5, 0.0).await.unwrap().0,
+        45
+    );
+}
+
+/// A commit that fails while Redis cannot be reached is not lost: sent again
+/// once Redis is back, it lands, and only once.
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+#[tokio::test]
+async fn a_commit_that_failed_during_an_outage_lands_once_redis_is_back() {
+    let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+        eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let info = redis::Client::open(url.as_str())
+        .unwrap()
+        .get_connection_info()
+        .clone();
+    let redis::ConnectionAddr::Tcp(host, port) = info.addr.clone() else {
+        eprintln!("skipping: the relay needs a TCP Redis URL");
+        return;
+    };
+    let relay = Relay::start(format!("{host}:{port}")).await;
+    let mut relayed = info.clone();
+    relayed.addr = redis::ConnectionAddr::Tcp("127.0.0.1".into(), relay.port);
+    let client = redis::Client::open(relayed).unwrap();
+    let config = ConnectionManagerConfig::new()
+        .set_response_timeout(std::time::Duration::from_millis(250))
+        .set_connection_timeout(std::time::Duration::from_millis(500))
+        .set_number_of_retries(0);
+    let store = RedisStore {
+        conn: relayed_connection(&client, config).await,
+        client,
+    };
+    let scope = Uuid::new_v4();
+    store
+        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("l:0", 100)), 0.0)
+        .await
+        .unwrap();
+    let commit = Uuid::new_v4();
+    let send = || store.term_reconcile_once(&scope, "l:0", 40, 0.0, 30, 0.0, Some(&commit));
+
+    relay.down();
+    assert!(
+        send().await.is_err(),
+        "the commit must fail while Redis is away"
+    );
+
+    relay.up().await;
+    let landed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Ok(totals) = send().await {
+                return totals;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the commit lands once Redis is back");
+    assert_eq!(landed.0, 30);
+    assert_eq!(send().await.unwrap().0, 30);
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("0")
+    );
 }

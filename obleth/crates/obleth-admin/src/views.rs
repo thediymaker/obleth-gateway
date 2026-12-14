@@ -324,6 +324,10 @@ pub struct ModelEndpointView {
     /// using the `endpoints` source. `None` uses the model's
     /// `per_replica_max_in_flight`.
     pub max_in_flight: Option<i64>,
+    /// The provisioner registered it for a replica it launched.
+    pub launched: bool,
+    /// Tokens this endpoint holds, when that is less than the model's.
+    pub context_window: Option<i64>,
     pub health_status: String,
     pub consecutive_failures: i64,
     pub alert_state: String,
@@ -347,6 +351,8 @@ impl From<ModelEndpoint> for ModelEndpointView {
             weight,
             enabled,
             max_in_flight,
+            launched,
+            context_window,
             health_status,
             consecutive_failures,
             alert_state,
@@ -367,6 +373,8 @@ impl From<ModelEndpoint> for ModelEndpointView {
             weight,
             enabled,
             max_in_flight,
+            launched,
+            context_window,
             health_status,
             consecutive_failures,
             alert_state,
@@ -504,6 +512,8 @@ mod tests {
             weight: 100,
             enabled: true,
             max_in_flight: None,
+            launched: false,
+            context_window: None,
             health_status: "unknown".into(),
             consecutive_failures: 0,
             alert_state: "ok".into(),

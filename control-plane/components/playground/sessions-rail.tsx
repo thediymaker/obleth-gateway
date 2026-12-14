@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import type { PlaygroundSession } from "./playground";
 import { modeInfo, modelLabel } from "./ui";
-import { ago } from "@/lib/format";
+import { ago, plural } from "@/lib/format";
 import { SectionLabel } from "@/components/ui/section-label";
 
 const DAY = 86_400_000;
@@ -32,7 +32,7 @@ function subtitle(s: PlaygroundSession, now: number): string {
   else if (s.mode === "verdicts") detail = `${s.verdictQuestions?.length ?? 1} question${(s.verdictQuestions?.length ?? 1) === 1 ? "" : "s"}`;
   else {
     const lanes = (s.recipients ?? s.models.map((_, i) => i)).map((i) => s.models[i]).filter(Boolean);
-    detail = lanes.length > 1 ? `${lanes.length} models` : modelLabel(lanes[0] ?? "");
+    detail = lanes.length > 1 ? plural(lanes.length, "model") : modelLabel(lanes[0] ?? "");
   }
   return [s.launcher ? "New" : mode, detail, ago(s.updatedAt, now, { short: true })].filter(Boolean).join(" · ");
 }

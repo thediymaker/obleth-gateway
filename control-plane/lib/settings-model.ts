@@ -7,10 +7,11 @@ import type {
   KnowledgeSettingsView,
   ModelRoute,
   RouterReadinessView,
-  SlurmSettingsView,
+  SlurmClusters,
   SpeculationCategoryGate,
 } from "@/lib/obleth";
 import { boonsWaitingOnFunctionCalling } from "@/lib/boon-availability";
+import { plural } from "./format";
 
 /**
  * The Settings page's pure logic: its sections, the presets they offer, and
@@ -221,7 +222,7 @@ export function needsYou(input: {
   knowledge: KnowledgeSettingsView | null;
   models: ModelRoute[];
   readiness: RouterReadinessView | null;
-  slurm: SlurmSettingsView | null;
+  slurm: SlurmClusters | null;
   compressor: CompressorStatusView | null;
   router: AutoRouterSettingsView | null;
 }): Finding[] {
@@ -264,17 +265,13 @@ export function needsYou(input: {
   for (const f of input.readiness?.findings ?? []) {
     if (f.severity === "warn") out.push({ key: `router-${f.code}`, title: f.title, detail: f.detail, href: "#routing", action: "Routing" });
   }
-  if (input.slurm?.enabled && !input.slurm.provisioner_running) {
+  if (input.slurm?.clusters.some((c) => c.enabled) && !input.slurm.provisioner.running) {
     out.push({ key: "provisioner", title: "Slurm is on, but the provisioner isn't running", detail: "Nothing is launched or replaced until it checks in.", href: "/deployments?slurm=1", action: "Slurm connection" });
   }
   if (input.compressor?.configured && !input.compressor.reachable) {
     out.push({ key: "compressor", title: "The compressor service doesn't answer", detail: input.compressor.error ?? "Lossy compression scores sentences with the built-in heuristic instead.", href: "#about", action: "About" });
   }
   return out;
-}
-
-function plural(n: number, noun: string): string {
-  return `${n} ${noun}${n === 1 ? "" : "s"}`;
 }
 
 /** What a cache reconcile did, in a sentence. */
@@ -294,7 +291,7 @@ export function describeEnergyTest(result: EnergyTestResult): { ok: boolean; lin
       ? `${m.matched.length} of your models match a series, e.g. ${m.matched.slice(0, 3).map((x) => `${x.model} (${kw(x.watts)})`).join(", ")}.`
       : "None of your models match a series. The label has to carry a model's name, its Service, or its upstream model.");
     if (m.requests_in_progress !== undefined) {
-      lines.push(`The servers report ${Math.round(m.requests_in_progress)} requests in progress, from every client.`);
+      lines.push(`The servers report ${plural(Math.round(m.requests_in_progress), "request")} in progress, from every client.`);
     }
     if (m.unmatched_series.length) {
       const shown = m.unmatched_series.slice(0, 5).join(", ");
