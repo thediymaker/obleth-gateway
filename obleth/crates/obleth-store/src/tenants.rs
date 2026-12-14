@@ -11,7 +11,7 @@ pub struct TenantName {
     pub fairshare_group: String,
 }
 
-pub(crate) const TENANT_COLUMNS: &str = "id, name, fairshare_group, weight, tokens_per_minute, max_in_flight, description, organization, contact_email, status, timezone, active_from, active_until, weekly_windows, budget_tokens, budget_cost_usd, budget_period, budget_started_at, allowed_models, guardrails_policy, compression_policy, tracing_enabled, synthetic, created_at, updated_at";
+pub(crate) const TENANT_COLUMNS: &str = "id, name, fairshare_group, weight, tokens_per_minute, max_in_flight, description, organization, contact_email, status, timezone, active_from, active_until, weekly_windows, budget_tokens, budget_cost_usd, budget_period, budget_started_at, allowed_models, guardrails_policy, compression_policy, tracing_enabled, synthetic, kind, created_at, updated_at";
 
 pub(crate) fn tenant_from_row(row: &PgRow) -> Result<Tenant> {
     Ok(Tenant {
@@ -38,6 +38,7 @@ pub(crate) fn tenant_from_row(row: &PgRow) -> Result<Tenant> {
         guardrails_policy: guardrails_policy_from_row(row)?,
         compression_policy: compression_policy_from_row(row)?,
         synthetic: row.try_get("synthetic")?,
+        kind: row.try_get("kind")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
     })

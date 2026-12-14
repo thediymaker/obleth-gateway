@@ -13,7 +13,8 @@
 use crate::{cipher, Cipher, CryptoError, Result, Store, StoreError};
 use obleth_config::{
     ApiKeyBackup, AppSettingBackup, BackupData, FairshareGroupBackup, McpServerBackup, ModelBackup,
-    ModelEndpointBackup, RestoreCounts, RestoreReport, TenantBackup, WeeklyWindow,
+    ModelEndpointBackup, RestoreCounts, RestoreReport, TenantBackup, TenantMemberBackup,
+    WeeklyWindow,
 };
 use sqlx::postgres::PgRow;
 use sqlx::Row;
@@ -97,7 +98,7 @@ impl Store {
                     description, organization, contact_email, status, timezone, active_from,
                     active_until, weekly_windows, budget_tokens, budget_cost_usd, budget_period,
                     budget_started_at, allowed_models, guardrails_policy, compression_policy,
-                    tracing_enabled, synthetic, created_at
+                    tracing_enabled, synthetic, kind, created_at
              from tenants order by created_at",
         )
         .fetch_all(&self.pool)
@@ -112,7 +113,7 @@ impl Store {
                     disabled, created_at,
                     kind, identity_issuer, identity_subject, identity_claims,
                     weight, max_in_flight, end_user_fairshare, background, allowed_networks,
-                    allowed_countries
+                    allowed_countries, owner_issuer, owner_subject
              from api_keys order by created_at",
         )
         .fetch_all(&self.pool)
@@ -144,6 +145,8 @@ impl Store {
                 background: row.try_get("background").unwrap_or(false),
                 allowed_networks: row.try_get("allowed_networks")?,
                 allowed_countries: row.try_get("allowed_countries")?,
+                owner_issuer: row.try_get("owner_issuer")?,
+                owner_subject: row.try_get("owner_subject")?,
                 disabled: row.try_get("disabled")?,
                 created_at: row.try_get("created_at")?,
             })
@@ -255,12 +258,32 @@ impl Store {
             })
             .collect();
 
+        let tenant_members = sqlx::query(
+            "select tenant_id, issuer, subject, email, role, created_at
+             from tenant_members order by created_at, tenant_id, issuer, subject",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(TenantMemberBackup {
+                tenant_id: row.try_get("tenant_id")?,
+                issuer: row.try_get("issuer")?,
+                subject: row.try_get("subject")?,
+                email: row.try_get("email")?,
+                role: row.try_get("role")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
         Ok(BackupData {
             managed_models,
             recipes,
             fairshare_groups,
             tenants,
             api_keys,
+            tenant_members,
             models,
             model_endpoints,
             mcp_servers,
@@ -310,9 +333,9 @@ impl Store {
                         max_in_flight, description, organization, contact_email, status, timezone,
                         active_from, active_until, weekly_windows, budget_tokens, budget_cost_usd,
                         budget_period, budget_started_at, allowed_models, guardrails_policy,
-                        compression_policy, tracing_enabled, synthetic, created_at)
+                        compression_policy, tracing_enabled, synthetic, created_at, kind)
                  values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                        $17, $18, $19, $20, $21, $22, $23, $24)
+                        $17, $18, $19, $20, $21, $22, $23, $24, $25)
                  on conflict (id) do update set
                         name = excluded.name,
                         fairshare_group = excluded.fairshare_group,
@@ -336,6 +359,7 @@ impl Store {
                         compression_policy = excluded.compression_policy,
                         tracing_enabled = excluded.tracing_enabled,
                         synthetic = excluded.synthetic,
+                        kind = excluded.kind,
                         updated_at = now()
                  returning (xmax = 0) as inserted",
             )
@@ -363,6 +387,7 @@ impl Store {
             .bind(t.tracing_enabled)
             .bind(t.synthetic)
             .bind(t.created_at)
+            .bind(&t.kind)
             .fetch_one(&mut *tx)
             .await
             .map_err(restore_db_error)?;
@@ -400,9 +425,10 @@ impl Store {
                         budget_tokens, budget_cost_usd, budget_period, budget_started_at,
                         disabled, created_at, kind, identity_issuer, identity_subject,
                         identity_claims, weight, max_in_flight, end_user_fairshare,
-                        background, allowed_networks, allowed_countries)
+                        background, allowed_networks, allowed_countries, owner_issuer,
+                        owner_subject)
                  values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
-                         $17, $18, $19, $20, $21, $22)
+                         $17, $18, $19, $20, $21, $22, $23, $24)
                  on conflict (id) do update set
                         tenant_id = excluded.tenant_id,
                         name = excluded.name,
@@ -424,6 +450,8 @@ impl Store {
                         background = excluded.background,
                         allowed_networks = excluded.allowed_networks,
                         allowed_countries = excluded.allowed_countries,
+                        owner_issuer = excluded.owner_issuer,
+                        owner_subject = excluded.owner_subject,
                         updated_at = now()
                  returning (xmax = 0) as inserted",
             )
@@ -449,10 +477,33 @@ impl Store {
             .bind(k.background)
             .bind(&k.allowed_networks)
             .bind(&k.allowed_countries)
+            .bind(&k.owner_issuer)
+            .bind(&k.owner_subject)
             .fetch_one(&mut *tx)
             .await
             .map_err(restore_db_error)?;
             tally(&mut report.api_keys, &row)?;
+        }
+
+        for m in &data.tenant_members {
+            let row = sqlx::query(
+                "insert into tenant_members (tenant_id, issuer, subject, email, role, created_at)
+                 values ($1, $2, $3, $4, $5, $6)
+                 on conflict (tenant_id, issuer, subject) do update set
+                        email = excluded.email,
+                        role = excluded.role
+                 returning (xmax = 0) as inserted",
+            )
+            .bind(m.tenant_id)
+            .bind(&m.issuer)
+            .bind(&m.subject)
+            .bind(&m.email)
+            .bind(&m.role)
+            .bind(m.created_at)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(restore_db_error)?;
+            tally(&mut report.tenant_members, &row)?;
         }
 
         for m in &data.models {
@@ -928,6 +979,7 @@ fn tenant_backup_from_row(row: &PgRow) -> Result<TenantBackup> {
         compression_policy: crate::compression_policy_from_row(row)?,
         tracing_enabled: row.try_get("tracing_enabled")?,
         synthetic: row.try_get("synthetic")?,
+        kind: row.try_get("kind")?,
         created_at: row.try_get("created_at")?,
     })
 }
@@ -1078,6 +1130,104 @@ mod tests {
             Cipher::Disabled.decrypt(&key_check),
             Err(CryptoError::KeyMissing)
         ));
+    }
+
+    /// Who is in a tenant, who made a key and whether a tenant is personal
+    /// all come back from a backup; a file from before they existed loads.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn backup_carries_memberships_key_owners_and_tenant_kind() {
+        use crate::test_support::{serial, test_db_url, FixtureGuard};
+
+        let old: BackupData = serde_json::from_value(serde_json::json!({})).expect("empty loads");
+        assert!(old.tenant_members.is_empty());
+
+        let Some(url) = test_db_url() else {
+            return;
+        };
+        let _g = serial().lock().await;
+        let store = Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        let mut fixtures = FixtureGuard::new(&store);
+        let tenant = store
+            .create_tenant(&format!("t-{}", uuid::Uuid::new_v4()), 100, 0, None, None)
+            .await
+            .expect("create tenant");
+        fixtures.track_tenant(tenant.id);
+        store
+            .upsert_member(tenant.id, "iss", "s1", Some("a@x"), "manager")
+            .await
+            .expect("member");
+        let (owned, _) = store
+            .create_owned_key(tenant.id, "iss", "s1", "mine")
+            .await
+            .expect("owned key");
+        sqlx::query("update tenants set kind = 'personal' where id = $1")
+            .bind(tenant.id)
+            .execute(store.pool())
+            .await
+            .expect("kind");
+
+        let all = store.export_backup_data().await.expect("export");
+        let data = BackupData {
+            fairshare_groups: all.fairshare_groups.clone(),
+            tenants: all
+                .tenants
+                .iter()
+                .filter(|t| t.id == tenant.id)
+                .cloned()
+                .collect(),
+            api_keys: all
+                .api_keys
+                .iter()
+                .filter(|k| k.tenant_id == tenant.id)
+                .cloned()
+                .collect(),
+            tenant_members: all
+                .tenant_members
+                .iter()
+                .filter(|m| m.tenant_id == tenant.id)
+                .cloned()
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(data.tenants[0].kind, "personal");
+        assert_eq!(data.api_keys[0].owner_subject.as_deref(), Some("s1"));
+        assert_eq!(data.tenant_members.len(), 1);
+
+        // Gone with the tenant, back with the restore.
+        store.delete_tenant(tenant.id).await.expect("delete");
+        assert!(store
+            .list_members(tenant.id)
+            .await
+            .expect("list")
+            .is_empty());
+        let report = store.restore_backup_data(&data).await.expect("restore");
+        assert_eq!(report.tenant_members.inserted, 1);
+        assert_eq!(
+            store.get_tenant(tenant.id).await.expect("tenant").kind,
+            "personal"
+        );
+        let members = store.list_members(tenant.id).await.expect("members");
+        assert_eq!(
+            (
+                members[0].subject.as_str(),
+                members[0].role.as_str(),
+                members[0].email.as_deref()
+            ),
+            ("s1", "manager", Some("a@x"))
+        );
+        let keys = store
+            .list_owned_keys(tenant.id, Some(("iss", "s1")))
+            .await
+            .expect("owned keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].key.id, owned.key.id);
+        // A second restore changes nothing and counts the row as updated.
+        let again = store.restore_backup_data(&data).await.expect("restore 2");
+        assert_eq!(
+            (again.tenant_members.inserted, again.tenant_members.updated),
+            (0, 1)
+        );
     }
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` points at a

@@ -43,7 +43,7 @@ use obleth_config::{
     ManifestEndpoint, ManifestModel, McpServerBackup, ModelBackup, ModelEndpointBackup,
     ModelHealthCheck, ModelHealthDetail, ModelHealthSummary, ModelImportEntry, ModelImportReport,
     ModelManifest, ModelReplica, ModelVariant, RestoreCounts, RestoreReport, Tenant, TenantBackup,
-    WeeklyWindow,
+    TenantMemberBackup, WeeklyWindow,
 };
 
 #[derive(OpenApi)]
@@ -155,6 +155,7 @@ use obleth_config::{
         crate::members::delete_member,
         crate::members::list_owned_keys,
         crate::members::create_owned_key,
+        crate::members::all_members,
         crate::members::member_counts,
         crate::identities::provision_identity,
         crate::identities::identities_by_email,
@@ -472,6 +473,7 @@ use obleth_config::{
         BackupData,
         FairshareGroupBackup,
         TenantBackup,
+        TenantMemberBackup,
         ApiKeyBackup,
         ModelBackup,
         ModelEndpointBackup,

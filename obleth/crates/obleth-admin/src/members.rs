@@ -120,7 +120,10 @@ pub(crate) async fn put_member(
         ("issuer" = String, Query, description = "Member issuer"),
         ("subject" = String, Query, description = "Member subject"),
     ),
-    responses((status = 204), (status = 403), (status = 404), (status = 502))
+    responses(
+        (status = 204, description = "Removed; the keys the member made in this tenant are turned off, not deleted"),
+        (status = 403), (status = 404), (status = 502)
+    )
 )]
 pub(crate) async fn delete_member(
     State(state): State<AdminState>,
@@ -140,7 +143,7 @@ pub(crate) async fn delete_member(
     require_identity(&issuer, &subject)?;
     let hashes = state.store.remove_member(id, &issuer, &subject).await?;
     let evicted = evict_keys(&state, &hashes, "the member's keys").await;
-    // Audited before an eviction failure is reported: the rows are gone.
+    // Audited before an eviction failure is reported: the member is removed.
     state
         .store
         .record_audit(
@@ -150,7 +153,7 @@ pub(crate) async fn delete_member(
             &id.to_string(),
             serde_json::json!({
                 "issuer": issuer, "subject": subject,
-                "keys_deleted": hashes.len(), "cache_evicted": evicted.is_ok(),
+                "keys_disabled": hashes.len(), "cache_evicted": evicted.is_ok(),
             }),
         )
         .await?;
@@ -225,6 +228,14 @@ pub(crate) async fn create_owned_key(
         push_key(&state, &hash, &resolved).await?;
     }
     Ok(Json(CreatedOwnedKey { key, secret }))
+}
+
+#[utoipa::path(
+    get, path = "/api/v1/members", tag = "members",
+    responses((status = 200, description = "Every membership, in every tenant"))
+)]
+pub(crate) async fn all_members(State(state): State<AdminState>) -> Result<Json<Vec<Member>>> {
+    Ok(Json(state.store.all_members().await?))
 }
 
 #[utoipa::path(
@@ -353,6 +364,13 @@ mod tests {
             .unwrap()
             .iter()
             .any(|p| p["tenant_id"] == t.id.to_string() && p["members"] == 1));
+        let (s, b) = send(&app, "GET", "/api/v1/members", None, true).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(b.as_array().unwrap().iter().any(|p| {
+            p["tenant_id"] == t.id.to_string() && p["subject"] == "s1" && p["role"] == "member"
+        }));
+        let (s, _) = send(&app, "GET", "/api/v1/members", None, false).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
 
         let (s, _) = send(
             &app,
@@ -373,7 +391,17 @@ mod tests {
             true,
         )
         .await;
-        assert_eq!((s, b), (StatusCode::OK, serde_json::json!([])));
+        // The key is kept and turned off, not deleted.
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(b.as_array().map(|a| a.len()), Some(1), "{b}");
+        assert_eq!(b[0]["disabled"], true);
+        let (s, b) = send(&app, "GET", "/api/v1/members", None, true).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(!b
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["tenant_id"] == t.id.to_string()));
 
         // reserved control-plane tenant: 403 on every write
         let cp = format!("/api/v1/tenants/{}", Store::CONTROL_PLANE_TENANT_ID);

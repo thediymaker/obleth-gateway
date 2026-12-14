@@ -673,6 +673,7 @@ pub fn router(state: AdminState) -> Router {
             "/api/v1/tenants/:id/owned-keys",
             get(members::list_owned_keys).post(members::create_owned_key),
         )
+        .route("/api/v1/members", get(members::all_members))
         .route("/api/v1/member-counts", get(members::member_counts))
         .route(
             "/api/v1/identities",

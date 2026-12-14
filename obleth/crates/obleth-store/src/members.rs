@@ -125,8 +125,21 @@ impl Store {
             .collect())
     }
 
-    /// Remove a member and delete their owned keys in this tenant, in one
-    /// transaction. Returns the hashes of the deleted keys (for cache eviction).
+    /// Every membership, for a view of who is in which tenant.
+    pub async fn all_members(&self) -> Result<Vec<Member>> {
+        let rows = sqlx::query(
+            "select tenant_id, issuer, subject, email, role, created_at from tenant_members \
+             order by tenant_id, created_at, subject",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(member_from_row).collect())
+    }
+
+    /// Remove a member and turn off the keys they made in this tenant, in one
+    /// transaction. The keys stay listed, so usage recorded against them keeps
+    /// its name, and an administrator can turn one back on. Returns the hashes
+    /// of the keys turned off (for cache eviction).
     pub async fn remove_member(
         &self,
         tenant_id: Uuid,
@@ -147,7 +160,8 @@ impl Store {
             return Err(StoreError::Protected("cannot remove the owner".into()));
         }
         let hashes: Vec<String> = sqlx::query_scalar(
-            "delete from api_keys where tenant_id=$1 and owner_issuer=$2 and owner_subject=$3 \
+            "update api_keys set disabled = true, updated_at = now() \
+             where tenant_id=$1 and owner_issuer=$2 and owner_subject=$3 and not disabled \
              returning key_hash",
         )
         .bind(tenant_id)
@@ -223,14 +237,48 @@ mod tests {
             store.remove_member(t.id, "iss", "s1").await.unwrap().len(),
             1
         );
-        let left: i64 = sqlx::query_scalar(
-            "select count(*) from api_keys where tenant_id=$1 and owner_subject='s9'",
+        // The member's key is kept and turned off; another member's key is untouched.
+        let keys: Vec<(String, bool)> = sqlx::query_as(
+            "select owner_subject, disabled from api_keys where tenant_id=$1 order by owner_subject",
+        )
+        .bind(t.id)
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            keys,
+            vec![("s1".to_string(), true), ("s9".to_string(), false)]
+        );
+        assert!(store
+            .all_members()
+            .await
+            .unwrap()
+            .iter()
+            .all(|m| !(m.tenant_id == t.id && m.subject == "s1")));
+        // Added again, the person's old keys stay off: nothing comes back on by itself.
+        store
+            .upsert_member(t.id, "iss", "s1", None, "member")
+            .await
+            .unwrap();
+        assert!(store
+            .all_members()
+            .await
+            .unwrap()
+            .iter()
+            .any(|m| m.tenant_id == t.id && m.subject == "s1"));
+        let still_off: bool = sqlx::query_scalar(
+            "select disabled from api_keys where tenant_id=$1 and owner_subject='s1'",
         )
         .bind(t.id)
         .fetch_one(store.pool())
         .await
         .unwrap();
-        assert_eq!(left, 1);
+        assert!(still_off);
+        assert!(store
+            .remove_member(t.id, "iss", "s1")
+            .await
+            .unwrap()
+            .is_empty());
         assert!(store
             .member_role(t.id, "iss", "s1")
             .await

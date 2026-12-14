@@ -145,6 +145,11 @@ pub struct Tenant {
     /// exclude.
     #[serde(default)]
     pub synthetic: bool,
+    /// `standard`, or `personal` for the tenant made for one identity when
+    /// its issuer's tenant template names a tenant per person. A personal
+    /// tenant has one owner and takes no other members.
+    #[serde(default = "default_tenant_kind")]
+    pub kind: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
@@ -158,6 +163,15 @@ pub const BATCH_REQUEST_TYPE: &str = "batch";
 
 pub fn default_tenant_status() -> String {
     "active".to_string()
+}
+
+/// `Tenant::kind` of a tenant an administrator makes.
+pub const TENANT_KIND_STANDARD: &str = "standard";
+/// `Tenant::kind` of a tenant made for one identity.
+pub const TENANT_KIND_PERSONAL: &str = "personal";
+
+pub fn default_tenant_kind() -> String {
+    TENANT_KIND_STANDARD.to_string()
 }
 
 /// Default tenant timezone used when deserializing legacy records.

@@ -19,6 +19,12 @@ pub(crate) struct ProvisionIdentityBody {
     email: String,
     #[serde(default)]
     rehome: bool,
+    /// Do nothing unless the issuer's tenant template names a tenant per
+    /// person: the answer is 409 and no key or tenant is written. For a
+    /// caller that only wants a personal tenant, such as a dashboard sign-in,
+    /// which must not put the person into a tenant shared by an issuer.
+    #[serde(default)]
+    personal_only: bool,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -48,7 +54,8 @@ pub(crate) struct MembershipQuery {
     request_body = ProvisionIdentityBody,
     responses(
         (status = 200, body = ProvisionedIdentityOut),
-        (status = 400, description = "Missing subject or email, or unknown issuer")
+        (status = 400, description = "Missing subject or email, or unknown issuer"),
+        (status = 409, description = "`personal_only` was set and the issuer's tenant template is shared")
     )
 )]
 pub(crate) async fn provision_identity(
@@ -73,6 +80,11 @@ pub(crate) async fn provision_identity(
     let tenant_name = render_identity_tenant(&cfg.tenant, subject, &claims)
         .map_err(|e| AdminError::BadRequest(e.to_string()))?;
     let personal = is_personal_template(&cfg.tenant);
+    if body.personal_only && !personal {
+        return Err(AdminError::Conflict(
+            "the issuer's tenant template does not name a tenant per person".into(),
+        ));
+    }
     let provisioned = state
         .store
         .provision_identity_key_with(
@@ -325,6 +337,52 @@ mod tests {
         assert_eq!(j[0]["role"], "owner");
         assert_eq!(j[0]["kind"], "personal");
 
+        store.delete_tenant(tenant_id).await.ok();
+    }
+
+    /// `personal_only` writes nothing when the issuer's template is one
+    /// shared tenant, and provisions as usual when it names one per person.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn personal_only_refuses_a_shared_template() {
+        let _g = serial().lock().await;
+        let shared_name = format!("shared-{}", Uuid::new_v4());
+        let mut shared = issuer_cfg();
+        shared.issuer = "https://shared.example".into();
+        shared.tenant = shared_name.clone();
+        let Some((app, store, _redis)) = app_with_issuers(vec![issuer_cfg(), shared]).await else {
+            return;
+        };
+        let sub = format!("s-{}", Uuid::new_v4());
+        let body = |iss: &str| {
+            serde_json::json!({
+                "issuer": iss, "subject": sub, "email": format!("{sub}@x"), "personal_only": true,
+            })
+        };
+        let (st, j) = call(
+            &app,
+            "POST",
+            "/api/v1/identities",
+            Some(body("https://shared.example")),
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{j}");
+        assert!(store.tenant_by_name(&shared_name).await.unwrap().is_none());
+        let hash = obleth_config::identity_key_hash("https://shared.example", &sub);
+        assert!(store.resolved_key_by_hash(&hash).await.unwrap().is_none());
+
+        let (st, j) = call(
+            &app,
+            "POST",
+            "/api/v1/identities",
+            Some(body("https://iss.example")),
+            true,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{j}");
+        assert_eq!(j["tenant_name"], format!("u-{sub}"));
+        let tenant_id: Uuid = j["tenant_id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(store.get_tenant(tenant_id).await.unwrap().kind, "personal");
         store.delete_tenant(tenant_id).await.ok();
     }
 

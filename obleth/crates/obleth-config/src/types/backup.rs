@@ -57,6 +57,10 @@ pub struct BackupData {
     pub api_keys: Vec<ApiKeyBackup>,
     #[serde(default)]
     pub models: Vec<ModelBackup>,
+    /// Who belongs to which tenant. After `api_keys` in the file, restored
+    /// after tenants. Absent in backups taken before memberships existed.
+    #[serde(default)]
+    pub tenant_members: Vec<TenantMemberBackup>,
     #[serde(default)]
     pub model_endpoints: Vec<ModelEndpointBackup>,
     #[serde(default)]
@@ -219,6 +223,23 @@ pub struct TenantBackup {
     pub tracing_enabled: bool,
     #[serde(default)]
     pub synthetic: bool,
+    /// See `Tenant::kind`. A backup taken before the column existed restores
+    /// its tenants as `standard`.
+    #[serde(default = "default_tenant_kind")]
+    pub kind: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One row of `tenant_members`: an identity's role in a tenant.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TenantMemberBackup {
+    pub tenant_id: Uuid,
+    pub issuer: String,
+    pub subject: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    /// `owner`, `manager` or `member`.
+    pub role: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -281,6 +302,13 @@ pub struct ApiKeyBackup {
     /// before the column existed.
     #[serde(default)]
     pub allowed_countries: Vec<String>,
+    /// The member who made the key (issuer and subject), when one did. Absent
+    /// for keys an administrator made and in backups taken before owners
+    /// existed.
+    #[serde(default)]
+    pub owner_issuer: Option<String>,
+    #[serde(default)]
+    pub owner_subject: Option<String>,
     pub disabled: bool,
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -489,6 +517,8 @@ pub struct RestoreReport {
     pub fairshare_groups: RestoreCounts,
     pub tenants: RestoreCounts,
     pub api_keys: RestoreCounts,
+    #[serde(default)]
+    pub tenant_members: RestoreCounts,
     pub models: RestoreCounts,
     pub model_endpoints: RestoreCounts,
     pub mcp_servers: RestoreCounts,
