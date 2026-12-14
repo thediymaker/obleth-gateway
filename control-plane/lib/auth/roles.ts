@@ -11,9 +11,3 @@ export async function requireUser(): Promise<SessionUser> {
   if (!s || s.status !== "active") throw new Error("Unauthorized");
   return s;
 }
-
-export async function requireTenant(): Promise<string> {
-  const s = await requireUser();
-  if (!s.tenantId) throw new Error("No tenant assigned to this user");
-  return s.tenantId;
-}

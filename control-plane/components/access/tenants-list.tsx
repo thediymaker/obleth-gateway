@@ -78,6 +78,7 @@ const TenantListRow = memo(function TenantListRow({ row: r, monthSpend, onOpen }
     >
       <span className="flex min-w-0 flex-col">
         <Link href={href} className="truncate font-medium text-foreground hover:underline">{t.name}</Link>
+        {t.kind === "personal" && <span className="shrink-0 text-[11.5px] text-muted-foreground">personal</span>}
         <span className="truncate text-[11.5px] text-muted-foreground">{t.organization || t.description || t.contact_email || " "}</span>
       </span>
       <span className="inline-flex items-center gap-2"><StatusDot glyph={tenantGlyph(t.status)} />{TENANT_STATUS_LABEL[t.status] ?? t.status}</span>
@@ -106,6 +107,7 @@ export function TenantsList({
   tenants,
   keyCounts,
   users,
+  inTenants,
   usage24h,
   budgets,
   monthSpend,
@@ -114,6 +116,8 @@ export function TenantsList({
   /** Keys per tenant, counted on the server. */
   keyCounts: KeyCounts;
   users: AdminUser[];
+  /** One entry per person per tenant they are in. Absent: counted from the accounts' links. */
+  inTenants?: { tenantId: string }[];
   usage24h: UsageAgg[];
   budgets: BudgetUsage[];
   /** Spend this calendar month, by tenant id. */
@@ -128,7 +132,7 @@ export function TenantsList({
   const [sort, setSort] = useState<TenantSort>("requests");
   const [adding, setAdding] = useState(false);
 
-  const rows = useMemo(() => buildTenantRows(tenants, keyCounts, users, usage24h, budgets, fairshare.data), [tenants, keyCounts, users, usage24h, budgets, fairshare.data]);
+  const rows = useMemo(() => buildTenantRows(tenants, keyCounts, inTenants ?? users, usage24h, budgets, fairshare.data), [tenants, keyCounts, inTenants, users, usage24h, budgets, fairshare.data]);
   // The search box stays responsive; the rows catch up when typing pauses.
   const applied = useDeferredValue(query);
   const shown = useMemo(() => sortTenants(filterTenants(rows, { query: applied, status, group, has }), sort), [rows, applied, status, group, has, sort]);

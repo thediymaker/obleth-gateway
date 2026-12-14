@@ -28,6 +28,12 @@ export interface CompressionPolicy {
 
 export interface Tenant {
   id: string;
+  /**
+   * `personal` for the tenant made for one person at sign-in, which has one
+   * owner and takes no other members. Optional so data from an older gateway
+   * still reads (as `standard`).
+   */
+  kind?: "standard" | "personal";
   name: string;
   fairshare_group: string;
   weight: number;

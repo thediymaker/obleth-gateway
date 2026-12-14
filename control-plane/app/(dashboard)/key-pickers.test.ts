@@ -7,6 +7,8 @@ const listKeyFields = vi.fn(async () => []);
 const listKeys = vi.fn(async () => []);
 vi.mock("@/lib/auth/roles", () => ({ requireAdmin: vi.fn(async () => ({ email: "admin@example.edu" })) }));
 vi.mock("@/lib/auth/users", () => ({ listUsers: vi.fn(async () => []) }));
+vi.mock("@/lib/auth/personal", () => ({ memberIdentities: vi.fn(async () => new Map()) }));
+vi.mock("@/lib/obleth-accounts", () => ({ accounts: { allMembers: vi.fn(async () => []) } }));
 vi.mock("@/lib/obleth", () => ({
   KEY_REJECTION_ROWS: 100,
   obleth: new Proxy({} as Record<string, unknown>, {

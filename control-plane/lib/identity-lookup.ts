@@ -1,46 +1,44 @@
 import { getDb } from "@/lib/db";
-import { accounts } from "@/lib/obleth-accounts";
-import { ensurePersonalTenant, userIdentity } from "@/lib/auth/personal";
+import { memberIdentity, type Identity } from "@/lib/auth/personal";
 
-export const UNKNOWN_EMAIL = "User must sign in once first";
-export const MULTIPLE_IDENTITIES = "Email matches multiple identities";
-export const PROVISION_FAILED = "Could not provision the user's identity";
+export const UNKNOWN_EMAIL = "Nobody with that email has signed in here yet. They need to sign in once first.";
+export const MULTIPLE_ACCOUNTS = "More than one account has that email. Add the person from the Users page.";
+export const NO_IDENTITY = "That account's sign-in provider is no longer set up here.";
 
-export type ResolvedIdentity = { issuer: string; subject: string; email: string };
+export type ResolvedIdentity = Identity & { userId: string; email: string };
 export type IdentityResult = { ok: true; identity: ResolvedIdentity } | { ok: false; error: string };
 
 export interface IdentityLookupDeps {
-  identitiesByEmail: (email: string) => Promise<Array<{ issuer: string; subject: string; email?: string | null }>>;
-  dashboardUserId: (email: string) => Promise<string | null>;
-  userIdentity: (userId: string) => Promise<{ issuer: string; subject: string } | null>;
-  ensurePersonalTenant: (userId: string) => Promise<string | null>;
+  usersByEmail: (email: string) => Promise<Array<{ id: string; email: string }>>;
+  memberIdentity: (userId: string) => Promise<Identity | null>;
 }
 
 const defaultDeps: IdentityLookupDeps = {
-  identitiesByEmail: (email) => accounts.identitiesByEmail(email),
-  dashboardUserId: async (email) => {
-    const { rows } = await getDb().query('select id from "user" where lower(email) = $1 limit 2', [email.toLowerCase()]);
-    return rows.length === 1 ? rows[0].id : null;
+  usersByEmail: async (email) => {
+    const { rows } = await getDb().query('select id, email from "user" where lower(email) = $1 limit 2', [email.toLowerCase()]);
+    return rows;
   },
-  userIdentity: (userId) => userIdentity(userId),
-  ensurePersonalTenant: (userId) => ensurePersonalTenant(userId),
+  memberIdentity: (userId) => memberIdentity(userId),
 };
 
 /**
- * Resolve an email to a gateway identity. Falls back to a dashboard OIDC user
- * that signed in before the upgrade and has no identity yet: provisions it.
+ * The identity of the one account here with this email. Accounts are the
+ * dashboard's own, so this needs nothing from the gateway and finds a person
+ * however they sign in. Two accounts can share an address (sign-ins are never
+ * joined by email); then the caller has to say which, by account.
  */
-export async function resolveIdentityByEmail(
-  email: string,
-  deps: IdentityLookupDeps = defaultDeps,
-): Promise<IdentityResult> {
-  const known = await deps.identitiesByEmail(email);
-  if (known.length > 1) return { ok: false, error: MULTIPLE_IDENTITIES };
-  if (known.length === 1) return { ok: true, identity: { issuer: known[0].issuer, subject: known[0].subject, email } };
+export async function resolveIdentityByEmail(email: string, deps: IdentityLookupDeps = defaultDeps): Promise<IdentityResult> {
+  const users = await deps.usersByEmail(email.trim());
+  if (users.length === 0) return { ok: false, error: UNKNOWN_EMAIL };
+  if (users.length > 1) return { ok: false, error: MULTIPLE_ACCOUNTS };
+  return resolveIdentityOfUser(users[0], deps);
+}
 
-  const userId = await deps.dashboardUserId(email);
-  const ident = userId ? await deps.userIdentity(userId) : null;
-  if (!userId || !ident) return { ok: false, error: UNKNOWN_EMAIL };
-  if (!(await deps.ensurePersonalTenant(userId))) return { ok: false, error: PROVISION_FAILED };
-  return { ok: true, identity: { ...ident, email } };
+export async function resolveIdentityOfUser(
+  user: { id: string; email: string },
+  deps: Pick<IdentityLookupDeps, "memberIdentity"> = defaultDeps,
+): Promise<IdentityResult> {
+  const identity = await deps.memberIdentity(user.id);
+  if (!identity) return { ok: false, error: NO_IDENTITY };
+  return { ok: true, identity: { ...identity, userId: user.id, email: user.email } };
 }

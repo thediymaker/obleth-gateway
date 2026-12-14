@@ -2,19 +2,24 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 import {
   BarChart3,
   Boxes,
+  Check,
   ChevronDown,
+  ChevronsUpDown,
   ExternalLink,
   KeyRound,
   LogOut,
   PanelLeftClose,
   PanelLeftOpen,
+  Users,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { selectPortalTenant } from "@/app/actions/portal";
 import { authClient } from "@/lib/auth/client";
+import { LEVEL_LABEL, type Level } from "@/lib/people";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -30,11 +35,62 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 
 const SIDEBAR_STORAGE_KEY = "obleth-portal-sidebar-collapsed";
 
-const nav = [
+const baseNav = [
   { href: "/portal/models", label: "Models", icon: Boxes },
   { href: "/portal/keys", label: "Keys", icon: KeyRound },
   { href: "/portal/usage", label: "Usage", icon: BarChart3 },
 ];
+const peopleNav = { href: "/portal/people", label: "People", icon: Users };
+
+export interface ShellTenant {
+  id: string;
+  name: string;
+  level: Level;
+  personal: boolean;
+}
+
+/** What a person is in a tenant, as the portal says it. A linked account reads as it always has: no label. */
+function levelText(t: ShellTenant): string {
+  if (t.personal) return "Personal";
+  return t.level === "linked" ? "" : LEVEL_LABEL[t.level];
+}
+
+/** The tenant the portal is showing; with more than one, a menu to show another. */
+function TenantSwitcher({ tenant, tenants, onPick, pending }: { tenant: ShellTenant; tenants: ShellTenant[]; onPick: (id: string) => void; pending: boolean }) {
+  const label = levelText(tenant);
+  const name = (
+    <span className="flex min-w-0 flex-col text-left">
+      <span className="truncate text-sm font-medium" title={tenant.name}>{tenant.name}</span>
+      {label && <span className="truncate text-[11px] text-muted-foreground">{label}</span>}
+    </span>
+  );
+  if (tenants.length < 2) return <div className="mt-1">{name}</div>;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <button
+          type="button"
+          disabled={pending}
+          aria-label={`Tenant: ${tenant.name}. Show another tenant`}
+          className="mt-1 flex w-full items-center justify-between gap-2 rounded-md border border-border px-2 py-1.5 hover:bg-accent disabled:opacity-60"
+        >
+          {name}
+          <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 opacity-60" aria-hidden />
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-80 w-64 overflow-y-auto">
+        <DropdownMenuLabel className="text-xs font-normal text-muted-foreground">Your tenants</DropdownMenuLabel>
+        {tenants.map((t) => (
+          <DropdownMenuItem key={t.id} onSelect={() => { if (t.id !== tenant.id) onPick(t.id); }} className="gap-2">
+            <Check className={cn("h-3.5 w-3.5 shrink-0", t.id === tenant.id ? "opacity-100" : "opacity-0")} aria-hidden />
+            <span className="min-w-0 flex-1 truncate">{t.name}</span>
+            <span className="shrink-0 text-[11px] text-muted-foreground">{levelText(t)}</span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
 
 function userInitials(name: string) {
   const parts = name.trim().split(/[\s._-]+/).filter(Boolean);
@@ -84,18 +140,39 @@ function NavItem({
 export function PortalShell({
   children,
   username,
-  tenantName,
+  tenant,
+  tenants,
   role,
   version,
 }: {
   children: React.ReactNode;
   username: string;
-  tenantName: string;
+  /** The tenant the portal is showing. */
+  tenant: ShellTenant;
+  /** Every tenant the person is in. */
+  tenants: ShellTenant[];
   role: "admin" | "user";
   version: string;
 }) {
   const pathname = usePathname();
   const router = useRouter();
+  const [switching, startSwitch] = useTransition();
+  const tenantName = tenant.name;
+  // A manager of a shared tenant sees who is in it.
+  const nav = useMemo(
+    () => (tenant.level === "manager" && !tenant.personal ? [...baseNav, peopleNav] : baseNav),
+    [tenant.level, tenant.personal],
+  );
+
+  function pickTenant(id: string) {
+    startSwitch(async () => {
+      const res = await selectPortalTenant(id);
+      if (!res.ok) return;
+      // The People page belongs to one tenant; the others carry over.
+      if (pathname.startsWith("/portal/people")) router.push("/portal/keys");
+      router.refresh();
+    });
+  }
   const [collapsed, setCollapsed] = useState(false);
   const [hydrated, setHydrated] = useState(false);
 
@@ -126,7 +203,7 @@ export function PortalShell({
   const pageTitle = useMemo(() => {
     const match = nav.find(({ href }) => pathname.startsWith(href));
     return match?.label ?? "Portal";
-  }, [pathname]);
+  }, [nav, pathname]);
 
   const initials = userInitials(username);
   const sidebarCollapsed = hydrated && collapsed;
@@ -173,9 +250,7 @@ export function PortalShell({
               <p className="truncate text-[10px] uppercase tracking-wider text-muted-foreground">
                 Tenant
               </p>
-              <p className="mt-1 truncate text-sm font-medium" title={tenantName}>
-                {tenantName}
-              </p>
+              <TenantSwitcher tenant={tenant} tenants={tenants} onPick={pickTenant} pending={switching} />
             </div>
           )}
         </aside>
@@ -248,7 +323,12 @@ export function PortalShell({
             </DropdownMenu>
           </header>
 
-          <nav className="grid grid-cols-3 gap-1 border-b border-border bg-card/35 p-2 sm:hidden">
+          {tenants.length > 1 && (
+            <div className="border-b border-border px-3 pb-2 pt-1 sm:hidden">
+              <TenantSwitcher tenant={tenant} tenants={tenants} onPick={pickTenant} pending={switching} />
+            </div>
+          )}
+          <nav className={cn("grid gap-1 border-b border-border bg-card/35 p-2 sm:hidden", nav.length > 3 ? "grid-cols-4" : "grid-cols-3")}>
             {nav.map(({ href, label, icon: Icon }) => {
               const active = pathname.startsWith(href);
               return (

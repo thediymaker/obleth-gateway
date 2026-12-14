@@ -66,17 +66,42 @@ async function guardedUserWrite(
   }
 }
 
-export async function assignUser(
-  id: string,
-  role: "admin" | "user",
-  tenantId: string | null,
-): Promise<UserChangeResult> {
+/**
+ * Give a user a role and approve them. Which tenants they are in is kept
+ * apart (lib/memberships.ts): the link in "tenantId" is left as it is.
+ */
+export async function assignUser(id: string, role: "admin" | "user"): Promise<UserChangeResult> {
   return guardedUserWrite(id, role !== "admin", (client) =>
-    client.query(
-      `update "user" set role = $1, "tenantId" = $2, status = 'active', "updatedAt" = now() where id = $3`,
-      [role, tenantId, id],
-    ),
+    client.query(`update "user" set role = $1, status = 'active', "updatedAt" = now() where id = $2`, [role, id]),
   );
+}
+
+/** One account's email and the tenant it is linked to. */
+export async function getUserLink(id: string): Promise<{ id: string; email: string; tenantId: string | null } | null> {
+  const { rows } = await getDb().query(`select id, email, "tenantId" as "tenantId" from "user" where id = $1`, [id]);
+  return rows[0] ?? null;
+}
+
+/** The accounts linked to a tenant the old way. */
+export async function linkedUsers(tenantId: string): Promise<Array<{ id: string; email: string; tenantId: string }>> {
+  const { rows } = await getDb().query(
+    `select id, email, "tenantId" as "tenantId" from "user" where "tenantId" = $1 order by email`,
+    [tenantId],
+  );
+  return rows;
+}
+
+/**
+ * Take away an account's link to this tenant, and only this one: a link that
+ * has moved on since the caller looked is left alone. Answers whether there
+ * was one.
+ */
+export async function clearLink(userId: string, tenantId: string): Promise<boolean> {
+  const res = await getDb().query(
+    `update "user" set "tenantId" = null, "updatedAt" = now() where id = $1 and "tenantId" = $2`,
+    [userId, tenantId],
+  );
+  return (res.rowCount ?? 0) > 0;
 }
 
 export async function setUserStatus(

@@ -1,50 +1,34 @@
 import { describe, expect, it, vi } from "vitest";
-import { resolveIdentityByEmail, type IdentityLookupDeps } from "./identity-lookup";
+import { MULTIPLE_ACCOUNTS, NO_IDENTITY, UNKNOWN_EMAIL, resolveIdentityByEmail, type IdentityLookupDeps } from "./identity-lookup";
 
-function deps(o: Partial<IdentityLookupDeps> = {}): IdentityLookupDeps {
+const WHO = { issuer: "https://idp.example", subject: "s1" };
+
+function deps(over: Partial<IdentityLookupDeps> = {}): IdentityLookupDeps {
   return {
-    identitiesByEmail: vi.fn(async () => []),
-    dashboardUserId: vi.fn(async () => null),
-    userIdentity: vi.fn(async () => null),
-    ensurePersonalTenant: vi.fn(async () => "t1"),
-    ...o,
+    usersByEmail: vi.fn(async () => [{ id: "u1", email: "a@x" }]),
+    memberIdentity: vi.fn(async () => WHO),
+    ...over,
   };
 }
 
 describe("resolveIdentityByEmail", () => {
-  it("returns the single gateway identity without touching the dashboard", async () => {
-    const d = deps({ identitiesByEmail: vi.fn(async () => [{ issuer: "i", subject: "s" }]) });
-    expect(await resolveIdentityByEmail("a@x.io", d)).toEqual({ ok: true, identity: { issuer: "i", subject: "s", email: "a@x.io" } });
-    expect(d.dashboardUserId).not.toHaveBeenCalled();
+  it("finds the one account with the email, from the dashboard's own accounts", async () => {
+    const d = deps();
+    expect(await resolveIdentityByEmail(" a@x ", d)).toEqual({ ok: true, identity: { ...WHO, userId: "u1", email: "a@x" } });
+    expect(d.usersByEmail).toHaveBeenCalledWith("a@x");
   });
 
-  it("rejects two matches", async () => {
-    const d = deps({ identitiesByEmail: vi.fn(async () => [{ issuer: "i", subject: "s" }, { issuer: "i", subject: "t" }]) });
-    expect(await resolveIdentityByEmail("a@x.io", d)).toEqual({ ok: false, error: "Email matches multiple identities" });
+  it("says when nobody has signed in with it", async () => {
+    expect(await resolveIdentityByEmail("a@x", deps({ usersByEmail: async () => [] }))).toEqual({ ok: false, error: UNKNOWN_EMAIL });
   });
 
-  it("provisions a dashboard OIDC user that has no identity yet", async () => {
-    const d = deps({
-      dashboardUserId: vi.fn(async () => "u1"),
-      userIdentity: vi.fn(async () => ({ issuer: "i", subject: "s" })),
-    });
-    expect(await resolveIdentityByEmail("a@x.io", d)).toEqual({ ok: true, identity: { issuer: "i", subject: "s", email: "a@x.io" } });
-    expect(d.ensurePersonalTenant).toHaveBeenCalledWith("u1");
+  it("does not guess between two accounts that share an address", async () => {
+    const d = deps({ usersByEmail: async () => [{ id: "u1", email: "a@x" }, { id: "u2", email: "a@x" }] });
+    expect(await resolveIdentityByEmail("a@x", d)).toEqual({ ok: false, error: MULTIPLE_ACCOUNTS });
+    expect(d.memberIdentity).not.toHaveBeenCalled();
   });
 
-  it("errors for a credential user or an unknown email", async () => {
-    const cred = deps({ dashboardUserId: vi.fn(async () => "u1") });
-    expect(await resolveIdentityByEmail("a@x.io", cred)).toEqual({ ok: false, error: "User must sign in once first" });
-    expect(cred.ensurePersonalTenant).not.toHaveBeenCalled();
-    expect(await resolveIdentityByEmail("a@x.io", deps())).toEqual({ ok: false, error: "User must sign in once first" });
-  });
-
-  it("errors when provisioning fails", async () => {
-    const d = deps({
-      dashboardUserId: vi.fn(async () => "u1"),
-      userIdentity: vi.fn(async () => ({ issuer: "i", subject: "s" })),
-      ensurePersonalTenant: vi.fn(async () => null),
-    });
-    expect((await resolveIdentityByEmail("a@x.io", d)).ok).toBe(false);
+  it("says when the account has no identity to file a membership under", async () => {
+    expect(await resolveIdentityByEmail("a@x", deps({ memberIdentity: async () => null }))).toEqual({ ok: false, error: NO_IDENTITY });
   });
 });

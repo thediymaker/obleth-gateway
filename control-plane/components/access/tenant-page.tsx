@@ -26,7 +26,7 @@ import {
   type TenantDay,
   type TenantOverviewData,
 } from "@/lib/access-model";
-import type { AdminUser } from "@/lib/auth/users";
+import { TenantPeople, type TenantPersonView } from "@/components/access/tenant-people";
 import { logsHref } from "@/lib/log-links";
 import type { ApiKey, BudgetUsage, Tenant } from "@/lib/obleth";
 import { compact, dateLabel, dateTime, formatDate, money } from "@/lib/format";
@@ -148,13 +148,19 @@ export function TenantPage({
   tenants,
   keys,
   people,
+  candidates,
+  peopleComplete,
   budgets,
   models,
 }: {
   tenant: Tenant;
   tenants: Tenant[];
   keys: ApiKey[];
-  people: AdminUser[];
+  people: TenantPersonView[];
+  /** Accounts not in this tenant yet. */
+  candidates: { id: string; email: string }[];
+  /** Whether the gateway's memberships could be read. */
+  peopleComplete: boolean;
   budgets: BudgetUsage[];
   models: string[];
 }) {
@@ -418,18 +424,10 @@ export function TenantPage({
 
             <section id="people" aria-label="People" className="scroll-mt-24 rounded-xl border border-border bg-card">
               <header className="flex items-center justify-between px-[18px] pb-2 pt-4">
-                <h2 className="text-sm font-semibold">People <span className="font-normal text-muted-foreground">· {people.length ? `${people.length} can use the portal` : "none linked"}</span></h2>
-                <Link href="/users" className="text-[12.5px] text-secondary-foreground hover:text-foreground">Link a user ›</Link>
+                <h2 className="text-sm font-semibold">People <span className="font-normal text-muted-foreground">· {people.length ? `${people.length} can use the portal` : "nobody yet"}</span></h2>
+                <Link href="/users" className="text-[12.5px] text-secondary-foreground hover:text-foreground">All users ›</Link>
               </header>
-              <div className="px-[18px] pb-2">
-                {people.map((p) => (
-                  <div key={p.id} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 border-t border-border py-2 text-[13px] first:border-t-0">
-                    <span className="truncate">{p.email}</span>
-                    <Pill>{p.role}</Pill>
-                  </div>
-                ))}
-                <p className="border-t border-border py-2.5 text-xs text-muted-foreground">People linked here make and manage their own keys in the portal.</p>
-              </div>
+              <TenantPeople tenantId={tenant.id} tenantName={tenant.name} personal={tenant.kind === "personal"} people={people} candidates={candidates} complete={peopleComplete} />
             </section>
           </div>
 

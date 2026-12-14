@@ -1,20 +1,21 @@
 import { describe, expect, it, vi } from "vitest";
-import { ensurePersonalTenant, userIdentity, type PersonalDeps } from "./personal";
+import { OblethApiError } from "@/lib/obleth";
+import { DASHBOARD_ISSUER, ensurePersonalTenant, memberIdentities, memberIdentity, userIdentity, type PersonalDeps } from "./personal";
 
 const ISSUER = "https://bao/v1/identity/oidc/provider/obleth";
 const providers = [{ providerId: "openbao", discoveryUrl: `${ISSUER}/.well-known/openid-configuration` }];
 
-function makeDeps(accounts: Array<{ providerId: string; accountId: string }>, over: Partial<PersonalDeps> = {}) {
+function makeDeps(accounts: Array<{ userId?: string; providerId: string; accountId: string }>, over: Partial<PersonalDeps> = {}) {
   const query = vi.fn(async (sql: string) => {
     if (sql.includes('from "account"')) return { rows: accounts };
     if (sql.includes('from "user"')) return { rows: [{ email: "a@x" }] };
     return { rows: [] };
   });
   const provisionIdentity = vi.fn(async () => ({ tenant_id: "t1", tenant_name: "u-s1", key_id: "k", tenant_created: true }));
-  const deps: PersonalDeps = { query, provisionIdentity, env: {}, providers, ...over };
+  const deps: PersonalDeps = { query, provisionIdentity, providers, ...over };
   return { deps, query, provisionIdentity };
 }
-const updates = (q: ReturnType<typeof vi.fn>) => q.mock.calls.filter((c) => String(c[0]).includes("update"));
+const writes = (q: ReturnType<typeof vi.fn>) => q.mock.calls.filter((c) => /update|insert|delete/i.test(String(c[0])));
 
 describe("userIdentity", () => {
   it("maps an OIDC account to issuer and subject", async () => {
@@ -33,53 +34,73 @@ describe("userIdentity", () => {
   });
 });
 
+describe("memberIdentity", () => {
+  it("is the provider's identity for a single sign-on account", async () => {
+    const { deps } = makeDeps([{ providerId: "openbao", accountId: "s1" }]);
+    expect(await memberIdentity("u1", deps)).toEqual({ issuer: ISSUER, subject: "s1" });
+  });
+  it("files a password account under the dashboard itself, by its account id", async () => {
+    const { deps } = makeDeps([{ providerId: "credential", accountId: "whatever" }]);
+    expect(await memberIdentity("u1", deps)).toEqual({ issuer: DASHBOARD_ISSUER, subject: "u1" });
+    // Not a web address, so no provider's issuer can equal it.
+    expect(new URL(DASHBOARD_ISSUER).protocol).toBe("urn:");
+  });
+  it("is null for an account whose provider is no longer set up", async () => {
+    const { deps } = makeDeps([{ providerId: "gone", accountId: "s1" }]);
+    expect(await memberIdentity("u1", deps)).toBeNull();
+  });
+  it("answers for every account at once", async () => {
+    const { deps } = makeDeps([
+      { userId: "u1", providerId: "openbao", accountId: "s1" },
+      { userId: "u2", providerId: "credential", accountId: "x" },
+      { userId: "u3", providerId: "gone", accountId: "s3" },
+    ]);
+    expect([...(await memberIdentities(deps))]).toEqual([
+      ["u1", { issuer: ISSUER, subject: "s1" }],
+      ["u2", { issuer: DASHBOARD_ISSUER, subject: "u2" }],
+    ]);
+  });
+});
+
 describe("ensurePersonalTenant", () => {
-  it("sets tenantId and activates when OIDC_AUTO_APPROVE=true", async () => {
-    const { deps, query, provisionIdentity } = makeDeps([{ providerId: "openbao", accountId: "s1" }], {
-      env: { OIDC_AUTO_APPROVE: "true" },
-    });
-    expect(await ensurePersonalTenant("u1", deps)).toBe("t1");
-    expect(provisionIdentity).toHaveBeenCalledWith({ issuer: ISSUER, subject: "s1", email: "a@x" });
-    const u = updates(query);
-    expect(u).toHaveLength(1);
-    expect(u[0][1]).toEqual(["u1", "t1", true]);
-    expect(String(u[0][0])).not.toContain("role");
+  it("asks the gateway for a personal tenant only, and writes nothing to the user", async () => {
+    const { deps, query, provisionIdentity } = makeDeps([{ providerId: "openbao", accountId: "s1" }]);
+    expect(await ensurePersonalTenant("u1", deps)).toBe(true);
+    expect(provisionIdentity).toHaveBeenCalledWith({ issuer: ISSUER, subject: "s1", email: "a@x", personal_only: true });
+    // The tenant the person was linked to stays theirs: no write at all.
+    expect(writes(query)).toEqual([]);
   });
-  it("leaves status unchanged when the flag is not exactly true", async () => {
-    const { deps, query } = makeDeps([{ providerId: "openbao", accountId: "s1" }], { env: { OIDC_AUTO_APPROVE: "1" } });
-    await ensurePersonalTenant("u1", deps);
-    expect(updates(query)[0][1]).toEqual(["u1", "t1", false]);
-  });
-  it("does not touch a credential user", async () => {
-    const { deps, query, provisionIdentity } = makeDeps([{ providerId: "credential", accountId: "u1" }]);
-    expect(await ensurePersonalTenant("u1", deps)).toBeNull();
-    expect(updates(query)).toHaveLength(0);
+
+  it("does nothing for a password account", async () => {
+    const { deps, provisionIdentity } = makeDeps([{ providerId: "credential", accountId: "u1" }]);
+    expect(await ensurePersonalTenant("u1", deps)).toBe(false);
     expect(provisionIdentity).not.toHaveBeenCalled();
   });
-  it("never throws when provisioning fails", async () => {
-    const err = vi.spyOn(console, "error").mockImplementation(() => {});
-    const { deps, query } = makeDeps([{ providerId: "openbao", accountId: "s1" }], {
+
+  for (const status of [400, 409]) {
+    it(`is quiet when the gateway has nothing to do (${status})`, async () => {
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      const { deps, query } = makeDeps([{ providerId: "openbao", accountId: "s1" }], {
+        provisionIdentity: vi.fn(async () => {
+          throw new OblethApiError(status, "no", "/identities");
+        }),
+      });
+      expect(await ensurePersonalTenant("u1", deps)).toBe(false);
+      expect(log).not.toHaveBeenCalled();
+      expect(writes(query)).toEqual([]);
+      log.mockRestore();
+    });
+  }
+
+  it("never throws, and logs a real failure", async () => {
+    const log = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { deps } = makeDeps([{ providerId: "openbao", accountId: "s1" }], {
       provisionIdentity: vi.fn(async () => {
-        throw new Error("boom");
+        throw new OblethApiError(502, "gateway down", "/identities");
       }),
     });
-    expect(await ensurePersonalTenant("u1", deps)).toBeNull();
-    expect(updates(query)).toHaveLength(0);
-    expect(err).toHaveBeenCalled();
-    err.mockRestore();
-  });
-  it("does not touch a user that has both credential and OIDC accounts", async () => {
-    const { deps, query, provisionIdentity } = makeDeps([
-      { providerId: "credential", accountId: "u1" },
-      { providerId: "openbao", accountId: "s1" },
-    ]);
-    expect(await ensurePersonalTenant("u1", deps)).toBeNull();
-    expect(updates(query)).toHaveLength(0);
-    expect(provisionIdentity).not.toHaveBeenCalled();
-  });
-  it("only activates a user without a tenant yet (no re-approval of demoted users)", async () => {
-    const { deps, query } = makeDeps([{ providerId: "openbao", accountId: "s1" }], { env: { OIDC_AUTO_APPROVE: "true" } });
-    await ensurePersonalTenant("u1", deps);
-    expect(String(updates(query)[0][0])).toContain('"tenantId" is null');
+    expect(await ensurePersonalTenant("u1", deps)).toBe(false);
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
   });
 });

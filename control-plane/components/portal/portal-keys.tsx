@@ -2,6 +2,7 @@
 
 import { useMemo, useState, useTransition } from "react";
 import { Plus } from "lucide-react";
+import type { Level } from "@/lib/people";
 import { createPortalKey, deletePortalKey, disablePortalKey } from "@/app/actions/portal";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -25,16 +26,34 @@ import { useNow } from "@/lib/use-mounted";
  * The tenant's own keys. Every action names a key by id only: the server
  * action takes the tenant from the session and checks the key is its own.
  */
+/** Which keys the page lists, said to the person it lists them for. */
+const WHOSE_KEYS: Record<Level, string> = {
+  linked: "Your team's keys for calling the gateway.",
+  member: "The keys you made for calling the gateway. Only you and this tenant's managers see them.",
+  manager: "Every key in this tenant, yours and the ones its members made.",
+  owner: "Your keys for calling the gateway.",
+};
+
 export function PortalKeys({
   keys,
   keyUsage,
   gatewayBase,
   defaultModel,
+  level = "linked",
+  madeBy = {},
+  unreadable = false,
 }: {
+  /** The keys this person sees, which are the ones they may turn off or delete. */
   keys: ApiKey[];
   keyUsage: KeyUsageSummary[];
   gatewayBase: string;
   defaultModel: string;
+  /** What the person is in the tenant: it decides which keys they were given. */
+  level?: Level;
+  /** Who made a key, by key id, for someone who sees other people's keys. */
+  madeBy?: Record<string, string>;
+  /** The gateway could not say who made which key, so none are shown. */
+  unreadable?: boolean;
 }) {
   const [secret, setSecret] = useState<{ secret: string; name: string } | null>(null);
   const [making, setMaking] = useState(false);
@@ -94,8 +113,10 @@ export function PortalKeys({
     <div className="flex flex-col gap-5">
       {confirmElement}
       <PortalHeader title="Keys" action={<Button type="button" size="sm" className="h-9" onClick={() => { setMakeError(null); setMaking(true); }}><Plus className="h-4 w-4" />Make key</Button>}>
-        Your team&apos;s keys for calling the gateway. A key works with any OpenAI-compatible client.
+        {WHOSE_KEYS[level]} A key works with any OpenAI-compatible client.
       </PortalHeader>
+
+      {unreadable && <Notice strong>The gateway could not say who made which key, so no keys are shown. Try again in a moment.</Notice>}
 
       {secret && <SecretBanner title={`${secret.name || "Your new key"}: copy it now, it is shown only once.`} secret={secret.secret} env="OBLETH_API_KEY" onDone={() => setSecret(null)} />}
 
@@ -118,7 +139,7 @@ export function PortalKeys({
         minWidth="min-w-[760px]"
         columns={[{ label: "Key" }, { label: "State" }, { label: "Requests · 24h", align: "right" }, { label: "Tokens · 24h", align: "right" }, { label: "Spend · 24h", align: "right" }, { label: "Last used" }, { label: <span className="sr-only">Actions</span> }]}
         empty="No keys yet. Make one to send your first request."
-        footer={keys.length > 0 && <span>{formatNumber(keys.length)} key{keys.length === 1 ? "" : "s"} in your team</span>}
+        footer={keys.length > 0 && <span>{formatNumber(keys.length)} key{keys.length === 1 ? "" : "s"}{level === "member" ? " of yours" : " in your team"}</span>}
       >
         {keys.map((k) => {
           const u = usageByKey.get(k.id);
@@ -128,7 +149,7 @@ export function PortalKeys({
               <Cell className="max-w-[18rem]">
                 <RowTitle
                   muted={k.disabled}
-                  sub={identity.isIdentity ? `identity · ${identity.subject} · ${identity.issuerHost}` : <span className="inline-flex items-center gap-1">{k.key_prefix}…<CopyButton value={k.key_prefix} label="Copy prefix" size="icon" variant="ghost" className="h-6 w-6" /></span>}
+                  sub={identity.isIdentity ? `identity · ${identity.subject} · ${identity.issuerHost}` : <span className="inline-flex items-center gap-1">{k.key_prefix}…<CopyButton value={k.key_prefix} label="Copy prefix" size="icon" variant="ghost" className="h-6 w-6" />{madeBy[k.id] && <span className="truncate">· made by {madeBy[k.id]}</span>}</span>}
                 >
                   {k.name}
                 </RowTitle>

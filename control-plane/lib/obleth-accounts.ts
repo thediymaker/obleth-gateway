@@ -1,13 +1,10 @@
 // Typed client for the obleth accounts admin routes (members, identities,
-// owned keys, member counts). Same transport as lib/obleth.ts.
+// owned keys, member counts), over the same transport as lib/obleth: its time
+// limits, and an `OblethApiError` that carries the gateway's status.
 import type { ApiKey } from "./obleth";
+import { api as call, auditActorHeaders, type AuditOptions } from "./obleth/client";
 
-const BASE = process.env.OBLETH_ADMIN_BASE_URL ?? "http://localhost:9180";
-const AUDIT_ACTOR_HEADER = "X-Obleth-Audit-Actor";
-
-export interface AuditOptions {
-  auditActor?: string | null;
-}
+export type { AuditOptions };
 
 export type MemberRole = "owner" | "manager" | "member";
 
@@ -49,53 +46,24 @@ export interface MemberCount {
   members: number;
 }
 
-function adminToken(): string {
-  const token = process.env.OBLETH_ADMIN_TOKEN;
-  if (!token) {
-    throw new Error("OBLETH_ADMIN_TOKEN is not set. The control plane requires the management API admin token to operate.");
-  }
-  return token;
-}
-
-function auditHeaders(options?: AuditOptions): Record<string, string> {
-  const actor = options?.auditActor?.trim().replace(/[\r\n]+/g, " ");
-  return actor ? { [AUDIT_ACTOR_HEADER]: actor } : {};
+function api<T>(path: string, init: RequestInit = {}, options?: AuditOptions): Promise<T> {
+  return call<T>(path, { ...init, headers: auditActorHeaders(options) });
 }
 
 function qs(params: Record<string, string>): string {
   return `?${new URLSearchParams(params).toString()}`;
 }
 
-async function api<T>(path: string, init: RequestInit = {}, options?: AuditOptions): Promise<T> {
-  const res = await fetch(`${BASE}/api/v1${path}`, {
-    cache: "no-store",
-    ...init,
-    headers: {
-      Authorization: `Bearer ${adminToken()}`,
-      "Content-Type": "application/json",
-      ...auditHeaders(options),
-    },
-  });
-  if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    let message = text;
-    try {
-      const parsed = JSON.parse(text);
-      if (parsed && typeof parsed.error === "string") message = parsed.error;
-    } catch {
-      // Non-JSON body; fall back to the raw text.
-    }
-    throw new Error(message || `request failed with status ${res.status}`);
-  }
-  if (res.status === 204) return undefined as T;
-  return (await res.json()) as T;
-}
-
 const tenantPath = (id: string) => `/tenants/${encodeURIComponent(id)}`;
 const send = (method: string, body: unknown): RequestInit => ({ method, body: JSON.stringify(body) });
 
 export const accounts = {
-  provisionIdentity: (body: { issuer: string; subject: string; email: string; rehome?: boolean }) =>
+  /**
+   * The identity's key and tenant under its issuer's tenant template. With
+   * `personal_only`, an issuer whose template is one shared tenant answers
+   * 409 and nothing is written.
+   */
+  provisionIdentity: (body: { issuer: string; subject: string; email: string; rehome?: boolean; personal_only?: boolean }) =>
     api<ProvisionedIdentity>("/identities", send("POST", body)),
   memberships: (issuer: string, subject: string) =>
     api<Membership[]>(`/identities/memberships${qs({ issuer, subject })}`),
@@ -116,4 +84,6 @@ export const accounts = {
     opts?: AuditOptions,
   ) => api<{ key: OwnedKey; secret: string }>(`${tenantPath(tenantId)}/owned-keys`, send("POST", body), opts),
   memberCounts: () => api<MemberCount[]>("/member-counts"),
+  /** Every membership, in every tenant. */
+  allMembers: () => api<Member[]>("/members"),
 };

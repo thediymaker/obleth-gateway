@@ -482,10 +482,14 @@ export type Reach = "dashboard" | "dashboard-portal" | "portal" | "nothing" | "w
  * linked to a tenant); a user needs a tenant for the portal; a pending
  * account can use nothing until approved.
  */
-export function reachOf(u: Pick<AdminUser, "role" | "status" | "tenantId">): Reach {
+export function reachOf(
+  u: Pick<AdminUser, "role" | "status" | "tenantId">,
+  /** Whether they are in any tenant: linked to one, or a member of one. */
+  inTenant: boolean = Boolean(u.tenantId),
+): Reach {
   if (u.status !== "active") return "waiting";
-  if (u.role === "admin") return u.tenantId ? "dashboard-portal" : "dashboard";
-  return u.tenantId ? "portal" : "nothing";
+  if (u.role === "admin") return inTenant ? "dashboard-portal" : "dashboard";
+  return inTenant ? "portal" : "nothing";
 }
 
 export function reachLabel(reach: Reach, tenantName?: string): string {

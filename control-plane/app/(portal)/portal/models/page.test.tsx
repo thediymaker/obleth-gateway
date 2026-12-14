@@ -14,11 +14,14 @@ const models = [
   route("other"),
 ];
 vi.mock("next/headers", () => ({ headers: async () => new Headers({ host: "ai.example.edu" }) }));
-vi.mock("@/lib/auth/roles", () => ({ requireUser: async () => ({ tenantId: "t1" }), requireTenant: async () => "t1" }));
+vi.mock("@/lib/portal-context", () => ({
+  requirePortal: async () => ({ current: { id: "t1", name: "lab", kind: "standard", level: "linked" }, identity: null }),
+}));
+vi.mock("@/lib/obleth-accounts", () => ({ accounts: { listOwnedKeys: async () => [], listMembers: async () => [] } }));
 vi.mock("@/lib/obleth", () => ({
   obleth: {
     listModels: async () => models,
-    listTenants: async () => [{ id: "t1", allowed_models: ["alpha", "a-bench", "web", "staged", "off", "delta"] }],
+    getTenant: async () => ({ id: "t1", allowed_models: ["alpha", "a-bench", "web", "staged", "off", "delta"] }),
     listKeys: async () => [],
     usageKeysSummary: async () => [],
   },

@@ -160,8 +160,20 @@ export function createAuth(
     account: { accountLinking: { enabled: false } },
     hooks: { before: adminApiBeforeHook },
     databaseHooks: {
+      user: {
+        create: {
+          // With OIDC_AUTO_APPROVE, an account is approved as it is made. Only
+          // then: an administrator who later takes access away is not undone
+          // by the person's next sign-in. Sign-up with a password is off, so
+          // the accounts made here come from a provider.
+          before: async (user) =>
+            process.env.OIDC_AUTO_APPROVE === "true" ? { data: { ...user, status: "active" } } : undefined,
+        },
+      },
       session: {
         create: {
+          // A sign-in through a provider the gateway keeps a tenant per
+          // person for makes sure that tenant exists. Nothing else changes.
           after: async (session) => {
             await ensurePersonalTenant(session.userId);
           },

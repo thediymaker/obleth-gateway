@@ -223,7 +223,7 @@ it("hydrates a tenant's page, with its budget", async () => {
   } as unknown as BudgetUsage;
   const page = () => (
     <QueryClientProvider client={queries()}>
-      <TenantPage tenant={tenant("t1", "research", { budget_cost_usd: 20, budget_period: "monthly" })} tenants={[tenant("t1", "research")]} keys={[] as ApiKey[]} people={[] as AdminUser[]} budgets={[budget]} models={["alpha"]} />
+      <TenantPage tenant={tenant("t1", "research", { budget_cost_usd: 20, budget_period: "monthly" })} tenants={[tenant("t1", "research")]} keys={[] as ApiKey[]} people={[]} candidates={[]} peopleComplete budgets={[budget]} models={["alpha"]} />
     </QueryClientProvider>
   );
   expect(await hydrationProblems(page)).toEqual([]);
@@ -260,7 +260,7 @@ it("hydrates a tenant's page whose browser knows other time zones than the serve
     const { page: Page, rq } = renders++ === 0 ? server : browser;
     return (
       <rq.QueryClientProvider client={new rq.QueryClient({ defaultOptions: { queries: { retry: false, refetchInterval: false } } })}>
-        <Page tenant={tenant("t1", "research")} tenants={[tenant("t1", "research")]} keys={[] as ApiKey[]} people={[] as AdminUser[]} budgets={[]} models={["alpha"]} />
+        <Page tenant={tenant("t1", "research")} tenants={[tenant("t1", "research")]} keys={[] as ApiKey[]} people={[]} candidates={[]} peopleComplete budgets={[]} models={["alpha"]} />
       </rq.QueryClientProvider>
     );
   };

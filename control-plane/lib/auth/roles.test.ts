@@ -16,11 +16,6 @@ describe("role guards", () => {
     const { requireAdmin } = await import("./roles");
     await expect(requireAdmin()).resolves.toMatchObject({ role: "admin" });
   });
-  it("requireTenant throws when tenantId is null", async () => {
-    mockSession({ id: "u", email: "x", role: "user", status: "active", tenantId: null });
-    const { requireTenant } = await import("./roles");
-    await expect(requireTenant()).rejects.toThrow(/tenant/i);
-  });
   it("requireUser rejects a pending user", async () => {
     mockSession({ id: "u", email: "pending@example.com", role: "user", status: "pending", tenantId: null });
     const { requireUser } = await import("./roles");
