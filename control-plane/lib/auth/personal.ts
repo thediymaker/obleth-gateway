@@ -107,20 +107,23 @@ function nothingToDo(err: unknown): boolean {
 }
 
 /**
- * Ask the gateway for the personal tenant of a user who signed in through a
- * provider. The gateway makes one only when it trusts that provider's tokens
- * and its tenant template names a tenant per person; otherwise this does
- * nothing. The user's row is never written: the tenant they were linked to
- * stays theirs. Never throws; answers whether a personal tenant exists.
+ * Ask the gateway for the personal tenant of an approved user who signs in
+ * through a provider. The gateway makes one only when it trusts that
+ * provider's tokens and its tenant template names a tenant per person;
+ * otherwise this does nothing. An account still waiting for approval gets
+ * nothing: the tenant comes with a gateway identity, and being able to sign
+ * in at the provider is not approval. The user's row is never written: the
+ * tenant they were linked to stays theirs. Never throws; answers whether a
+ * personal tenant exists.
  */
 export async function ensurePersonalTenant(userId: string, deps?: PersonalDeps): Promise<boolean> {
   try {
     const d = deps ?? defaultDeps();
     const identity = await userIdentity(userId, d);
     if (!identity) return false;
-    const { rows } = await d.query('select email from "user" where id = $1', [userId]);
+    const { rows } = await d.query('select email, status from "user" where id = $1', [userId]);
     const email = rows[0]?.email;
-    if (!email) return false;
+    if (!email || rows[0]?.status !== "active") return false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
       d.provisionIdentity({ ...identity, email, personal_only: true }),

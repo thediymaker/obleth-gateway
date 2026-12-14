@@ -28,12 +28,13 @@ function setup(result: "ok" | "not-found" | "last-admin" = "ok") {
     clearLink,
     getUserLink: async (id: string) => ({ id, email: "p@example.com", tenantId: state.linked }),
   }));
-  vi.doMock("@/lib/auth/personal", () => ({ memberIdentity: async () => state.identity }));
+  const ensurePersonalTenant = vi.fn().mockResolvedValue(false);
+  vi.doMock("@/lib/auth/personal", () => ({ memberIdentity: async () => state.identity, ensurePersonalTenant }));
   vi.doMock("@/lib/memberships", () => ({ putMembership, dropFromTenant }));
   vi.doMock("@/lib/identity-lookup", () => ({ NO_IDENTITY: "no identity" }));
   vi.doMock("@/lib/obleth-accounts", () => ({ accounts: { memberships: async () => state.memberships } }));
   vi.doMock("next/cache", () => ({ revalidatePath }));
-  return { assignUser, setUserStatus, revalidatePath, clearLink, putMembership, dropFromTenant };
+  return { assignUser, setUserStatus, revalidatePath, clearLink, putMembership, dropFromTenant, ensurePersonalTenant };
 }
 
 const T1 = "11111111-1111-4111-8111-111111111111";
@@ -46,6 +47,29 @@ const state: { linked: string | null; identity: typeof WHO | null; memberships: 
   identity: WHO,
   memberships: [],
 };
+
+describe("the personal tenant of an approved account", () => {
+  it("is asked for when an account is approved, by either action", async () => {
+    const { ensurePersonalTenant } = setup();
+    const { setUserStatusAction, assignUserAction } = await import("./users");
+    await setUserStatusAction("u9", "active");
+    await assignUserAction({ id: "u9", role: "user" });
+    expect(ensurePersonalTenant.mock.calls).toEqual([["u9"], ["u9"]]);
+  });
+
+  it("is not asked for when access is taken away or the change is refused", async () => {
+    const { ensurePersonalTenant } = setup();
+    const { setUserStatusAction } = await import("./users");
+    await setUserStatusAction("u9", "pending");
+    expect(ensurePersonalTenant).not.toHaveBeenCalled();
+    vi.resetModules();
+    const refused = setup("not-found");
+    const again = await import("./users");
+    await again.setUserStatusAction("u9", "active");
+    await again.assignUserAction({ id: "u9", role: "user" });
+    expect(refused.ensurePersonalTenant).not.toHaveBeenCalled();
+  });
+});
 
 describe("setUserStatusAction", () => {
   it("refuses to deactivate the caller's own account", async () => {

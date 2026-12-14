@@ -43,7 +43,7 @@ const dialog = () => document.querySelector('[role="dialog"]');
 
 async function render(keys: ApiKey[]) {
   await act(async () =>
-    root.render(<PortalKeys keys={keys} keyUsage={[]} gatewayBase="https://gw.example" defaultModel="alpha" />),
+    root.render(<PortalKeys tenantId="t1" keys={keys} keyUsage={[]} gatewayBase="https://gw.example" defaultModel="alpha" />),
   );
 }
 
@@ -77,7 +77,7 @@ it("turns the key off once confirmed", async () => {
   await act(async () => button("Turn off…")!.click());
   await act(async () => button("Turn off")!.click());
   expect(disablePortalKey).toHaveBeenCalledTimes(1);
-  expect(disablePortalKey).toHaveBeenCalledWith("k1");
+  expect(disablePortalKey).toHaveBeenCalledWith("t1", "k1");
 });
 
 it("shows the action's error on the key's row", async () => {
@@ -95,7 +95,9 @@ it("offers no Turn off for a key that is already off, and says it is off", async
   expect(document.querySelector("tbody tr")!.textContent).toContain("Off");
 });
 
-it("names only the key or the new key's name: the tenant always comes from the session", async () => {
+// The tenant it names is the one the page was showing. The action takes it
+// only from the caller's own tenants (app/actions/portal.test.ts).
+it("names the tenant the page showed, and the key or the new key's name", async () => {
   vi.mocked(deletePortalKey).mockResolvedValue({ ok: true });
   vi.mocked(createPortalKey).mockResolvedValue({ ok: true, secret: "obl-secret" });
   await render([key({ tenant_id: "t1" })]);
@@ -106,12 +108,32 @@ it("names only the key or the new key's name: the tenant always comes from the s
   expect(deletePortalKey).not.toHaveBeenCalled();
   await act(async () => button("Delete…")!.click());
   await act(async () => button("Delete")!.click());
-  expect(vi.mocked(deletePortalKey).mock.calls).toEqual([["k1"]]);
+  expect(vi.mocked(deletePortalKey).mock.calls).toEqual([["t1", "k1"]]);
 
   await act(async () => button("Make key")!.click());
   const name = document.querySelector<HTMLInputElement>("#new-key-name")!;
   name.value = "notebook";
   await act(async () => { name.form!.requestSubmit(); });
-  expect(vi.mocked(createPortalKey).mock.calls).toEqual([["notebook"]]);
+  expect(vi.mocked(createPortalKey).mock.calls).toEqual([["t1", "notebook"]]);
   expect(document.body.textContent).toContain("obl-secret");
+});
+
+it("tells a manager whose each key is, and nobody else", async () => {
+  const keys = [key({ id: "k1", name: "mine" }), key({ id: "k2", name: "theirs" }), key({ id: "k3", name: "old" })];
+  const madeBy = { k1: "you", k2: "ana@example.edu" };
+  const heads = () => [...document.querySelectorAll("thead th")].map((th) => th.textContent?.trim());
+  await act(async () =>
+    root.render(<PortalKeys tenantId="t1" keys={keys} keyUsage={[]} gatewayBase="https://gw.example" defaultModel="alpha" level="manager" madeBy={madeBy} />),
+  );
+  expect(heads()).toContain("Made by");
+  const rows = [...document.querySelectorAll("tbody tr")].map((tr) => tr.textContent);
+  expect(rows[0]).toContain("you");
+  expect(rows[1]).toContain("ana@example.edu");
+  // A key from before memberships has no recorded maker.
+  expect(rows[2]).toContain("not recorded");
+
+  await act(async () =>
+    root.render(<PortalKeys tenantId="t1" keys={keys.slice(0, 1)} keyUsage={[]} gatewayBase="https://gw.example" defaultModel="alpha" level="member" />),
+  );
+  expect(heads()).not.toContain("Made by");
 });

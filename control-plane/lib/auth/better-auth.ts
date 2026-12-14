@@ -172,8 +172,9 @@ export function createAuth(
       },
       session: {
         create: {
-          // A sign-in through a provider the gateway keeps a tenant per
-          // person for makes sure that tenant exists. Nothing else changes.
+          // An approved account's sign-in through a provider the gateway
+          // keeps a tenant per person for makes sure that tenant exists.
+          // Nothing else changes.
           after: async (session) => {
             await ensurePersonalTenant(session.userId);
           },

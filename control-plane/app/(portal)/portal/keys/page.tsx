@@ -36,12 +36,15 @@ export default async function PortalKeysPage() {
   if (everyKey) {
     for (const k of shown) {
       const owner = owners.get(k.id);
-      if (owner) madeBy[k.id] = emails.get(identityKey(owner)) ?? "someone no longer in this tenant";
+      if (!owner) continue;
+      const mine = ctx.identity !== null && identityKey(owner) === identityKey(ctx.identity);
+      madeBy[k.id] = mine ? "you" : (emails.get(identityKey(owner)) ?? "someone no longer in this tenant");
     }
   }
 
   return (
     <PortalKeys
+      tenantId={tenantId}
       keys={shown}
       keyUsage={keyUsage.filter((u) => ids.has(u.key_id))}
       gatewayBase={await snippetGatewayBase()}

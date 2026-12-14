@@ -27,8 +27,10 @@ const ROLES = [
   { value: "manager", label: "Manager" },
 ];
 
+const ONLY_MANAGER = "A tenant with members needs a manager. Make someone else a manager first.";
+
 /** A tenant's people, for its managers: add someone, change what they are, take them out. */
-export function PortalPeople({ tenantName, me, people }: { tenantName: string; me: string; people: PortalPerson[] }) {
+export function PortalPeople({ tenantId, tenantName, me, people }: { tenantId: string; tenantName: string; me: string; people: PortalPerson[] }) {
   const router = useRouter();
   const { confirm, confirmElement } = useConfirm();
   const [pending, start] = useTransition();
@@ -56,8 +58,10 @@ export function PortalPeople({ tenantName, me, people }: { tenantName: string; m
       description: "The keys they made here are turned off at once and stay listed. Only an administrator can turn one back on.",
       confirmLabel: "Take out",
     });
-    if (ok) run(() => removePortalMember(p.key), `${p.email} is no longer in ${tenantName}.`);
+    if (ok) run(() => removePortalMember(tenantId, p.key), `${p.email} is no longer in ${tenantName}.`);
   }
+
+  const managers = people.filter((p) => p.level === "manager").length;
 
   return (
     <div className="flex flex-col gap-5">
@@ -74,7 +78,7 @@ export function PortalPeople({ tenantName, me, people }: { tenantName: string; m
         onSubmit={(e) => {
           e.preventDefault();
           const who = email.trim();
-          run(() => addPortalMember({ email: who, role }), `${who} is now a ${role} of ${tenantName}.`, () => setEmail(""));
+          run(() => addPortalMember({ tenantId, email: who, role }), `${who} is now a ${role} of ${tenantName}.`, () => setEmail(""));
         }}
       >
         <label className="flex min-w-[220px] flex-1 flex-col gap-1.5 text-[12.5px] font-medium text-secondary-foreground">
@@ -93,34 +97,40 @@ export function PortalPeople({ tenantName, me, people }: { tenantName: string; m
         empty="Nobody is in this tenant yet."
         footer={<span>{people.length} {people.length === 1 ? "person" : "people"}</span>}
       >
-        {people.map((p) => (
-          <DataRow key={p.key}>
-            <Cell className="max-w-[22rem]">
-              <RowTitle sub={p.email === me ? "you" : undefined}>{p.email}</RowTitle>
-            </Cell>
-            <Cell>
-              {p.level === "member" || p.level === "manager" ? (
-                <Select
-                  aria-label={`What ${p.email} is in this tenant`}
-                  value={p.level}
-                  onValueChange={(v) => { if (v !== p.level) run(() => changePortalMember({ key: p.key, role: v }), `${p.email} is now a ${v}.`); }}
-                  className="h-8 w-32 text-[13px]"
-                  options={ROLES}
-                />
-              ) : (
-                <span className="text-[13px]" title={LEVEL_MEANS[p.level]}>{LEVEL_LABEL[p.level]}</span>
-              )}
-            </Cell>
-            <Cell>
-              <span className="flex justify-end gap-1">
-                {p.level === "linked" && p.changeable && (
-                  <Button type="button" size="sm" variant="ghost" disabled={pending} title="They would then see only the keys they make" onClick={() => run(() => changePortalMember({ key: p.key, role: "member" }), `${p.email} is now a member.`)}>Make member</Button>
+        {people.map((p) => {
+          // The tenant keeps a manager: its only one stays one until there is another.
+          const onlyManager = p.level === "manager" && managers === 1;
+          return (
+            <DataRow key={p.key}>
+              <Cell className="max-w-[22rem]">
+                <RowTitle sub={p.email === me ? "you" : undefined}>{p.email}</RowTitle>
+              </Cell>
+              <Cell>
+                {onlyManager ? (
+                  <span className="text-[13px]" title={ONLY_MANAGER}>{LEVEL_LABEL.manager} · the only one</span>
+                ) : p.level === "member" || p.level === "manager" ? (
+                  <Select
+                    aria-label={`What ${p.email} is in this tenant`}
+                    value={p.level}
+                    onValueChange={(v) => { if (v !== p.level) run(() => changePortalMember({ tenantId, key: p.key, role: v }), `${p.email} is now a ${v}.`); }}
+                    className="h-8 w-32 text-[13px]"
+                    options={ROLES}
+                  />
+                ) : (
+                  <span className="text-[13px]" title={LEVEL_MEANS[p.level]}>{LEVEL_LABEL[p.level]}</span>
                 )}
-                {p.level !== "owner" && <Button type="button" size="sm" variant="ghost" disabled={pending} onClick={() => void remove(p)}>Take out…</Button>}
-              </span>
-            </Cell>
-          </DataRow>
-        ))}
+              </Cell>
+              <Cell>
+                <span className="flex justify-end gap-1">
+                  {p.level === "linked" && p.changeable && (
+                    <Button type="button" size="sm" variant="ghost" disabled={pending} title="They would then see only the keys they make" onClick={() => run(() => changePortalMember({ tenantId, key: p.key, role: "member" }), `${p.email} is now a member.`)}>Make member</Button>
+                  )}
+                  {p.level !== "owner" && <Button type="button" size="sm" variant="ghost" disabled={pending || onlyManager} title={onlyManager ? ONLY_MANAGER : undefined} onClick={() => void remove(p)}>Take out…</Button>}
+                </span>
+              </Cell>
+            </DataRow>
+          );
+        })}
       </DataTable>
       {people.some((p) => p.level === "linked") && (
         <p className="text-xs text-muted-foreground">Linked: an administrator linked this account to the tenant. They {LEVEL_MEANS.linked}.</p>

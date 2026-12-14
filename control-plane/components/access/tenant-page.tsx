@@ -397,7 +397,7 @@ export function TenantPage({
                 <div className="grid grid-cols-[minmax(0,1fr)_96px_64px_64px] gap-3 py-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-muted-foreground">
                   <span>Key</span><span>Last used</span><span className="text-right">Req 30d</span><span className="text-right">Spend</span>
                 </div>
-                {keys.length === 0 && <p className="border-t border-border py-3 text-[12.5px] text-muted-foreground">No keys yet. People linked here can make their own in the portal.</p>}
+                {keys.length === 0 && <p className="border-t border-border py-3 text-[12.5px] text-muted-foreground">No keys yet. People in this tenant can make their own in the portal.</p>}
                 {sortedKeys.slice(0, 6).map((k) => {
                   const u = usageByKey.get(k.id);
                   return (

@@ -2,10 +2,9 @@ import { cache } from "react";
 import { cookies } from "next/headers";
 import { memberIdentity, type Identity } from "@/lib/auth/personal";
 import { getSession, type SessionUser } from "@/lib/auth/session";
-import { obleth } from "@/lib/obleth";
+import { obleth, OblethApiError } from "@/lib/obleth";
 import { accounts, type Membership } from "@/lib/obleth-accounts";
 import type { Level } from "@/lib/people";
-import { safe } from "@/lib/safe";
 
 /** Which of the person's tenants the portal shows. Only ever read against their own list. */
 export const PORTAL_TENANT_COOKIE = "portal_tenant";
@@ -52,14 +51,28 @@ export function pickTenant(tenants: PortalTenant[], requested: string | undefine
   return tenants.find((t) => t.id === requested) ?? tenants[0] ?? null;
 }
 
-/** A person's tenants, once per request. A gateway that cannot be asked leaves only the link. */
-const tenantsFor = cache(async (userId: string, linkedId: string | null): Promise<{ identity: Identity | null; tenants: PortalTenant[] }> => {
+/** What the gateway answered, and whether it answered at all: "no such thing" is an answer. */
+async function ask<T>(question: Promise<T>): Promise<{ answered: boolean; value: T | null }> {
+  try {
+    return { answered: true, value: await question };
+  } catch (e) {
+    if (e instanceof OblethApiError && e.status === 404) return { answered: true, value: null };
+    console.error("portal: the gateway could not be asked for a person's tenants:", e);
+    return { answered: false, value: null };
+  }
+}
+
+/**
+ * A person's tenants, once per request. A gateway that cannot be asked leaves
+ * what it did answer, and `complete` says the list may be short.
+ */
+const tenantsFor = cache(async (userId: string, linkedId: string | null): Promise<{ identity: Identity | null; tenants: PortalTenant[]; complete: boolean }> => {
   const identity = await memberIdentity(userId);
   const [memberships, linked] = await Promise.all([
-    identity ? safe(accounts.memberships(identity.issuer, identity.subject), [] as Membership[]) : [],
-    linkedId ? safe(obleth.getTenant(linkedId), null) : null,
+    identity ? ask(accounts.memberships(identity.issuer, identity.subject)) : { answered: true, value: [] as Membership[] },
+    linkedId ? ask(obleth.getTenant(linkedId)) : { answered: true, value: null },
   ]);
-  return { identity, tenants: portalTenants(memberships, linked) };
+  return { identity, tenants: portalTenants(memberships.value ?? [], linked.value), complete: memberships.answered && linked.answered };
 });
 
 /** The signed-in person's tenants, or null when they are not signed in, not approved, or in no tenant. */
@@ -78,8 +91,28 @@ export async function requirePortal(): Promise<PortalContext> {
   return ctx;
 }
 
-/** Whether an approved account has any tenant to open. */
-export async function hasPortalTenant(user: SessionUser): Promise<boolean> {
-  if (user.status !== "active") return false;
-  return (await tenantsFor(user.id, user.tenantId)).tenants.length > 0;
+/**
+ * The caller in one named tenant of theirs, for an action. The page says which
+ * tenant it was showing, so a click acts there even if another tab has since
+ * switched the portal to a different one; a tenant the caller is not in is an
+ * error, whatever the page sent.
+ */
+export async function requirePortalIn(tenantId: string): Promise<PortalContext> {
+  const ctx = await requirePortal();
+  const current = ctx.tenants.find((t) => t.id === tenantId);
+  if (!current) throw new Error("Tenant not found");
+  return { ...ctx, current };
+}
+
+/**
+ * Whether an approved account has a tenant to open: `some`, `none`, or
+ * `unknown` when the gateway could not say and none was found. Unknown is not
+ * none: the person may well be in a tenant, and should not be sent to ask an
+ * administrator for one.
+ */
+export async function portalAccess(user: SessionUser): Promise<"some" | "none" | "unknown"> {
+  if (user.status !== "active") return "none";
+  const { tenants, complete } = await tenantsFor(user.id, user.tenantId);
+  if (tenants.length > 0) return "some";
+  return complete ? "none" : "unknown";
 }

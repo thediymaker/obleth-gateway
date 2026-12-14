@@ -5,10 +5,14 @@ import { DASHBOARD_ISSUER, ensurePersonalTenant, memberIdentities, memberIdentit
 const ISSUER = "https://bao/v1/identity/oidc/provider/obleth";
 const providers = [{ providerId: "openbao", discoveryUrl: `${ISSUER}/.well-known/openid-configuration` }];
 
-function makeDeps(accounts: Array<{ userId?: string; providerId: string; accountId: string }>, over: Partial<PersonalDeps> = {}) {
+function makeDeps(
+  accounts: Array<{ userId?: string; providerId: string; accountId: string }>,
+  over: Partial<PersonalDeps> = {},
+  status = "active",
+) {
   const query = vi.fn(async (sql: string) => {
     if (sql.includes('from "account"')) return { rows: accounts };
-    if (sql.includes('from "user"')) return { rows: [{ email: "a@x" }] };
+    if (sql.includes('from "user"')) return { rows: [{ email: "a@x", status }] };
     return { rows: [] };
   });
   const provisionIdentity = vi.fn(async () => ({ tenant_id: "t1", tenant_name: "u-s1", key_id: "k", tenant_created: true }));
@@ -69,6 +73,13 @@ describe("ensurePersonalTenant", () => {
     expect(provisionIdentity).toHaveBeenCalledWith({ issuer: ISSUER, subject: "s1", email: "a@x", personal_only: true });
     // The tenant the person was linked to stays theirs: no write at all.
     expect(writes(query)).toEqual([]);
+  });
+
+  it("does nothing for an account still waiting for approval", async () => {
+    // The tenant comes with a gateway identity: signing in at the provider is not approval.
+    const { deps, provisionIdentity } = makeDeps([{ providerId: "openbao", accountId: "s1" }], {}, "pending");
+    expect(await ensurePersonalTenant("u1", deps)).toBe(false);
+    expect(provisionIdentity).not.toHaveBeenCalled();
   });
 
   it("does nothing for a password account", async () => {

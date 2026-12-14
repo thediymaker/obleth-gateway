@@ -35,6 +35,7 @@ const WHOSE_KEYS: Record<Level, string> = {
 };
 
 export function PortalKeys({
+  tenantId,
   keys,
   keyUsage,
   gatewayBase,
@@ -43,6 +44,8 @@ export function PortalKeys({
   madeBy = {},
   unreadable = false,
 }: {
+  /** The tenant these keys are in: every action here names it. */
+  tenantId: string;
   /** The keys this person sees, which are the ones they may turn off or delete. */
   keys: ApiKey[];
   keyUsage: KeyUsageSummary[];
@@ -62,6 +65,8 @@ export function PortalKeys({
   const [pending, start] = useTransition();
   const { confirm, confirmElement } = useConfirm();
 
+  // A manager sees other people's keys, so each row says whose it is.
+  const showMaker = level === "manager";
   const usageByKey = useMemo(() => new Map(keyUsage.map((u) => [u.key_id, u])), [keyUsage]);
   const on = keys.filter((k) => !k.disabled).length;
   const sum = (pick: (u: KeyUsageSummary) => number) => keyUsage.reduce((n, u) => n + Number(pick(u) ?? 0), 0);
@@ -72,7 +77,7 @@ export function PortalKeys({
     const name = String(formData.get("name") ?? "");
     setMakeError(null);
     start(async () => {
-      const result = await createPortalKey(name);
+      const result = await createPortalKey(tenantId, name);
       if (result.ok) {
         setSecret({ secret: result.secret, name: name.trim() });
         setMaking(false);
@@ -96,7 +101,7 @@ export function PortalKeys({
       description: "Requests with it are refused straight away. Only an administrator can turn it back on.",
       confirmLabel: "Turn off",
     });
-    if (ok) run(key, () => disablePortalKey(key.id));
+    if (ok) run(key, () => disablePortalKey(tenantId, key.id));
   }
 
   async function remove(key: ApiKey) {
@@ -106,7 +111,7 @@ export function PortalKeys({
       description: "Requests with it fail at once. Its past requests stay in your usage. This cannot be undone.",
       confirmLabel: "Delete",
     });
-    if (ok) run(key, () => deletePortalKey(key.id));
+    if (ok) run(key, () => deletePortalKey(tenantId, key.id));
   }
 
   return (
@@ -136,8 +141,8 @@ export function PortalKeys({
 
       <DataTable
         label="Keys"
-        minWidth="min-w-[760px]"
-        columns={[{ label: "Key" }, { label: "State" }, { label: "Requests · 24h", align: "right" }, { label: "Tokens · 24h", align: "right" }, { label: "Spend · 24h", align: "right" }, { label: "Last used" }, { label: <span className="sr-only">Actions</span> }]}
+        minWidth={showMaker ? "min-w-[900px]" : "min-w-[760px]"}
+        columns={[{ label: "Key" }, ...(showMaker ? [{ label: "Made by" }] : []), { label: "State" }, { label: "Requests · 24h", align: "right" as const }, { label: "Tokens · 24h", align: "right" }, { label: "Spend · 24h", align: "right" }, { label: "Last used" }, { label: <span className="sr-only">Actions</span> }]}
         empty="No keys yet. Make one to send your first request."
         footer={keys.length > 0 && <span>{formatNumber(keys.length)} key{keys.length === 1 ? "" : "s"}{level === "member" ? " of yours" : " in your team"}</span>}
       >
@@ -149,12 +154,13 @@ export function PortalKeys({
               <Cell className="max-w-[18rem]">
                 <RowTitle
                   muted={k.disabled}
-                  sub={identity.isIdentity ? `identity · ${identity.subject} · ${identity.issuerHost}` : <span className="inline-flex items-center gap-1">{k.key_prefix}…<CopyButton value={k.key_prefix} label="Copy prefix" size="icon" variant="ghost" className="h-6 w-6" />{madeBy[k.id] && <span className="truncate">· made by {madeBy[k.id]}</span>}</span>}
+                  sub={identity.isIdentity ? `identity · ${identity.subject} · ${identity.issuerHost}` : <span className="inline-flex items-center gap-1">{k.key_prefix}…<CopyButton value={k.key_prefix} label="Copy prefix" size="icon" variant="ghost" className="h-6 w-6" /></span>}
                 >
                   {k.name}
                 </RowTitle>
                 {rowErrors[k.id] && <p role="alert" className="mt-1 text-xs font-medium text-foreground">{rowErrors[k.id]}</p>}
               </Cell>
+              {showMaker && <Cell className="max-w-[16rem] truncate text-muted-foreground" title={madeBy[k.id]}>{madeBy[k.id] ?? "not recorded"}</Cell>}
               <Cell><StatusText glyph={k.disabled ? "off" : "on"}>{k.disabled ? "Off" : "On"}</StatusText></Cell>
               <Cell align="right" mono>{formatNumber(Number(u?.requests ?? 0))}</Cell>
               <Cell align="right" mono>{compact(Number(u?.total_tokens ?? 0))}</Cell>

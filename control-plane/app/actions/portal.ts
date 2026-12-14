@@ -8,7 +8,7 @@ import { accounts } from "@/lib/obleth-accounts";
 import { actionError, type ActionResult } from "@/lib/action-result";
 import { NO_IDENTITY, resolveIdentityByEmail } from "@/lib/identity-lookup";
 import { dropFromTenant, isLastManager, putMembership, tenantPeople } from "@/lib/memberships";
-import { PORTAL_TENANT_COOKIE, requirePortal, type PortalContext } from "@/lib/portal-context";
+import { PORTAL_TENANT_COOKIE, requirePortal, requirePortalIn, type PortalContext } from "@/lib/portal-context";
 import { ownersById, visibleKeys } from "@/lib/portal-keys";
 
 export type CreatePortalKeyResult =
@@ -21,8 +21,8 @@ const OWNER_LOCKED = "A personal tenant belongs to its owner and takes no other 
 
 /**
  * Whether the caller may change this key: it has to be one the portal shows
- * them in the tenant they are looking at. The tenant comes from the caller's
- * own list, never from what the page sent.
+ * them in that tenant. The tenant is one from the caller's own list (see
+ * `requirePortalIn`), so naming somebody else's tenant gets nowhere.
  */
 async function mayChangeKey(ctx: PortalContext, keyId: string): Promise<boolean> {
   const [keys, owned] = await Promise.all([obleth.listKeys(ctx.current.id), accounts.listOwnedKeys(ctx.current.id)]);
@@ -46,12 +46,17 @@ export async function selectPortalTenant(tenantId: string): Promise<ActionResult
 }
 
 /**
- * Make a key in the tenant the caller is looking at. A member's key is
- * recorded as theirs. An account linked the old way makes a key with no
- * recorded maker, as it always has.
+ * Make a key in one of the caller's tenants: the one the page was showing. A
+ * member's key is recorded as theirs. An account linked the old way makes a
+ * key with no recorded maker, as it always has.
  */
-export async function createPortalKey(name: string): Promise<CreatePortalKeyResult> {
-  const ctx = await requirePortal();
+export async function createPortalKey(tenantId: string, name: string): Promise<CreatePortalKeyResult> {
+  let ctx: PortalContext;
+  try {
+    ctx = await requirePortalIn(tenantId);
+  } catch (e) {
+    return actionError(e);
+  }
   const parsed = z.string().trim().min(1, "Key name is required").max(100, "Key name is too long").safeParse(name);
   if (!parsed.success) {
     return { ok: false, error: parsed.error.issues[0]?.message ?? "Invalid name" };
@@ -73,13 +78,13 @@ export async function createPortalKey(name: string): Promise<CreatePortalKeyResu
  * Turn one of the caller's keys off. There is no portal action to turn one
  * back on: that would let a tenant undo an administrator's revocation.
  */
-export async function disablePortalKey(id: string): Promise<ActionResult> {
-  const ctx = await requirePortal();
-  if (!id) return { ok: false, error: "Missing key id" };
-  if (!(await mayChangeKey(ctx, id))) {
-    return { ok: false, error: "Key not found" };
-  }
+export async function disablePortalKey(tenantId: string, id: string): Promise<ActionResult> {
   try {
+    const ctx = await requirePortalIn(tenantId);
+    if (!id) return { ok: false, error: "Missing key id" };
+    if (!(await mayChangeKey(ctx, id))) {
+      return { ok: false, error: "Key not found" };
+    }
     await obleth.setKeyDisabled(id, true, { auditActor: ctx.user.email });
     revalidatePath("/portal/keys");
     return { ok: true };
@@ -88,13 +93,13 @@ export async function disablePortalKey(id: string): Promise<ActionResult> {
   }
 }
 
-export async function deletePortalKey(id: string): Promise<ActionResult> {
-  const ctx = await requirePortal();
-  if (!id) return { ok: false, error: "Missing key id" };
-  if (!(await mayChangeKey(ctx, id))) {
-    return { ok: false, error: "Key not found" };
-  }
+export async function deletePortalKey(tenantId: string, id: string): Promise<ActionResult> {
   try {
+    const ctx = await requirePortalIn(tenantId);
+    if (!id) return { ok: false, error: "Missing key id" };
+    if (!(await mayChangeKey(ctx, id))) {
+      return { ok: false, error: "Key not found" };
+    }
     await obleth.deleteKey(id, { auditActor: ctx.user.email });
     revalidatePath("/portal/keys");
     return { ok: true };
@@ -103,22 +108,28 @@ export async function deletePortalKey(id: string): Promise<ActionResult> {
   }
 }
 
-/** The caller as a manager of the tenant they are looking at, or why not. */
-async function managerContext(): Promise<{ ok: true; ctx: PortalContext } | { ok: false; error: string }> {
-  const ctx = await requirePortal();
+/** The caller as a manager of that tenant of theirs, or why not. */
+async function managerContext(tenantId: string): Promise<{ ok: true; ctx: PortalContext } | { ok: false; error: string }> {
+  let ctx: PortalContext;
+  try {
+    ctx = await requirePortalIn(tenantId);
+  } catch (e) {
+    return actionError(e);
+  }
   if (ctx.current.kind === "personal") return { ok: false, error: OWNER_LOCKED };
   if (ctx.current.level !== "manager") return { ok: false, error: NOT_MANAGER };
   return { ok: true, ctx };
 }
 
 const addSchema = z.object({
+  tenantId: z.string().min(1),
   email: z.string().trim().toLowerCase().email("That is not an email address"),
   role: z.enum(["member", "manager"]),
 });
 
 /** Add someone who has signed in here to the tenant. */
-export async function addPortalMember(input: { email: string; role: string }): Promise<ActionResult> {
-  const m = await managerContext();
+export async function addPortalMember(input: { tenantId: string; email: string; role: string }): Promise<ActionResult> {
+  const m = await managerContext(String(input?.tenantId ?? ""));
   if (!m.ok) return m;
   try {
     const parsed = addSchema.safeParse(input);
@@ -137,14 +148,14 @@ export async function addPortalMember(input: { email: string; role: string }): P
   }
 }
 
-const changeSchema = z.object({ key: z.string().min(1), role: z.enum(["member", "manager"]) });
+const changeSchema = z.object({ tenantId: z.string().min(1), key: z.string().min(1), role: z.enum(["member", "manager"]) });
 
 /**
  * Change what someone already in the tenant is. `key` is the person's key in
  * the list the page was given; it is looked up again here.
  */
-export async function changePortalMember(input: { key: string; role: string }): Promise<ActionResult> {
-  const m = await managerContext();
+export async function changePortalMember(input: { tenantId: string; key: string; role: string }): Promise<ActionResult> {
+  const m = await managerContext(String(input?.tenantId ?? ""));
   if (!m.ok) return m;
   try {
     const parsed = changeSchema.safeParse(input);
@@ -170,8 +181,8 @@ export async function changePortalMember(input: { key: string; role: string }): 
  * page was given; it is looked up again here, so only someone who is in this
  * tenant now can be taken out of it.
  */
-export async function removePortalMember(key: string): Promise<ActionResult> {
-  const m = await managerContext();
+export async function removePortalMember(tenantId: string, key: string): Promise<ActionResult> {
+  const m = await managerContext(tenantId);
   if (!m.ok) return m;
   try {
     const people = await tenantPeople(m.ctx.current.id);

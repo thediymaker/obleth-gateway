@@ -241,7 +241,7 @@ it("hydrates the portal's Usage page", async () => {
 it("hydrates the portal's Keys page", async () => {
   const at = SERVER_MOMENT;
   const keys = [{ id: "11111111-aaaa-bbbb-cccc-000000000001", tenant_id: "t1", name: "nightly", description: "", key_prefix: "sk-abc", kind: "secret", disabled: false, created_at: "2026-11-01T00:00:00Z" }];
-  const page = () => <PortalKeys keys={keys as never} keyUsage={keyUsage(at)} gatewayBase="https://gateway.example.org" defaultModel="alpha" />;
+  const page = () => <PortalKeys tenantId="t1" keys={keys as never} keyUsage={keyUsage(at)} gatewayBase="https://gateway.example.org" defaultModel="alpha" />;
   expect(await hydrationProblems(page)).toEqual([]);
 });
 

@@ -3,7 +3,7 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { requireAdmin } from "@/lib/auth/roles";
-import { memberIdentity } from "@/lib/auth/personal";
+import { ensurePersonalTenant, memberIdentity } from "@/lib/auth/personal";
 import { assignUser, clearLink, getUserLink, setUserStatus, type UserChangeResult } from "@/lib/auth/users";
 import { actionError, type ActionResult } from "@/lib/action-result";
 import { NO_IDENTITY } from "@/lib/identity-lookup";
@@ -91,7 +91,10 @@ export async function assignUserAction(input: {
   try {
     if (p.role !== "admin" && p.id === caller.id) return { ok: false, error: SELF_REFUSAL };
     const res = changeResult(await assignUser(p.id, p.role));
-    if (!res.ok || !p.tenants) return res;
+    if (!res.ok) return res;
+    // Approved: the personal tenant the sign-in did not make while they waited.
+    await ensurePersonalTenant(p.id);
+    if (!p.tenants) return res;
     try {
       await syncTenants(p.id, p.tenants, new Set(p.known ?? []), caller.email);
     } catch (e) {
@@ -111,7 +114,9 @@ export async function setUserStatusAction(id: string, status: "active" | "pendin
   try {
     const p = statusSchema.parse({ id, status });
     if (p.status !== "active" && p.id === caller.id) return { ok: false, error: SELF_REFUSAL };
-    return changeResult(await setUserStatus(p.id, p.status));
+    const res = changeResult(await setUserStatus(p.id, p.status));
+    if (res.ok && p.status === "active") await ensurePersonalTenant(p.id);
+    return res;
   } catch (e) {
     return actionError(e);
   }

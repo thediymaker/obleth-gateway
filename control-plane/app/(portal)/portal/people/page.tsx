@@ -12,6 +12,7 @@ export default async function PortalPeoplePage() {
   const people = await tenantPeople(ctx.current.id);
   return (
     <PortalPeople
+      tenantId={ctx.current.id}
       tenantName={ctx.current.name}
       me={ctx.user.email}
       // Only what the page shows: an identity's issuer and subject stay on the server.
