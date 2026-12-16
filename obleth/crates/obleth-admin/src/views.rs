@@ -64,6 +64,9 @@ pub struct ModelRouteView {
     /// `bf16` one without reading it out of the model's name.
     pub quantization: String,
     pub input_cost_per_token: f64,
+    /// Price of an input token the upstream read from its prompt cache.
+    /// `null` bills cache reads at `input_cost_per_token`.
+    pub cached_input_cost_per_token: Option<f64>,
     pub output_cost_per_token: f64,
     /// Per-generated-image cost in USD (`image` models).
     pub cost_per_image: f64,
@@ -204,6 +207,7 @@ impl From<ModelRoute> for ModelRouteView {
             model_type,
             quantization,
             input_cost_per_token,
+            cached_input_cost_per_token,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -263,6 +267,7 @@ impl From<ModelRoute> for ModelRouteView {
             model_type,
             quantization,
             input_cost_per_token,
+            cached_input_cost_per_token,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,

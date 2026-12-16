@@ -66,11 +66,12 @@ impl Store {
                     draft_model, verify_api_base, verify_upstream_model, aliases, quantization,
                     upstream_headers, cost_per_video, capacity_namespace, capacity_service,
                     per_replica_max_in_flight, capacity_source, capacity_headroom, variants,
-                    reasoning, listed, rejected_request_fields, session_affinity, lifecycle
+                    reasoning, listed, rejected_request_fields, session_affinity, lifecycle,
+                    cached_input_cost_per_token
                  ) values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
                     $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
                     $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46, $47,
-                    $48, $49, $50, $51, $52, $53)
+                    $48, $49, $50, $51, $52, $53, $54)
                  on conflict (model_name) do update set
                     description = excluded.description,
                     upstream_model = excluded.upstream_model,
@@ -78,6 +79,7 @@ impl Store {
                     api_key = excluded.api_key,
                     model_type = excluded.model_type,
                     input_cost_per_token = excluded.input_cost_per_token,
+                    cached_input_cost_per_token = excluded.cached_input_cost_per_token,
                     output_cost_per_token = excluded.output_cost_per_token,
                     cost_per_image = excluded.cost_per_image,
                     cost_per_audio_second = excluded.cost_per_audio_second,
@@ -193,6 +195,7 @@ impl Store {
                 ))
                 .bind(sqlx::types::Json(&c.session_affinity))
                 .bind(sqlx::types::Json(&c.lifecycle))
+                .bind(c.cached_input_cost_per_token.map(|v| v.max(0.0)))
                 .fetch_one(&mut *tx)
                 .await?;
 

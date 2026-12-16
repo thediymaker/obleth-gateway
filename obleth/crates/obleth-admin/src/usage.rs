@@ -2700,7 +2700,7 @@ pub async fn query_cache_stats(
 pub async fn query_costs(
     client: &clickhouse::Client,
     q: &UsageQuery,
-    model_costs: &[(String, f64, f64)],
+    model_costs: &[(String, obleth_config::TokenRates)],
 ) -> Result<Vec<CostAgg>, clickhouse::error::Error> {
     // One row per model from the raw ledger, carrying the authoritative spend
     // (`total_cost`) summed from each request's frozen cost — never recomputed
@@ -2711,14 +2711,16 @@ pub async fn query_costs(
         model: String,
         requests: u64,
         input_tokens: u64,
+        cached_input_tokens: u64,
         output_tokens: u64,
         total_cost: f64,
     }
     let filter = usage_filter(q);
     let sql = format!(
         "select model, count() as requests, \
-         sum(input_tokens) as input_tokens, sum(output_tokens) as output_tokens, \
-         sum(cost_usd) as total_cost \
+         sum(input_tokens) as input_tokens, \
+         sum(cached_input_tokens) as cached_input_tokens, \
+         sum(output_tokens) as output_tokens, sum(cost_usd) as total_cost \
          from usage{} group by model order by total_cost desc limit {}",
         filter.sql(),
         row_limit(q.limit, GROUPED_ROWS_DEFAULT),
@@ -2727,16 +2729,18 @@ pub async fn query_costs(
         .bind(client.query(&sql))
         .fetch_all::<CostRawRow>()
         .await?;
-    let cost_map: std::collections::HashMap<String, (f64, f64)> = model_costs
+    let cost_map: std::collections::HashMap<&str, obleth_config::TokenRates> = model_costs
         .iter()
-        .map(|(m, i, o)| (m.clone(), (*i, *o)))
+        .map(|(model, rates)| (model.as_str(), *rates))
         .collect();
     Ok(rows
         .into_iter()
         .map(|u| {
-            let (in_rate, out_rate) = cost_map.get(&u.model).copied().unwrap_or((0.0, 0.0));
-            let input_cost = u.input_tokens as f64 * in_rate;
-            let output_cost = u.output_tokens as f64 * out_rate;
+            let rates = cost_map.get(u.model.as_str()).copied().unwrap_or_default();
+            let cached = u.cached_input_tokens.min(u.input_tokens);
+            let input_cost =
+                (u.input_tokens - cached) as f64 * rates.input + cached as f64 * rates.cached_input;
+            let output_cost = u.output_tokens as f64 * rates.output;
             CostAgg {
                 model: u.model,
                 requests: u.requests,
@@ -4548,7 +4552,7 @@ mod clickhouse_tests {
         let costs = query_costs(
             &client,
             &query(serde_json::json!({ "model": "m" })),
-            &[("m".into(), 1.0, 2.0)],
+            &[("m".into(), obleth_config::TokenRates::new(1.0, None, 2.0))],
         )
         .await
         .unwrap();

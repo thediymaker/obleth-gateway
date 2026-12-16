@@ -6,6 +6,10 @@ workflow falls back to auto-generated notes.
 
 ## Unreleased
 
+**Gateway**
+
+- **A model can price cached input on its own (#129).** A chat model takes an optional `cached_input_cost_per_token` next to its input and output prices: the price of a prompt token the upstream reports as read from its prompt cache (`prompt_tokens_details.cached_tokens`). A request is then billed its uncached prompt tokens at the input price and its cached ones at this price, and that cost is what the usage ledger, the cost report and tenant and key budgets record. Left unset, cached tokens are billed at the input price as before; `0` makes them free. Set it under a model's **Pricing** settings, on `POST` and `PUT /api/v1/models` (`null` on `PUT` clears it) or in a model manifest. The discovery endpoints list it as `cache_read_input_token_cost` for a model that has one. The admission estimate and the budget held while a request runs still price the whole prompt as uncached, since cache reads are known only when the upstream answers. Postgres migration `0054_model_cached_input_cost` adds the column.
+
 **Fixes**
 
 - **A model's launched replicas no longer take nearly all of its traffic when its own address also serves other models.** Requests in flight were counted per upstream address, so a model behind an address shared with other models (a router or an ingress in front of them all) looked as busy as all of them together, and each request went to a launched replica first. The launched replicas queued while the model's own servers stood idle, and an autoscaler watching those servers did not add any. Requests in flight are now counted per model at each address.

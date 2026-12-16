@@ -89,6 +89,24 @@ describe("saving a model's settings", () => {
     expect("rejected_request_fields" in obleth.updateModel.mock.calls[1][1]).toBe(false);
   });
 
+  it("sets, frees and clears the cached input price", async () => {
+    mockAdmin();
+    const obleth = gateway(model({ cached_input_cost_per_token: 0.0000001 }));
+    const { saveModelSettingsAction } = await import("./actions");
+    const sent = () => obleth.updateModel.mock.lastCall![1].cached_input_cost_per_token;
+    await saveModelSettingsAction(form({ sections: "model", cached_input_cost_per_token: "0.00000005" }));
+    expect(sent()).toBe(0.00000005);
+    // Zero is a price: cache reads are free.
+    await saveModelSettingsAction(form({ sections: "model", cached_input_cost_per_token: "0" }));
+    expect(sent()).toBe(0);
+    // Blank clears it, so cache reads are billed at the input price.
+    await saveModelSettingsAction(form({ sections: "model", cached_input_cost_per_token: "" }));
+    expect(sent()).toBeNull();
+    // A form without the field leaves the stored price alone.
+    await saveModelSettingsAction(form({ sections: "model", description: "new" }));
+    expect(sent()).toBe(0.0000001);
+  });
+
   it("sends the session affinity setting only when the form has it", async () => {
     mockAdmin();
     const obleth = gateway();

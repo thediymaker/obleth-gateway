@@ -268,6 +268,7 @@ mod tests {
             cache_enabled: false,
             cache_ttl_secs: 0,
             input_cost_per_token: 0.000_001,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 0.000_002,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,

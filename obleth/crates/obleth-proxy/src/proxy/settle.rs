@@ -11,20 +11,13 @@ use super::*;
 fn settled_figures(
     energy: &crate::energy::EnergyEngine,
     billed: bool,
-    tokens: (u32, u32),
-    rates: (f64, f64, f64),
+    cost_usd: f64,
     request_energy: &crate::energy::RequestEnergy,
     total_ms: u32,
     queue_wait_ms: u32,
 ) -> (f64, crate::energy::EnergyFigures) {
-    let (in_rate, out_rate, modality_cost) = rates;
-    let cost_usd = if billed {
-        (tokens.0 as f64) * in_rate + (tokens.1 as f64) * out_rate + modality_cost
-    } else {
-        0.0
-    };
     (
-        cost_usd,
+        if billed { cost_usd } else { 0.0 },
         energy.figures(request_energy, total_ms, queue_wait_ms),
     )
 }
@@ -304,6 +297,11 @@ impl UpstreamUsage {
         }
     }
 
+    /// What these tokens cost at `rates`, cache reads at their own price.
+    pub(crate) fn cost(self, rates: obleth_config::TokenRates) -> f64 {
+        rates.cost(self.input, self.cached, self.output)
+    }
+
     /// Usage with no cached prompt tokens: estimates, cancellations and
     /// answers the gateway composed itself.
     pub(crate) const fn uncached(input: u32, output: u32) -> Self {
@@ -358,8 +356,7 @@ pub(crate) struct StreamAccounting {
     pub(crate) capacity: i64,
     pub(crate) term_period: Option<String>,
     pub(crate) key_term_period: Option<String>,
-    pub(crate) in_cost_rate: f64,
-    pub(crate) out_cost_rate: f64,
+    pub(crate) rates: obleth_config::TokenRates,
     pub(crate) modality_cost: f64,
     pub(crate) energy: crate::energy::RequestEnergy,
     pub(crate) holds: TermHolds,
@@ -568,8 +565,7 @@ impl StreamAccounting {
             capacity,
             term_period,
             key_term_period,
-            in_cost_rate,
-            out_cost_rate,
+            rates,
             modality_cost,
             energy,
             holds,
@@ -623,8 +619,7 @@ impl StreamAccounting {
         let (cost_usd, energy) = settled_figures(
             &state.energy,
             billed,
-            (input_tokens, output_tokens),
-            (in_cost_rate, out_cost_rate, modality_cost),
+            tokens.cost(rates) + modality_cost,
             request_energy,
             total_ms,
             queue_wait_ms,
@@ -1126,20 +1121,26 @@ mod tests {
             slots: 8,
             ticket: None,
         };
-        let (cost, figures) =
-            settled_figures(&energy, false, (0, 0), (0.01, 0.02, 0.5), &slots, 2_000, 0);
+        let (cost, figures) = settled_figures(&energy, false, 2.5, &slots, 2_000, 0);
         assert_eq!(cost, 0.0, "no billable output, no cost");
         assert!(figures.energy_wh > 0.0, "slot time is still energy");
-        let (billed_cost, _) = settled_figures(
-            &energy,
-            true,
-            (100, 50),
-            (0.01, 0.02, 0.5),
-            &slots,
-            2_000,
-            0,
-        );
-        assert!((billed_cost - 2.5).abs() < 1e-9);
+        let (billed_cost, _) = settled_figures(&energy, true, 2.5, &slots, 2_000, 0);
+        assert_eq!(billed_cost, 2.5);
+    }
+
+    #[test]
+    fn cached_prompt_tokens_settle_at_the_cached_input_price() {
+        let cost = |rates, tokens: UpstreamUsage| tokens.cost(rates);
+        // 10,000 prompt tokens, 8,000 of them read from the upstream's cache.
+        let usage = UpstreamUsage::new(10_000, 100, 8_000);
+        let priced = obleth_config::TokenRates::new(0.01, Some(0.001), 0.02);
+        assert!((cost(priced, usage) - (2_000.0 * 0.01 + 8_000.0 * 0.001 + 2.0)).abs() < 1e-9);
+        // No cached price: every prompt token is billed as plain input.
+        let unset = obleth_config::TokenRates::new(0.01, None, 0.02);
+        assert!((cost(unset, usage) - (10_000.0 * 0.01 + 2.0)).abs() < 1e-9);
+        // A price of zero makes cache reads free.
+        let free = obleth_config::TokenRates::new(0.01, Some(0.0), 0.02);
+        assert!((cost(free, usage) - (2_000.0 * 0.01 + 2.0)).abs() < 1e-9);
     }
 
     #[test]

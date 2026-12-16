@@ -368,6 +368,8 @@ function modelSettingsBody(formData: FormData, current: ModelRoute) {
     ...upstreamHeadersFromForm(formData),
     input_cost_per_token: numOr(formData.get("input_cost_per_token"), current.input_cost_per_token),
     output_cost_per_token: numOr(formData.get("output_cost_per_token"), current.output_cost_per_token),
+    // Blank clears the price, so cache reads are billed as plain input again.
+    cached_input_cost_per_token: has("cached_input_cost_per_token") ? numOrNull(formData.get("cached_input_cost_per_token")) : current.cached_input_cost_per_token,
     cost_per_image: numOr(formData.get("cost_per_image"), current.cost_per_image),
     cost_per_character: numOr(formData.get("cost_per_character"), current.cost_per_character),
     cost_per_video: numOr(formData.get("cost_per_video"), current.cost_per_video),

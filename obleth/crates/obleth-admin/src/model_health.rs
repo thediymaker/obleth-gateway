@@ -1462,8 +1462,7 @@ fn build_probe_usage(
     input_tokens: u32,
     output_tokens: u32,
 ) -> obleth_config::UsageRecord {
-    let cost_usd = input_tokens as f64 * model.input_cost_per_token
-        + output_tokens as f64 * model.output_cost_per_token;
+    let cost_usd = model.token_rates().cost(input_tokens, 0, output_tokens);
     obleth_config::UsageRecord {
         request_id: Uuid::new_v4(),
         tenant_id: health_tenant_id(),

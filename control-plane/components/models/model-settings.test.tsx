@@ -17,7 +17,7 @@ vi.mock("next/navigation", () => ({ useRouter: () => ({ refresh, push: vi.fn() }
 const model: ModelRoute = {
   id: "u", model_name: "m", description: "old words", upstream_model: "up", api_base: "http://a",
   api_key_set: true, model_type: "chat", quantization: "unknown", aliases: [],
-  input_cost_per_token: 0.0000006, output_cost_per_token: 0.0000025,
+  input_cost_per_token: 0.0000006, cached_input_cost_per_token: null, output_cost_per_token: 0.0000025,
   cost_per_image: 0, cost_per_audio_second: 0, cost_per_character: 0, cost_per_video: 0, energy_slots_per_node: 0,
   route_bias: 1, auto_eligible: true, draft_model: "", verify_api_base: "", verify_upstream_model: "",
   context_window: 8192, admission_weight: 100, max_in_flight: 16, capacity_mode: "static",
@@ -258,6 +258,24 @@ describe("the model settings form", () => {
     await frame();
     expect(host.querySelector<HTMLInputElement>('input[type="hidden"][name="input_cost_per_token"]')!.value).toBe("0.0000012");
     expect(bar()!.textContent).toContain("Price");
+  });
+
+  it("leaves the cached input price unset until one is entered, and takes 0 as a price", async () => {
+    await render();
+    const cached = host.querySelector<HTMLInputElement>('[aria-label="Cached input, per 1M tokens"]')!;
+    const stored = () => host.querySelector<HTMLInputElement>('input[type="hidden"][name="cached_input_cost_per_token"]')!.value;
+    expect(cached.value).toBe("");
+    expect(cached.placeholder).toBe("Same as input");
+    expect(stored()).toBe("");
+    expect(bar()).toBeNull();
+    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+    const type = (value: string) => act(async () => { setter.call(cached, value); cached.dispatchEvent(new Event("input", { bubbles: true })); });
+    await type("0.06");
+    expect(stored()).toBe("0.00000006");
+    await type("0");
+    expect(stored()).toBe("0");
+    await type("");
+    expect(stored()).toBe("");
   });
 });
 

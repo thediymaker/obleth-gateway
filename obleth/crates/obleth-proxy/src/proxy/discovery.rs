@@ -308,6 +308,7 @@ struct ModelDetails {
     description: String,
     context_window: i64,
     input_cost_per_token: f64,
+    cached_input_cost_per_token: Option<f64>,
     output_cost_per_token: f64,
     supports_function_calling: bool,
     supports_tool_choice: bool,
@@ -327,6 +328,7 @@ impl ModelDetails {
             description: model.description.clone(),
             context_window: model.context_window,
             input_cost_per_token: model.input_cost_per_token,
+            cached_input_cost_per_token: model.cached_input_cost_per_token,
             output_cost_per_token: model.output_cost_per_token,
             supports_function_calling: model.supports_function_calling,
             supports_tool_choice: model.supports_tool_choice,
@@ -353,6 +355,10 @@ impl ModelDetails {
             "output_cost_per_token".into(),
             self.output_cost_per_token.into(),
         );
+        // Present only for a model that prices cache reads on their own.
+        if let Some(price) = self.cached_input_cost_per_token {
+            obj.insert("cache_read_input_token_cost".into(), price.into());
+        }
         obj.insert(
             "supports_function_calling".into(),
             self.supports_function_calling.into(),
@@ -796,6 +802,9 @@ pub(super) fn model_info_entry(
     });
     if let Some(r) = reasoning_fields(&model.reasoning) {
         entry["model_info"]["reasoning"] = r;
+    }
+    if let Some(price) = model.cached_input_cost_per_token {
+        entry["model_info"]["cache_read_input_token_cost"] = price.into();
     }
     if status != obleth_config::ModelStatus::Active {
         if let Some(info) = entry["model_info"].as_object_mut() {
@@ -1268,6 +1277,13 @@ mod tests {
         assert_eq!(entry["model_info"]["tags"], serde_json::json!(["coding"]));
         // Registered but failing its probe: addressable, and honestly labelled.
         assert_eq!(entry["model_info"]["healthy"], false);
+        // A cache-read price is listed only once the model has one.
+        assert!(entry["model_info"]
+            .get("cache_read_input_token_cost")
+            .is_none());
+        model.cached_input_cost_per_token = Some(0.25);
+        let priced = model_info_entry(&model, false, &Default::default());
+        assert_eq!(priced["model_info"]["cache_read_input_token_cost"], 0.25);
         // A tenant-facing endpoint never reports how to reach the backend.
         let rendered = entry.to_string();
         assert!(!rendered.contains("sk-secret"), "{rendered}");

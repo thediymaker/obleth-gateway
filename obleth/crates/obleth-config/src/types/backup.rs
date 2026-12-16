@@ -367,6 +367,8 @@ pub struct ModelBackup {
     #[serde(default = "default_quantization")]
     pub quantization: String,
     pub input_cost_per_token: f64,
+    #[serde(default)]
+    pub cached_input_cost_per_token: Option<f64>,
     pub output_cost_per_token: f64,
     #[serde(default)]
     pub cost_per_image: f64,

@@ -36,6 +36,11 @@ pub struct CreateModel {
     #[serde(default)]
     pub quantization: Option<String>,
     pub input_cost_per_token: Option<f64>,
+    /// Price of an input token the upstream read from its prompt cache.
+    /// Omitted or `null` bills cache reads at `input_cost_per_token`; `0`
+    /// makes them free.
+    #[serde(default)]
+    pub cached_input_cost_per_token: Option<f64>,
     pub output_cost_per_token: Option<f64>,
     #[serde(default)]
     pub cost_per_image: Option<f64>,
@@ -176,6 +181,12 @@ pub struct UpdateModel {
     #[serde(default)]
     pub quantization: Option<String>,
     pub input_cost_per_token: Option<f64>,
+    /// Price of an input token the upstream read from its prompt cache.
+    /// Omitted leaves it unchanged; `null` clears it, so cache reads are
+    /// billed at `input_cost_per_token`.
+    #[serde(default, deserialize_with = "nullable")]
+    #[schema(value_type = Option<f64>)]
+    pub cached_input_cost_per_token: Option<Option<f64>>,
     pub output_cost_per_token: Option<f64>,
     #[serde(default)]
     pub cost_per_image: Option<f64>,
@@ -393,6 +404,16 @@ async fn validate_verify_api_base(state: &AdminState, raw: Option<&str>) -> Resu
             .await
             .map_err(|e| AdminError::BadRequest(format!("verify_api_base: {e}"))),
         _ => Ok(()),
+    }
+}
+
+/// A cached-input price is a finite number that is not negative.
+fn validate_cached_input_cost(price: Option<f64>) -> Result<Option<f64>> {
+    match price {
+        Some(v) if !v.is_finite() || v < 0.0 => Err(AdminError::BadRequest(
+            "cached_input_cost_per_token must be a number >= 0".into(),
+        )),
+        other => Ok(other),
     }
 }
 
@@ -840,6 +861,9 @@ pub(crate) async fn create_model(
                 api_key: body.api_key.clone(),
                 model_type,
                 input_cost_per_token: body.input_cost_per_token.unwrap_or(0.0),
+                cached_input_cost_per_token: validate_cached_input_cost(
+                    body.cached_input_cost_per_token,
+                )?,
                 output_cost_per_token: body.output_cost_per_token.unwrap_or(0.0),
                 cost_per_image: body.cost_per_image.unwrap_or(0.0),
                 cost_per_audio_second: body.cost_per_audio_second.unwrap_or(0.0),
@@ -1006,6 +1030,10 @@ pub(crate) async fn update_model(
                     input_cost_per_token: body
                         .input_cost_per_token
                         .unwrap_or(existing.input_cost_per_token),
+                    cached_input_cost_per_token: match body.cached_input_cost_per_token {
+                        Some(price) => validate_cached_input_cost(price)?,
+                        None => existing.cached_input_cost_per_token,
+                    },
                     output_cost_per_token: body
                         .output_cost_per_token
                         .unwrap_or(existing.output_cost_per_token),

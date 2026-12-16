@@ -194,6 +194,7 @@ pub(crate) fn resolved_model_of(
         cache_enabled: model.cache_enabled,
         cache_ttl_secs: model.cache_ttl_secs,
         input_cost_per_token: model.input_cost_per_token,
+        cached_input_cost_per_token: model.cached_input_cost_per_token,
         output_cost_per_token: model.output_cost_per_token,
         cost_per_image: model.cost_per_image,
         cost_per_audio_second: model.cost_per_audio_second,

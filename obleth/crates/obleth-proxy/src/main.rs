@@ -1689,6 +1689,7 @@ mod registry_refresh_tests {
             cache_enabled: false,
             cache_ttl_secs: 0,
             input_cost_per_token: 0.0,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,

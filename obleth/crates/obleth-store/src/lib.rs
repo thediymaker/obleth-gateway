@@ -156,6 +156,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0051_slurm_clusters"),
     migration!("0052_endpoint_placement"),
     migration!("0053_accounts"),
+    migration!("0054_model_cached_input_cost"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`

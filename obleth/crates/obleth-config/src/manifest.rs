@@ -84,7 +84,8 @@ pub struct ModelManifest {
 /// not exist yet, "use the default").
 ///
 /// Nullable columns (`max_in_flight`, `request_timeout_secs`,
-/// `per_replica_max_in_flight`, an endpoint's `max_in_flight`) cannot be
+/// `per_replica_max_in_flight`, `cached_input_cost_per_token`, an endpoint's
+/// `max_in_flight`) cannot be
 /// *cleared* from a manifest — a JSON `null` reads the same as an absent field.
 /// This matches the existing `PUT /api/v1/models/{id}` behaviour, where those
 /// fields also fall back to the stored value; clear them from the dashboard.
@@ -163,6 +164,10 @@ pub struct ManifestModel {
     pub quantization: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_cost_per_token: Option<f64>,
+    /// Price of an input token read from the upstream's prompt cache; unset
+    /// bills cache reads at `input_cost_per_token`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +345,7 @@ pub struct ModelConfig {
     pub model_type: String,
     pub quantization: String,
     pub input_cost_per_token: f64,
+    pub cached_input_cost_per_token: Option<f64>,
     pub output_cost_per_token: f64,
     pub cost_per_image: f64,
     pub cost_per_audio_second: f64,
@@ -398,6 +404,7 @@ impl Default for ModelConfig {
             model_type: DEFAULT_MODEL_TYPE.to_string(),
             quantization: DEFAULT_QUANTIZATION.to_string(),
             input_cost_per_token: 0.0,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -464,6 +471,7 @@ impl From<&ModelRoute> for ModelConfig {
             model_type,
             quantization,
             input_cost_per_token,
+            cached_input_cost_per_token,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -517,6 +525,7 @@ impl From<&ModelRoute> for ModelConfig {
             model_type: model_type.clone(),
             quantization: quantization.clone(),
             input_cost_per_token: *input_cost_per_token,
+            cached_input_cost_per_token: *cached_input_cost_per_token,
             output_cost_per_token: *output_cost_per_token,
             cost_per_image: *cost_per_image,
             cost_per_audio_second: *cost_per_audio_second,
@@ -584,6 +593,7 @@ impl ModelConfig {
             model_type,
             quantization,
             input_cost_per_token,
+            cached_input_cost_per_token,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -647,6 +657,7 @@ impl ModelConfig {
             model_type,
             quantization,
             input_cost_per_token,
+            cached_input_cost_per_token,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -863,6 +874,10 @@ pub fn resolve_model(
 
     if let Some(v) = entry.input_cost_per_token {
         next.input_cost_per_token = reject_negative(v, "input_cost_per_token").map_err(reject)?;
+    }
+    if let Some(v) = entry.cached_input_cost_per_token {
+        next.cached_input_cost_per_token =
+            Some(reject_negative(v, "cached_input_cost_per_token").map_err(reject)?);
     }
     if let Some(v) = entry.output_cost_per_token {
         next.output_cost_per_token = reject_negative(v, "output_cost_per_token").map_err(reject)?;
@@ -1295,6 +1310,7 @@ pub fn model_to_manifest_entry(m: &ModelRoute) -> ManifestModel {
         model_type,
         quantization,
         input_cost_per_token,
+        cached_input_cost_per_token,
         output_cost_per_token,
         cost_per_image,
         cost_per_audio_second,
@@ -1362,6 +1378,7 @@ pub fn model_to_manifest_entry(m: &ModelRoute) -> ManifestModel {
         model_type: Some(model_type.clone()),
         quantization: Some(quantization.clone()),
         input_cost_per_token: Some(*input_cost_per_token),
+        cached_input_cost_per_token: *cached_input_cost_per_token,
         output_cost_per_token: Some(*output_cost_per_token),
         cost_per_image: Some(*cost_per_image),
         cost_per_audio_second: Some(*cost_per_audio_second),
@@ -1426,6 +1443,7 @@ mod tests {
             model_type: "chat".into(),
             quantization: "unknown".into(),
             input_cost_per_token: 1.0,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 2.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -1904,6 +1922,31 @@ mod tests {
 
         assert!(
             err.message.contains("input_cost_per_token"),
+            "{}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn a_cached_input_price_imports_and_an_absent_one_is_left_alone() {
+        let existing = route("m");
+        let mut e = entry("m");
+        e.cached_input_cost_per_token = Some(0.0);
+
+        let r = resolve_model(&e, Some(&existing), &[]).unwrap();
+        assert_eq!(r.config.cached_input_cost_per_token, Some(0.0));
+        assert_eq!(r.changed_fields, vec!["cached_input_cost_per_token"]);
+
+        let mut stored = route("m");
+        stored.cached_input_cost_per_token = Some(0.25);
+        let r = resolve_model(&entry("m"), Some(&stored), &[]).unwrap();
+        assert_eq!(r.config.cached_input_cost_per_token, Some(0.25));
+        assert!(r.changed_fields.is_empty(), "{:?}", r.changed_fields);
+
+        e.cached_input_cost_per_token = Some(-0.1);
+        let err = resolve_model(&e, Some(&existing), &[]).unwrap_err();
+        assert!(
+            err.message.contains("cached_input_cost_per_token"),
             "{}",
             err.message
         );
