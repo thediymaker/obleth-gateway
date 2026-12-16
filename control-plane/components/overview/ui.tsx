@@ -38,14 +38,24 @@ export function HealthGlyph({ state, className }: { state: HealthState; classNam
 }
 
 /** A horizontal fill bar for "x of y": pool load, share of traffic. */
-export function Meter({ value, max, className, strong }: { value: number; max: number; className?: string; strong?: boolean }) {
-  const pct = max > 0 ? Math.min(100, Math.max(0, (value / max) * 100)) : 0;
+/**
+ * Used of available. `background` is a second amount drawn after the first
+ * in a dimmer tone: work that runs in the same room but gives way to it.
+ */
+export function Meter({ value, max, className, strong, background = 0 }: { value: number; max: number; className?: string; strong?: boolean; background?: number }) {
+  const part = (n: number) => (max > 0 ? Math.min(100, Math.max(0, (n / max) * 100)) : 0);
+  const pct = part(value);
+  const rest = Math.min(100 - pct, part(background));
   return (
-    <span className={cn("block h-1.5 overflow-hidden rounded-full bg-muted", className)} aria-hidden="true">
-      <span className={cn("block h-full rounded-full", strong ? "bg-foreground" : "bg-secondary-foreground")} style={{ width: `${pct}%` }} />
+    <span className={cn("flex h-1.5 overflow-hidden rounded-full bg-muted", className)} aria-hidden="true">
+      <span className={cn("block h-full", rest > 0 ? "rounded-l-full" : "rounded-full", strong ? "bg-foreground" : "bg-secondary-foreground")} style={{ width: `${pct}%` }} />
+      {rest > 0 && <span data-meter="background" className={cn("block h-full rounded-r-full", BACKGROUND_TONE, pct === 0 && "rounded-l-full")} style={{ width: `${rest}%` }} />}
     </span>
   );
 }
+
+/** The tone of background work wherever it is drawn beside interactive work. */
+export const BACKGROUND_TONE = "bg-[hsl(var(--chart-4))]";
 
 export function PanelLink({ href, children }: { href: string; children: ReactNode }) {
   return (

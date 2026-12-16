@@ -8,7 +8,7 @@ import type {
   ModelRoute,
   TenantFairshareView,
 } from "@/lib/obleth";
-import { isAboveShare, isWaitingBelowShare, shareSlots, slotsAboveShare, wholeShares } from "@/lib/fairshare";
+import { backgroundRunning, isAboveShare, isWaitingBelowShare, shareSlots, slotsAboveShare, wholeShares } from "@/lib/fairshare";
 import { poolOccupancy } from "@/lib/occupancy";
 import { clockSeconds, formatNumber } from "@/lib/format";
 
@@ -223,6 +223,8 @@ export type PoolState = "full" | "busy" | "normal" | "idle" | "no_servers";
 export interface PoolRow {
   model: string;
   inFlight: number;
+  /** Requests the model runs as background work: they hold its slots too. */
+  background: number;
   cap: number;
   queued: number;
   /** Tenants with work running or waiting in the pool, in the view's scope. */
@@ -254,7 +256,7 @@ export function buildPoolRows(models: ModelRoute[], view: FairshareLiveView | un
       const pool = byName.get(m.model_name);
       const tenants = pool?.tenants.filter((t) => t.in_flight > 0 || t.queued > 0).length ?? 0;
       const state: PoolState = noServers.has(m.model_name) ? "no_servers" : poolState(occ.inFlight, occ.cap, occ.queued);
-      return { model: m.model_name, ...occ, tenants, state };
+      return { model: m.model_name, ...occ, background: backgroundRunning(view, m.model_name), tenants, state };
     });
   const order: Record<PoolState, number> = { full: 0, busy: 1, normal: 2, idle: 3, no_servers: 4 };
   const ratio = (r: PoolRow) => (r.cap > 0 ? r.inFlight / r.cap : 0);
