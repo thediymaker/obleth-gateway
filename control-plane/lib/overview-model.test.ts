@@ -54,6 +54,16 @@ describe("buildFleet", () => {
     expect(fleet.find((t) => t.name === "new")?.health).toBe("unknown");
   });
 
+  it("carries a model's background work and counts it toward full", () => {
+    const pool = (name: string, in_flight: number, queued = 0) => ({ model: name, cap: 16, in_flight, queued, borrowed: 0, groups: [], tenants: [], keys: [] });
+    const [tile] = buildFleet([model("qwen", { max_in_flight: 16 })], [health("qwen", "healthy")], fairshare({
+      pools: [pool("qwen", 4, 2), pool("qwen (background)", 12)],
+    }), []);
+    expect(tile).toMatchObject({ inFlight: 4, background: 12, cap: 16, attention: "full" });
+    const [idle] = buildFleet([model("qwen", { max_in_flight: 16 })], [health("qwen", "healthy")], fairshare({ pools: [pool("qwen", 4)] }), []);
+    expect(idle).toMatchObject({ background: 0, attention: null });
+  });
+
   it("reads cluster-wide occupancy and the configured pool size in shared mode", () => {
     const [tile] = buildFleet([model("kimi")], [health("kimi", "healthy")], fairshare({
       mode: "shared",

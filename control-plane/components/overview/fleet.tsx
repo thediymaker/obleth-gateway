@@ -5,7 +5,7 @@ import { ChevronDown } from "lucide-react";
 import { modelTypeLabel, RANGE_LABEL, type FleetTile, type OverviewRange } from "@/lib/overview-model";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { HealthGlyph, Meter, Panel, PanelLink } from "./ui";
+import { BACKGROUND_TONE, HealthGlyph, Meter, Panel, PanelLink } from "./ui";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 import { Segmented } from "@/components/ui/segmented";
@@ -17,7 +17,7 @@ function tileNote(t: FleetTile): string {
     const h = t.healthRow;
     return [h?.consecutive_failures ? `${h.consecutive_failures} failed checks` : "Failing", h?.last_http_status ? `HTTP ${h.last_http_status}` : null].filter(Boolean).join(" · ");
   }
-  if (t.attention === "full") return `${t.inFlight}/${t.cap} · ${t.queued} queued`;
+  if (t.attention === "full") return `${t.inFlight + t.background}/${t.cap} · ${t.queued} queued`;
   if (t.health === "maintenance") {
     const until = t.healthRow?.maintenance_until ? clock(t.healthRow.maintenance_until) : null;
     return until ? `Maintenance · ${until}` : "Maintenance";
@@ -81,7 +81,7 @@ export const Fleet = memo(function Fleet({ fleet, range, onOpen }: { fleet: Flee
                     <span className={cn("min-w-0 flex-1 truncate text-[12.5px]", down && "font-semibold")} title={t.name}>{t.name}</span>
                     {down ? <span className="text-[10.5px] font-bold tracking-wide">DOWN</span> : t.attention === "full" ? <span className="text-[10.5px] font-bold tracking-wide">FULL</span> : <HealthGlyph state={t.health} />}
                   </span>
-                  {down ? <span className="block h-1 rounded-full bg-background/40" aria-hidden="true" /> : <Meter value={t.inFlight} max={t.cap} className="h-1" strong={t.attention === "full"} />}
+                  {down ? <span className="block h-1 rounded-full bg-background/40" aria-hidden="true" /> : <Meter value={t.inFlight} background={t.background} max={t.cap} className="h-1" strong={t.attention === "full"} />}
                   <span className={cn("truncate font-mono text-[11px]", down ? "text-background/70" : "text-muted-foreground")}>{tileNote(t)}</span>
                 </button>
               </li>
@@ -101,6 +101,7 @@ export const Fleet = memo(function Fleet({ fleet, range, onOpen }: { fleet: Flee
           <span className="inline-flex items-center gap-1.5"><HealthGlyph state="maintenance" />Maintenance</span>
           <span className="inline-flex items-center gap-1.5"><HealthGlyph state="unhealthy" />Failing</span>
           <span>· bar = in flight ÷ pool size</span>
+          <span className="inline-flex items-center gap-1.5"><span className={cn("h-1.5 w-3.5 rounded-full", BACKGROUND_TONE)} />Background work</span>
         </span>
       </div>
     </Panel>
@@ -129,7 +130,8 @@ export function rightNowScope(capacity: LiveCapacity): string {
 }
 
 export function RightNow({ capacity, fleet, onOpen }: { capacity: LiveCapacity; fleet: FleetTile[]; onOpen: (name: string) => void }) {
-  const busiest = fleet.filter((t) => t.inFlight > 0 && t.cap > 0).sort((a, b) => b.inFlight / b.cap - a.inFlight / a.cap || b.inFlight - a.inFlight).slice(0, 6);
+  const used = (t: FleetTile) => t.inFlight + t.background;
+  const busiest = fleet.filter((t) => used(t) > 0 && t.cap > 0).sort((a, b) => used(b) / b.cap - used(a) / a.cap || used(b) - used(a)).slice(0, 6);
   const pct = capacity.slots > 0 ? Math.round((capacity.inFlight / capacity.slots) * 100) : 0;
   return (
     <Panel
@@ -156,8 +158,8 @@ export function RightNow({ capacity, fleet, onOpen }: { capacity: LiveCapacity; 
         {busiest.map((t) => (
           <button key={t.id} type="button" onClick={() => onOpen(t.name)} className="grid grid-cols-[minmax(0,9.5rem)_minmax(0,1fr)_3.5rem] items-center gap-3 px-[18px] py-[7px] text-left hover:bg-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
             <span className="truncate text-[12.5px]" title={t.name}>{t.name}</span>
-            <Meter value={t.inFlight} max={t.cap} strong={t.attention === "full"} />
-            <span className="text-right font-mono text-xs tabular-nums">{t.inFlight}/{t.cap}</span>
+            <Meter value={t.inFlight} background={t.background} max={t.cap} strong={t.attention === "full"} />
+            <span className="text-right font-mono text-xs tabular-nums">{used(t)}/{t.cap}</span>
           </button>
         ))}
       </div>
