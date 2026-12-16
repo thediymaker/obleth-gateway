@@ -163,13 +163,20 @@ pub(crate) async fn read_body(body: Body) -> Result<Bytes, BodyTooLarge> {
         .map_err(|_| BodyTooLarge)
 }
 
-/// Background admission for a batch item: its share of the model and the
-/// longest it may wait for a slot.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Background admission for a batch item: its share of the model, the
+/// longest it may wait for a slot, and the runner's count of it as waiting.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BackgroundShare {
     pub share: f64,
     pub admission_wait: Duration,
+    /// Told when the item is given its slot, so the runner starts another.
+    pub slot: Option<crate::batches::SlotWait>,
 }
+
+/// On the refusal of a request that waited its whole admission wait for a
+/// slot: the model was full, and the request reached no upstream.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapacityTimeout;
 
 /// What an in-process caller (a shim, the batch runner) already knows about
 /// the request it hands to the pipeline, as a request extension. The pipeline
@@ -434,7 +441,7 @@ async fn run_pipeline(
     // What an in-process caller already did: a shim's credential, surface,
     // effort, body and estimate; a batch item's owner and background share.
     let mut input = PipelineInput::of(&parts.extensions);
-    let batch = input.batch;
+    let batch = input.batch.take();
     let presented = input.credential.is_some();
 
     // ---- reject path traversal before any upstream work ----
@@ -4612,9 +4619,9 @@ pub(crate) async fn admit(
         spec.end_user,
     );
     // Background work keeps no session slots: a slot held idle for a
-    // session's next step would hold back interactive requests. It holds a
-    // slot per `OBLETH_BACKGROUND_SLOT_TOKENS` of prompt, since a long
-    // prompt's prefill slows every stream on the replica that runs it.
+    // session's next step would hold back interactive requests. It holds one
+    // slot, or one per `OBLETH_BACKGROUND_SLOT_TOKENS` of prompt when that
+    // is set, so long prompts run fewer at once.
     match (&background, spec.session_id) {
         (Some(b), _) => {
             admit_req =
@@ -4641,7 +4648,9 @@ pub(crate) async fn admit(
         Ok(Some(a)) => a,
         Err(_) => {
             on_timeout((crate::tracer::now_ms() - admission_start) as u32);
-            return Err(unavailable("timed out waiting for model capacity"));
+            let mut refusal = unavailable("timed out waiting for model capacity");
+            refusal.extensions_mut().insert(CapacityTimeout);
+            return Err(refusal);
         }
         Ok(None) => {
             state.alerts.issue(
@@ -4658,6 +4667,9 @@ pub(crate) async fn admit(
             ));
         }
     };
+    if let Some(slot) = spec.batch.and_then(|b| b.slot.as_ref()) {
+        slot.admitted();
+    }
     let queue_wait_ms = admitted.waited.as_millis() as u32;
     if let Some(t) = tracer {
         let mut attrs = serde_json::json!({
@@ -6527,6 +6539,7 @@ mod tests {
         let batch = super::BackgroundShare {
             share: 0.25,
             admission_wait: Duration::from_secs(7),
+            slot: None,
         };
         let item = background_admission(Some(&route), Some(&batch), &resolved, || 0.5)
             .expect("batch item");
@@ -6859,6 +6872,24 @@ mod lifecycle_tests {
             .expect("admission");
         assert!(plan < pool && pool < wait && wait < share && share < admit);
         assert!(h.contains("crate::batches::background_share()"));
+    }
+
+    #[test]
+    fn a_batch_item_learns_of_its_slot_and_of_a_model_that_stayed_full() {
+        let h = squash(shared_admission());
+        let admit = h
+            .find("state.fairshare.admit_to(pool,admit_req)")
+            .expect("admission");
+        // The refusal after a whole wait says the model was full, so the
+        // runner does not count it against the item.
+        let full = h
+            .find("refusal.extensions_mut().insert(CapacityTimeout);returnErr(refusal);")
+            .expect("a wait that ran out is marked");
+        // Once admitted, the runner is told, and claims the next item.
+        let told = h
+            .find("ifletSome(slot)=spec.batch.and_then(|b|b.slot.as_ref()){slot.admitted();}")
+            .expect("the runner learns of the slot");
+        assert!(admit < full && full < told);
     }
 
     #[test]

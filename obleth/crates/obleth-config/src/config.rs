@@ -977,8 +977,9 @@ impl Default for NetworkOwnerSettings {
 pub const DEFAULT_BACKGROUND_SHARE: f64 = 0.75;
 
 /// Prompt tokens per slot a background request holds, by default
-/// (`OBLETH_BACKGROUND_SLOT_TOKENS`).
-pub const DEFAULT_BACKGROUND_SLOT_TOKENS: u32 = 4096;
+/// (`OBLETH_BACKGROUND_SLOT_TOKENS`): 0, one slot per request, as an
+/// interactive request holds.
+pub const DEFAULT_BACKGROUND_SLOT_TOKENS: u32 = 0;
 
 /// Batch and background-work settings (`OBLETH_BATCH_*`,
 /// `OBLETH_BACKGROUND_SLOT_TOKENS`).
@@ -993,15 +994,14 @@ pub struct BatchSettings {
     pub max_attempts: i32,
     /// Run the batch runner on this replica (`OBLETH_BATCH_RUNNER`, default on).
     pub runner: bool,
-    pub concurrency: usize,
     /// How long a batch and its answers are kept after it ends; also how
     /// long an uploaded file waits for a batch to read it.
     pub retention: Duration,
     pub scope: JobScope,
     /// The share of a model's slots background work may fill, 0 to 1.
     pub share: f64,
-    /// Prompt tokens per slot a background request holds; 0 holds one slot
-    /// per request whatever its prompt.
+    /// Prompt tokens per slot a background request holds; 0 (the default)
+    /// holds one slot per request whatever its prompt.
     pub slot_tokens: u32,
 }
 
@@ -1054,7 +1054,6 @@ impl BatchSettings {
             window_max: window(r, "OBLETH_BATCH_WINDOW_MAX", Duration::from_secs(7 * 86400)),
             max_attempts: r.parse("OBLETH_BATCH_MAX_ATTEMPTS", 5).max(1),
             runner: r.flag("OBLETH_BATCH_RUNNER", true),
-            concurrency: r.parse("OBLETH_BATCH_RUNNER_CONCURRENCY", 64).max(1),
             retention,
             scope,
             share: r
