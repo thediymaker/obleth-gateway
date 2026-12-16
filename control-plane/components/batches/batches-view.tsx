@@ -4,7 +4,7 @@ import { useMemo, useState, useTransition } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { cancelBatchAction } from "@/app/actions/batches";
+import { cancelBatchAction, retryBatchAction } from "@/app/actions/batches";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import { BATCH_FILTERS, batchName, batchState, doneOf, filterCount, isActive, ownerOf, percentOf, type BatchFilter, type BatchTone } from "@/lib/batches-model";
@@ -21,7 +21,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { Tile } from "@/components/ui/tile";
 import { SearchBox } from "@/components/ui/search-box";
 
-const COLS = "grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_minmax(220px,1.6fr)_minmax(0,1.3fr)_88px]";
+const COLS = "grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,0.9fr)_minmax(220px,1.6fr)_minmax(0,1.3fr)_104px]";
 
 /** The progress bar: succeeded solid, failed hatched, the rest empty. */
 function Progress({ b, tone }: { b: AdminBatch; tone: BatchTone }) {
@@ -59,6 +59,7 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
   const [query, setQuery] = useState("");
   const [pending, startTransition] = useTransition();
   const [cancelling, setCancelling] = useState<string | null>(null);
+  const [retrying, setRetrying] = useState<string | null>(null);
   const { confirm, confirmElement } = useConfirm();
   const [error, setError] = useState<string | null>(null);
   const status = BATCH_FILTERS[filter].status;
@@ -103,9 +104,20 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
       setError(null);
       setCancelling(b.id);
       const r = await cancelBatchAction(b.id);
-      if (!r.ok) setError(r.error);
+      if (!r.ok) setError(`Couldn't cancel: ${r.error}`);
       await live.refetch();
       setCancelling(null);
+    });
+  };
+
+  const retry = (b: AdminBatch) => {
+    startTransition(async () => {
+      setError(null);
+      setRetrying(b.id);
+      const r = await retryBatchAction(b.id);
+      if (!r.ok) setError(`Couldn't retry: ${r.error}`);
+      await live.refetch();
+      setRetrying(null);
     });
   };
 
@@ -136,7 +148,7 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
         />
       </div>
 
-      {error && <p role="alert" className="text-[13px] text-foreground">Couldn&apos;t cancel: {error}</p>}
+      {error && <p role="alert" className="text-[13px] text-foreground">{error}</p>}
 
       <section aria-label="Batches" className="overflow-hidden rounded-xl border border-border bg-card">
         <div className="overflow-x-auto">
@@ -181,7 +193,12 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
                     {s.detail && <span className="line-clamp-2 max-w-full text-[11.5px] leading-snug text-muted-foreground" title={s.detail}>{s.detail}</span>}
                     {!s.detail && b.finished_at && <span className="text-[11.5px] text-muted-foreground">{ago(b.finished_at, now)}</span>}
                   </span>
-                  <span className="flex justify-end gap-1">
+                  <span className="flex flex-col items-end gap-1">
+                    {b.status === "in_progress" && b.failed > 0 && (
+                      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-[12px]" title="Run the failed requests again" disabled={pending && retrying === b.id} onClick={() => retry(b)}>
+                        {pending && retrying === b.id ? "Retrying" : "Retry failed"}
+                      </Button>
+                    )}
                     {(b.status === "in_progress" || b.status === "validating") ? (
                       <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-[12px]" disabled={pending && cancelling === b.id} onClick={() => cancel(b)}>
                         {pending && cancelling === b.id ? "Cancelling" : "Cancel…"}

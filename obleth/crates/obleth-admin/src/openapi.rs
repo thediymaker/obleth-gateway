@@ -197,6 +197,7 @@ use obleth_config::{
         crate::batches::batch_usage,
         crate::batches::get_batch,
         crate::batches::cancel_batch,
+        crate::batches::retry_batch,
         crate::get_daily_stats,
         crate::get_capacity,
         crate::set_capacity,

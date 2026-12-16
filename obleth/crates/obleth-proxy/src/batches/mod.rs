@@ -11,6 +11,7 @@
 //! GET    /v1/batches                list batches
 //! GET    /v1/batches/{id}           batch object
 //! POST   /v1/batches/{id}/cancel    cancel a batch
+//! POST   /v1/batches/{id}/retry     retry a running batch's failed requests (obleth extension)
 //! GET    /v1/batches/{id}/results   results so far (obleth extension)
 //! DELETE /v1/batches/{id}           delete a stopped batch (obleth extension)
 //! ```
@@ -136,11 +137,6 @@ const ADVANCE: Duration = Duration::from_secs(3);
 /// pending, where another replica may take them and a cancel still reaches
 /// them.
 const QUEUE_BUFFER: usize = 8;
-
-/// Times a request that ran out of time at its model server is tried. It
-/// held its slot for the whole limit, and the same request mostly does so
-/// again, so it gets one more try, not [`BatchSettings::max_attempts`].
-const TIMEOUT_ATTEMPTS: i32 = 2;
 
 /// How long a resolved batch owner is reused before it is read again.
 const OWNER_TTL: Duration = Duration::from_secs(30);
@@ -334,6 +330,9 @@ pub(crate) enum Route<'a> {
     BatchList,
     BatchGet(&'a str),
     BatchCancel(&'a str),
+    /// obleth extension: put a running batch's failed requests back in its
+    /// queue.
+    BatchRetry(&'a str),
     /// obleth extension: the results so far of a batch, finished or not.
     BatchResults(&'a str),
     /// obleth extension: delete a stopped batch with its answers and files.
@@ -369,6 +368,7 @@ pub(crate) fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
             ("GET", []) => Some(Route::BatchList),
             ("GET", [id]) if valid_id(id) => Some(Route::BatchGet(id)),
             ("POST", [id, "cancel"]) if valid_id(id) => Some(Route::BatchCancel(id)),
+            ("POST", [id, "retry"]) if valid_id(id) => Some(Route::BatchRetry(id)),
             ("GET", [id, "results"]) if valid_id(id) => Some(Route::BatchResults(id)),
             ("DELETE", [id]) if valid_id(id) => Some(Route::BatchDelete(id)),
             _ => None,
@@ -399,6 +399,7 @@ pub(crate) async fn handle(
         Route::BatchList => list_batches(state, batches, owner, &q).await,
         Route::BatchGet(id) => get_batch(state, batches, owner, id).await,
         Route::BatchCancel(id) => cancel(state, batches, owner, id).await,
+        Route::BatchRetry(id) => retry_failed(state, batches, owner, id).await,
         Route::BatchResults(id) => results(batches, owner, id, &q).await,
         Route::BatchDelete(id) => delete_batch(batches, owner, id).await,
     };
@@ -1608,6 +1609,31 @@ async fn cancel(state: &AppState, batches: &Batches, owner: JobOwner, id: &str) 
     }
 }
 
+/// Put a running batch's failed requests back in its queue. A batch that
+/// has ended is refused: its input file is deleted when it ends.
+async fn retry_failed(state: &AppState, batches: &Batches, owner: JobOwner, id: &str) -> Handled {
+    let Some((b, retried)) = batches
+        .store
+        .retry_failed_batch_items(id, owner)
+        .await
+        .map_err(store_error)?
+    else {
+        return Err(not_found("batch", id));
+    };
+    if b.status != "in_progress" {
+        return Err(error_json(
+            StatusCode::CONFLICT,
+            "only a batch in progress can retry its failed requests; submit them as a new batch",
+        ));
+    }
+    if retried > 0 {
+        tracing::info!(batch = %b.id, requests = retried, "failed batch requests were put back in the queue");
+    }
+    let mut object = batch_object(&b, &full_models(state).await);
+    object["obleth"]["retried"] = serde_json::json!(retried);
+    Ok(json(object))
+}
+
 async fn delete_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
     let Some(b) = batches
         .store
@@ -1781,21 +1807,21 @@ pub(crate) fn classify(status: StatusCode) -> Outcome {
     }
 }
 
-/// Times a request that ended with `status` is tried in all: `max_attempts`,
-/// or [`TIMEOUT_ATTEMPTS`] if that is fewer when its model server ran out of
-/// time (a 504).
-pub(crate) fn attempts_for(status: StatusCode, max_attempts: i32) -> i32 {
-    if status == StatusCode::GATEWAY_TIMEOUT {
-        max_attempts.min(TIMEOUT_ATTEMPTS)
-    } else {
-        max_attempts
-    }
+/// Times a request that ended with the retryable `status` is tried in all.
+/// One that ran out of time at its model server (a 504) held its slot for
+/// the whole limit and mostly does so again, so it gets `max_attempts`.
+/// Every other such answer (a 429, another 5xx) is the platform's doing, not
+/// the request's: `None`, tried until it succeeds or the batch's window
+/// ends.
+pub(crate) fn attempts_for(status: StatusCode, max_attempts: i32) -> Option<i32> {
+    (status == StatusCode::GATEWAY_TIMEOUT).then_some(max_attempts)
 }
 
-/// Delay before attempt `attempts + 1`: doubling from 5 s, at most 5 min,
-/// with up to a fifth added at random.
+/// Delay before attempt `attempts + 1`: doubling from 5 s, at most 30 min,
+/// with up to a fifth added at random. The long end is for a request that
+/// keeps failing until its batch's window ends: it costs little by then.
 pub(crate) fn backoff(attempts: i32) -> f64 {
-    let base = (5.0 * 2f64.powi(attempts.saturating_sub(1).clamp(0, 10))).min(300.0);
+    let base = (5.0 * 2f64.powi(attempts.saturating_sub(1).clamp(0, 10))).min(1800.0);
     base + base * 0.2 * rand::random::<f64>()
 }
 
@@ -1911,7 +1937,7 @@ async fn housekeeping(batches: Batches) {
             if let Err(e) = store.renew_batch_leases(&cfg.instance, LEASE_SECS).await {
                 tracing::warn!(error = %e, "batch lease renewal failed");
             }
-            match store.sweep_batch_leases(cfg.max_attempts).await {
+            match store.sweep_batch_leases().await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!(items = n, "batch items whose lease lapsed were swept"),
                 Err(e) => tracing::warn!(error = %e, "batch lease sweep failed"),
@@ -2379,7 +2405,7 @@ async fn run_item(
                 .await,
             false,
         ),
-        (Outcome::Retry, bytes) if item.attempts < attempts_allowed => {
+        (Outcome::Retry, bytes) if attempts_allowed.is_none_or(|most| item.attempts < most) => {
             let detail = bytes
                 .ok()
                 .map(|b| String::from_utf8_lossy(&b[..b.len().min(500)]).into_owned())
@@ -2635,18 +2661,18 @@ mod tests {
         assert_eq!(classify(StatusCode::FORBIDDEN), Outcome::Fail);
         assert!((5.0..=6.0).contains(&backoff(1)));
         assert!((10.0..=12.0).contains(&backoff(2)));
-        assert!((300.0..=360.0).contains(&backoff(20)));
+        assert!((320.0..=384.0).contains(&backoff(7)));
+        assert!((1800.0..=2160.0).contains(&backoff(20)));
     }
 
     #[test]
-    fn a_request_that_ran_out_of_time_is_tried_once_more() {
-        assert_eq!(
-            attempts_for(StatusCode::GATEWAY_TIMEOUT, 5),
-            TIMEOUT_ATTEMPTS
-        );
-        assert_eq!(attempts_for(StatusCode::GATEWAY_TIMEOUT, 1), 1);
-        assert_eq!(attempts_for(StatusCode::SERVICE_UNAVAILABLE, 5), 5);
-        assert_eq!(attempts_for(StatusCode::BAD_GATEWAY, 5), 5);
+    fn only_a_request_that_runs_out_of_time_has_a_limit_of_tries() {
+        assert_eq!(attempts_for(StatusCode::GATEWAY_TIMEOUT, 2), Some(2));
+        // The platform's failures are tried until the batch's window ends.
+        assert_eq!(attempts_for(StatusCode::SERVICE_UNAVAILABLE, 2), None);
+        assert_eq!(attempts_for(StatusCode::BAD_GATEWAY, 2), None);
+        assert_eq!(attempts_for(StatusCode::INTERNAL_SERVER_ERROR, 2), None);
+        assert_eq!(attempts_for(StatusCode::TOO_MANY_REQUESTS, 2), None);
     }
 
     /// An item waits from its claim until it is given a slot or ends without

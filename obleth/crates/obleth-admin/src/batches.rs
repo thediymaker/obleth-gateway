@@ -273,6 +273,53 @@ pub async fn cancel_batch(
     Ok(Json(named(&state, b).await))
 }
 
+#[utoipa::path(
+    post, path = "/api/v1/batches/{id}/retry", tag = "batches",
+    params(("id" = String, Path, description = "Batch id")),
+    responses((status = 200, body = AdminBatchView), (status = 404), (status = 409))
+)]
+/// Put a running batch's failed requests back in its queue, their tries
+/// starting over.
+pub async fn retry_batch(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<AdminBatchView>> {
+    if !valid_id(&id) {
+        return Err(AdminError::NotFound);
+    }
+    let b = state
+        .store
+        .get_batch_any(&id)
+        .await?
+        .ok_or(AdminError::NotFound)?;
+    if b.status != "in_progress" {
+        return Err(AdminError::Conflict(
+            "only a batch in progress can retry its failed requests".into(),
+        ));
+    }
+    let (b, retried) = state
+        .store
+        .retry_failed_batch_items(&id, JobOwner::key(b.tenant_id, b.key_id))
+        .await?
+        .ok_or(AdminError::NotFound)?;
+    if retried > 0 {
+        state
+            .audit(
+                &headers,
+                "retry_batch",
+                "batch",
+                &b.id,
+                serde_json::json!({
+                    "tenant_id": b.tenant_id, "key_id": b.key_id, "model": b.model,
+                    "retried": retried,
+                }),
+            )
+            .await?;
+    }
+    Ok(Json(named(&state, b).await))
+}
+
 /// Default width of the usage series buckets: one (UTC) day.
 const USAGE_BUCKET_MS: i64 = 86_400_000;
 /// Narrowest usage series bucket: one hour.

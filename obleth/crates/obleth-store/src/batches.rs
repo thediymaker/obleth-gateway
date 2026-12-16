@@ -738,6 +738,48 @@ impl Store {
         self.get_batch(id, owner).await
     }
 
+    /// Put a batch's failed requests back in its queue, within `owner`, with
+    /// their tries starting over. Only a batch in progress takes them back:
+    /// one that ended has had its input file deleted. Returns the batch and
+    /// how many requests went back, or `None` when there is no such batch.
+    pub async fn retry_failed_batch_items(
+        &self,
+        id: &str,
+        owner: JobOwner,
+    ) -> Result<Option<(BatchRecord, u64)>> {
+        let mut tx = self.pool.begin().await?;
+        let sql = format!(
+            "select id from batches where id = $1 and status = 'in_progress'{} for update",
+            owner_clause(owner, 2)
+        );
+        let running = bind_owner(sqlx::query(&sql).bind(id), owner)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        let mut retried = 0;
+        if running {
+            retried = sqlx::query(
+                "update batch_items
+                 set status = 'pending', attempts = 0, next_attempt_at = now(),
+                     finished_at = null, response_status = null, response_bytes = null,
+                     request_id = null, lease_owner = null, lease_until = null
+                 where batch_id = $1 and status = 'failed'",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            // The recount reads only batches with an item just finished.
+            sqlx::query("update batches set failed = greatest(failed - $2, 0) where id = $1")
+                .bind(id)
+                .bind(retried as i32)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(self.get_batch(id, owner).await?.map(|b| (b, retried)))
+    }
+
     /// The answers a batch stored, as (line, attempt) pairs: the names of
     /// its result objects.
     pub async fn batch_result_objects(&self, batch_id: &str) -> Result<Vec<(i32, i32)>> {
@@ -1042,31 +1084,18 @@ impl Store {
     }
 
     /// Return items whose lease lapsed (their runner died or stalled) to the
-    /// queue, or fail them once they have had `max_attempts`. Returns how many
-    /// were swept.
-    pub async fn sweep_batch_leases(&self, max_attempts: i32) -> Result<u64> {
-        let mut tx = self.pool.begin().await?;
-        let failed = sqlx::query(
-            "update batch_items
-             set status = 'failed', lease_owner = null, lease_until = null,
-                 finished_at = now(),
-                 error = jsonb_build_object('code', 'lease_lapsed',
-                     'message', 'the request was retried the most times allowed')
-             where status = 'running' and lease_until < now() and attempts >= $1",
-        )
-        .bind(max_attempts)
-        .execute(&mut *tx)
-        .await?;
+    /// queue, the lost try not counted: the gateway's fault, never the
+    /// request's. Returns how many were swept.
+    pub async fn sweep_batch_leases(&self) -> Result<u64> {
         let requeued = sqlx::query(
             "update batch_items
              set status = 'pending', lease_owner = null, lease_until = null,
-                 next_attempt_at = now()
+                 attempts = greatest(attempts - 1, 0), next_attempt_at = now()
              where status = 'running' and lease_until < now()",
         )
-        .execute(&mut *tx)
+        .execute(&self.pool)
         .await?;
-        tx.commit().await?;
-        Ok(failed.rows_affected() + requeued.rows_affected())
+        Ok(requeued.rows_affected())
     }
 
     /// Recompute the counts of active batches from their items: `completed` is
@@ -1960,7 +1989,7 @@ mod tests {
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn lapsed_leases_return_to_the_queue_or_fail() {
+    async fn lapsed_leases_return_to_the_queue_without_costing_a_try() {
         let _g = serial().lock().await;
         let Some(store) = store().await else {
             return;
@@ -1973,22 +2002,92 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(claimed.len(), 2);
-        // Two attempts allowed: line 0 already had one, so it goes back.
-        sqlx::query("update batch_items set attempts = 2 where batch_id = $1 and line = 1")
-            .bind(&batch.id)
-            .execute(&store.pool)
-            .await
-            .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        store.sweep_batch_leases(2).await.unwrap();
+        // The sweep is of every batch, so its count can include others' rows.
+        assert!(store.sweep_batch_leases().await.unwrap() >= 2);
         store.refresh_batch_counts().await.unwrap();
+        // Both go back, however often their runners died, on their first try
+        // again.
         let again = store
             .claim_batch_items(&batch.id, "alive", 5, 60)
             .await
             .unwrap();
-        assert_eq!(again.iter().map(|i| i.line).collect::<Vec<_>>(), vec![0]);
+        assert_eq!(again.iter().map(|i| i.line).collect::<Vec<_>>(), vec![0, 1]);
+        assert!(again.iter().all(|i| i.attempts == 1));
         let b = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
-        assert_eq!(b.failed, 1);
+        assert_eq!(b.failed, 0);
+    }
+
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn failed_requests_of_a_running_batch_go_back_in_its_queue() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let other = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let batch = make_batch(&store, owner, 3, Utc::now() + chrono::Duration::hours(1)).await;
+        let items = store
+            .claim_batch_items(&batch.id, "gw", 3, 60)
+            .await
+            .unwrap();
+        store
+            .complete_batch_item(&batch.id, items[0].line, "gw", 200, 2, Uuid::new_v4())
+            .await
+            .unwrap();
+        for item in &items[1..] {
+            store
+                .fail_batch_item(&batch.id, item.line, "gw", Some(503), None, "{}", None)
+                .await
+                .unwrap();
+        }
+        store.refresh_batch_counts().await.unwrap();
+        let b = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
+        assert_eq!((b.completed, b.failed), (1, 2));
+
+        // Not another owner's to retry.
+        assert!(store
+            .retry_failed_batch_items(&batch.id, other)
+            .await
+            .unwrap()
+            .is_none());
+        let (b, retried) = store
+            .retry_failed_batch_items(&batch.id, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, 2);
+        assert_eq!((b.completed, b.failed), (1, 0));
+        // They run again, on their first try; the answered one stays.
+        let again = store
+            .claim_batch_items(&batch.id, "gw", 5, 60)
+            .await
+            .unwrap();
+        assert_eq!(again.len(), 2);
+        assert!(again.iter().all(|i| i.attempts == 1));
+        // Nothing failed is left to retry.
+        let (_, retried) = store
+            .retry_failed_batch_items(&batch.id, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, 0);
+
+        // A batch that ended takes nothing back.
+        for item in &again {
+            store
+                .fail_batch_item(&batch.id, item.line, "gw", Some(503), None, "{}", None)
+                .await
+                .unwrap();
+        }
+        store.advance_batches(&|| uid("file")).await.unwrap();
+        let (b, retried) = store
+            .retry_failed_batch_items(&batch.id, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((b.status.as_str(), retried), ("completed", 0));
     }
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.

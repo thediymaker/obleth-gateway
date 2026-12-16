@@ -755,11 +755,17 @@ export const obleth = {
     api<AdminBatchList>(
       `/batches${qs({ status: params.status, tenant_id: params.tenantId, model: params.model, after: params.after, limit: params.limit })}`,
     ),
-  /** Stops a batch's queued requests; running ones finish. */
   batchUsage: (sinceMs: number | undefined, bucketMs: number) =>
     api<BatchUsageView>(`/batches/usage${qs({ since_ms: sinceMs, bucket_ms: bucketMs })}`),
+  /** Stops a batch's queued requests; running ones finish. */
   cancelBatch: (id: string, options?: AuditOptions) =>
     api<AdminBatch>(`/batches/${seg(id)}/cancel`, {
+      method: "POST",
+      headers: auditActorHeaders(options),
+    }),
+  /** Puts a running batch's failed requests back in its queue. */
+  retryBatch: (id: string, options?: AuditOptions) =>
+    api<AdminBatch>(`/batches/${seg(id)}/retry`, {
       method: "POST",
       headers: auditActorHeaders(options),
     }),
