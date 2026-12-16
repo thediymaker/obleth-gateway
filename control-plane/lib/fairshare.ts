@@ -142,7 +142,9 @@ export function backgroundRoom(view: FairshareLiveView | undefined, model: strin
  */
 export function backgroundRunning(view: FairshareLiveView | undefined, model: string | undefined): number {
   if (!model || isBackgroundPool(model)) return 0;
-  return view?.pools?.find((p) => p.model === `${model}${BACKGROUND_POOL_SUFFIX}`)?.in_flight ?? 0;
+  const pool = view?.pools?.find((p) => p.model === `${model}${BACKGROUND_POOL_SUFFIX}`);
+  if (!pool) return 0;
+  return view?.mode === "shared" ? pool.cluster_in_flight ?? pool.in_flight : pool.in_flight;
 }
 
 /** A tenant waiting below its fair share in one pool. */
