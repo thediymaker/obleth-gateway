@@ -28,7 +28,7 @@ import {
 } from "@/lib/fairshare-model";
 import type { FairshareLiveView } from "@/lib/obleth";
 import { cn } from "@/lib/utils";
-import { HealthGlyph, Meter, Panel, PanelLink } from "@/components/overview/ui";
+import { BACKGROUND_TONE, HealthGlyph, Meter, Panel, PanelLink } from "@/components/overview/ui";
 import { HelpTip } from "@/components/fairshare/help";
 import { RunningHistory } from "@/components/fairshare/history";
 import { TenantPanel } from "@/components/fairshare/tenant-panel";
@@ -115,7 +115,7 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
   const selectedTenant = view?.tenants.find((t) => t.tenant_id === selected);
   const scopeOptions = [
     { value: "all", label: "All model pools" },
-    ...pools.map((p) => ({ value: p.model, label: `${p.model} · ${p.inFlight}/${p.cap || "—"}` })),
+    ...pools.map((p) => ({ value: p.model, label: `${p.model} · ${p.inFlight + p.background}/${p.cap || "—"}` })),
   ];
   const modeBadge = raw ? slotModeBadge(raw) : "";
   const note = raw ? limitsNote(raw) : "";
@@ -182,7 +182,7 @@ function StatusLine({ view, raw, pool, inPool, loading, poolCount }: { view?: Fa
   // counts once if it is short in any of them.
   const below = inPool ? view.tenants.filter((t) => isWaitingBelowShare(t, view.tenants)).length : tenantsBelowShare(raw).size;
   const queued = inPool ? pool?.queued ?? view.global_queued : view.global_queued;
-  const running = inPool ? pool?.inFlight ?? view.global_in_flight : raw.mode === "shared" ? raw.cluster_in_flight ?? raw.global_in_flight : raw.global_in_flight;
+  const running = inPool ? (pool?.inFlight ?? view.global_in_flight) + (pool?.background ?? 0) : raw.mode === "shared" ? raw.cluster_in_flight ?? raw.global_in_flight : raw.global_in_flight;
   const gateways = raw.replicas ?? 1;
   return (
     <div role="status" className="flex flex-wrap items-center gap-2.5 text-[13.5px] text-secondary-foreground">
@@ -192,7 +192,7 @@ function StatusLine({ view, raw, pool, inPool, loading, poolCount }: { view?: Fa
       <span>
         {queued > 0 && below > 0 ? `${below} tenant${below === 1 ? " is" : "s are"} waiting below their fair share · ` : ""}
         {inPool
-          ? `${formatNumber(running)} of ${plural(pool?.cap ?? view.max_in_flight, "slot")} in use`
+          ? `${formatNumber(running)} of ${plural(pool?.cap ?? view.max_in_flight, "slot")} in use${pool?.background ? ` · ${formatNumber(pool.background)} by background work` : ""}`
           : `${plural(running, "request")} running across ${plural(poolCount, "model pool")}${gateways > 1 ? ` · ${gateways} gateways` : ""}`}
       </span>
     </div>
@@ -268,8 +268,8 @@ function AllPools({ raw, pools, expanded, onExpand, onScope, onOpen, tenantTotal
               {visible.map((p) => (
                 <DataRow key={p.model} onOpen={() => onScope(p.model)} label={`Open ${p.model}`}>
                   <Cell className="max-w-0 truncate" title={p.model}>{p.model}</Cell>
-                  <Cell><Meter value={p.inFlight} max={p.state === "no_servers" ? 0 : p.cap} strong={p.state === "full"} /></Cell>
-                  <Cell align="right" mono>{p.state === "no_servers" ? "—" : `${p.inFlight}/${p.cap || "—"}`}</Cell>
+                  <Cell><Meter value={p.inFlight} background={p.background} max={p.state === "no_servers" ? 0 : p.cap} strong={p.state === "full"} /></Cell>
+                  <Cell align="right" mono title={p.background ? `${p.inFlight} interactive, ${p.background} background` : undefined}>{p.state === "no_servers" ? "—" : `${p.inFlight + p.background}/${p.cap || "—"}`}</Cell>
                   <Cell align="right" mono className={cn(p.queued > 0 && "font-semibold text-foreground")}>{p.queued}</Cell>
                   <Cell align="right" mono>{p.tenants}</Cell>
                   <Cell align="right">{p.state === "full" ? <Pill inverted>Full</Pill> : <span className={cn("text-xs", p.state === "busy" ? "text-foreground" : "text-muted-foreground")}>{STATE_LABEL[p.state]}</span>}</Cell>
@@ -392,7 +392,8 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
   // Background work runs on the same servers: one slot per request.
   const background = backgroundRunning(raw, poolRow?.model);
   const free = Math.max(0, cap - running - background);
-  const runningDetail = free === 0 ? "Every slot is taken" : `${formatNumber(free)} free${shared ? " · cluster-wide" : ""}`;
+  const freeDetail = free === 0 ? "Every slot is taken" : `${formatNumber(free)} free${shared ? " · cluster-wide" : ""}`;
+  const runningDetail = background > 0 ? `${formatNumber(running)} interactive · ${formatNumber(background)} background · ${freeDetail}` : freeDetail;
   const waiting = rows.filter((r) => r.tenant.queued > 0);
   const mostWaiting = [...waiting].sort((a, b) => b.tenant.queued - a.tenant.queued)[0];
   const below = rows.filter((r) => r.standing === "next");
@@ -409,7 +410,7 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
   return (
     <>
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label="Running" value={<>{formatNumber(running)} <span className="text-sm font-normal text-muted-foreground">of {formatNumber(cap)} slots</span></>} meter={[running, cap]} detail={background > 0 ? `${runningDetail} · ${formatNumber(background)} running as background work` : runningDetail} />
+        <Tile label="Running" value={<>{formatNumber(running + background)} <span className="text-sm font-normal text-muted-foreground">of {formatNumber(cap)} slots</span></>} meter={[running, cap, background]} detail={runningDetail} />
         <Tile label="Waiting" value={formatNumber(view.global_queued)} emphasis={view.global_queued > 0} detail={waiting.length ? `From ${waiting.length} tenant${waiting.length === 1 ? "" : "s"} · ${mostWaiting.tenant.queued} from ${mostWaiting.tenant.name}` : "Nothing waiting"} />
         <Tile label="Below fair share" value={`${below.length} tenant${below.length === 1 ? "" : "s"}`} detail={below.length ? `${below.map((r) => r.tenant.name).join(" and ")} ${below.length === 1 ? "is" : "are"} next in line` : "No one is short of their share"} />
         <Tile label="Above fair share" value={aboveTotal ? `+${aboveTotal}` : "0"} detail={above.length ? `${above[0].tenant.name}${above.length > 1 ? ` and ${above.length - 1} more` : ""}, borrowed while there was room` : "No one is over their share"} />
@@ -423,14 +424,16 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
           <span className="flex flex-wrap items-center gap-3.5 text-[11.5px] text-muted-foreground">
             <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-3.5 rounded-sm bg-secondary-foreground" />Running</span>
             <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-3.5 rounded-sm [background:repeating-linear-gradient(135deg,hsl(240_5%_84%)_0_3px,transparent_3px_6px)]" />Above share</span>
+            {background > 0 && <span className="inline-flex items-center gap-1.5"><span className={cn("h-2.5 w-3.5 rounded-sm", BACKGROUND_TONE)} />Background</span>}
             <span className="inline-flex items-center gap-1.5"><span className="h-2.5 w-3.5 rounded-sm border-[1.5px] border-dashed border-muted-foreground" />Waiting</span>
             <span className="inline-flex items-center gap-1.5"><span className="h-3.5 w-0.5 bg-foreground" />Fair share</span>
           </span>
         }
       >
         <ul className="mt-3.5" {...heldRows.bind}>
-          {rows.length === 0 && <li className="border-t border-border px-[18px] py-6 text-center text-sm text-muted-foreground">Nothing is running or waiting in this pool.</li>}
+          {rows.length === 0 && background === 0 && <li className="border-t border-border px-[18px] py-6 text-center text-sm text-muted-foreground">Nothing is running or waiting in this pool.</li>}
           {heldRows.items.map((r) => <TenantRow key={r.tenant.tenant_id} row={r} rows={rows} scale={scale} onOpen={onOpen} />)}
+          {background > 0 && <BackgroundRow running={background} interactive={running} scale={scale} />}
         </ul>
         <p className="px-[18px] pb-4 pt-1 text-xs text-muted-foreground">
           Bars are drawn against the pool&apos;s {formatNumber(cap)} slots.{groupWeights ? ` Fair shares split the pool by group weight (${groupWeights}), then by tenant weight inside each group.` : ""}
@@ -475,6 +478,9 @@ function PoolView({ view, raw, poolRow, shared, onOpen }: { view: FairshareLiveV
 function backgroundNote(raw: FairshareLiveView, model: string | undefined): string {
   const room = model ? backgroundRoom(raw, model) : null;
   if (!room) return "";
+  if (room.modelCap && room.modelCap <= room.cap) {
+    return " Background work may use any slot that is free, and gives way when an interactive request waits.";
+  }
   if (room.modelCap && room.modelCap > room.cap) {
     return ` Background work may fill ${formatNumber(room.cap)} of the model's ${formatNumber(room.modelCap)} slots; the other ${formatNumber(room.modelCap - room.cap)} stay free for interactive requests, since a running request is never cut short to make room.`;
   }
@@ -493,6 +499,31 @@ function poolScopeNote(raw: FairshareLiveView, shared: boolean): string {
   return shared
     ? " Waiting and fair shares are the answering gateway's own; slots are counted cluster-wide."
     : " Counts are the answering gateway's own.";
+}
+
+/**
+ * Background work in a pool's list: batches and other requests that can
+ * wait. Its bar starts where the interactive requests end, since both hold
+ * the same slots.
+ */
+function BackgroundRow({ running, interactive, scale }: { running: number; interactive: number; scale: number }) {
+  const pct = (n: number) => `${Math.max(0, Math.min(100, (n / scale) * 100))}%`;
+  return (
+    <li className="grid gap-3 border-t border-border px-[18px] py-3.5 md:grid-cols-[minmax(0,12rem)_minmax(0,1fr)_minmax(0,16rem)_8.5rem] md:items-center md:gap-[18px]">
+      <span className="flex min-w-0 flex-col gap-0.5">
+        <span className="truncate text-[13.5px] font-medium">Background work</span>
+        <span className="text-[11.5px] text-muted-foreground">batches · every tenant</span>
+      </span>
+      <span className="relative block h-3" aria-hidden="true">
+        <span className="absolute inset-0 rounded-[3px] bg-muted/50" />
+        <span className={cn("absolute inset-y-0 rounded-[3px]", BACKGROUND_TONE)} style={{ left: pct(interactive), width: pct(Math.min(running, scale - interactive)) }} />
+      </span>
+      <span className="text-[12.5px] text-secondary-foreground">
+        <span className="font-mono text-xs text-foreground">{formatNumber(running)}</span> running · gives way to waiting requests
+      </span>
+      <span />
+    </li>
+  );
 }
 
 function TenantRow({ row, rows, scale, onOpen }: { row: PoolTenantRow; rows: PoolTenantRow[]; scale: number; onOpen: (id: string) => void }) {

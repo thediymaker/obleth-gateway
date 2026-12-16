@@ -139,6 +139,34 @@ describe("all pools", () => {
     expect(host.querySelector('[role="tooltip"]')!.textContent).toContain("borrowing");
   });
 
+  it("draws a model's background work beside its interactive requests and counts both as in use", async () => {
+    mocks.routes = [route("llama", 32)];
+    mocks.view = {
+      ...mocks.view!, max_in_flight: 32,
+      pools: [
+        { ...mocks.view!.pools![0], cap: 32, queued: 0 },
+        { model: "llama (background)", cap: 32, in_flight: 10, queued: 0, borrowed: 0, groups: [], tenants: [], keys: [] },
+      ],
+    };
+    await render();
+    // The pool list: both in the count, the background part in its own tone.
+    const list = host.querySelector('[aria-label="Model pools"]')!;
+    expect(list.textContent).toContain("23/32");
+    expect(list.querySelector('[data-meter="background"]')).not.toBeNull();
+    await act(async () => button("llama", list).click());
+    expect(host.textContent).toContain("23 of 32 slots in use · 10 by background work");
+    expect(host.textContent).toContain("13 interactive · 10 background · 9 free");
+    expect(host.textContent).toContain("Background work");
+    expect(host.textContent).toContain("gives way to waiting requests");
+    expect(host.querySelectorAll('[data-meter="background"]').length).toBeGreaterThan(0);
+  });
+
+  it("draws no background part for a model with none", async () => {
+    await render("llama");
+    expect(host.querySelector('[data-meter="background"]')).toBeNull();
+    expect(host.textContent).not.toContain("Background work");
+  });
+
   it("opens a pool from the list and puts it in the URL", async () => {
     await render();
     await act(async () => button("llama", host.querySelector('[aria-label="Model pools"]')!).click());
