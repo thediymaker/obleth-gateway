@@ -263,26 +263,23 @@ obleth:
     existingSecret: ""
   # The OpenAI Files and Batches APIs (/v1/files, /v1/batches); on when
   # `objectStorage` is. Batch requests run through the gateway at background
-  # priority: only while a model has no interactive request waiting, and in
-  # at most `maxShare` of its slots, so interactive callers always find the
-  # rest free. Keys with background priority use the same `maxShare`, even
-  # with batches off.
+  # priority: only while a model has no interactive request waiting, in every
+  # slot it has free. Set `maxShare` below "1.0" to keep the rest of a model's
+  # slots for interactive callers ("0.75" leaves a quarter). Keys with
+  # background priority use the same `maxShare`, even with batches off.
   batches:
-    maxShare: "0.75"
-    # Prompt tokens per slot a background request holds: one with a 13,000
-    # token prompt holds 4 of the model's slots at 4096, so long prompts run
-    # fewer at once and slow interactive streams less. "0" holds one slot per
-    # request whatever its prompt.
-    slotTokens: "4096"
+    maxShare: "1.0"
+    # Prompt tokens per slot a background request holds. "0" (the default)
+    # holds one slot per request whatever its prompt, as an interactive
+    # request does. At "4096" a request with a 13,000 token prompt holds 4 of
+    # the model's slots, so long prompts run fewer at once.
+    slotTokens: "0"
     maxLines: 50000
     maxFileBytes: 209715200
     maxActivePerKey: 10
     # completion_window bounds, as <n>h or <n>d.
     windowMin: 1h
     windowMax: 7d
-    # Batch requests each replica keeps in flight (running or waiting for a
-    # slot).
-    runnerConcurrency: 64
     # How long a batch and its answers are kept after it ends (<n>h or <n>d);
     # also how long an uploaded file waits for a batch. An input file is
     # deleted as soon as its batch ends.

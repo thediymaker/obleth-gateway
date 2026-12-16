@@ -1029,7 +1029,7 @@ async fn handler_inner(
         );
     }
 
-    let (in_cost_rate, out_cost_rate) = (route.input_cost_per_token, route.output_cost_per_token);
+    let rates = route.token_rates();
 
     // ---- fairshare admission: ONE permit covers the whole fan-out ----
     // Bounded by the same `OBLETH_ADMISSION_TIMEOUT_SECS` wrapper the
@@ -1102,8 +1102,8 @@ async fn handler_inner(
     };
     // Reserve-then-reconcile, through the pipeline's own helper: an admitted
     // request holds its estimate against each term cap until settlement.
-    let est_cost = proxy::estimated_cost(est, in_cost_rate, out_cost_rate, 0.0);
-    let hold = proxy::TermHold::of(est, est_cost, out_cost_rate);
+    let est_cost = proxy::estimated_cost(est, rates, 0.0);
+    let hold = proxy::TermHold::of(est, est_cost, rates.output);
     let reserved = match Box::pin(proxy::reserve_budget(&state, &resolved, &model, est, hold)).await
     {
         Ok(reserved) => reserved,
@@ -1133,8 +1133,7 @@ async fn handler_inner(
         capacity: reserved.capacity,
         term_period: reserved.term_period,
         key_term_period: reserved.key_term_period,
-        in_cost_rate,
-        out_cost_rate,
+        rates,
         modality_cost: 0.0,
         energy: request_energy,
         holds: reserved.holds,

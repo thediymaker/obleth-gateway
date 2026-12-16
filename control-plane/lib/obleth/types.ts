@@ -253,6 +253,8 @@ export interface ModelRoute {
    */
   quantization: string;
   input_cost_per_token: number;
+  /** Price of an input token the upstream read from its prompt cache. `null` bills cache reads at the input price. */
+  cached_input_cost_per_token: number | null;
   output_cost_per_token: number;
   cost_per_image: number;
   cost_per_audio_second: number;

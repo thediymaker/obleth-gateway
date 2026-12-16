@@ -163,13 +163,20 @@ pub(crate) async fn read_body(body: Body) -> Result<Bytes, BodyTooLarge> {
         .map_err(|_| BodyTooLarge)
 }
 
-/// Background admission for a batch item: its share of the model and the
-/// longest it may wait for a slot.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Background admission for a batch item: its share of the model, the
+/// longest it may wait for a slot, and the runner's count of it as waiting.
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BackgroundShare {
     pub share: f64,
     pub admission_wait: Duration,
+    /// Told when the item is given its slot, so the runner starts another.
+    pub slot: Option<crate::batches::SlotWait>,
 }
+
+/// On the refusal of a request that waited its whole admission wait for a
+/// slot: the model was full, and the request reached no upstream.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CapacityTimeout;
 
 /// What an in-process caller (a shim, the batch runner) already knows about
 /// the request it hands to the pipeline, as a request extension. The pipeline
@@ -434,7 +441,7 @@ async fn run_pipeline(
     // What an in-process caller already did: a shim's credential, surface,
     // effort, body and estimate; a batch item's owner and background share.
     let mut input = PipelineInput::of(&parts.extensions);
-    let batch = input.batch;
+    let batch = input.batch.take();
     let presented = input.credential.is_some();
 
     // ---- reject path traversal before any upstream work ----
@@ -1406,10 +1413,7 @@ async fn run_pipeline(
     // `finalize` path (cache hit, rejection, upstream error, streamed success)
     // can freeze an identical USD cost, and so the post-stream term-usage commit
     // can reuse them after `route` is moved out of the request scope.
-    let (in_cost_rate, out_cost_rate) = route
-        .as_ref()
-        .map(|r| (r.input_cost_per_token, r.output_cost_per_token))
-        .unwrap_or((0.0, 0.0));
+    let rates = route.as_ref().map(|r| r.token_rates()).unwrap_or_default();
     let modality_cost = compute_modality_cost(route.as_deref(), &json);
 
     // ---- response cache (exact-match, before admission so hits cost nothing) ----
@@ -1495,8 +1499,7 @@ async fn run_pipeline(
                         total_ms: request_start.elapsed().as_millis() as u32,
                         status_code: cached.status,
                         cache_status: "hit",
-                        cost_usd: (cached.input_tokens as f64) * in_cost_rate
-                            + (cached.output_tokens as f64) * out_cost_rate
+                        cost_usd: rates.cost(cached.input_tokens, 0, cached.output_tokens)
                             + modality_cost,
                         ..FinalizeOutcome::default()
                     },
@@ -1609,8 +1612,8 @@ async fn run_pipeline(
     // cannot all pass the gate on the same headroom; each such reservation is
     // settled exactly once, through `term_reconcile` at settlement or
     // `release_term_hold` on a rejection between the two scopes.
-    let est_cost = estimated_cost(est, in_cost_rate, out_cost_rate, modality_cost);
-    let hold = TermHold::of(est, est_cost, out_cost_rate);
+    let est_cost = estimated_cost(est, rates, modality_cost);
+    let hold = TermHold::of(est, est_cost, rates.output);
     // Boxed: the reservation's state would otherwise sit inline in this
     // function's already large future, which a 2 MB worker stack cannot hold
     // in debug builds.
@@ -1660,8 +1663,7 @@ async fn run_pipeline(
         capacity: reserved.capacity,
         term_period: reserved.term_period,
         key_term_period: reserved.key_term_period,
-        in_cost_rate,
-        out_cost_rate,
+        rates,
         modality_cost,
         energy: request_energy,
         holds: reserved.holds,
@@ -1858,9 +1860,15 @@ async fn run_pipeline(
             .effective_cap(&r.model_name)
             .or(r.max_in_flight.filter(|c| *c > 0))
     });
-    state
-        .upstream_load
-        .order(&mut targets, pool, &req_meta.session_id, est.input_tokens);
+    // Counted per model: one address may be in front of many models.
+    let load_model = route.as_deref().map_or("", |r| r.model_name.as_str());
+    state.upstream_load.order(
+        load_model,
+        &mut targets,
+        pool,
+        &req_meta.session_id,
+        est.input_tokens,
+    );
 
     // The JSON body is rebuilt once and replayed on each attempt/endpoint.
     // Multipart bodies cannot be replayed, so they get a single attempt against
@@ -1924,7 +1932,7 @@ async fn run_pipeline(
         if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
             continue;
         }
-        at_target = Some(state.upstream_load.hold(&target.base));
+        at_target = Some(state.upstream_load.hold(load_model, &target.base));
         let url = build_upstream_url(&target.base, &path, &query);
         last_url = url.clone();
         // Base budget = configured retries + 1. Plus one extra slot reserved for
@@ -3363,16 +3371,15 @@ impl TermHold {
 }
 
 /// Admission-time cost estimate, priced the same way settlement prices
-/// actual usage, so a term reservation and its reconcile agree.
+/// actual usage, so a term reservation and its reconcile agree. Nothing is
+/// known about the upstream's prompt cache yet, so the whole prompt is priced
+/// as uncached input.
 pub(crate) fn estimated_cost(
     est: CostEstimate,
-    in_rate: f64,
-    out_rate: f64,
+    rates: obleth_config::TokenRates,
     modality_cost: f64,
 ) -> f64 {
-    (est.input_tokens as f64) * in_rate
-        + (est.estimated_output_tokens as f64) * out_rate
-        + modality_cost
+    rates.cost(est.input_tokens, 0, est.estimated_output_tokens) + modality_cost
 }
 
 /// Resolve a key via moka, falling back to Redis and caching the result.
@@ -4612,9 +4619,9 @@ pub(crate) async fn admit(
         spec.end_user,
     );
     // Background work keeps no session slots: a slot held idle for a
-    // session's next step would hold back interactive requests. It holds a
-    // slot per `OBLETH_BACKGROUND_SLOT_TOKENS` of prompt, since a long
-    // prompt's prefill slows every stream on the replica that runs it.
+    // session's next step would hold back interactive requests. It holds one
+    // slot, or one per `OBLETH_BACKGROUND_SLOT_TOKENS` of prompt when that
+    // is set, so long prompts run fewer at once.
     match (&background, spec.session_id) {
         (Some(b), _) => {
             admit_req =
@@ -4641,7 +4648,9 @@ pub(crate) async fn admit(
         Ok(Some(a)) => a,
         Err(_) => {
             on_timeout((crate::tracer::now_ms() - admission_start) as u32);
-            return Err(unavailable("timed out waiting for model capacity"));
+            let mut refusal = unavailable("timed out waiting for model capacity");
+            refusal.extensions_mut().insert(CapacityTimeout);
+            return Err(refusal);
         }
         Ok(None) => {
             state.alerts.issue(
@@ -4658,6 +4667,9 @@ pub(crate) async fn admit(
             ));
         }
     };
+    if let Some(slot) = spec.batch.and_then(|b| b.slot.as_ref()) {
+        slot.admitted();
+    }
     let queue_wait_ms = admitted.waited.as_millis() as u32;
     if let Some(t) = tracer {
         let mut attrs = serde_json::json!({
@@ -5635,6 +5647,7 @@ mod tests {
             cache_enabled: false,
             cache_ttl_secs: 0,
             input_cost_per_token: 0.0,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -6361,6 +6374,7 @@ mod tests {
             cache_enabled: false,
             cache_ttl_secs: 0,
             input_cost_per_token: 0.0,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -6525,6 +6539,7 @@ mod tests {
         let batch = super::BackgroundShare {
             share: 0.25,
             admission_wait: Duration::from_secs(7),
+            slot: None,
         };
         let item = background_admission(Some(&route), Some(&batch), &resolved, || 0.5)
             .expect("batch item");
@@ -6860,6 +6875,24 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn a_batch_item_learns_of_its_slot_and_of_a_model_that_stayed_full() {
+        let h = squash(shared_admission());
+        let admit = h
+            .find("state.fairshare.admit_to(pool,admit_req)")
+            .expect("admission");
+        // The refusal after a whole wait says the model was full, so the
+        // runner does not count it against the item.
+        let full = h
+            .find("refusal.extensions_mut().insert(CapacityTimeout);returnErr(refusal);")
+            .expect("a wait that ran out is marked");
+        // Once admitted, the runner is told, and claims the next item.
+        let told = h
+            .find("ifletSome(slot)=spec.batch.and_then(|b|b.slot.as_ref()){slot.admitted();}")
+            .expect("the runner learns of the slot");
+        assert!(admit < full && full < told);
+    }
+
+    #[test]
     fn a_models_session_affinity_setting_goes_with_its_admission() {
         let h = squash(shared_admission());
         let set = h
@@ -7018,8 +7051,12 @@ mod lifecycle_tests {
             estimated_output_tokens: 50,
             open_ended: false,
         };
-        let cost = estimated_cost(est, 0.01, 0.02, 0.5);
+        let cost = estimated_cost(est, obleth_config::TokenRates::new(0.01, None, 0.02), 0.5);
         assert!((cost - (1.0 + 1.0 + 0.5)).abs() < 1e-9);
+        // A cached-input price does not lower the estimate: cache reads are
+        // only known once the upstream answers.
+        let discounted = obleth_config::TokenRates::new(0.01, Some(0.001), 0.02);
+        assert_eq!(estimated_cost(est, discounted, 0.5), cost);
     }
 
     /// A request that named an output cap holds its estimate against a term
@@ -7033,7 +7070,11 @@ mod lifecycle_tests {
             estimated_output_tokens: 300,
             open_ended: false,
         };
-        let cost = estimated_cost(capped, 0.01, 0.02, 0.0);
+        let cost = estimated_cost(
+            capped,
+            obleth_config::TokenRates::new(0.01, None, 0.02),
+            0.0,
+        );
         assert_eq!(
             TermHold::of(capped, cost, 0.02),
             TermHold { tokens: 400, cost }
@@ -7043,7 +7084,7 @@ mod lifecycle_tests {
             estimated_output_tokens: 512,
             open_ended: true,
         };
-        let cost = estimated_cost(open, 0.01, 0.02, 0.0);
+        let cost = estimated_cost(open, obleth_config::TokenRates::new(0.01, None, 0.02), 0.0);
         let hold = TermHold::of(open, cost, 0.02);
         assert_eq!(open.total(), 612);
         assert_eq!(hold.tokens, 100 + 8192);

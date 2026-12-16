@@ -5583,6 +5583,7 @@ pub(crate) fn fixture_model_route(name: &str) -> ModelRoute {
         model_type: obleth_config::DEFAULT_MODEL_TYPE.to_string(),
         quantization: obleth_config::DEFAULT_QUANTIZATION.to_string(),
         input_cost_per_token: 0.0,
+        cached_input_cost_per_token: None,
         output_cost_per_token: 0.0,
         cost_per_image: 0.0,
         cost_per_audio_second: 0.0,

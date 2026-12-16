@@ -16,33 +16,46 @@ import { cn } from "@/lib/utils";
 import { dateTime, plural } from "@/lib/format";
 import { Switch } from "@/components/ui/switch";
 
+interface PriceField {
+  name: string;
+  label: string;
+  /** `null` only for a price that can be left unset. */
+  value: number | null;
+  perM: boolean;
+  /** Shown in an empty field. A field with one can be left unset: blank submits no price, and 0 is a price. */
+  unsetHint?: string;
+}
+
 /**
  * A price edited per million (or per item), submitted as the per-unit value
  * the gateway stores. Untouched, the hidden field carries the stored value
  * exactly, so opening the page never reads as a change.
  */
-function PriceInput({ name, label, value, perM }: { name: string; label: string; value: number; perM: boolean }) {
-  const start = perM ? toPerMillion(value) : value > 0 ? toPlainDecimal(value) : "";
+function PriceInput({ name, label, value, perM, unsetHint }: PriceField) {
+  const canUnset = unsetHint !== undefined;
+  const blank = canUnset ? "" : "0";
+  const start = value === null ? "" : value === 0 && canUnset ? "0" : perM ? toPerMillion(value) : value > 0 ? toPlainDecimal(value) : "";
   const [shown, setShown] = useState(start);
-  const stored = shown === start ? toPlainDecimal(value) : perM ? fromPerMillion(shown) || "0" : shown.trim() || "0";
+  const stored = shown === start ? (value === null ? "" : toPlainDecimal(value)) : perM ? fromPerMillion(shown) || blank : shown.trim() || blank;
   return (
     <label className="flex min-w-0 flex-col gap-1">
       <span className="text-[11.5px] text-muted-foreground">{label}</span>
       <span className="flex h-9 items-center rounded-md border border-input bg-background pl-3 text-[13px] focus-within:ring-1 focus-within:ring-ring">
         <span className="text-muted-foreground">$</span>
-        <input aria-label={label} inputMode="decimal" value={shown} onChange={(e) => setShown(e.target.value)} placeholder="0" className="h-full min-w-0 flex-1 bg-transparent px-1.5 font-mono text-[12.5px] outline-none" />
+        <input aria-label={label} inputMode="decimal" value={shown} onChange={(e) => setShown(e.target.value)} placeholder={unsetHint ?? "0"} className="h-full min-w-0 flex-1 bg-transparent px-1.5 font-mono text-[12.5px] outline-none" />
       </span>
       <input type="hidden" name={name} value={stored} />
     </label>
   );
 }
 
-function prices(type: string, m: ModelRoute): { name: string; label: string; value: number; perM: boolean }[] {
+function prices(type: string, m: ModelRoute): PriceField[] {
   switch (type) {
     case "chat":
       return [
         { name: "input_cost_per_token", label: "Input, per 1M tokens", value: m.input_cost_per_token, perM: true },
         { name: "output_cost_per_token", label: "Output, per 1M tokens", value: m.output_cost_per_token, perM: true },
+        { name: "cached_input_cost_per_token", label: "Cached input, per 1M tokens", value: m.cached_input_cost_per_token, perM: true, unsetHint: "Same as input" },
       ];
     case "embedding":
       return [{ name: "input_cost_per_token", label: "Input, per 1M tokens", value: m.input_cost_per_token, perM: true }];
@@ -261,7 +274,13 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
       )}
 
       <SettingsCard id="pricing" title="Pricing" description="What each request costs its tenant.">
-        <Setting id="set-price" label="Price" hint="Billed from the price at the time of each request." fields={["input_cost_per_token", "output_cost_per_token", "cost_per_"]}>
+        <Setting
+          id="set-price"
+          label="Price"
+          hint="Billed from the price at the time of each request."
+          help={editType === "chat" ? "Cached input is the price of prompt tokens the model's server read from its prompt cache. Leave it empty to bill them at the input price, or enter 0 to make them free." : undefined}
+          fields={["input_cost_per_token", "output_cost_per_token", "cached_input_cost_per_token", "cost_per_"]}
+        >
           {priceFields.length ? (
             <div className="grid max-w-md gap-3 sm:grid-cols-2">{priceFields.map((p) => <PriceInput key={`${editType}-${p.name}`} {...p} />)}</div>
           ) : (

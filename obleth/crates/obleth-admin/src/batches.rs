@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use obleth_store::batches::{AdminBatchFilter, AdminBatchRow, BatchRecord};
 use obleth_store::JobOwner;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -70,8 +70,9 @@ pub struct AdminBatchView {
     pub last_progress_at: Option<DateTime<Utc>>,
     /// When the batch reached its final status.
     pub finished_at: Option<DateTime<Utc>>,
-    /// In progress with requests left and none finished for two minutes:
-    /// usually the model is busy with interactive work.
+    /// In progress with requests left, none finished for two minutes, and
+    /// background requests waiting for a slot of its model: the model is
+    /// full.
     pub waiting: bool,
     #[schema(value_type = Option<Object>)]
     pub metadata: Option<serde_json::Value>,
@@ -88,14 +89,29 @@ pub struct AdminBatchList {
     pub counts: BTreeMap<String, i64>,
 }
 
-fn view(b: BatchRecord, tenant_name: Option<String>, key_name: Option<String>) -> AdminBatchView {
+/// The models with background requests waiting for a slot, on any replica.
+async fn full_models(state: &AdminState) -> HashSet<String> {
+    state
+        .fairshare
+        .background_waiting()
+        .await
+        .map(|waiting| waiting.into_keys().collect())
+        .unwrap_or_default()
+}
+
+fn view(
+    b: BatchRecord,
+    tenant_name: Option<String>,
+    key_name: Option<String>,
+    full: &HashSet<String>,
+) -> AdminBatchView {
     let now = Utc::now();
     let json = |t: &Option<String>| {
         t.as_deref()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
     };
     AdminBatchView {
-        waiting: b.waiting_for_capacity(now),
+        waiting: b.waiting_for_capacity(now, full.contains(&b.model)),
         finished_at: b.finished_at(),
         metadata: json(&b.metadata),
         errors: json(&b.errors),
@@ -118,8 +134,8 @@ fn view(b: BatchRecord, tenant_name: Option<String>, key_name: Option<String>) -
     }
 }
 
-fn row_view(r: AdminBatchRow) -> AdminBatchView {
-    view(r.batch, r.tenant_name, r.key_name)
+fn row_view(r: AdminBatchRow, full: &HashSet<String>) -> AdminBatchView {
+    view(r.batch, r.tenant_name, r.key_name, full)
 }
 
 fn valid_id(id: &str) -> bool {
@@ -172,16 +188,18 @@ pub async fn list_batches(
         .await?
         .into_iter()
         .collect();
+    let full = full_models(&state).await;
     Ok(Json(AdminBatchList {
-        data: rows.into_iter().map(row_view).collect(),
+        data: rows.into_iter().map(|r| row_view(r, &full)).collect(),
         has_more,
         counts,
     }))
 }
 
 async fn named(state: &AdminState, b: BatchRecord) -> AdminBatchView {
+    let full = full_models(state).await;
     match state.store.resolved_key_by_id(b.key_id).await {
-        Ok(Some(k)) => view(b, Some(k.tenant_name), Some(k.key_name)),
+        Ok(Some(k)) => view(b, Some(k.tenant_name), Some(k.key_name), &full),
         _ => {
             let tenant = state
                 .store
@@ -189,7 +207,7 @@ async fn named(state: &AdminState, b: BatchRecord) -> AdminBatchView {
                 .await
                 .ok()
                 .map(|t| t.name);
-            view(b, tenant, None)
+            view(b, tenant, None, &full)
         }
     }
 }

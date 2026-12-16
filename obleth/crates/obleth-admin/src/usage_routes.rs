@@ -289,15 +289,9 @@ pub(crate) async fn get_costs(
     Query(q): Query<usage::UsageQuery>,
 ) -> Result<Json<Vec<CostAgg>>> {
     let models = state.store.list_models().await?;
-    let costs: Vec<(String, f64, f64)> = models
+    let costs: Vec<(String, obleth_config::TokenRates)> = models
         .iter()
-        .map(|m| {
-            (
-                m.model_name.clone(),
-                m.input_cost_per_token,
-                m.output_cost_per_token,
-            )
-        })
+        .map(|m| (m.model_name.clone(), m.token_rates()))
         .collect();
     Ok(Json(
         usage::query_costs(&state.clickhouse, &q, &costs).await?,

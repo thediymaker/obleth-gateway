@@ -156,7 +156,8 @@ impl Store {
         let models = sqlx::query(
             "select id, model_name, aliases, variants, lifecycle, reasoning, listed, rejected_request_fields, session_affinity, description, upstream_model, api_base, api_key,
                     upstream_headers, model_type, quantization,
-                    input_cost_per_token, output_cost_per_token, cost_per_image,
+                    input_cost_per_token, cached_input_cost_per_token, output_cost_per_token,
+                    cost_per_image,
                     cost_per_audio_second, cost_per_character, cost_per_video, context_window,
                     admission_weight, max_in_flight, capacity_mode, capacity_tuned_at,
                     capacity_source, capacity_namespace, capacity_service,
@@ -524,11 +525,12 @@ impl Store {
                         debug_diagnostics, energy_slots_per_node, aliases, quantization,
                         upstream_headers, cost_per_video, capacity_namespace, capacity_service,
                         per_replica_max_in_flight, capacity_source, capacity_headroom, variants,
-                        lifecycle, reasoning, listed, rejected_request_fields, session_affinity)
+                        lifecycle, reasoning, listed, rejected_request_fields, session_affinity,
+                        cached_input_cost_per_token)
                  values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
                         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
                         $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46,
-                        $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61)
+                        $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62)
                  on conflict (id) do update set
                         model_name = excluded.model_name,
                         description = excluded.description,
@@ -537,6 +539,7 @@ impl Store {
                         api_key = excluded.api_key,
                         model_type = excluded.model_type,
                         input_cost_per_token = excluded.input_cost_per_token,
+                        cached_input_cost_per_token = excluded.cached_input_cost_per_token,
                         output_cost_per_token = excluded.output_cost_per_token,
                         cost_per_image = excluded.cost_per_image,
                         cost_per_audio_second = excluded.cost_per_audio_second,
@@ -686,6 +689,7 @@ impl Store {
                 obleth_config::normalize_rejected_request_fields(&m.rejected_request_fields),
             ))
             .bind(sqlx::types::Json(&m.session_affinity))
+            .bind(m.cached_input_cost_per_token.filter(|v| v.is_finite() && *v >= 0.0))
             .fetch_one(&mut *tx)
             .await
             .map_err(restore_db_error)?;
@@ -1028,6 +1032,7 @@ fn model_backup_from_row(row: &PgRow) -> Result<ModelBackup> {
             .try_get::<String, _>("quantization")
             .unwrap_or_else(|_| obleth_config::DEFAULT_QUANTIZATION.to_string()),
         input_cost_per_token: row.try_get("input_cost_per_token")?,
+        cached_input_cost_per_token: row.try_get("cached_input_cost_per_token").unwrap_or(None),
         output_cost_per_token: row.try_get("output_cost_per_token")?,
         cost_per_image: row.try_get("cost_per_image")?,
         cost_per_audio_second: row.try_get("cost_per_audio_second")?,
@@ -1316,6 +1321,7 @@ mod tests {
                 format!("m-{}", uuid::Uuid::new_v4()),
                 ModelFields {
                     description: "backup test model".into(),
+                    cached_input_cost_per_token: Some(0.25),
                     upstream_model: "upstream-model".into(),
                     api_base: "http://127.0.0.1:8081".into(),
                     model_type: "chat".into(),
@@ -1574,7 +1580,8 @@ mod tests {
         sqlx::query(
             "update models set capacity_mode = 'static', capacity_source = 'endpoints',
                     capacity_namespace = null, capacity_service = null,
-                    per_replica_max_in_flight = null, capacity_headroom = 1
+                    per_replica_max_in_flight = null, capacity_headroom = 1,
+                    cached_input_cost_per_token = null
              where id = $1",
         )
         .bind(model.id)
@@ -1652,6 +1659,7 @@ mod tests {
             Some("upstream-model")
         );
         assert_eq!(restored_model.per_replica_max_in_flight, Some(8));
+        assert_eq!(restored_model.cached_input_cost_per_token, Some(0.25));
         assert_eq!(restored_model.capacity_headroom, 1.5);
         let restored_endpoint = store
             .get_model_endpoint(endpoint.id)

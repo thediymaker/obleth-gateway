@@ -45,8 +45,7 @@ pub(crate) fn bill_helper_call(
     } = usage;
     let request_type = helper_request_type(key, request_type);
     let total_tokens = input_tokens.saturating_add(output_tokens);
-    let cost_usd = (input_tokens as f64) * helper.input_cost_per_token
-        + (output_tokens as f64) * helper.output_cost_per_token;
+    let cost_usd = usage.cost(helper.token_rates());
 
     state
         .metrics

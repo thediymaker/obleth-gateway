@@ -77,6 +77,10 @@ pub struct ModelRoute {
     #[serde(default = "default_quantization")]
     pub quantization: String,
     pub input_cost_per_token: f64,
+    /// Price of an input token the upstream read from its prompt cache.
+    /// `None` bills cache reads at `input_cost_per_token`; `0` makes them free.
+    #[serde(default)]
+    pub cached_input_cost_per_token: Option<f64>,
     pub output_cost_per_token: f64,
     /// Per-generated-image cost in USD (`image` models).
     #[serde(default)]
@@ -229,6 +233,15 @@ impl ModelRoute {
         boon.granted(&self.boons)
     }
 
+    /// The per-token prices a request to this model is billed with.
+    pub fn token_rates(&self) -> TokenRates {
+        TokenRates::new(
+            self.input_cost_per_token,
+            self.cached_input_cost_per_token,
+            self.output_cost_per_token,
+        )
+    }
+
     /// Every client-facing name this route answers to: `model_name`, its
     /// aliases, then its variants. The same set
     /// [`ResolvedModel::addressable_names`] publishes as resolver keys.
@@ -236,6 +249,35 @@ impl ModelRoute {
         std::iter::once(self.model_name.as_str())
             .chain(self.aliases.iter().map(String::as_str))
             .chain(self.variants.iter().map(|v| v.name.as_str()))
+    }
+}
+
+/// A model's per-token prices in USD, as one request is billed with them.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenRates {
+    pub input: f64,
+    /// Price of an input token the upstream read from its prompt cache.
+    pub cached_input: f64,
+    pub output: f64,
+}
+
+impl TokenRates {
+    /// A model with no cached-input price bills cache reads as plain input.
+    pub fn new(input: f64, cached_input: Option<f64>, output: f64) -> Self {
+        Self {
+            input,
+            cached_input: cached_input.unwrap_or(input),
+            output,
+        }
+    }
+
+    /// USD for a request with `input` prompt tokens, `cached` of them read
+    /// from the upstream's prompt cache, and `output` generated tokens.
+    pub fn cost(&self, input: u32, cached: u32, output: u32) -> f64 {
+        let cached = cached.min(input);
+        f64::from(input - cached) * self.input
+            + f64::from(cached) * self.cached_input
+            + f64::from(output) * self.output
     }
 }
 
@@ -373,6 +415,9 @@ pub struct ResolvedModel {
     /// Cost per input/output token, used for cumulative USD budget accounting.
     #[serde(default)]
     pub input_cost_per_token: f64,
+    /// See [`ModelRoute::cached_input_cost_per_token`].
+    #[serde(default)]
+    pub cached_input_cost_per_token: Option<f64>,
     #[serde(default)]
     pub output_cost_per_token: f64,
     /// Per-unit costs for non-chat modalities (USD).
@@ -511,6 +556,7 @@ impl Default for ResolvedModel {
             cache_enabled: false,
             cache_ttl_secs: 0,
             input_cost_per_token: 0.0,
+            cached_input_cost_per_token: None,
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -547,6 +593,15 @@ impl ResolvedModel {
     /// The model was granted `boon`.
     pub fn has_boon(&self, boon: Boon) -> bool {
         boon.granted(&self.boons)
+    }
+
+    /// The per-token prices a request to this model is billed with.
+    pub fn token_rates(&self) -> TokenRates {
+        TokenRates::new(
+            self.input_cost_per_token,
+            self.cached_input_cost_per_token,
+            self.output_cost_per_token,
+        )
     }
 
     /// Every client-facing name that must resolve to this route: the canonical
@@ -1699,6 +1754,17 @@ impl ModelSessionAffinity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_rates_price_cache_reads_apart_from_the_rest_of_the_prompt() {
+        let rates = TokenRates::new(2.0, Some(0.5), 10.0);
+        assert_eq!(rates.cost(10, 8, 1), 2.0 * 2.0 + 8.0 * 0.5 + 10.0);
+        // More cache reads than prompt tokens cannot bill a negative remainder.
+        assert_eq!(rates.cost(10, 99, 0), 10.0 * 0.5);
+        // Unset: cache reads are plain input. Zero: they are free.
+        assert_eq!(TokenRates::new(2.0, None, 10.0).cost(10, 8, 1), 30.0);
+        assert_eq!(TokenRates::new(2.0, Some(0.0), 10.0).cost(10, 8, 1), 14.0);
+    }
 
     fn upstream_endpoint(id: &str, launched: bool, healthy: bool) -> ResolvedEndpoint {
         ResolvedEndpoint {

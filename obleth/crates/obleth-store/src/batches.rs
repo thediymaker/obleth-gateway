@@ -139,15 +139,18 @@ pub struct BatchRecord {
 }
 
 /// How long a batch with requests left goes without one finishing before it
-/// reads as waiting for capacity.
+/// reads as waiting for capacity, when its model is full.
 pub const BATCH_WAITING_AFTER_SECS: i64 = 120;
 
 impl BatchRecord {
     /// Whether the batch is in progress with requests left and has gone
-    /// [`BATCH_WAITING_AFTER_SECS`] without one finishing: usually its model is
-    /// busy with interactive work, which batches yield to.
-    pub fn waiting_for_capacity(&self, now: DateTime<Utc>) -> bool {
-        if self.status != "in_progress" || self.completed + self.failed >= self.total {
+    /// [`BATCH_WAITING_AFTER_SECS`] without one finishing, while its model is
+    /// full (`model_full`: background requests wait for a slot of it). With
+    /// room on the model, a batch nothing of which has finished lately is
+    /// running long requests, not waiting.
+    pub fn waiting_for_capacity(&self, now: DateTime<Utc>, model_full: bool) -> bool {
+        if !model_full || self.status != "in_progress" || self.completed + self.failed >= self.total
+        {
             return false;
         }
         match self.last_progress_at.or(self.in_progress_at) {
@@ -1765,10 +1768,12 @@ mod tests {
         let batch = make_batch(&store, owner, 3, Utc::now() + chrono::Duration::hours(1)).await;
         let now = Utc::now();
         assert!(batch.last_progress_at.is_none());
-        assert!(!batch.waiting_for_capacity(now));
+        assert!(!batch.waiting_for_capacity(now, true));
         // Nothing finished for longer than the waiting threshold.
         let later = now + chrono::Duration::seconds(BATCH_WAITING_AFTER_SECS + 5);
-        assert!(batch.waiting_for_capacity(later));
+        assert!(batch.waiting_for_capacity(later, true));
+        // With room on its model it is running long requests, not waiting.
+        assert!(!batch.waiting_for_capacity(later, false));
 
         let got = store.get_batch_any(&batch.id).await.unwrap().unwrap();
         assert_eq!(got.id, batch.id);
@@ -1818,16 +1823,17 @@ mod tests {
         let b = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
         assert_eq!(b.completed, 1);
         let progress = b.last_progress_at.expect("progress recorded");
-        assert!(!b.waiting_for_capacity(progress + chrono::Duration::seconds(10)));
-        assert!(
-            b.waiting_for_capacity(progress + chrono::Duration::seconds(BATCH_WAITING_AFTER_SECS))
-        );
+        assert!(!b.waiting_for_capacity(progress + chrono::Duration::seconds(10), true));
+        assert!(b.waiting_for_capacity(
+            progress + chrono::Duration::seconds(BATCH_WAITING_AFTER_SECS),
+            true
+        ));
         let counts = store.batch_status_counts().await.unwrap();
         assert!(counts.iter().any(|(s, n)| s == "in_progress" && *n >= 1));
 
         store.cancel_batch(&batch.id, owner).await.unwrap();
         let b = store.get_batch_any(&batch.id).await.unwrap().unwrap();
-        assert!(!b.waiting_for_capacity(later));
+        assert!(!b.waiting_for_capacity(later, true));
         // Nothing of it runs: finish it, so no other test's pass picks it up.
         store.advance_batches(&|| uid("file")).await.unwrap();
     }

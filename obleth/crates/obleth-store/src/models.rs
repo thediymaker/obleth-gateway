@@ -28,7 +28,7 @@ where
 /// the data plane that way.
 pub(crate) const MODEL_COLUMNS: &str = "id, model_name, description, upstream_model, api_base, api_key,
      upstream_headers, model_type, aliases, variants, lifecycle, reasoning,
-     listed, rejected_request_fields, session_affinity, quantization, input_cost_per_token, output_cost_per_token,
+     listed, rejected_request_fields, session_affinity, quantization, input_cost_per_token, cached_input_cost_per_token, output_cost_per_token,
      cost_per_image, cost_per_audio_second, cost_per_character, cost_per_video, context_window, admission_weight,
      max_in_flight, supports_function_calling, supports_system_messages, supports_response_schema, supports_tool_choice, supports_vision,
      enabled, cache_enabled, cache_ttl_secs, tags, boons, tool_servers,
@@ -52,6 +52,7 @@ pub(crate) fn model_from_row(row: &PgRow) -> Result<ModelRoute> {
             .try_get::<String, _>("model_type")
             .unwrap_or_else(|_| obleth_config::DEFAULT_MODEL_TYPE.to_string()),
         input_cost_per_token: row.try_get("input_cost_per_token")?,
+        cached_input_cost_per_token: row.try_get("cached_input_cost_per_token").unwrap_or(None),
         output_cost_per_token: row.try_get("output_cost_per_token")?,
         cost_per_image: row.try_get("cost_per_image").unwrap_or(0.0),
         cost_per_audio_second: row.try_get("cost_per_audio_second").unwrap_or(0.0),
@@ -229,6 +230,7 @@ pub struct ModelFields {
     pub api_key: Option<String>,
     pub model_type: String,
     pub input_cost_per_token: f64,
+    pub cached_input_cost_per_token: Option<f64>,
     pub output_cost_per_token: f64,
     pub cost_per_image: f64,
     pub cost_per_audio_second: f64,
@@ -306,13 +308,14 @@ pub struct ModelUpdate {
 
 /// The columns [`ModelFields`] writes, in the order [`bind_model_fields`]
 /// binds them. The `discovery` fields take the last five.
-const MODEL_FIELD_COLUMNS: [&str; 38] = [
+const MODEL_FIELD_COLUMNS: [&str; 39] = [
     "description",
     "upstream_model",
     "api_base",
     "api_key",
     "model_type",
     "input_cost_per_token",
+    "cached_input_cost_per_token",
     "output_cost_per_token",
     "cost_per_image",
     "cost_per_audio_second",
@@ -378,6 +381,7 @@ fn bind_model_fields<'q>(
         .bind(cipher().encrypt_opt(f.api_key.as_deref()))
         .bind(obleth_config::normalize_model_type(&f.model_type))
         .bind(f.input_cost_per_token)
+        .bind(f.cached_input_cost_per_token.map(|v| v.max(0.0)))
         .bind(f.output_cost_per_token)
         .bind(f.cost_per_image.max(0.0))
         .bind(f.cost_per_audio_second.max(0.0))
@@ -889,7 +893,8 @@ impl Store {
             "select id, model_name, description, upstream_model, api_base, api_key, upstream_headers, model_type, aliases, variants, lifecycle, reasoning, listed, rejected_request_fields, session_affinity, quantization, admission_weight, max_in_flight, enabled,
                     capacity_mode, capacity_source, capacity_namespace, capacity_service,
                     per_replica_max_in_flight, capacity_headroom,
-                    cache_enabled, cache_ttl_secs, input_cost_per_token, output_cost_per_token,
+                    cache_enabled, cache_ttl_secs, input_cost_per_token, cached_input_cost_per_token,
+                    output_cost_per_token,
                     cost_per_image, cost_per_audio_second, cost_per_character, cost_per_video,
                     context_window, supports_function_calling, supports_system_messages,
                     supports_response_schema, supports_tool_choice, supports_vision, tags, boons, tool_servers,
@@ -987,6 +992,7 @@ impl Store {
                     cache_enabled: row.try_get("cache_enabled")?,
                     cache_ttl_secs: row.try_get("cache_ttl_secs")?,
                     input_cost_per_token: row.try_get("input_cost_per_token")?,
+                    cached_input_cost_per_token: row.try_get("cached_input_cost_per_token")?,
                     output_cost_per_token: row.try_get("output_cost_per_token")?,
                     cost_per_image: row.try_get("cost_per_image")?,
                     cost_per_audio_second: row.try_get("cost_per_audio_second")?,
@@ -1690,6 +1696,7 @@ mod tests {
                 &name,
                 ModelFields {
                     description: "discovery round trip".into(),
+                    cached_input_cost_per_token: Some(0.0),
                     upstream_model: "served".into(),
                     api_base: "http://127.0.0.1:8081".into(),
                     model_type: obleth_config::DEFAULT_MODEL_TYPE.into(),
@@ -1713,6 +1720,8 @@ mod tests {
             assert_eq!(m.capacity_service.as_deref(), Some("served-serve"));
             assert_eq!(m.per_replica_max_in_flight, Some(8));
             assert_eq!(m.capacity_headroom, 1.25);
+            // A price of zero is stored as a price, not as unset.
+            assert_eq!(m.cached_input_cost_per_token, Some(0.0));
         };
         check(&model);
         check(&store.get_model(model.id).await.expect("get"));

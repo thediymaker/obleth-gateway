@@ -28,7 +28,9 @@
 //! the batch's owner, admitted to the model's background pool: it runs only
 //! while no interactive request waits for the model, and fills at most
 //! `OBLETH_BATCH_MAX_SHARE` of its slots (see `obleth_fairshare::PoolKey`),
-//! an item holding one slot per `OBLETH_BACKGROUND_SLOT_TOKENS` of prompt.
+//! an item holding one slot (or one per `OBLETH_BACKGROUND_SLOT_TOKENS` of
+//! prompt, when that is set). The runner has no limit of its own: it starts
+//! every item the model has room for.
 //! Routing, guardrails, boons, budgets and the usage ledger apply as for any
 //! request; ledger rows carry `request_type = "batch"`.
 //!
@@ -126,12 +128,19 @@ const HOUSEKEEPING: Duration = Duration::from_secs(15);
 const ADVANCE: Duration = Duration::from_secs(3);
 
 /// Items per batch owner (API key) and model that the runner keeps waiting
-/// for a background slot on this replica, beyond those running. Every owner
+/// for a background slot on this replica, beyond those running. It is the
+/// runner's only limit: each item given a slot makes room for the next, so a
+/// model with room is filled, and a full one holds this many. Every owner
 /// with work has items waiting, so fairshare chooses between owners by
 /// weight; and the runner claims no more, so items it cannot start soon stay
 /// pending, where another replica may take them and a cancel still reaches
 /// them.
 const QUEUE_BUFFER: usize = 8;
+
+/// Times a request that ran out of time at its model server is tried. It
+/// held its slot for the whole limit, and the same request mostly does so
+/// again, so it gets one more try, not [`BatchSettings::max_attempts`].
+const TIMEOUT_ATTEMPTS: i32 = 2;
 
 /// How long a resolved batch owner is reused before it is read again.
 const OWNER_TTL: Duration = Duration::from_secs(30);
@@ -387,9 +396,9 @@ pub(crate) async fn handle(
         Route::FileContent(id) => file_content(batches, owner, id).await,
         Route::FileDelete(id) => delete_file(batches, owner, id).await,
         Route::BatchCreate => create(state, batches, resolved, body).await,
-        Route::BatchList => list_batches(batches, owner, &q).await,
-        Route::BatchGet(id) => get_batch(batches, owner, id).await,
-        Route::BatchCancel(id) => cancel(batches, owner, id).await,
+        Route::BatchList => list_batches(state, batches, owner, &q).await,
+        Route::BatchGet(id) => get_batch(state, batches, owner, id).await,
+        Route::BatchCancel(id) => cancel(state, batches, owner, id).await,
         Route::BatchResults(id) => results(batches, owner, id, &q).await,
         Route::BatchDelete(id) => delete_batch(batches, owner, id).await,
     };
@@ -1063,9 +1072,22 @@ pub(crate) fn write_output_line(
 
 // ---- batches --------------------------------------------------------------
 
+/// The models with background requests waiting for a slot, on any replica:
+/// a batch for one of them that makes no progress is waiting for capacity.
+pub(crate) type FullModels = std::collections::HashSet<String>;
+
+async fn full_models(state: &AppState) -> FullModels {
+    state
+        .fairshare
+        .background_waiting()
+        .await
+        .map(|waiting| waiting.into_keys().collect())
+        .unwrap_or_default()
+}
+
 /// A batch in the OpenAI shape, with obleth's extension fields under
 /// `obleth`.
-pub(crate) fn batch_object(b: &BatchRecord) -> serde_json::Value {
+pub(crate) fn batch_object(b: &BatchRecord, full: &FullModels) -> serde_json::Value {
     let ts = |t: Option<DateTime<Utc>>| t.map(|t| t.timestamp());
     let errors = b
         .errors
@@ -1077,7 +1099,7 @@ pub(crate) fn batch_object(b: &BatchRecord) -> serde_json::Value {
         .as_deref()
         .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok());
     let expires = (b.status == "in_progress").then(|| b.deadline_at.timestamp());
-    let waiting = b.waiting_for_capacity(Utc::now());
+    let waiting = b.waiting_for_capacity(Utc::now(), full.contains(&b.model));
     serde_json::json!({
         "id": b.id,
         "object": "batch",
@@ -1523,7 +1545,7 @@ async fn create(
     }
     let b = writer.finish().await.map_err(store_error)?;
     tracing::info!(batch = %b.id, model = %b.model, total = b.total, tenant = %resolved.tenant_name, "batch created");
-    Ok(json(batch_object(&b)))
+    Ok(json(batch_object(&b, &FullModels::new())))
 }
 
 /// Record a batch that failed validation and answer with it.
@@ -1538,10 +1560,15 @@ async fn fail_batch(
         .create_failed_batch(new, &errors)
         .await
         .map_err(store_error)?;
-    Ok(json(batch_object(&b)))
+    Ok(json(batch_object(&b, &FullModels::new())))
 }
 
-async fn list_batches(batches: &Batches, owner: JobOwner, q: &HashMap<String, String>) -> Handled {
+async fn list_batches(
+    state: &AppState,
+    batches: &Batches,
+    owner: JobOwner,
+    q: &HashMap<String, String>,
+) -> Handled {
     let limit = limit_from(q, 20, 100);
     let mut rows = batches
         .store
@@ -1550,32 +1577,33 @@ async fn list_batches(batches: &Batches, owner: JobOwner, q: &HashMap<String, St
         .map_err(store_error)?;
     let has_more = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
+    let full = full_models(state).await;
     Ok(json(list_object(
-        rows.iter().map(batch_object).collect(),
+        rows.iter().map(|b| batch_object(b, &full)).collect(),
         has_more,
     )))
 }
 
-async fn get_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
+async fn get_batch(state: &AppState, batches: &Batches, owner: JobOwner, id: &str) -> Handled {
     match batches
         .store
         .get_batch(id, owner)
         .await
         .map_err(store_error)?
     {
-        Some(b) => Ok(json(batch_object(&b))),
+        Some(b) => Ok(json(batch_object(&b, &full_models(state).await))),
         None => Err(not_found("batch", id)),
     }
 }
 
-async fn cancel(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
+async fn cancel(state: &AppState, batches: &Batches, owner: JobOwner, id: &str) -> Handled {
     match batches
         .store
         .cancel_batch(id, owner)
         .await
         .map_err(store_error)?
     {
-        Some(b) => Ok(json(batch_object(&b))),
+        Some(b) => Ok(json(batch_object(&b, &full_models(state).await))),
         None => Err(not_found("batch", id)),
     }
 }
@@ -1633,27 +1661,98 @@ async fn delete_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
 
 // ---- runner ---------------------------------------------------------------
 
-/// What one replica's runner has in flight, per batch.
+/// A model and the API key that owns a batch for it.
+type Owner = (String, Uuid);
+
+/// What one replica's runner has in flight.
 #[derive(Default)]
 struct InFlight {
     total: usize,
-    per_batch: HashMap<String, usize>,
+    /// Items claimed and not yet given a slot, per owner.
+    waiting: HashMap<Owner, usize>,
 }
 
 impl InFlight {
-    fn add(&mut self, batch: &str, n: usize) {
+    fn add(&mut self, owner: &Owner, n: usize) {
         self.total += n;
-        *self.per_batch.entry(batch.to_string()).or_default() += n;
+        *self.waiting.entry(owner.clone()).or_default() += n;
     }
 
-    fn done(&mut self, batch: &str) {
-        self.total = self.total.saturating_sub(1);
-        if let Some(n) = self.per_batch.get_mut(batch) {
+    fn waiting(&self, owner: &Owner) -> usize {
+        self.waiting.get(owner).copied().unwrap_or(0)
+    }
+
+    fn wait_over(&mut self, owner: &Owner) {
+        if let Some(n) = self.waiting.get_mut(owner) {
             *n = n.saturating_sub(1);
             if *n == 0 {
-                self.per_batch.remove(batch);
+                self.waiting.remove(owner);
             }
         }
+    }
+
+    fn done(&mut self) {
+        self.total = self.total.saturating_sub(1);
+    }
+}
+
+/// A claimed item's place among its owner's items waiting for a slot on this
+/// replica. The wait is over when the item is given a slot, or ends without
+/// one; either way the runner is woken to claim the next.
+#[derive(Clone)]
+pub(crate) struct SlotWait(Arc<SlotWaitState>);
+
+struct SlotWaitState {
+    in_flight: Arc<Mutex<InFlight>>,
+    owner: Owner,
+    over: std::sync::atomic::AtomicBool,
+    wake: Arc<tokio::sync::Notify>,
+}
+
+impl SlotWaitState {
+    fn end(&self) {
+        if !self.over.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.in_flight.lock().unwrap().wait_over(&self.owner);
+            self.wake.notify_one();
+        }
+    }
+}
+
+impl Drop for SlotWaitState {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+impl SlotWait {
+    fn new(
+        in_flight: &Arc<Mutex<InFlight>>,
+        owner: Owner,
+        wake: &Arc<tokio::sync::Notify>,
+    ) -> Self {
+        SlotWait(Arc::new(SlotWaitState {
+            in_flight: in_flight.clone(),
+            owner,
+            over: std::sync::atomic::AtomicBool::new(false),
+            wake: wake.clone(),
+        }))
+    }
+
+    /// The item was given its slot.
+    pub(crate) fn admitted(&self) {
+        self.0.end();
+    }
+}
+
+impl std::fmt::Debug for SlotWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("SlotWait").field(&self.0.owner).finish()
+    }
+}
+
+impl PartialEq for SlotWait {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -1679,6 +1778,17 @@ pub(crate) fn classify(status: StatusCode) -> Outcome {
         Outcome::Retry
     } else {
         Outcome::Fail
+    }
+}
+
+/// Times a request that ended with `status` is tried in all: `max_attempts`,
+/// or [`TIMEOUT_ATTEMPTS`] if that is fewer when its model server ran out of
+/// time (a 504).
+pub(crate) fn attempts_for(status: StatusCode, max_attempts: i32) -> i32 {
+    if status == StatusCode::GATEWAY_TIMEOUT {
+        max_attempts.min(TIMEOUT_ATTEMPTS)
+    } else {
+        max_attempts
     }
 }
 
@@ -1733,7 +1843,6 @@ pub(crate) fn spawn_runner(
     }
     tracing::info!(
         instance = %batches.cfg.instance,
-        concurrency = batches.cfg.concurrency,
         share = batches.cfg.share,
         "batch runner started"
     );
@@ -1743,8 +1852,8 @@ pub(crate) fn spawn_runner(
             .max_capacity(10_000)
             .build();
     let in_flight = Arc::new(Mutex::new(InFlight::default()));
-    // An item finishing is room for the next: fill again without waiting for
-    // the tick.
+    // An item given a slot, or finishing, is room for the next: fill again
+    // without waiting for the tick.
     let finished = Arc::new(tokio::sync::Notify::new());
     {
         let batches = batches.clone();
@@ -1758,7 +1867,9 @@ pub(crate) fn spawn_runner(
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut runnable = Runnable::default();
+        let mut turn = 0usize;
         loop {
+            turn = turn.wrapping_add(1);
             tokio::select! {
                 _ = tick.tick() => runnable.expire(),
                 _ = finished.notified() => {}
@@ -1775,6 +1886,7 @@ pub(crate) fn spawn_runner(
                 &in_flight,
                 &finished,
                 &mut runnable,
+                turn,
             );
             if let Err(e) = filled.await {
                 tracing::warn!(error = %e, "batch runner could not claim work");
@@ -1900,8 +2012,26 @@ impl Runnable {
     }
 }
 
-/// Claim work up to this replica's concurrency, spread evenly across the
-/// runnable batches (earliest deadline first), and start it.
+/// The owners with runnable batches, each with its batches in the order
+/// given (earliest deadline first), owners in the order first met.
+fn by_owner(runnable: Vec<Arc<BatchRecord>>) -> Vec<(Owner, Vec<Arc<BatchRecord>>)> {
+    let mut owners: Vec<(Owner, Vec<Arc<BatchRecord>>)> = Vec::new();
+    let mut at: HashMap<Owner, usize> = HashMap::new();
+    for batch in runnable {
+        let owner = (batch.model.clone(), batch.key_id);
+        let i = *at.entry(owner.clone()).or_insert_with(|| {
+            owners.push((owner, Vec::new()));
+            owners.len() - 1
+        });
+        owners[i].1.push(batch);
+    }
+    owners
+}
+
+/// Claim work for every owner whose waiting items are fewer than
+/// [`QUEUE_BUFFER`], and start it. The room is spread evenly across the
+/// owner's batches, starting from a different one each `turn`, so when slots
+/// free one at a time every batch still gets its share of them.
 async fn fill(
     state: &AppState,
     batches: &Batches,
@@ -1909,65 +2039,43 @@ async fn fill(
     in_flight: &Arc<Mutex<InFlight>>,
     finished: &Arc<tokio::sync::Notify>,
     runnable: &mut Runnable,
+    turn: usize,
 ) -> Result<(), obleth_store::StoreError> {
     let cfg = &batches.cfg;
-    if in_flight.lock().unwrap().total >= cfg.concurrency {
-        return Ok(());
-    }
     let runnable = runnable.get(|| batches.store.runnable_batches()).await?;
-    if runnable.is_empty() {
-        return Ok(());
-    }
-    let per_batch = cfg.concurrency.div_ceil(runnable.len()).max(1);
-    // Items already waiting for a background slot here, per model and owner.
-    let mut waiting = state
-        .fairshare
-        .background_queued()
-        .await
-        .unwrap_or_default();
-    for batch in runnable {
-        let queued = waiting
-            .entry((batch.model.clone(), batch.key_id))
-            .or_default();
-        let want = {
-            let f = in_flight.lock().unwrap();
-            let room = cfg.concurrency.saturating_sub(f.total);
-            let mine = f.per_batch.get(&batch.id).copied().unwrap_or(0);
-            per_batch
-                .saturating_sub(mine)
-                .min(room)
-                .min(QUEUE_BUFFER.saturating_sub(*queued))
-        };
-        if want == 0 {
-            continue;
-        }
-        let items = batches
-            .store
-            .claim_batch_items(&batch.id, &cfg.instance, want as i64, LEASE_SECS)
-            .await?;
-        // Only what was claimed waits for a slot. Counting `want` instead let
-        // a batch with nothing left to claim use up its owner's buffer on
-        // every pass, so the owner's other batches never ran.
-        *queued += items.len();
-        if items.is_empty() {
-            continue;
-        }
-        in_flight.lock().unwrap().add(&batch.id, items.len());
-        for item in items {
-            let (state, batches, owners, in_flight, batch, finished) = (
-                state.clone(),
-                batches.clone(),
-                owners.clone(),
-                in_flight.clone(),
-                batch.clone(),
-                finished.clone(),
-            );
-            tokio::spawn(async move {
-                let id = batch.id.clone();
-                run_item(&state, &batches, &owners, &batch, item).await;
-                in_flight.lock().unwrap().done(&id);
-                finished.notify_one();
-            });
+    for (owner, theirs) in by_owner(runnable) {
+        let mut room = QUEUE_BUFFER.saturating_sub(in_flight.lock().unwrap().waiting(&owner));
+        let n = theirs.len();
+        for i in 0..n {
+            if room == 0 {
+                break;
+            }
+            let batch = &theirs[(turn + i) % n];
+            let want = room.div_ceil(n - i);
+            let items = batches
+                .store
+                .claim_batch_items(&batch.id, &cfg.instance, want as i64, LEASE_SECS)
+                .await?;
+            // Only what was claimed waits for a slot: a batch with nothing
+            // left to claim leaves its part of the room to the owner's others.
+            room -= items.len();
+            in_flight.lock().unwrap().add(&owner, items.len());
+            for item in items {
+                let (state, batches, owners, in_flight, batch, finished) = (
+                    state.clone(),
+                    batches.clone(),
+                    owners.clone(),
+                    in_flight.clone(),
+                    batch.clone(),
+                    finished.clone(),
+                );
+                let slot = SlotWait::new(&in_flight, owner.clone(), &finished);
+                tokio::spawn(async move {
+                    run_item(&state, &batches, &owners, &batch, item, slot).await;
+                    in_flight.lock().unwrap().done();
+                    finished.notify_one();
+                });
+            }
         }
     }
     Ok(())
@@ -1984,6 +2092,7 @@ async fn run_item(
     owners: &moka::future::Cache<Uuid, Option<Arc<ResolvedKey>>>,
     batch: &BatchRecord,
     item: ClaimedItem,
+    slot: SlotWait,
 ) {
     let store = &batches.store;
     let cfg = &batches.cfg;
@@ -2129,6 +2238,7 @@ async fn run_item(
         batch: Some(BackgroundShare {
             share: cfg.share,
             admission_wait: wait,
+            slot: Some(slot),
         }),
         ..PipelineInput::default()
     };
@@ -2143,13 +2253,18 @@ async fn run_item(
     let ran = tokio::time::timeout(wait + ITEM_RUN_LIMIT, async {
         let resp = crate::proxy::run_internal(state.clone(), req, request_id).await;
         let status = resp.status();
+        let model_full = resp
+            .extensions()
+            .get::<crate::proxy::CapacityTimeout>()
+            .is_some();
         (
             status,
+            model_full,
             axum::body::to_bytes(resp.into_body(), ITEM_RESPONSE_MAX).await,
         )
     })
     .await;
-    let Ok((status, bytes)) = ran else {
+    let Ok((status, model_full, bytes)) = ran else {
         tracing::warn!(batch = %batch.id, line = item.line, "a batch request ran past its time limit");
         let error = error_text("timeout", "the request ran past the batch's time limit");
         let _ = if item.attempts < cfg.max_attempts {
@@ -2179,6 +2294,24 @@ async fn run_item(
         .map_err(finish_err);
         return;
     };
+    // The model stayed full for the item's whole wait: it reached no upstream,
+    // so it goes back in the queue at once with its attempt not counted. Only
+    // the batch's deadline ends the wait for room.
+    if model_full {
+        let _ = store
+            .retry_batch_item(
+                &batch.id,
+                item.line,
+                me,
+                0.0,
+                &error_text("model_full", "the model had no room for the request"),
+                true,
+            )
+            .await
+            .map_err(finish_err);
+        return;
+    }
+    let attempts_allowed = attempts_for(status, cfg.max_attempts);
     // An answer worth keeping is stored before the item is finished with
     // it; if the item turns out not to be this runner's any more, or cannot
     // be finished, the object goes again.
@@ -2246,7 +2379,7 @@ async fn run_item(
                 .await,
             false,
         ),
-        (Outcome::Retry, bytes) if item.attempts < cfg.max_attempts => {
+        (Outcome::Retry, bytes) if item.attempts < attempts_allowed => {
             let detail = bytes
                 .ok()
                 .map(|b| String::from_utf8_lossy(&b[..b.len().min(500)]).into_owned())
@@ -2503,6 +2636,94 @@ mod tests {
         assert!((5.0..=6.0).contains(&backoff(1)));
         assert!((10.0..=12.0).contains(&backoff(2)));
         assert!((300.0..=360.0).contains(&backoff(20)));
+    }
+
+    #[test]
+    fn a_request_that_ran_out_of_time_is_tried_once_more() {
+        assert_eq!(
+            attempts_for(StatusCode::GATEWAY_TIMEOUT, 5),
+            TIMEOUT_ATTEMPTS
+        );
+        assert_eq!(attempts_for(StatusCode::GATEWAY_TIMEOUT, 1), 1);
+        assert_eq!(attempts_for(StatusCode::SERVICE_UNAVAILABLE, 5), 5);
+        assert_eq!(attempts_for(StatusCode::BAD_GATEWAY, 5), 5);
+    }
+
+    /// An item waits from its claim until it is given a slot or ends without
+    /// one, is counted once, and wakes the runner when its wait is over.
+    #[tokio::test]
+    async fn an_item_waits_until_it_has_a_slot_or_ends() {
+        let in_flight = Arc::new(Mutex::new(InFlight::default()));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let owner: Owner = ("m".into(), Uuid::new_v4());
+        let other: Owner = ("m".into(), Uuid::new_v4());
+        let waiting = |o: &Owner| in_flight.lock().unwrap().waiting(o);
+
+        in_flight.lock().unwrap().add(&owner, 3);
+        in_flight.lock().unwrap().add(&other, 1);
+        let slots: Vec<SlotWait> = (0..3)
+            .map(|_| SlotWait::new(&in_flight, owner.clone(), &wake))
+            .collect();
+        assert_eq!(waiting(&owner), 3);
+
+        // Given a slot: no longer waiting, however often it is said, and
+        // however many copies of the request carry it.
+        let copy = slots[0].clone();
+        slots[0].admitted();
+        copy.admitted();
+        assert_eq!(waiting(&owner), 2);
+        tokio::time::timeout(Duration::from_secs(1), wake.notified())
+            .await
+            .expect("the runner is woken");
+        drop(copy);
+        assert_eq!(waiting(&owner), 2);
+
+        // Ended without a slot (refused, failed before admission): the same.
+        let mut slots = slots.into_iter();
+        drop(slots.next());
+        assert_eq!(waiting(&owner), 2, "the admitted one, dropped");
+        drop(slots.next());
+        assert_eq!(waiting(&owner), 1);
+        drop(slots.next());
+        assert_eq!(waiting(&owner), 0);
+        assert_eq!(waiting(&other), 1, "another owner's items are its own");
+
+        // Running items stay in flight until they finish.
+        assert_eq!(in_flight.lock().unwrap().total, 4);
+        in_flight.lock().unwrap().done();
+        assert_eq!(in_flight.lock().unwrap().total, 3);
+    }
+
+    #[test]
+    fn batches_are_grouped_by_model_and_key_in_deadline_order() {
+        let now = Utc::now();
+        let key_a = Uuid::new_v4();
+        let key_b = Uuid::new_v4();
+        let batch = |id: &str, model: &str, key: Uuid, hours: i64| {
+            Arc::new(BatchRecord {
+                model: model.into(),
+                key_id: key,
+                ..batch_due(id, now + chrono::Duration::hours(hours))
+            })
+        };
+        let grouped = by_owner(vec![
+            batch("b1", "m", key_a, 1),
+            batch("b2", "m", key_b, 2),
+            batch("b3", "m", key_a, 3),
+            batch("b4", "n", key_a, 4),
+        ]);
+        let ids: Vec<(Owner, Vec<&str>)> = grouped
+            .iter()
+            .map(|(o, bs)| (o.clone(), bs.iter().map(|b| b.id.as_str()).collect()))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                (("m".to_string(), key_a), vec!["b1", "b3"]),
+                (("m".to_string(), key_b), vec!["b2"]),
+                (("n".to_string(), key_a), vec!["b4"]),
+            ]
+        );
     }
 
     /// One output line, parsed.

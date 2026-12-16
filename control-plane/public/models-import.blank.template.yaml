@@ -40,6 +40,9 @@
 #                                        Only `chat` models take part in `auto` routing.
 #   input_cost_per_token      (optional) USD per input token.  Default 0.
 #                                        Used by chat + embedding models.
+#   cached_input_cost_per_token (optional) USD per input token the upstream
+#                                        read from its prompt cache. Unset =
+#                                        billed at input_cost_per_token; 0 = free.
 #   output_cost_per_token     (optional) USD per output token. Default 0.
 #                                        Used by chat models.
 #   cost_per_image            (optional) USD per generated image. Default 0.
