@@ -75,7 +75,8 @@ fn background_pool_ids_round_trip() {
     assert_eq!(PoolKey::Unrouted.sibling(), None);
     assert_eq!(obleth_fairshare::background_cap(8, 0.75), 6);
     assert_eq!(obleth_fairshare::background_cap(1, 0.75), 0);
-    assert_eq!(obleth_fairshare::background_cap(8, f64::NAN), 6);
+    // A share that is no number is the default: the whole pool.
+    assert_eq!(obleth_fairshare::background_cap(8, f64::NAN), 8);
 }
 
 /// The live view names a model's background pool after the model, as

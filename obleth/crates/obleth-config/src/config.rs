@@ -973,8 +973,8 @@ impl Default for NetworkOwnerSettings {
 }
 
 /// The share of a model's slots, and of the global ceiling, background work
-/// may fill when nothing else says (`OBLETH_BATCH_MAX_SHARE`).
-pub const DEFAULT_BACKGROUND_SHARE: f64 = 0.75;
+/// may fill when nothing else says (`OBLETH_BATCH_MAX_SHARE`): all of them.
+pub const DEFAULT_BACKGROUND_SHARE: f64 = 1.0;
 
 /// Prompt tokens per slot a background request holds, by default
 /// (`OBLETH_BACKGROUND_SLOT_TOKENS`): 0, one slot per request, as an
