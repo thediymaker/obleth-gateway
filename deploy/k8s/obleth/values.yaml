@@ -287,8 +287,11 @@ obleth:
     # `key`: files and batches are private to the key that created them;
     # `tenant`: shared by every key of the tenant.
     scope: key
-    # Times one batch line is tried before it is recorded as failed.
-    maxAttempts: 5
+    # Times a batch line that runs out of time at its model server is tried
+    # before it is recorded as failed. A line that fails for another reason
+    # that is not its own (a 429, a 5xx) is tried until the batch's window
+    # ends.
+    maxAttempts: 2
     # Run batches on this replica. false still accepts and stores batches
     # (another replica runs them).
     runner: true

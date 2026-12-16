@@ -573,6 +573,7 @@ pub fn router(state: AdminState) -> Router {
         .route("/api/v1/batches/usage", get(batches::batch_usage))
         .route("/api/v1/batches/:id", get(batches::get_batch))
         .route("/api/v1/batches/:id/cancel", post(batches::cancel_batch))
+        .route("/api/v1/batches/:id/retry", post(batches::retry_batch))
         .route("/api/v1/stats/daily", get(get_daily_stats))
         .route(
             "/api/v1/capacity",

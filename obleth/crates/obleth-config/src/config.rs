@@ -991,6 +991,9 @@ pub struct BatchSettings {
     /// Shortest and longest completion window a batch may ask for.
     pub window_min: Duration,
     pub window_max: Duration,
+    /// Times a request that runs out of time at its model server is tried.
+    /// Other failures that are not the request's own are tried until the
+    /// batch's window ends.
     pub max_attempts: i32,
     /// Run the batch runner on this replica (`OBLETH_BATCH_RUNNER`, default on).
     pub runner: bool,
@@ -1052,7 +1055,7 @@ impl BatchSettings {
             max_active_per_key: r.parse("OBLETH_BATCH_MAX_ACTIVE_PER_KEY", 10),
             window_min: window(r, "OBLETH_BATCH_WINDOW_MIN", Duration::from_secs(3600)),
             window_max: window(r, "OBLETH_BATCH_WINDOW_MAX", Duration::from_secs(7 * 86400)),
-            max_attempts: r.parse("OBLETH_BATCH_MAX_ATTEMPTS", 5).max(1),
+            max_attempts: r.parse("OBLETH_BATCH_MAX_ATTEMPTS", 2).max(1),
             runner: r.flag("OBLETH_BATCH_RUNNER", true),
             retention,
             scope,
