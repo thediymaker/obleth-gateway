@@ -175,6 +175,19 @@ impl PoolKey {
         }
     }
 
+    /// The pool a name from [`PoolKey::display_name`] stands for, as the
+    /// fairshare views list pools: `<model> (background)` is the model's
+    /// background pool.
+    pub fn from_display_name(name: &str) -> Self {
+        if name == UNROUTED_POOL {
+            return PoolKey::Unrouted;
+        }
+        match name.strip_suffix(BACKGROUND_POOL_SUFFIX) {
+            Some(model) => PoolKey::Background(model.to_string()),
+            None => PoolKey::Model(name.to_string()),
+        }
+    }
+
     /// The inverse of [`PoolKey::slot_id`].
     pub fn from_slot_id(id: &str) -> Option<Self> {
         if id == "u" {

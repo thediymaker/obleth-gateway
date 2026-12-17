@@ -70,6 +70,17 @@ fn background_pool_ids_round_trip() {
     let key = background();
     assert_eq!(key.slot_id(), "b:m");
     assert_eq!(PoolKey::from_slot_id("b:m"), Some(key.clone()));
+    // The views list pools by name: a background pool's name reads back as
+    // the background pool, so its cluster-wide count is read from `b:`.
+    assert_eq!(
+        PoolKey::from_display_name(&format!("m{}", obleth_fairshare::BACKGROUND_POOL_SUFFIX)),
+        key
+    );
+    assert_eq!(PoolKey::from_display_name("m"), interactive());
+    assert_eq!(
+        PoolKey::from_display_name(obleth_fairshare::UNROUTED_POOL),
+        PoolKey::Unrouted
+    );
     assert_eq!(key.sibling(), Some(interactive()));
     assert_eq!(interactive().sibling(), Some(key));
     assert_eq!(PoolKey::Unrouted.sibling(), None);

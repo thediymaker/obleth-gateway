@@ -1237,13 +1237,7 @@ pub(crate) async fn get_fairshare_live(
         .collect();
     let pool_keys: Vec<PoolKey> = source
         .iter()
-        .map(|p| {
-            if p.model == obleth_fairshare::UNROUTED_POOL {
-                PoolKey::Unrouted
-            } else {
-                PoolKey::Model(p.model.clone())
-            }
-        })
+        .map(|p| PoolKey::from_display_name(&p.model))
         .collect();
     let (cluster_global, cluster_pools) =
         match cluster_in_flight(&state.fairshare, &state.fairshare_stats, mode, &pool_keys).await {
