@@ -129,9 +129,9 @@ pub(crate) fn metrics_urls(slices: &[EndpointSlice]) -> Vec<String> {
 }
 
 /// A model's room from its servers' readings, at `per_replica` requests a
-/// server: what every server read can still start. A server that could not
-/// be read adds none. `None` when no server could be read, which holds
-/// nothing back.
+/// server: what every server read can still start, and whether at least
+/// half of them have a queue. A server that could not be read adds none.
+/// `None` when no server could be read, which holds nothing back.
 pub(crate) fn model_load(
     readings: &[Option<ServerReading>],
     per_replica: usize,
@@ -140,9 +140,14 @@ pub(crate) fn model_load(
     if read.is_empty() {
         return None;
     }
+    // Queueing as a whole when at least half its servers are: a request
+    // that ends then most likely gives its place to a server's own queue.
+    // One busy server among many does not make the model so; that server
+    // already adds no room.
+    let queued = read.iter().filter(|r| r.waiting > 0).count();
     Some(ServerLoad {
         room: read.iter().map(|r| r.room(per_replica)).sum(),
-        queueing: read.iter().any(|r| r.waiting > 0),
+        queueing: queued * 2 >= read.len(),
     })
 }
 
@@ -263,6 +268,19 @@ mod tests {
             Some(ServerLoad {
                 room: 12,
                 queueing: true
+            })
+        );
+        // One server queueing among three: the model is not.
+        let mostly_free = [
+            Some(reading(20, 0, 0.05)),
+            Some(reading(4, 0, 0.05)),
+            Some(reading(22, 9, 0.98)),
+        ];
+        assert_eq!(
+            model_load(&mostly_free, 32),
+            Some(ServerLoad {
+                room: 40,
+                queueing: false
             })
         );
         assert_eq!(

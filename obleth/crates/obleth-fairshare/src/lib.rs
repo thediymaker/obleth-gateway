@@ -126,7 +126,7 @@ pub const BACKGROUND_POOL_SUFFIX: &str = " (background)";
 pub struct ServerLoad {
     /// Requests its servers can start now, every server together.
     pub room: usize,
-    /// Some server has requests waiting in its own queue.
+    /// At least half its servers have requests waiting in their own queue.
     pub queueing: bool,
 }
 
