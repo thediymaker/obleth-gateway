@@ -7,7 +7,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { cancelBatchAction, retryBatchAction } from "@/app/actions/batches";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
-import { BATCH_FILTERS, batchName, batchState, doneOf, filterCount, isActive, ownerOf, percentOf, type BatchFilter, type BatchTone } from "@/lib/batches-model";
+import { BATCH_FILTERS, batchName, batchState, doneOf, filterCount, isActive, ownerOf, percentOf, progressLine, type BatchFilter, type BatchTone } from "@/lib/batches-model";
 import { tenantHref } from "@/lib/access-model";
 import { logsHref } from "@/lib/log-links";
 import { modelHref } from "@/lib/model-links";
@@ -184,7 +184,7 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
                   <span className="flex min-w-0 flex-col gap-1.5">
                     <Progress b={b} tone={s.tone} />
                     <span className="flex justify-between gap-2 font-mono text-[11.5px] text-secondary-foreground">
-                      <span>{formatNumber(doneOf(b))} of {formatNumber(b.total)}{b.failed ? ` · ${formatNumber(b.failed)} failed` : ""}</span>
+                      <span>{progressLine(b)}</span>
                       <span className="text-foreground">{percentOf(b)}%</span>
                     </span>
                   </span>

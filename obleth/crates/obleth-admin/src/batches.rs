@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use obleth_store::batches::{AdminBatchFilter, AdminBatchRow, BatchRecord};
 use obleth_store::JobOwner;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -32,6 +32,9 @@ const STATUSES: &[&str] = &[
     "cancelling",
     "cancelled",
 ];
+
+/// The statuses in which a runner can still hold requests of a batch.
+const UNFINISHED: &[&str] = &["in_progress", "finalizing", "cancelling"];
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub struct BatchListQuery {
@@ -62,6 +65,8 @@ pub struct AdminBatchView {
     pub completed: i32,
     /// Requests that failed or expired.
     pub failed: i32,
+    /// Requests running now: sent to the model and not yet finished.
+    pub running: i64,
     pub completion_window: String,
     pub created_at: DateTime<Utc>,
     pub in_progress_at: Option<DateTime<Utc>>,
@@ -104,6 +109,7 @@ fn view(
     tenant_name: Option<String>,
     key_name: Option<String>,
     full: &HashSet<String>,
+    running: i64,
 ) -> AdminBatchView {
     let now = Utc::now();
     let json = |t: &Option<String>| {
@@ -126,6 +132,7 @@ fn view(
         total: b.total,
         completed: b.completed,
         failed: b.failed,
+        running,
         completion_window: b.completion_window,
         created_at: b.created_at,
         in_progress_at: b.in_progress_at,
@@ -134,8 +141,32 @@ fn view(
     }
 }
 
-fn row_view(r: AdminBatchRow, full: &HashSet<String>) -> AdminBatchView {
-    view(r.batch, r.tenant_name, r.key_name, full)
+fn row_view(
+    r: AdminBatchRow,
+    full: &HashSet<String>,
+    running: &HashMap<String, i64>,
+) -> AdminBatchView {
+    let n = running.get(&r.batch.id).copied().unwrap_or(0);
+    view(r.batch, r.tenant_name, r.key_name, full, n)
+}
+
+/// Requests running now in each of the given batches. Only an unfinished
+/// batch can have any, so finished ones are not asked about.
+async fn running_items(
+    state: &AdminState,
+    batches: &[&BatchRecord],
+) -> Result<HashMap<String, i64>> {
+    let ids: Vec<String> = batches
+        .iter()
+        .filter(|b| UNFINISHED.contains(&b.status.as_str()))
+        .map(|b| b.id.clone())
+        .collect();
+    Ok(state
+        .store
+        .running_batch_items(&ids)
+        .await?
+        .into_iter()
+        .collect())
 }
 
 fn valid_id(id: &str) -> bool {
@@ -189,8 +220,12 @@ pub async fn list_batches(
         .into_iter()
         .collect();
     let full = full_models(&state).await;
+    let running = running_items(&state, &rows.iter().map(|r| &r.batch).collect::<Vec<_>>()).await?;
     Ok(Json(AdminBatchList {
-        data: rows.into_iter().map(|r| row_view(r, &full)).collect(),
+        data: rows
+            .into_iter()
+            .map(|r| row_view(r, &full, &running))
+            .collect(),
         has_more,
         counts,
     }))
@@ -198,8 +233,13 @@ pub async fn list_batches(
 
 async fn named(state: &AdminState, b: BatchRecord) -> AdminBatchView {
     let full = full_models(state).await;
+    let running = running_items(state, &[&b])
+        .await
+        .ok()
+        .and_then(|m| m.get(&b.id).copied())
+        .unwrap_or(0);
     match state.store.resolved_key_by_id(b.key_id).await {
-        Ok(Some(k)) => view(b, Some(k.tenant_name), Some(k.key_name), &full),
+        Ok(Some(k)) => view(b, Some(k.tenant_name), Some(k.key_name), &full, running),
         _ => {
             let tenant = state
                 .store
@@ -207,7 +247,7 @@ async fn named(state: &AdminState, b: BatchRecord) -> AdminBatchView {
                 .await
                 .ok()
                 .map(|t| t.name);
-            view(b, tenant, None, &full)
+            view(b, tenant, None, &full, running)
         }
     }
 }

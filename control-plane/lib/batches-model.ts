@@ -68,6 +68,18 @@ export interface BatchState {
   detail: string | null;
 }
 
+/**
+ * The line under a batch's progress bar: requests finished of the total, then
+ * how many are running right now and how many failed, each only when there
+ * are some.
+ */
+export function progressLine(b: Pick<AdminBatch, "completed" | "failed" | "total" | "running">): string {
+  const parts = [`${formatNumber(doneOf(b))} of ${formatNumber(b.total)}`];
+  if (b.running) parts.push(`${formatNumber(b.running)} running`);
+  if (b.failed) parts.push(`${formatNumber(b.failed)} failed`);
+  return parts.join(" · ");
+}
+
 /** What a batch is doing, in plain words. */
 export function batchState(b: AdminBatch, now: number): BatchState {
   const remaining = b.total - doneOf(b);

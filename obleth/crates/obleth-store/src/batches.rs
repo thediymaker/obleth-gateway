@@ -700,6 +700,25 @@ impl Store {
             .collect()
     }
 
+    /// Requests a runner holds right now, per batch, for the given batches
+    /// (the admin API). A batch with none is left out.
+    pub async fn running_batch_items(&self, ids: &[String]) -> Result<Vec<(String, i64)>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let rows = sqlx::query(
+            "select batch_id, count(*) as n from batch_items
+             where status = 'running' and batch_id = any($1)
+             group by batch_id",
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter()
+            .map(|r| Ok((r.try_get("batch_id")?, r.try_get("n")?)))
+            .collect()
+    }
+
     /// Batch counts by status across every tenant (the admin API).
     pub async fn batch_status_counts(&self) -> Result<Vec<(String, i64)>> {
         let rows = sqlx::query("select status, count(*) as n from batches group by status")
@@ -1655,6 +1674,48 @@ mod tests {
             .await
             .unwrap());
         assert_eq!(ready(store).await.get(&busy), Some(&7));
+    }
+
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn running_items_are_counted_per_batch() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let deadline = Utc::now() + chrono::Duration::hours(1);
+        let busy = make_batch(&store, owner, 5, deadline).await;
+        let idle = make_batch(&store, owner, 2, deadline).await;
+        assert!(store.running_batch_items(&[]).await.unwrap().is_empty());
+
+        let claimed = store
+            .claim_batch_items(&busy.id, "gw-a", 3, 60)
+            .await
+            .unwrap();
+        assert_eq!(claimed.len(), 3);
+        let counts = |ids: Vec<String>| {
+            let store = &store;
+            async move {
+                store
+                    .running_batch_items(&ids)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .collect::<std::collections::HashMap<_, _>>()
+            }
+        };
+        let all = vec![busy.id.clone(), idle.id.clone()];
+        assert_eq!(counts(all.clone()).await.get(&busy.id), Some(&3));
+        // A batch with none running is left out.
+        assert_eq!(counts(all.clone()).await.get(&idle.id), None);
+
+        // A finished request no longer counts.
+        assert!(store
+            .complete_batch_item(&busy.id, claimed[0].line, "gw-a", 200, 11, Uuid::new_v4())
+            .await
+            .unwrap());
+        assert_eq!(counts(all).await.get(&busy.id), Some(&2));
     }
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.

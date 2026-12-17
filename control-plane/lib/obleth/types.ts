@@ -2423,6 +2423,8 @@ export interface AdminBatch {
   completed: number;
   /** Requests that failed or expired. */
   failed: number;
+  /** Requests running now: sent to the model and not yet finished. Absent from an older gateway. */
+  running?: number;
   completion_window: string;
   created_at: string;
   in_progress_at: string | null;
