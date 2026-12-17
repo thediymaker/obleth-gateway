@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::{
-    AcquireOutcome, AdmitRequest, Admitted, FairShare, InMemoryCluster, PoolKey, SharedSlots,
-    SharedSlotsConfig, SlotClaim, SlotDenial, SlotMode, SlotRelease, StaticCapacity,
+    AcquireOutcome, AdmitRequest, Admitted, FairShare, InMemoryCluster, PoolKey, ServerLoad,
+    SharedSlots, SharedSlotsConfig, SlotClaim, SlotDenial, SlotMode, SlotRelease, StaticCapacity,
 };
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -239,6 +239,105 @@ async fn a_zero_share_admits_no_background_work() {
     batch.abort();
 }
 
+fn room(room: usize, queueing: bool) -> HashMap<String, ServerLoad> {
+    HashMap::from([(MODEL.to_string(), ServerLoad { room, queueing })])
+}
+
+const LONG: Duration = Duration::from_secs(600);
+
+/// Background work starts no more requests than the model's servers have
+/// room for, however many slots are free; the rest waits at the gateway. A
+/// request that ends gives its place to the next while the servers have no
+/// queue of their own. Interactive requests are not held back.
+#[tokio::test]
+async fn background_starts_only_what_the_servers_have_room_for() {
+    let fs = local(1024);
+    let t = Uuid::new_v4();
+    // The pool exists before the reading arrives.
+    let first = admit_now(&fs, background(), bg_req(t, 64, 1.0)).await;
+    fs.set_server_room(room(2, false), LONG);
+    let second = admit_now(&fs, background(), bg_req(t, 64, 1.0)).await;
+    let third = admit_now(&fs, background(), bg_req(t, 64, 1.0)).await;
+    // 61 slots are free; the servers' room is used up.
+    let fourth = waiter(&fs, background(), bg_req(t, 64, 1.0));
+    still_waiting(&fourth).await;
+
+    // Interactive work is admitted as before.
+    let chat = admit_now(&fs, interactive(), req(Uuid::new_v4(), 64)).await;
+
+    // One ends: its place goes to the waiter.
+    drop(first);
+    let fourth = admitted(fourth).await;
+    drop((second, third, fourth, chat));
+}
+
+/// While the servers queue requests themselves, a request that ends frees
+/// nothing for background work (the server gives the place to its own
+/// queue); the next reading does.
+#[tokio::test]
+async fn background_waits_out_a_queue_on_the_servers() {
+    let fs = local(1024);
+    let t = Uuid::new_v4();
+    let first = admit_now(&fs, background(), bg_req(t, 64, 1.0)).await;
+    fs.set_server_room(room(0, true), LONG);
+    let second = waiter(&fs, background(), bg_req(t, 64, 1.0));
+    still_waiting(&second).await;
+    drop(first);
+    still_waiting(&second).await;
+
+    // The servers caught up.
+    fs.set_server_room(room(1, false), LONG);
+    let second = admitted(second).await;
+    drop(second);
+}
+
+/// A pool made after the reading starts under it, and a model the reading
+/// leaves out is not held back.
+#[tokio::test]
+async fn a_new_background_pool_starts_under_the_last_reading() {
+    let fs = local(1024);
+    let t = Uuid::new_v4();
+    fs.set_server_room(room(1, false), LONG);
+    let first = admit_now(&fs, background(), bg_req(t, 64, 1.0)).await;
+    let second = waiter(&fs, background(), bg_req(t, 64, 1.0));
+    still_waiting(&second).await;
+
+    let other = PoolKey::Background("other".into());
+    let free = AdmitRequest::new(t, "other", 1)
+        .model_cap(64)
+        .background_share(1.0);
+    let a = admit_now(&fs, other.clone(), free.clone()).await;
+    let b = admit_now(&fs, other, free).await;
+
+    // No reading at all: nothing is held back.
+    fs.set_server_room(HashMap::new(), LONG);
+    let second = admitted(second).await;
+    drop((first, second, a, b));
+}
+
+/// A reading nobody renews stops counting, so a reader that stalled cannot
+/// hold background work back for good.
+#[tokio::test]
+async fn a_reading_that_is_not_renewed_stops_holding_background_work() {
+    let fs = FairShare::start_with_idle_pool_ttl(
+        Arc::new(StaticCapacity::new(1024)),
+        FairshareAlgorithm::Hierarchical,
+        32,
+        Duration::from_secs(60),
+    );
+    let t = Uuid::new_v4();
+    fs.set_server_room(room(0, true), Duration::from_millis(200));
+    let held = waiter(&fs, background(), bg_req(t, 64, 1.0));
+    still_waiting(&held).await;
+    // Housekeeping runs every second here.
+    let held = tokio::time::timeout(Duration::from_secs(4), held)
+        .await
+        .expect("admitted once the reading lapsed")
+        .expect("task ran")
+        .expect("scheduler alive");
+    drop(held);
+}
+
 fn config() -> SharedSlotsConfig {
     SharedSlotsConfig {
         reconcile_interval: Duration::from_secs(60),
@@ -305,6 +404,37 @@ async fn the_background_share_holds_across_gateways() {
     drop((p1, p2, p3));
     batch.clear();
     admitted(more).await;
+}
+
+/// With shared slots each gateway takes its part of the servers' room, so
+/// the gateways together start what the servers can take: two gateways and
+/// room for four start two each.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateways_split_the_servers_room() {
+    let cluster = InMemoryCluster::new();
+    let gws = gateways(&cluster, 2, 4096);
+    for fs in &gws {
+        wait_for_shared(fs).await;
+        fs.set_server_room(room(4, true), LONG);
+    }
+    let t = Uuid::new_v4();
+    let mut held = Vec::new();
+    let mut waiting = Vec::new();
+    for fs in &gws {
+        held.push(admit_now(fs, background(), bg_req(t, 64, 1.0)).await);
+        held.push(admit_now(fs, background(), bg_req(t, 64, 1.0)).await);
+        waiting.push(waiter(fs, background(), bg_req(t, 64, 1.0)));
+    }
+    for w in &waiting {
+        still_waiting(w).await;
+    }
+    assert_eq!(cluster.pool_in_flight(&background().slot_id()), 4);
+    for fs in &gws {
+        fs.set_server_room(HashMap::new(), LONG);
+    }
+    for w in waiting {
+        held.push(admitted(w).await);
+    }
 }
 
 /// Across gateways, background work waiting anywhere gets its floor first,

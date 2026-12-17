@@ -225,6 +225,12 @@ pub struct CapacityDiscoveryConfig {
     /// `{upstream_model}` and `{model_name}` placeholders. Empty: such a model
     /// is refused.
     pub default_service: String,
+    /// Read what each `kubernetes`-source model's servers are running and
+    /// queueing on every pass, from their vLLM metrics, and start no more
+    /// background work than they have room for
+    /// (`OBLETH_CAPACITY_DISCOVERY_SERVER_LOAD`, default on). Off, background
+    /// work fills the model's slots whatever its servers hold.
+    pub server_load: bool,
 }
 
 impl CapacityDiscoveryConfig {
@@ -247,6 +253,7 @@ impl CapacityDiscoveryConfig {
             interval: Duration::from_secs(secs),
             namespaces: crate::capacity::parse_namespace_list(namespaces.unwrap_or_default()),
             default_service: default_service.unwrap_or_default().trim().to_string(),
+            server_load: true,
         }
     }
 }
@@ -573,13 +580,16 @@ impl Config {
             fairshare_replica_aware: r.flag("OBLETH_FAIRSHARE_REPLICA_AWARE", true),
             fairshare_replica_heartbeat,
             fairshare_replica_ttl,
-            capacity_discovery: CapacityDiscoveryConfig::from_values(
-                Some(bool_str(r.flag("OBLETH_CAPACITY_DISCOVERY_ENABLED", false))),
-                r.number::<u64>("OBLETH_CAPACITY_DISCOVERY_INTERVAL_SECS")
-                    .as_deref(),
-                r.get("OBLETH_CAPACITY_DISCOVERY_NAMESPACES").as_deref(),
-                r.get("OBLETH_CAPACITY_DEFAULT_SERVICE").as_deref(),
-            ),
+            capacity_discovery: CapacityDiscoveryConfig {
+                server_load: r.flag("OBLETH_CAPACITY_DISCOVERY_SERVER_LOAD", true),
+                ..CapacityDiscoveryConfig::from_values(
+                    Some(bool_str(r.flag("OBLETH_CAPACITY_DISCOVERY_ENABLED", false))),
+                    r.number::<u64>("OBLETH_CAPACITY_DISCOVERY_INTERVAL_SECS")
+                        .as_deref(),
+                    r.get("OBLETH_CAPACITY_DISCOVERY_NAMESPACES").as_deref(),
+                    r.get("OBLETH_CAPACITY_DEFAULT_SERVICE").as_deref(),
+                )
+            },
             fairshare_session_affinity: r
                 .flag("OBLETH_FAIRSHARE_SESSION_AFFINITY", false)
                 .then_some(fairshare_session_affinity_settings),

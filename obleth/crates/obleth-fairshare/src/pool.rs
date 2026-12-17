@@ -289,7 +289,23 @@ pub(crate) struct Pool {
     /// only the floor is open, and only to requests that fit in it whole
     /// (see [`Pool::fits`]).
     yielding: bool,
+    /// Background pools: what the model's servers can still take, as last
+    /// read from them (see [`ServerRoom`]). `None`: never read, so nothing
+    /// is held back on their account.
+    server_room: Option<ServerRoom>,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
+}
+
+/// A background pool's view of its model's servers: the requests they can
+/// still start, this replica's part of it, as of their last reading, less
+/// what this pool has started since (see [`Pool::set_server_room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ServerRoom {
+    /// Requests the servers can still start, this replica's part.
+    pub(crate) left: usize,
+    /// The servers had requests waiting in their own queues: a request that
+    /// ends gives its place to one of those, not to new background work.
+    pub(crate) queueing: bool,
 }
 
 impl Pool {
@@ -344,6 +360,7 @@ impl Pool {
             affinity_source: PoolAffinity::Scheduler,
             share: DEFAULT_BACKGROUND_SHARE,
             yielding: false,
+            server_room: None,
             ctl_tx,
         }
     }
@@ -847,17 +864,36 @@ impl Pool {
                 .min(self.slots.saturating_add(headroom))
                 .max(1);
         }
-        if sibling.queued > 0 {
+        let effective = if sibling.queued > 0 {
             let model_room = self.in_flight + sibling.requests < self.cap;
-            return if model_room {
+            if model_room {
                 self.slots.max(self.floor_at(self.cap))
             } else {
                 self.slots
-            };
+            }
+        } else {
+            let pool_room = background_cap(self.cap, self.share).saturating_sub(sibling.slots);
+            let global_room = background_cap(ceiling, self.share).saturating_sub(replica_in_flight);
+            pool_room.min(self.slots.saturating_add(global_room))
+        };
+        // No more than the model's servers can start: work sent past that
+        // waits in a server's own queue, where it cannot move to a server
+        // that frees up and its time limit already runs.
+        match self.server_room {
+            Some(room) => effective.min(self.slots.saturating_add(room.left)),
+            None => effective,
         }
-        let pool_room = background_cap(self.cap, self.share).saturating_sub(sibling.slots);
-        let global_room = background_cap(ceiling, self.share).saturating_sub(replica_in_flight);
-        pool_room.min(self.slots.saturating_add(global_room))
+    }
+
+    /// Background pools: what the model's servers can still start, this
+    /// replica's part, and whether they have requests queued, as just read
+    /// from them; `None` when they could not be read, which holds nothing
+    /// back. Replaces what is left of the last reading. An interactive pool
+    /// ignores it.
+    pub(crate) fn set_server_room(&mut self, room: Option<ServerRoom>) {
+        if self.key.is_background() {
+            self.server_room = room;
+        }
     }
 
     /// The slots of the request this pool would admit next, were `room`
@@ -948,6 +984,9 @@ impl Pool {
     fn occupy(&mut self, tenant: Uuid, key: Uuid, cost: u32, slots: usize) {
         self.in_flight += 1;
         self.slots += slots;
+        if let Some(room) = self.server_room.as_mut() {
+            room.left = room.left.saturating_sub(slots);
+        }
         *self.tenant_in_flight.entry(tenant).or_insert(0) += 1;
         let slots = self.key_in_flight.entry(key).or_insert(0);
         *slots += 1;
@@ -1852,6 +1891,11 @@ impl Pool {
     pub(crate) fn release(&mut self, tenant: Uuid, key: Uuid, slots: usize) {
         self.in_flight = self.in_flight.saturating_sub(1);
         self.slots = self.slots.saturating_sub(slots);
+        // Its place on a server is free again, unless the servers have
+        // requests of their own queued to take it.
+        if let Some(room) = self.server_room.as_mut().filter(|r| !r.queueing) {
+            room.left += slots;
+        }
         if let Some(n) = self.tenant_in_flight.get_mut(&tenant) {
             *n = n.saturating_sub(1);
             if *n == 0 {

@@ -311,6 +311,20 @@ replicas like any other (shared slots, or the split when those are off or
 unavailable; see above). A change resizes the pool without cutting in-flight requests, and
 growth admits queued requests at once. Nothing is written to the database.
 
+On the `kubernetes` source each pass also reads what the model's servers are
+running and queueing, from every ready pod's vLLM `/metrics`
+(`obleth.capacityDiscovery.serverLoad`, on by default). Slots are the
+gateway's count; a server can hold fewer, since long prompts fill its KV
+cache first, and vLLM then queues further requests on that one server.
+Background work (batches, background keys) starts only what the servers have
+room for: each server's free sequences, within what its KV cache can take at
+the size of the requests it is running, and none on a server that has a
+queue or a full cache. The rest waits at the gateway, where it can go to
+whichever server frees up, counts as waiting work for an autoscaler, and
+has not started its time limit. Interactive requests are not held back, and
+neither is a model whose servers do not answer or are not vLLM. The gateway's
+pods must be able to reach the model pods on the Service's port.
+
 **Where replicas are counted** (`capacity_source`, per model):
 
 - `endpoints` (the default): the model's enabled, healthy endpoints; under

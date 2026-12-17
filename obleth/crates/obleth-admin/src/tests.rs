@@ -1537,6 +1537,7 @@ async fn discovered_capacity_fields_are_validated_and_patched() {
         interval: std::time::Duration::from_secs(15),
         namespaces: vec!["inference".into()],
         default_service: "{upstream_model}".into(),
+        server_load: true,
     })
     .await
     else {
@@ -4910,6 +4911,7 @@ async fn capacity_services_lists_services_and_the_models_default() {
             interval: std::time::Duration::from_secs(15),
             namespaces: vec!["batch".into(), "inference".into()],
             default_service: "{upstream_model}".into(),
+            server_load: true,
         },
         capacity_discovery::KubeClient::with_base(format!("http://{addr}"), None),
     );
