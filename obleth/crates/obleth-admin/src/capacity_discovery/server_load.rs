@@ -37,28 +37,55 @@ pub(crate) struct ServerReading {
 }
 
 impl ServerReading {
+    /// The share of its KV cache one of this server's running requests
+    /// takes on average; `None` when it runs nothing or reports no cache.
+    fn kv_each(&self) -> Option<f64> {
+        match self.kv_cache {
+            Some(kv) if self.running > 0 && kv > 0.0 => Some(kv / self.running as f64),
+            _ => None,
+        }
+    }
+
     /// Requests this server can still start, at `per_replica` at once: none
     /// while it queues or its KV cache is full, else its free sequences, and
     /// no more of them than its KV cache has room for when each takes what
     /// its running requests take on average. Sixteen requests of long
     /// prompts at 80% of the cache leave room for three more, whatever the
-    /// sequences free.
-    pub(crate) fn room(&self, per_replica: usize) -> usize {
+    /// sequences free. A server that runs nothing has no average of its own
+    /// and takes `model_each`, the model's other servers' average: beside
+    /// servers whose cache ten requests fill, an idle one has room for ten,
+    /// not for every sequence.
+    pub(crate) fn room(&self, per_replica: usize, model_each: Option<f64>) -> usize {
         if self.waiting > 0 {
             return 0;
         }
         let free = per_replica.saturating_sub(self.running);
-        match self.kv_cache {
-            Some(kv) if kv >= KV_FULL => 0,
-            Some(kv) if self.running > 0 && kv > 0.0 => {
-                let each = kv / self.running as f64;
-                // The quotient of two decimals often lands a hair under a
-                // whole number: 0.05 / 0.05 must count as one.
-                free.min(((KV_FULL - kv) / each + 1e-9) as usize)
-            }
-            _ => free,
+        let Some(kv) = self.kv_cache else {
+            return free;
+        };
+        if kv >= KV_FULL {
+            return 0;
+        }
+        match self.kv_each().or(model_each) {
+            // The quotient of two decimals often lands a hair under a whole
+            // number: 0.05 / 0.05 must count as one.
+            Some(each) => free.min(((KV_FULL - kv) / each + 1e-9) as usize),
+            None => free,
         }
     }
+}
+
+/// The share of a server's KV cache one request of a model takes on average,
+/// over every server that runs any: what an idle server's room is counted
+/// at. `None` when no server runs a request and reports its cache.
+fn model_kv_each(read: &[&ServerReading]) -> Option<f64> {
+    let (kv, running) = read
+        .iter()
+        .filter(|r| r.kv_each().is_some())
+        .fold((0.0, 0usize), |(kv, n), r| {
+            (kv + r.kv_cache.unwrap_or(0.0), n + r.running)
+        });
+    (running > 0).then(|| kv / running as f64)
 }
 
 /// A server's load from its Prometheus text metrics: vLLM's
@@ -145,8 +172,9 @@ pub(crate) fn model_load(
     // One busy server among many does not make the model so; that server
     // already adds no room.
     let queued = read.iter().filter(|r| r.waiting > 0).count();
+    let each = model_kv_each(&read);
     Some(ServerLoad {
-        room: read.iter().map(|r| r.room(per_replica)).sum(),
+        room: read.iter().map(|r| r.room(per_replica, each)).sum(),
         queueing: queued * 2 >= read.len(),
     })
 }
@@ -241,23 +269,51 @@ mod tests {
     #[test]
     fn a_servers_room_is_its_free_sequences_within_its_kv_cache() {
         // Short requests: the sequences decide.
-        assert_eq!(reading(20, 0, 0.05).room(32), 12);
-        assert_eq!(reading(0, 0, 0.0).room(32), 32);
-        assert_eq!(reading(40, 0, 0.1).room(32), 0);
+        assert_eq!(reading(20, 0, 0.05).room(32, None), 12);
+        assert_eq!(reading(0, 0, 0.0).room(32, None), 32);
+        assert_eq!(reading(40, 0, 0.1).room(32, None), 0);
         // Long prompts: 18 requests fill 90% of the cache, so one more fits,
         // not the 14 sequences free.
-        assert_eq!(reading(18, 0, 0.9).room(32), 1);
-        assert_eq!(reading(16, 0, 0.8).room(32), 3);
+        assert_eq!(reading(18, 0, 0.9).room(32, None), 1);
+        assert_eq!(reading(16, 0, 0.8).room(32, None), 3);
         // A full cache or a queue: none.
-        assert_eq!(reading(10, 0, 0.97).room(32), 0);
-        assert_eq!(reading(10, 1, 0.2).room(32), 0);
+        assert_eq!(reading(10, 0, 0.97).room(32, None), 0);
+        assert_eq!(reading(10, 1, 0.2).room(32, None), 0);
         // No cache gauge: the sequences decide.
         let bare = ServerReading {
             running: 10,
             waiting: 0,
             kv_cache: None,
         };
-        assert_eq!(bare.room(32), 22);
+        assert_eq!(bare.room(32, None), 22);
+    }
+
+    #[test]
+    fn an_idle_servers_room_is_counted_at_the_models_request_size() {
+        // The model's requests take a tenth of a cache each: an idle server
+        // has room for nine within 95%, not for its 32 sequences.
+        assert_eq!(reading(0, 0, 0.0).room(32, Some(0.1)), 9);
+        // A server that runs requests keeps its own average.
+        assert_eq!(reading(16, 0, 0.8).room(32, Some(0.1)), 3);
+        // Short requests: the sequences decide.
+        assert_eq!(reading(0, 0, 0.0).room(32, Some(0.001)), 32);
+        // Two full servers queueing, eight to ten long requests each, and
+        // four that have just started: 8 each, not 32.
+        let burst = [
+            Some(reading(8, 20, 0.97)),
+            Some(reading(10, 17, 0.98)),
+            Some(reading(0, 0, 0.0)),
+            Some(reading(0, 0, 0.0)),
+            Some(reading(0, 0, 0.0)),
+            Some(reading(0, 0, 0.0)),
+        ];
+        assert_eq!(
+            model_load(&burst, 32),
+            Some(ServerLoad {
+                room: 32,
+                queueing: false
+            })
+        );
     }
 
     #[test]
