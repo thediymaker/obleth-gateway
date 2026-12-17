@@ -4,6 +4,7 @@ import { memo, useCallback, useContext, useEffect, useRef, useState } from "reac
 import { useRouter } from "next/navigation";
 import { saveModelSettingsAction } from "@/app/actions";
 import { useFairshareLive, usePoolLoad } from "@/components/fairshare/hooks";
+import { slotsInUse } from "@/lib/occupancy";
 import { AutotuneButton, CapacityDiscoveryFields, capacityMode, CapacityModeToggle, type CapacityMode } from "@/components/models/capacity";
 import { ALIASES_HINT, ChangesContext, ChatCapabilityFields, MODEL_TYPE_OPTIONS, fromPerMillion, QUANTIZATION_HINT, QUANTIZATION_OPTIONS, RoutingTagsField, SelectField, Setting, toPerMillion, TextArea, TextField, toPlainDecimal, UPSTREAM_HEADERS_HINT, VARIANTS_HINT, VariantsField } from "@/components/models/fields";
 import { SettingsCard } from "@/components/ui/settings-card";
@@ -435,7 +436,9 @@ function CapacityNow({ model }: { model: ModelRoute }) {
     return () => clearTimeout(timer);
   }, [savedAt, resizing, live, saved]);
   if (!model.enabled) return <>Off: takes no requests.</>;
-  const now = load.cap > 0 ? `${load.inFlight} of ${plural(load.cap, "slot")} in use${load.queued ? `, ${load.queued} waiting` : ""} right now` : `${load.inFlight} in flight, no cap`;
+  const used = slotsInUse(load);
+  const byBackground = load.background ? ` (${load.background} by background work)` : "";
+  const now = load.cap > 0 ? `${used} of ${plural(load.cap, "slot")} in use${byBackground}${load.queued ? `, ${load.queued} waiting` : ""} right now` : `${used} in flight${byBackground}, no cap`;
   return <>{resizing ? `${now} · resizing to ${saved} with the model's next request.` : `${now}.`}</>;
 }
 

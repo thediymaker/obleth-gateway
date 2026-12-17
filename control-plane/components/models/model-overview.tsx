@@ -7,6 +7,7 @@ import { Area, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis, 
 import { TooltipRow, TooltipShell } from "@/components/chart-tooltip";
 import { Meter, Panel } from "@/components/overview/ui";
 import { usePoolLoad } from "@/components/fairshare/hooks";
+import { poolDetail, slotsInUse } from "@/lib/occupancy";
 import { MODEL_SERIES_BUCKET_MS, priceLabel, RUNS_LABELS, tagLabels, type ModelOverviewData, type RunsOn } from "@/lib/models-model";
 import type { ModelCapacityStatus, ModelHealthCheck, ModelHealthSummary, ModelRoute, UsageLogHistogram } from "@/lib/obleth";
 import { logsHref } from "@/lib/log-links";
@@ -215,11 +216,12 @@ function SetupRow({ label, href, children }: { label: string; href: string; chil
 /** The live load tile: it reads the pool itself, so a fair-share poll re-renders only it. */
 function LoadTile({ model }: { model: ModelRoute }) {
   const { load } = usePoolLoad(model);
+  const used = slotsInUse(load);
   return (
     <Tile
       label="Load now"
-      value={model.enabled ? (load.cap > 0 ? <>{load.inFlight} <span className="text-[13px] font-normal text-muted-foreground">of {load.cap}</span></> : load.inFlight) : "Off"}
-      detail={!model.enabled ? "Takes no requests" : load.queued > 0 ? `${load.queued} waiting` : load.cap > 0 ? `${Math.round((load.inFlight / load.cap) * 100)}% of the pool` : "No slot cap"}
+      value={model.enabled ? (load.cap > 0 ? <>{used} <span className="text-[13px] font-normal text-muted-foreground">of {load.cap}</span></> : used) : "Off"}
+      detail={!model.enabled ? "Takes no requests" : load.queued > 0 || load.background > 0 ? poolDetail(load) : load.cap > 0 ? `${Math.round((used / load.cap) * 100)}% of the pool` : "No slot cap"}
       emphasis={load.queued > 0}
     />
   );

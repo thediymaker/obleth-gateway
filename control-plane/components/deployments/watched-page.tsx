@@ -14,7 +14,7 @@ import { logsHref } from "@/lib/log-links";
 import { modelHref } from "@/lib/models-model";
 import type { AuditEntry } from "@/lib/obleth";
 import { compact } from "@/lib/format";
-import { poolOccupancy } from "@/lib/occupancy";
+import { poolDetail, poolOccupancy } from "@/lib/occupancy";
 import { getJson } from "@/lib/utils";
 import { Pill } from "@/components/ui/pill";
 import { Tile } from "@/components/ui/tile";
@@ -47,7 +47,7 @@ export function WatchedPage({ modelId, initial, changes }: { modelId: string; in
   const model = data.model;
   const day = useModelDay(model.model_name);
   const status = row?.discovery?.status;
-  const { inFlight, cap, queued } = poolOccupancy(model.model_name, model, fairshare.data, data.discovery);
+  const { inFlight, background, cap, queued } = poolOccupancy(model.model_name, model, fairshare.data, data.discovery);
   const failShare = day.data?.requests ? day.data.errors / day.data.requests : 0;
 
   return (
@@ -82,7 +82,7 @@ export function WatchedPage({ modelId, initial, changes }: { modelId: string; in
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
         <Tile label="Ready replicas" value={row?.ready ?? "—"} detail={status ? `read ${secsAgo(status.last_success, now)}` : "not seen by discovery"} />
-        <Tile label="Pool now" value={<>{inFlight} <span className="text-[13px] font-normal text-muted-foreground">of {cap}</span></>} meter={[inFlight, cap]} detail={queued ? `${queued} waiting` : "none waiting"} />
+        <Tile label="Pool now" value={<>{inFlight + background} <span className="text-[13px] font-normal text-muted-foreground">of {cap}</span></>} meter={[inFlight, cap, background]} detail={poolDetail({ background, queued })} />
         <Tile label="Requests · 24h" value={day.data ? compact(day.data.requests) : "—"} href={day.data?.requests ? logsHref({ model: model.model_name, window: "24h" }) : undefined} detail={day.data?.requests ? "see them" : null} />
         <Tile
           label="Failed · 24h"

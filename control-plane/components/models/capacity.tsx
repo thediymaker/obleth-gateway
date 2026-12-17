@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import { RefreshCw, Zap } from "lucide-react";
 import { applyAutotuneCapacityAction, autotuneModelAction } from "@/app/actions";
 import { HelpTip } from "@/components/fairshare/help";
-import { useCapacityDiscovery } from "@/components/fairshare/hooks";
+import { useCapacityDiscovery, usePoolLoad } from "@/components/fairshare/hooks";
 import { Field, TextField } from "@/components/models/fields";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -196,6 +196,7 @@ export function CapacityDiscoveryFields({ model }: { model: ModelRoute }) {
   const { data: view } = useCapacityDiscovery();
   const entry = view?.models.find((m) => m.model_id === model.id);
   const status = entry?.status;
+  const background = usePoolLoad(model).load.background;
 
   return (
     <div className="grid gap-3" data-testid="capacity-discovery">
@@ -239,7 +240,7 @@ export function CapacityDiscoveryFields({ model }: { model: ModelRoute }) {
           hint="Above 1 lets requests queue at the backend, for autoscalers that scale on queue depth."
         />
       </div>
-      <CapacityDiscoveryStatus status={status} entry={entry} mode={view?.mode} replicas={view?.replicas} enabled={view?.enabled} />
+      <CapacityDiscoveryStatus status={status} entry={entry} mode={view?.mode} replicas={view?.replicas} enabled={view?.enabled} background={background} />
     </div>
   );
 }
@@ -248,20 +249,24 @@ export function CapacityDiscoveryFields({ model }: { model: ModelRoute }) {
  * The model's live occupancy against its pool: cluster-wide with shared
  * slots, otherwise the answering gateway's own count against what it
  * enforces, with a note when that is a split share or a fallback.
+ * `background` is the model's background work in the same scope: it holds
+ * the pool's slots too.
  */
 export function capacityInFlight(
   entry: Pick<CapacityDiscoveryModelView, "enforced_max_in_flight" | "cluster_in_flight" | "in_flight"> | undefined,
   effective: number,
   mode: FairshareSlotMode | undefined,
   replicas: number | undefined,
+  background = 0,
 ): { value: string; note: string | null; fallback: boolean } {
   if (!entry) return { value: "—", note: null, fallback: false };
   const n = Math.max(replicas ?? 1, 1);
+  const byBackground = background > 0 ? `, ${background} by background work` : "";
   if (mode === "shared") {
-    const cluster = entry.cluster_in_flight == null ? "—" : String(entry.cluster_in_flight);
-    return { value: `${cluster} of ${effective} (cluster-wide, ${n} gateways)`, note: `this gateway ${entry.in_flight}`, fallback: false };
+    const cluster = entry.cluster_in_flight == null ? "—" : String(entry.cluster_in_flight + background);
+    return { value: `${cluster} of ${effective} (cluster-wide, ${n} gateways${byBackground})`, note: `this gateway ${entry.in_flight}`, fallback: false };
   }
-  const value = `${entry.in_flight} of ${entry.enforced_max_in_flight}`;
+  const value = `${entry.in_flight + background} of ${entry.enforced_max_in_flight}${background > 0 ? ` (${background} by background work)` : ""}`;
   if (mode === "fallback") {
     return { value, note: `fallback: shared slots unavailable, this gateway's own limit (${n} gateways)`, fallback: true };
   }
@@ -281,17 +286,20 @@ export function CapacityDiscoveryStatus({
   mode,
   replicas,
   enabled,
+  background,
 }: {
   status?: CapacityDiscoveryView["models"][number]["status"];
   entry?: Pick<CapacityDiscoveryModelView, "enforced_max_in_flight" | "cluster_in_flight" | "in_flight">;
   mode?: FairshareSlotMode;
   replicas?: number;
   enabled?: boolean;
+  /** The model's background work now: counted with the rest. */
+  background?: number;
 }) {
   if (!status) {
     return <p className="text-xs text-muted-foreground">Waiting for the gateway&apos;s discovery state…</p>;
   }
-  const inFlight = capacityInFlight(entry, status.effective_max_in_flight, mode, replicas);
+  const inFlight = capacityInFlight(entry, status.effective_max_in_flight, mode, replicas, background);
   const perReplica =
     status.per_replica_max_in_flight == null
       ? status.replica_capacity != null

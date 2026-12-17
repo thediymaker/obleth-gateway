@@ -208,6 +208,13 @@ describe("the discovered capacity mode", () => {
     });
   });
 
+  it("counts background work in what the pool has in flight", () => {
+    const entry = { enforced_max_in_flight: 16, cluster_in_flight: 11, in_flight: 4 };
+    expect(capacityInFlight(entry, 16, "shared", 3, 5).value).toBe("16 of 16 (cluster-wide, 3 gateways, 5 by background work)");
+    expect(capacityInFlight(entry, 16, "shared", 3).value).toBe("11 of 16 (cluster-wide, 3 gateways)");
+    expect(capacityInFlight(entry, 16, "local", 1, 5).value).toBe("9 of 16 (5 by background work)");
+  });
+
   const hidden = (name: string) => host.querySelector<HTMLInputElement>(`input[name="${name}"]`)!.value;
   const option = (label: string) =>
     [...host.querySelectorAll<HTMLButtonElement>('[role="option"]')].find((b) => b.textContent?.startsWith(label));

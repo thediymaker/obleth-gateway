@@ -32,7 +32,7 @@ import {
 import { logsHref } from "@/lib/log-links";
 import { MODEL_TYPE_NAMES } from "@/lib/models-model";
 import { compact, plural } from "@/lib/format";
-import { poolOccupancy } from "@/lib/occupancy";
+import { poolOccupancy, poolSplit, slotsInUse } from "@/lib/occupancy";
 import { getJson } from "@/lib/utils";
 import { ReadNotice } from "@/components/ui/read-state";
 import { StatusDot } from "@/components/ui/status";
@@ -84,8 +84,8 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
   const attention = rows.filter((r) => r.view.attention);
   const occupancy = new Map(rows.map((r) => [r.model.id, poolOccupancy(r.model.model_name, r.model, fairshare.data, data.discovery)]));
   const pool = (r: DeploymentRow) => occupancy.get(r.model.id)!;
-  const full = rows.filter((r) => pool(r).cap > 0 && pool(r).inFlight >= pool(r).cap);
-  const busiest = [...rows].filter((r) => pool(r).cap > 0).sort((a, b) => pool(b).inFlight / pool(b).cap - pool(a).inFlight / pool(a).cap)[0];
+  const full = rows.filter((r) => pool(r).cap > 0 && slotsInUse(pool(r)) >= pool(r).cap);
+  const busiest = [...rows].filter((r) => pool(r).cap > 0).sort((a, b) => slotsInUse(pool(b)) / pool(b).cap - slotsInUse(pool(a)) / pool(a).cap)[0];
   const readyTotal = rows.reduce((n, r) => n + r.ready, 0);
   const { wanted: slurmWanted, ready: slurmReady, starting: queued } = clusterReplicas(slurm);
   const namespaces = new Map<string, number>();
@@ -195,7 +195,7 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
               label="Pools full now"
               value={full.length}
               emphasis={full.length > 0}
-              detail={full.length ? full.map((r) => r.model.model_name).join(" · ") : busiest ? `${busiest.model.model_name} busiest, ${pool(busiest).inFlight} of ${pool(busiest).cap}` : null}
+              detail={full.length ? full.map((r) => r.model.model_name).join(" · ") : busiest ? `${busiest.model.model_name} busiest, ${slotsInUse(pool(busiest))} of ${pool(busiest).cap}` : null}
             />
           </div>
 
@@ -228,7 +228,8 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
           >
             {shown.map((r) => {
               const c = countReplicas(r.replicas);
-              const { inFlight, cap } = pool(r);
+              const { inFlight, background, cap } = pool(r);
+              const used = inFlight + background;
               const href = deploymentHref(r.model.model_name);
               return (
                 <DataRow key={r.model.id} href={href} label={`Open ${r.model.model_name}`}>
@@ -248,8 +249,8 @@ export function DeploymentsList({ initial, recipes: initialRecipes, tab: initial
                   <Cell className="max-w-[16rem]"><RowTitle sub={<span title={r.where}>{r.where}</span>}>{r.kind === "slurm" ? ((clusters?.length ?? 0) > 1 && r.spec?.cluster ? `Slurm · ${r.spec.cluster}` : "Slurm") : "Kubernetes"}</RowTitle></Cell>
                   <Cell className="w-[130px]">
                     <span className="flex flex-col gap-1">
-                      <span className="font-mono text-[12px]">{cap ? `${inFlight} of ${cap}` : "—"}</span>
-                      <Meter value={inFlight} max={cap} strong={cap > 0 && inFlight >= cap} />
+                      <span className="font-mono text-[12px]" title={background ? poolSplit(inFlight, background) : undefined}>{cap ? `${used} of ${cap}` : "—"}</span>
+                      <Meter value={inFlight} background={background} max={cap} strong={cap > 0 && used >= cap} />
                     </span>
                   </Cell>
                   <Cell align="right" mono>{!requests.data ? (

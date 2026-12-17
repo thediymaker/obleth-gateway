@@ -7,9 +7,9 @@ import type {
   UsageModelAgg,
   UsageTimePoint,
 } from "@/lib/obleth";
-import { backgroundRunning, belowShareInPools, countsScope } from "@/lib/fairshare";
+import { belowShareInPools, countsScope } from "@/lib/fairshare";
 import { modelHref } from "@/lib/model-links";
-import { poolOccupancy } from "@/lib/occupancy";
+import { poolOccupancy, slotsInUse } from "@/lib/occupancy";
 import { ago, clock, formatNumber, plural } from "@/lib/format";
 
 /** The Overview's one time control. Every tile, chart and table follows it. */
@@ -132,8 +132,7 @@ export function buildFleet(
       const state = healthState(row, now);
       const pool = poolOccupancy(m.model_name, m, fairshare, discovery);
       const u = usageByName.get(m.model_name);
-      const background = backgroundRunning(fairshare, m.model_name);
-      const full = pool.queued > 0 && pool.cap > 0 && pool.inFlight + background >= pool.cap;
+      const full = pool.queued > 0 && pool.cap > 0 && slotsInUse(pool) >= pool.cap;
       return {
         id: m.id,
         name: m.model_name,
@@ -141,13 +140,12 @@ export function buildFleet(
         health: state,
         healthRow: row,
         ...pool,
-        background,
         requests: Number(u?.requests ?? 0),
         p50TtftMs: Number(u?.p50_ttft_ms ?? 0),
         attention: state === "unhealthy" ? "down" : full ? "full" : null,
       };
     });
-  const load = (t: FleetTile) => (t.cap > 0 ? (t.inFlight + t.background) / t.cap : 0);
+  const load = (t: FleetTile) => (t.cap > 0 ? slotsInUse(t) / t.cap : 0);
   return tiles.sort((a, b) =>
     Number(b.attention === "down") - Number(a.attention === "down") ||
     Number(b.attention === "full") - Number(a.attention === "full") ||
@@ -209,7 +207,7 @@ export function buildAttention(fleet: FleetTile[], fairshare: FairshareLiveView 
       badge: "Full",
       urgent: true,
       title: `${t.name} is at capacity and queuing`,
-      detail: `${formatNumber(t.inFlight + t.background)} of ${plural(t.cap, "slot")} in use · ${formatNumber(t.queued)} queued`,
+      detail: `${formatNumber(slotsInUse(t))} of ${plural(t.cap, "slot")} in use · ${formatNumber(t.queued)} queued`,
       actions: [{ label: "Open the pool", href: `/fairshare?pool=${encodeURIComponent(t.name)}`, primary: true }, { label: "Capacity", href: modelHref(t.name, "capacity") }],
     });
   }

@@ -7,6 +7,7 @@ import { useQuery } from "@tanstack/react-query";
 import { ChevronDown, Download, Plus, Upload, X } from "lucide-react";
 import { checkModelsHealthAction, deleteModelsAction, setModelsEnabledAction, type BulkModelResult } from "@/app/actions";
 import { useCapacityDiscovery, useFairshareLive, usePoolLoad } from "@/components/fairshare/hooks";
+import { poolSplit, slotsInUse } from "@/lib/occupancy";
 import { AddModelSheet, type AddMode } from "@/components/models/add-model";
 import { FamiliesSection } from "@/components/models/families";
 import { ProviderMark, StatusMark } from "@/components/models/ui";
@@ -94,7 +95,7 @@ export function ModelsList({
 
   const set = <K extends keyof ModelFilters>(key: K, value: ModelFilters[K]) => setFilters((f) => ({ ...f, [key]: value }));
   const down = rows.filter((r) => r.status === "down");
-  const pressured = rows.filter((r) => r.queued > 0 || (r.cap > 0 && r.inFlight / r.cap >= 0.9));
+  const pressured = rows.filter((r) => r.queued > 0 || (r.cap > 0 && slotsInUse(r) / r.cap >= 0.9));
   const hits = cacheStats?.hits ?? 0;
   const lookups = hits + (cacheStats?.misses ?? 0);
   const selectedRows = rows.filter((r) => selected.has(r.id));
@@ -366,14 +367,15 @@ export function LoadCell({ model, off }: { model: ModelRoute; off: boolean }) {
   const { load, query } = usePoolLoad(model);
   const unread = readFailed(query);
   if (off || unread) return <span className="text-muted-foreground" title={unread ? "Can't read the live load" : undefined}>—</span>;
+  const used = slotsInUse(load);
   if (load.cap > 0) {
     return (
       <div className="flex items-center gap-2">
-        <Meter value={load.inFlight} max={load.cap} strong={load.queued > 0} className="w-16" />
-        <span className="whitespace-nowrap font-mono text-[12px] tabular-nums">{load.inFlight}/{load.cap}</span>
+        <Meter value={load.inFlight} background={load.background} max={load.cap} strong={load.queued > 0} className="w-16" />
+        <span className="whitespace-nowrap font-mono text-[12px] tabular-nums" title={load.background ? poolSplit(load.inFlight, load.background) : undefined}>{used}/{load.cap}</span>
         {load.queued > 0 && <span className="whitespace-nowrap rounded-full bg-foreground px-1.5 text-[10.5px] font-semibold text-background">{load.queued} waiting</span>}
       </div>
     );
   }
-  return <span className="font-mono text-[12px] tabular-nums text-muted-foreground">{load.inFlight > 0 ? `${load.inFlight} in flight` : "no cap"}</span>;
+  return <span className="font-mono text-[12px] tabular-nums text-muted-foreground">{used > 0 ? `${used} in flight` : "no cap"}</span>;
 }

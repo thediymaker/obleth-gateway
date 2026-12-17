@@ -3,9 +3,11 @@
 import { memo, useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useFairshareHistory, usePoolLoad } from "@/components/fairshare/hooks";
-import { Panel } from "@/components/overview/ui";
+import { poolDetail } from "@/lib/occupancy";
+import { BACKGROUND_TONE, Panel } from "@/components/overview/ui";
+import { BACKGROUND_POOL_SUFFIX } from "@/lib/fairshare";
 import type { AuditEntry, ModelRoute, UsageLogHistogram } from "@/lib/obleth";
-import { getJson } from "@/lib/utils";
+import { cn, getJson } from "@/lib/utils";
 import { clock, dateTime } from "@/lib/format";
 import { Tile } from "@/components/ui/tile";
 
@@ -29,13 +31,13 @@ export function useModelDay(model: string) {
 
 /** The "Pool now" tile, reading the live load itself so a poll re-renders only it. */
 export function PoolNowTile({ model }: { model: ModelRoute }) {
-  const { load: { inFlight, cap, queued } } = usePoolLoad(model);
+  const { load: { inFlight, background, cap, queued } } = usePoolLoad(model);
   return (
     <Tile
       label="Pool now"
-      value={<>{inFlight} <span className="text-[13px] font-normal text-muted-foreground">{cap ? `of ${cap}` : "in flight"}</span></>}
-      meter={[inFlight, cap]}
-      detail={queued ? `${queued} waiting` : "none waiting"}
+      value={<>{inFlight + background} <span className="text-[13px] font-normal text-muted-foreground">{cap ? `of ${cap}` : "in flight"}</span></>}
+      meter={[inFlight, cap, background]}
+      detail={poolDetail({ background, queued })}
     />
   );
 }
@@ -45,28 +47,37 @@ export function PoolChart({ model }: { model: ModelRoute }) {
   return <InFlightChart model={model.model_name} cap={usePoolLoad(model).load.cap} />;
 }
 
-/** In flight and waiting over the last hour, from the scheduler's own samples of this model's pool. */
+/** In flight and waiting over the last hour, from the scheduler's own samples
+ *  of this model's pool and of its background work. */
 export const InFlightChart = memo(function InFlightChart({ model, cap }: { model: string; cap: number }) {
   const history = useFairshareHistory(model);
+  const backgroundHistory = useFairshareHistory(`${model}${BACKGROUND_POOL_SUFFIX}`);
   const bars = useMemo(() => {
     const pts = history.history ?? [];
     if (pts.length === 0) return [];
     // Each sample holds the slots running per group; their sum is the pool's in flight.
-    const running = (p: (typeof pts)[number]) => history.groupKeys.reduce((n, g) => n + Number(p[g.key] ?? 0), 0);
+    const sum = (h: typeof history, p: (typeof pts)[number]) => h.groupKeys.reduce((n, g) => n + Number(p[g.key] ?? 0), 0);
+    const running = (p: (typeof pts)[number]) => sum(history, p);
+    // Both pools are sampled at the same moments, so a sample's time finds its background work.
+    const backgroundAt = new Map((backgroundHistory.history ?? []).map((p) => [p.ts, sum(backgroundHistory, p)]));
     const n = 60;
     const step = Math.max(1, Math.ceil(pts.length / n));
-    const out: { inFlight: number; queued: number; ts: number }[] = [];
+    const out: { inFlight: number; background: number; queued: number; ts: number }[] = [];
     for (let i = 0; i < pts.length; i += step) {
       const slice = pts.slice(i, i + step);
-      out.push({ inFlight: Math.max(...slice.map(running)), queued: Math.max(...slice.map((p) => Number(p.queued))), ts: slice[slice.length - 1].ts });
+      // The busiest sample of the slice, background work counted.
+      const top = slice.reduce((best, p) => (running(p) + (backgroundAt.get(p.ts) ?? 0) > running(best) + (backgroundAt.get(best.ts) ?? 0) ? p : best));
+      out.push({ inFlight: running(top), background: backgroundAt.get(top.ts) ?? 0, queued: Math.max(...slice.map((p) => Number(p.queued))), ts: slice[slice.length - 1].ts });
     }
     return out;
-  }, [history.history, history.groupKeys]);
-  const max = Math.max(1, cap, ...bars.map((b) => b.inFlight + b.queued));
-  const peak = bars.reduce((m, b) => Math.max(m, b.inFlight), 0);
+  }, [history.history, history.groupKeys, backgroundHistory.history, backgroundHistory.groupKeys]);
+  const used = (b: (typeof bars)[number]) => b.inFlight + b.background;
+  const max = Math.max(1, cap, ...bars.map((b) => used(b) + b.queued));
+  const peak = bars.reduce((m, b) => Math.max(m, used(b)), 0);
   const waited = bars.some((b) => b.queued > 0);
+  const hadBackground = bars.some((b) => b.background > 0);
   return (
-    <Panel title="Load · last hour" subtitle={`Requests in flight against the pool of ${cap || "no fixed"} slots${waited ? " · bright: waiting for a slot" : ""}`}>
+    <Panel title="Load · last hour" subtitle={`Requests in flight against the pool of ${cap || "no fixed"} slots${hadBackground ? " · tinted: background work" : ""}${waited ? " · bright: waiting for a slot" : ""}`}>
       <div className="px-[18px] pb-3 pt-2">
         {bars.length === 0 ? (
           <p className="py-10 text-center text-[12.5px] text-muted-foreground">No samples yet. The gateway records its pools every 2 seconds.</p>
@@ -75,8 +86,9 @@ export const InFlightChart = memo(function InFlightChart({ model, cap }: { model
             <div className="relative flex h-[150px] items-end gap-[2px] border-b border-border" aria-label={`Peak ${peak} in flight`}>
               {cap > 0 && <span className="absolute inset-x-0 border-t border-dashed border-muted-foreground/60" style={{ bottom: `${(cap / max) * 100}%` }} aria-hidden />}
               {bars.map((b, i) => (
-                <span key={i} className="flex h-full flex-1 flex-col justify-end" title={`${clock(b.ts)}: ${b.inFlight} in flight${b.queued ? `, ${b.queued} waiting` : ""}`}>
+                <span key={i} className="flex h-full flex-1 flex-col justify-end" title={`${clock(b.ts)}: ${used(b)} in flight${b.background ? ` (${b.background} background)` : ""}${b.queued ? `, ${b.queued} waiting` : ""}`}>
                   {b.queued > 0 && <span className="block rounded-t-[2px] bg-foreground" style={{ height: `${(b.queued / max) * 100}%` }} />}
+                  {b.background > 0 && <span className={cn("block", BACKGROUND_TONE)} style={{ height: `${(b.background / max) * 100}%` }} />}
                   <span className="block bg-muted-foreground/70" style={{ height: `${(b.inFlight / max) * 100}%` }} />
                 </span>
               ))}

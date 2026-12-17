@@ -18,7 +18,7 @@ import type {
 } from "@/lib/obleth";
 import { healthState, type HealthState } from "@/lib/overview-model";
 import { dateLabel, money, perMillion } from "@/lib/format";
-import { poolOccupancy } from "@/lib/occupancy";
+import { poolOccupancy, slotsInUse } from "@/lib/occupancy";
 import { parseTagLevel, TAG_LEVEL_LABELS } from "@/lib/utils";
 
 /**
@@ -186,6 +186,8 @@ export interface ModelRow {
   health: HealthState;
   runs: RunsOn;
   inFlight: number;
+  /** Requests it runs as background work: they hold its slots too. */
+  background: number;
   cap: number;
   queued: number;
   requests: number;
@@ -266,7 +268,7 @@ export function filterRows(rows: ModelRow[], f: ModelFilters): ModelRow[] {
 const STATUS_ORDER: Record<ModelStatus, number> = { down: 0, serving: 1, unchecked: 2, maintenance: 3, off: 4 };
 
 export function sortRows(rows: ModelRow[], sort: ModelSort): ModelRow[] {
-  const load = (r: ModelRow) => (r.cap > 0 ? r.inFlight / r.cap : 0);
+  const load = (r: ModelRow) => (r.cap > 0 ? slotsInUse(r) / r.cap : 0);
   const byName = (a: ModelRow, b: ModelRow) => a.name.localeCompare(b.name);
   const sorted = [...rows];
   if (sort === "name") return sorted.sort(byName);
@@ -277,7 +279,7 @@ export function sortRows(rows: ModelRow[], sort: ModelSort): ModelRow[] {
     STATUS_ORDER[a.status] - STATUS_ORDER[b.status] ||
     b.queued - a.queued ||
     load(b) - load(a) ||
-    b.inFlight - a.inFlight ||
+    slotsInUse(b) - slotsInUse(a) ||
     b.requests - a.requests ||
     byName(a, b),
   );
