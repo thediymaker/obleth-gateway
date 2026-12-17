@@ -7,6 +7,7 @@ import { describeAudit, modelTypeLabel, RANGE_BUCKET_MS, RANGE_LABEL, RANGE_MS, 
 import { clock, clockSeconds, compact, dateTime, formatMs } from "@/lib/format";
 import { cn, getJson } from "@/lib/utils";
 import { HealthGlyph, Meter, Sparkline } from "./ui";
+import { slotsInUse } from "@/lib/occupancy";
 import { modelHref } from "@/lib/model-links";
 import { readFailed, readProblem } from "@/components/ui/read-state";
 import { Pill } from "@/components/ui/pill";
@@ -87,8 +88,8 @@ export function ModelPeek({ tile, model, usage, audit, range, onClose }: {
       {tile && (
         <div className="flex flex-col gap-[22px] px-6 py-[18px]">
           <section className="space-y-2">
-            <div className="flex justify-between"><SectionLabel>Load now</SectionLabel><span className="font-mono text-xs">{tile.cap ? `${tile.inFlight} of ${tile.cap}` : `${tile.inFlight} in flight`} · {tile.queued} queued</span></div>
-            <Meter value={tile.inFlight} max={tile.cap} className="h-2" strong={tile.attention === "full"} />
+            <div className="flex justify-between"><SectionLabel>Load now</SectionLabel><span className="font-mono text-xs">{tile.cap ? `${slotsInUse(tile)} of ${tile.cap}` : `${slotsInUse(tile)} in flight`}{tile.background ? ` · ${tile.background} background` : ""} · {tile.queued} queued</span></div>
+            <Meter value={tile.inFlight} background={tile.background} max={tile.cap} className="h-2" strong={tile.attention === "full"} />
           </section>
 
           <section className="grid grid-cols-3 gap-x-3 gap-y-4">

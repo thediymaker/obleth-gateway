@@ -9,6 +9,7 @@ import type { FairshareLiveView, ModelRoute } from "@/lib/obleth";
 import { cn } from "@/lib/utils";
 import { ModelAvatar, capabilities, modelLabel } from "./ui";
 import { compact, money, perMillion, plural } from "@/lib/format";
+import { BACKGROUND_POOL_SUFFIX, isBackgroundPool } from "@/lib/fairshare";
 import { fairshareLiveQuery } from "@/lib/live-queries";
 import { useQuery } from "@tanstack/react-query";
 import { Pill } from "@/components/ui/pill";
@@ -26,9 +27,16 @@ interface Entry {
   model?: ModelRoute;
 }
 
-/** Live in-flight counts per model, read when the picker opens. The load is a
- * nicety: the picker works the same without it. */
-const pickLoad = (view: FairshareLiveView) => ({ inFlight: view.model_in_flight ?? {}, defaultCap: view.default_model_max_in_flight });
+/** Live in-flight counts per model, background work included, read when the
+ * picker opens. The load is a nicety: the picker works the same without it. */
+export function pickLoad(view: FairshareLiveView) {
+  const inFlight: Record<string, number> = {};
+  for (const [pool, n] of Object.entries(view.model_in_flight ?? {})) {
+    const model = isBackgroundPool(pool) ? pool.slice(0, -BACKGROUND_POOL_SUFFIX.length) : pool;
+    inFlight[model] = (inFlight[model] ?? 0) + n;
+  }
+  return { inFlight, defaultCap: view.default_model_max_in_flight };
+}
 
 /**
  * Choose the model(s) a chat session talks to. One highlighted row fills the
