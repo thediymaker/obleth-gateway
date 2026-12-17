@@ -191,6 +191,7 @@ fn settings(namespaces: &[&str], default_service: &str) -> CapacityDiscovery {
         interval: Duration::from_secs(15),
         namespaces: namespaces.iter().map(|s| s.to_string()).collect(),
         default_service: default_service.into(),
+        server_load: true,
     })
 }
 
@@ -1106,6 +1107,7 @@ fn listing_discovery(client: KubeClient, namespaces: &[&str], ttl: Duration) -> 
             interval: Duration::from_secs(15),
             namespaces: namespaces.iter().map(|s| s.to_string()).collect(),
             default_service: TEMPLATE.into(),
+            server_load: true,
         },
         Some(client),
         ttl,

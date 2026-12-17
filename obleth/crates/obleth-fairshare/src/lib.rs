@@ -120,6 +120,16 @@ pub const UNROUTED_POOL: &str = "(unrouted)";
 /// What a model's background pool is shown as: the model name and this.
 pub const BACKGROUND_POOL_SUFFIX: &str = " (background)";
 
+/// What a model's servers can still take, as read from them: the room
+/// background work may fill (see [`FairShare::set_server_room`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerLoad {
+    /// Requests its servers can start now, every server together.
+    pub room: usize,
+    /// At least half its servers have requests waiting in their own queue.
+    pub queueing: bool,
+}
+
 /// How long a pool with no permits and no waiters is kept before housekeeping
 /// drops it.
 pub const IDLE_POOL_TTL: Duration = Duration::from_secs(600);
@@ -172,6 +182,19 @@ impl PoolKey {
             PoolKey::Model(name) => format!("m:{name}"),
             PoolKey::Background(name) => format!("b:{name}"),
             PoolKey::Unrouted => "u".into(),
+        }
+    }
+
+    /// The pool a name from [`PoolKey::display_name`] stands for, as the
+    /// fairshare views list pools: `<model> (background)` is the model's
+    /// background pool.
+    pub fn from_display_name(name: &str) -> Self {
+        if name == UNROUTED_POOL {
+            return PoolKey::Unrouted;
+        }
+        match name.strip_suffix(BACKGROUND_POOL_SUFFIX) {
+            Some(model) => PoolKey::Background(model.to_string()),
+            None => PoolKey::Model(name.to_string()),
         }
     }
 
@@ -521,6 +544,8 @@ impl FairShare {
             shared: None,
             next_op_id: 0,
             model_caps: HashMap::new(),
+            server_room: HashMap::new(),
+            server_room_until: None,
             session_affinity: None,
             pools: HashMap::new(),
             pool_order: Vec::new(),
@@ -672,6 +697,21 @@ impl FairShare {
             replicas_reporting: reporting,
             max_age_ms: peers.views.iter().map(|p| p.age_ms).max().unwrap_or(0),
         })
+    }
+
+    /// Replace what each model's servers can still start, read from them
+    /// (see [`ServerLoad`]). A model's background pool starts no more
+    /// requests than that until the next reading, less what it has started
+    /// since and, while the servers have no queue of their own, plus what
+    /// it has finished. A model left out holds nothing back. Interactive
+    /// pools are not affected.
+    ///
+    /// A reading stands for `good_for` and is then dropped, so a reader that
+    /// stops (its loop stalls, the servers' API stops answering) cannot hold
+    /// background work back on old numbers: with no reading, nothing is
+    /// held back.
+    pub fn set_server_room(&self, rooms: HashMap<String, ServerLoad>, good_for: Duration) {
+        let _ = self.ctl.send(Ctl::SetServerRoom { rooms, good_for });
     }
 
     /// Replace the per-model pool-size overrides: each named model's pool is

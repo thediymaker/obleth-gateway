@@ -36,6 +36,10 @@ pub(crate) enum Ctl {
     },
     SetReplicas(usize),
     SetModelCaps(HashMap<String, usize>),
+    SetServerRoom {
+        rooms: HashMap<String, ServerLoad>,
+        good_for: Duration,
+    },
     SetSessionAffinity(Option<SessionAffinityConfig>),
     EnableShared {
         backend: Arc<dyn SharedSlots>,
@@ -132,6 +136,11 @@ pub(crate) struct Scheduler {
     /// Configured pool sizes set with [`FairShare::set_model_caps`], which win
     /// over the cap an admission carries.
     pub(crate) model_caps: HashMap<String, usize>,
+    /// What each model's servers can still start, cluster-wide, as last set
+    /// with [`FairShare::set_server_room`].
+    pub(crate) server_room: HashMap<String, ServerLoad>,
+    /// When that reading stops counting (see [`FairShare::set_server_room`]).
+    pub(crate) server_room_until: Option<Instant>,
     /// Set with [`FairShare::set_session_affinity`]; applies to every pool.
     pub(crate) session_affinity: Option<SessionAffinityConfig>,
     pub(crate) pools: HashMap<PoolKey, Pool>,
@@ -201,6 +210,41 @@ impl Scheduler {
                 }
             })
             .unwrap_or_default()
+    }
+
+    /// This replica's part of the room `key`'s model servers have, for a
+    /// background pool: the cluster-wide room split over the live gateway
+    /// replicas, rounded up so a little room is not split to nothing. `None`
+    /// for an interactive pool or a model whose servers were not read.
+    fn replica_server_room(&self, key: &PoolKey) -> Option<ServerRoom> {
+        let PoolKey::Background(model) = key else {
+            return None;
+        };
+        let load = self.server_room.get(model)?;
+        Some(ServerRoom {
+            left: load.room.div_ceil(self.replicas.max(1)),
+            queueing: load.queueing,
+        })
+    }
+
+    /// Take `rooms` as the servers' room for every background pool, and
+    /// start what now fits.
+    fn apply_server_room(&mut self, rooms: HashMap<String, ServerLoad>) {
+        self.server_room = rooms;
+        let keys: Vec<PoolKey> = self
+            .pools
+            .keys()
+            .filter(|k| k.is_background())
+            .cloned()
+            .collect();
+        for key in keys {
+            let room = self.replica_server_room(&key);
+            if let Some(pool) = self.pools.get_mut(&key) {
+                pool.set_server_room(room);
+            }
+        }
+        self.dispatch_all();
+        self.publish_stats();
     }
 
     /// The slots `key`'s pool may fill now (see [`Pool::effective_with`]).
@@ -460,6 +504,10 @@ impl Scheduler {
                 // a shrink leaves every held permit alone.
                 self.dispatch_all();
                 self.publish_stats();
+            }
+            Ctl::SetServerRoom { rooms, good_for } => {
+                self.server_room_until = (!rooms.is_empty()).then(|| Instant::now() + good_for);
+                self.apply_server_room(rooms);
             }
             Ctl::SetSessionAffinity(config) => {
                 self.session_affinity = config;
@@ -1238,6 +1286,8 @@ impl Scheduler {
             pool.set_divisor(self.divisor);
             pool.affinity
                 .configure(self.session_affinity, self.stats.affinity.clone());
+            // A background pool starts under the servers' last reading.
+            pool.set_server_room(self.replica_server_room(key));
             self.pools.insert(key.clone(), pool);
             self.pool_order.push(key.clone());
         }
@@ -1249,6 +1299,11 @@ impl Scheduler {
     fn sweep(&mut self) {
         let mut dropped = 0;
         let now = Instant::now();
+        // A servers' reading nobody renewed no longer holds anything back.
+        if self.server_room_until.is_some_and(|until| now >= until) {
+            self.server_room_until = None;
+            self.apply_server_room(HashMap::new());
+        }
         for pool in self.pools.values_mut() {
             dropped += pool.prune_dead_waiters();
             pool.affinity.prune(now);

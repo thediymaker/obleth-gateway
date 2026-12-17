@@ -48,6 +48,11 @@
 //! its static value. Each state change is logged once.
 
 pub mod kube;
+mod server_load;
+
+/// Passes a reading of the servers' room stands for (see
+/// [`FairShare::set_server_room`]).
+const SERVER_ROOM_PASSES: u32 = 4;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -548,6 +553,13 @@ pub struct Discoverer {
     default_cap: usize,
     memory: HashMap<String, Memory>,
     sent: Option<HashMap<String, usize>>,
+    /// Reads servers' metrics (see [`server_load`]).
+    metrics: reqwest::Client,
+    /// Fairshare has been given server rooms that a pass with server load
+    /// off must clear.
+    rooms_sent: bool,
+    /// Models whose servers were queueing at the last reading.
+    queueing: BTreeSet<String>,
 }
 
 impl Discoverer {
@@ -564,6 +576,9 @@ impl Discoverer {
             default_cap: default_cap.max(1),
             memory: HashMap::new(),
             sent: None,
+            metrics: reqwest::Client::new(),
+            rooms_sent: false,
+            queueing: BTreeSet::new(),
         }
     }
 
@@ -588,6 +603,9 @@ impl Discoverer {
 
         let mut statuses = BTreeMap::new();
         let mut caps = HashMap::new();
+        // (model, per-replica concurrency, metrics urls) of every model whose
+        // Service was found, for the server-load read after the pass.
+        let mut servers: Vec<(String, usize, Vec<String>)> = Vec::new();
         for t in &targets {
             let mut seen = Seen::default();
             let outcome = match t.source.as_str() {
@@ -595,12 +613,22 @@ impl Discoverer {
                 "kubernetes" => match plans.remove(&t.model_name) {
                     Some(Ok(plan)) => {
                         let (outcome, found) = kubernetes_outcome(t, &plan, &lookups);
-                        let terminating = found.as_ref().and_then(|ns| {
+                        let slices = found.as_ref().and_then(|ns| {
                             match lookups.get(&(ns.clone(), plan.service.clone())) {
-                                Some(Ok(slices)) => Some(kube::count_endpoints(slices).terminating),
+                                Some(Ok(slices)) => Some(slices),
                                 _ => None,
                             }
                         });
+                        let terminating = slices.map(|s| kube::count_endpoints(s).terminating);
+                        if let (Some(slices), Some(per_replica)) =
+                            (slices, t.per_replica_max_in_flight)
+                        {
+                            servers.push((
+                                t.model_name.clone(),
+                                per_replica,
+                                server_load::metrics_urls(slices),
+                            ));
+                        }
                         seen = Seen {
                             namespaces: plan.namespaces,
                             namespace: found,
@@ -630,6 +658,44 @@ impl Discoverer {
         if self.sent.as_ref() != Some(&caps) {
             self.fairshare.set_model_caps(caps.clone());
             self.sent = Some(caps);
+        }
+
+        if settings.server_load {
+            let rooms = server_load::read_models(&self.metrics, servers).await;
+            // Said once when a model's servers start or stop queueing, so
+            // a batch that waits can be traced to them.
+            let queueing: BTreeSet<String> = rooms
+                .iter()
+                .filter(|(_, load)| load.queueing)
+                .map(|(model, _)| model.clone())
+                .collect();
+            for model in queueing.difference(&self.queueing) {
+                tracing::info!(
+                    model = %model,
+                    room = rooms[model].room,
+                    "the model's servers are queueing requests: background work starts only \
+                     in the room they have left"
+                );
+            }
+            for model in self.queueing.difference(&queueing) {
+                tracing::info!(model = %model, "the model's servers are no longer queueing");
+            }
+            self.queueing = queueing;
+            tracing::debug!(
+                models = rooms.len(),
+                room = rooms.values().map(|l| l.room).sum::<usize>(),
+                "read the servers' room for background work"
+            );
+            // Good for a few passes: one slow pass does not drop it, a loop
+            // that stopped does.
+            self.fairshare
+                .set_server_room(rooms, settings.interval * SERVER_ROOM_PASSES);
+            self.rooms_sent = true;
+        } else if self.rooms_sent {
+            self.fairshare
+                .set_server_room(HashMap::new(), Duration::ZERO);
+            self.rooms_sent = false;
+            self.queueing.clear();
         }
     }
 

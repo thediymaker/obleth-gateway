@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { batchName, batchState, etaSecs, filterCount, isActive, ownerOf, percentOf } from "@/lib/batches-model";
+import { batchName, batchState, etaSecs, filterCount, isActive, ownerOf, percentOf, progressLine } from "@/lib/batches-model";
 import type { AdminBatch } from "@/lib/obleth";
 
 const NOW = Date.parse("2026-11-07T12:00:00Z");
@@ -31,6 +31,14 @@ function batch(over: Partial<AdminBatch> = {}): AdminBatch {
 }
 
 describe("batches model", () => {
+  it("shows how many requests run at once beside the progress", () => {
+    expect(progressLine(batch({ total: 534, completed: 25, failed: 0, running: 511 }))).toBe("25 of 534 · 511 running");
+    expect(progressLine(batch({ total: 389, completed: 282, failed: 106, running: 1 }))).toBe("388 of 389 · 1 running · 106 failed");
+    // None running, or an older gateway that sends no count: left out.
+    expect(progressLine(batch({ total: 10, completed: 10, failed: 0, running: 0 }))).toBe("10 of 10");
+    expect(progressLine(batch({ total: 4, completed: 1, failed: 1 }))).toBe("2 of 4 · 1 failed");
+  });
+
   it("counts progress from both outcomes", () => {
     expect(percentOf(batch({ completed: 240, failed: 10 }))).toBe(25);
     expect(percentOf(batch({ total: 0 }))).toBe(0);

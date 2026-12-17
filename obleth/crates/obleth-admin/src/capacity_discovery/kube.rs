@@ -262,6 +262,18 @@ pub struct EndpointSlice {
     /// `null` in JSON for a slice with no endpoints.
     #[serde(default, deserialize_with = "null_as_empty")]
     pub endpoints: Vec<Endpoint>,
+    /// The Service ports its endpoints serve; `null` in JSON for none.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub ports: Vec<SlicePort>,
+}
+
+/// A port of an EndpointSlice.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SlicePort {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -271,6 +283,20 @@ pub struct SliceMeta {
 }
 
 impl EndpointSlice {
+    /// The port its servers answer metrics on: the one named `serve` or
+    /// `http`, else its only port.
+    pub fn metrics_port(&self) -> Option<u16> {
+        let named = self
+            .ports
+            .iter()
+            .find(|p| matches!(p.name.as_deref(), Some("serve") | Some("http")));
+        match (named, self.ports.as_slice()) {
+            (Some(p), _) => p.port,
+            (None, [only]) => only.port,
+            _ => None,
+        }
+    }
+
     /// The Service the slice belongs to, from its Service-name label.
     pub fn service(&self) -> Option<&str> {
         self.metadata
@@ -337,7 +363,7 @@ impl Endpoint {
 
     /// What identifies the backend behind the endpoint across slices: the
     /// pod's uid, else its addresses.
-    fn key(&self) -> Option<String> {
+    pub(crate) fn key(&self) -> Option<String> {
         if let Some(uid) = self
             .target_ref
             .as_ref()
