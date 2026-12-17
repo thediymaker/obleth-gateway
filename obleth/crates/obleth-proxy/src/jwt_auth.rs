@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::http::{Response, StatusCode};
-use jsonwebtoken::jwk::JwkSet;
+use base64::Engine;
+use jsonwebtoken::jwk::{AlgorithmParameters, Jwk, JwkSet};
 use jsonwebtoken::{decode, decode_header, Algorithm, DecodingKey, Validation};
 use obleth_admin::AlertDispatcher;
 use obleth_config::{
@@ -156,7 +157,7 @@ impl JwksVerifier {
                         tracing::warn!(issuer_idx = idx, "skipping jwk without a kid");
                         continue;
                     };
-                    match DecodingKey::from_jwk(jwk) {
+                    match decoding_key(jwk) {
                         Ok(k) => {
                             keys.insert(kid, k);
                         }
@@ -347,6 +348,34 @@ impl JwksVerifier {
             },
         })
     }
+}
+
+/// The verification key for one JWK, or why it can't be used.
+///
+/// An RSA key's modulus and exponent are cut to their shortest form first.
+/// Some issuers publish them with a zero byte in front (CILogon does: a Java
+/// `BigInteger` is written that way when its top bit is set). `ring` refuses
+/// such a number, and jsonwebtoken reports the refusal as a bad signature on
+/// every token the key signed.
+fn decoding_key(jwk: &Jwk) -> Result<DecodingKey, String> {
+    match &jwk.algorithm {
+        AlgorithmParameters::RSA(rsa) => {
+            let n = shortest_unsigned(&rsa.n).ok_or("modulus is not a positive number")?;
+            let e = shortest_unsigned(&rsa.e).ok_or("exponent is not a positive number")?;
+            Ok(DecodingKey::from_rsa_raw_components(&n, &e))
+        }
+        _ => DecodingKey::from_jwk(jwk).map_err(|e| e.to_string()),
+    }
+}
+
+/// A base64url big-endian number without its leading zero bytes. `None` when
+/// it isn't base64url, or is empty or zero.
+fn shortest_unsigned(b64: &str) -> Option<Vec<u8>> {
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(b64)
+        .ok()?;
+    let first = bytes.iter().position(|b| *b != 0)?;
+    Some(bytes[first..].to_vec())
 }
 
 fn parse_algorithm(name: &str) -> Option<Algorithm> {
@@ -907,8 +936,12 @@ mod tests {
     }
 
     async fn verifier(server: &JwksServer) -> Arc<JwksVerifier> {
+        verifier_for(issuer_cfg(&server.url)).await
+    }
+
+    async fn verifier_for(cfg: JwtIssuerConfig) -> Arc<JwksVerifier> {
         let v = JwksVerifier::new(
-            vec![issuer_cfg(&server.url)],
+            vec![cfg],
             reqwest::Client::new(),
             Arc::new(Metrics::new()),
             obleth_admin::AlertDispatcher::new(
@@ -1050,6 +1083,144 @@ mod tests {
         let mut c = good_claims();
         c["exp"] = serde_json::json!(now() - 30);
         assert!(v.verify(&sign(&key, "k1", c)).await.is_ok());
+    }
+
+    /// PKCS#1 DER, in base64, of a 2048-bit RSA key made for these tests. It
+    /// protects nothing.
+    const TEST_RSA_KEY: &str = "
+        MIIEpAIBAAKCAQEAqkC1l8BjwPreAoTkOGCYhxkHWzlYUU2HQfdgJIwS//GSkAKqArYZcF1q+FVkhi3kQMs2YkT+
+        XRHV4z6zI6vpQdaKnTB7g3wAlPZ5X2PFlIkKSEDyjZiUwhXrcIj3iu98bwpR6F5+b5f4/99/3HCb382Y+cGNM6Rc
+        YwD/9x/Y98nTNMbi+h2WkYTBKeiKj0JOUDha2039Qp0ppyhTi0DKQG+zTNoui6h3BOj3aMS8ceQo0G9ADsTIQDWs
+        GloVWL1C+IcOZ1JHsEXwxAJICQzEZqrwoObaHdXuZBFT6oPJcTcprERoeYABB6/AXKjDjaV61HAOZ7ybriTsgmWm
+        HW4Q6wIDAQABAoIBAEV+JUE8Y9tM6trPYJJMh2W5hyGqvgxtn1SDQ0iXrlevRLoohDmYF7kgQH396QrF56G08M1a
+        yRK3KX1Yxek9Dfh0OF8h/4BzWI91LaSMhoTzDPHiJL88NRglt1TXa2dYCowOg9Fb5LLrLtVOZpPVmSJYeuUTJm4a
+        XCWDLneyFa9KFCgJ7f0W3ueYXsN4DD1AvmXwt0GLFt5IFIvdGH636EqP3I9NPT+jsx+ulI1PoZFaq55wLWUDcf6Y
+        Pfm6C1QAm0hRVx5k7H5c/hfX6lfR4r4XlGY8KgE8TCm4gclICGxm3qi0PVCukF0OHfB9UyiO+zpUOIb9+w0nhRMF
+        cgSjwc0CgYEA6olXe3Ghg8RCF8GXZH84S8ASyOcwTtzUT7CrWoks028OA8+jjPVRj5AXALiOkrffylFLFcV+AL98
+        iJGqrFPpIgT7OmJ6R0iqrBlOQxi7E2hPkoXRlEd6jwq/1Q4gXoweEYszoFgCa/PCVTxiPgnEoM1QK8ObT4N6PN3j
+        +oqUOGUCgYEAudVYhcJxAEjKf5uOXY0JZWY+aWh80kbE241PBPGOdEPyREB62FaA/D0QW3N0iTwJU5wduyOxMlm8
+        5iwDxfYgBSutZ6Rl0vHjGu8Za5o/+NqyQfoPvm7+gck7abQunRSGEjHyppRXGya1ZDX2kXqJaJtlggCJfo0MsH04
+        ykckBw8CgYEA2OaVSiuHZLXfLdsyqJVjOeLzPGtaaMSfcOeBQSR1mUAuZOXlaloByNRIAbms2RFF3PSbjRHs+sIc
+        aKzWe7LKe1TCBnfGgCA6/xgUIcdAU613UZmCfjAwrxMQ3/fFhcrtj+n9n79k1fND+NH0RU2BU/ksuJyZCMseBCZt
+        TWpVs2UCgYB7KAofs4pCPvt88HG8TCEDA2yvXOEEVoRWYOMSiqf3I6SmWPlQ8JtRD4MMqIp9/LzNnXQStwfTL6fB
+        /z+M7Z2w745fVpNo5oe1LOpy5mopGX7zvK68bUDccKmgVxphXd2wp0uB3GOSCehC/oRnS4dPPVVbf9Gffgj/2i1N
+        2THmPwKBgQDIICZc/DmwH0HKu7GfoS0EYW/nHtLxWgYFdtQFtSGvjPzmS6XzEwGWjSOV6d5uZxNNOKrEXr0POR+l
+        2ASDgc38QWtdM4izQfs4Lwb1QDAdzVoRlSAlAYyNhcmnU/a5Gru1gZuKcgt4uwUAgTUSCDMiDQNjqTfkQN2FlzMY
+        AbNGrQ==
+    ";
+
+    /// The test RSA key for signing, and its modulus and exponent as the
+    /// shortest big-endian bytes.
+    fn rsa_key() -> (EncodingKey, Vec<u8>, Vec<u8>) {
+        let b64: String = TEST_RSA_KEY.split_whitespace().collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .unwrap();
+        let pair = ring::rsa::KeyPair::from_der(&der).unwrap();
+        let public = ring::rsa::PublicKeyComponents::<Vec<u8>>::from(pair.public());
+        (EncodingKey::from_rsa_der(&der), public.n, public.e)
+    }
+
+    fn rsa_jwk(kid: &str, n: &[u8], e: &[u8]) -> serde_json::Value {
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        serde_json::json!({
+            "kty": "RSA", "alg": "RS256", "use": "sig", "kid": kid,
+            "n": b64.encode(n), "e": b64.encode(e),
+        })
+    }
+
+    fn sign_rsa(key: &EncodingKey, kid: &str, claims: serde_json::Value) -> String {
+        let mut h = Header::new(jsonwebtoken::Algorithm::RS256);
+        h.kid = Some(kid.into());
+        encode(&h, &claims, key).unwrap()
+    }
+
+    async fn rsa_verifier(server: &JwksServer) -> Arc<JwksVerifier> {
+        let mut cfg = issuer_cfg(&server.url);
+        cfg.algorithms = vec!["RS256".into()];
+        verifier_for(cfg).await
+    }
+
+    /// The token with one bit of its signature changed.
+    fn with_other_signature(token: &str) -> String {
+        let (rest, sig) = token.rsplit_once('.').unwrap();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut sig = b64.decode(sig).unwrap();
+        sig[0] ^= 0x01;
+        format!("{rest}.{}", b64.encode(sig))
+    }
+
+    #[tokio::test]
+    async fn rsa_key_in_its_shortest_form_verifies() {
+        let (key, n, e) = rsa_key();
+        assert_eq!(n.len(), 256);
+        let server = serve_jwks(vec![rsa_jwk("r1", &n, &e)]).await;
+        let v = rsa_verifier(&server).await;
+        let token = sign_rsa(&key, "r1", good_claims());
+        assert_eq!(v.verify(&token).await.unwrap().subject, "alice");
+        assert_eq!(
+            v.verify(&with_other_signature(&token)).await.unwrap_err(),
+            "bad_signature"
+        );
+    }
+
+    /// CILogon publishes each modulus with a zero byte in front (257 bytes for
+    /// a 2048-bit key), as a Java `BigInteger` writes a number whose top bit is
+    /// set. Such a key verifies like any other (#136).
+    #[tokio::test]
+    async fn rsa_key_with_leading_zero_bytes_verifies() {
+        let (key, n, e) = rsa_key();
+        let padded_n = [&[0u8][..], &n].concat();
+        let padded_e = [&[0u8, 0][..], &e].concat();
+        let server = serve_jwks(vec![
+            rsa_jwk("zero-n", &padded_n, &e),
+            rsa_jwk("zero-e", &n, &padded_e),
+            rsa_jwk("zero-both", &padded_n, &padded_e),
+        ])
+        .await;
+        let v = rsa_verifier(&server).await;
+        for kid in ["zero-n", "zero-e", "zero-both"] {
+            let token = sign_rsa(&key, kid, good_claims());
+            assert_eq!(v.verify(&token).await.unwrap().subject, "alice", "{kid}");
+            // Still the same key: another signature does not pass.
+            assert_eq!(
+                v.verify(&with_other_signature(&token)).await.unwrap_err(),
+                "bad_signature",
+                "{kid}"
+            );
+        }
+    }
+
+    /// An RSA key whose modulus or exponent is empty, all zeros or not
+    /// base64url is left out when the JWKS is read, so a token that names it
+    /// is refused as an unknown key, and the other keys still work.
+    #[tokio::test]
+    async fn unusable_rsa_keys_are_left_out() {
+        let (key, n, e) = rsa_key();
+        let mut not_base64 = rsa_jwk("not-base64", &n, &e);
+        not_base64["n"] = serde_json::json!("***");
+        let server = serve_jwks(vec![
+            rsa_jwk("good", &n, &e),
+            rsa_jwk("zero-modulus", &[0, 0, 0], &e),
+            rsa_jwk("no-modulus", &[], &e),
+            rsa_jwk("zero-exponent", &n, &[0]),
+            not_base64,
+        ])
+        .await;
+        let v = rsa_verifier(&server).await;
+        assert!(v
+            .verify(&sign_rsa(&key, "good", good_claims()))
+            .await
+            .is_ok());
+        for kid in ["zero-modulus", "no-modulus", "zero-exponent", "not-base64"] {
+            assert_eq!(
+                v.verify(&sign_rsa(&key, kid, good_claims()))
+                    .await
+                    .unwrap_err(),
+                "unknown_kid",
+                "{kid}"
+            );
+        }
     }
 
     #[tokio::test]
