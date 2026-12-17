@@ -558,6 +558,8 @@ pub struct Discoverer {
     /// Fairshare has been given server rooms that a pass with server load
     /// off must clear.
     rooms_sent: bool,
+    /// Models whose servers were queueing at the last reading.
+    queueing: BTreeSet<String>,
 }
 
 impl Discoverer {
@@ -576,6 +578,7 @@ impl Discoverer {
             sent: None,
             metrics: reqwest::Client::new(),
             rooms_sent: false,
+            queueing: BTreeSet::new(),
         }
     }
 
@@ -659,6 +662,30 @@ impl Discoverer {
 
         if settings.server_load {
             let rooms = server_load::read_models(&self.metrics, servers).await;
+            // Said once when a model's servers start or stop queueing, so
+            // a batch that waits can be traced to them.
+            let queueing: BTreeSet<String> = rooms
+                .iter()
+                .filter(|(_, load)| load.queueing)
+                .map(|(model, _)| model.clone())
+                .collect();
+            for model in queueing.difference(&self.queueing) {
+                tracing::info!(
+                    model = %model,
+                    room = rooms[model].room,
+                    "the model's servers are queueing requests: background work starts only \
+                     in the room they have left"
+                );
+            }
+            for model in self.queueing.difference(&queueing) {
+                tracing::info!(model = %model, "the model's servers are no longer queueing");
+            }
+            self.queueing = queueing;
+            tracing::debug!(
+                models = rooms.len(),
+                room = rooms.values().map(|l| l.room).sum::<usize>(),
+                "read the servers' room for background work"
+            );
             // Good for a few passes: one slow pass does not drop it, a loop
             // that stopped does.
             self.fairshare
@@ -668,6 +695,7 @@ impl Discoverer {
             self.fairshare
                 .set_server_room(HashMap::new(), Duration::ZERO);
             self.rooms_sent = false;
+            self.queueing.clear();
         }
     }
 
