@@ -996,3 +996,16 @@ for i = 1, #KEYS, 2 do
 end
 return deleted
 "#;
+
+/// Take or renew a lease: held by `ARGV[1]` for `ARGV[2]` ms from now when
+/// it is free or already theirs.
+///
+/// KEYS[1] = lease. Returns 1 when `ARGV[1]` holds it, 0 when another does.
+pub const LEASE: &str = r#"
+local holder = redis.call('GET', KEYS[1])
+if holder and holder ~= ARGV[1] then
+  return 0
+end
+redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
+return 1
+"#;

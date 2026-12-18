@@ -47,6 +47,7 @@ cached_script!(slot_release_script, scripts::SLOT_RELEASE);
 cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
 cached_script!(crash_strike_script, scripts::CRASH_STRIKE);
+cached_script!(lease_script, scripts::LEASE);
 cached_script!(resolved_write_script, scripts::RESOLVED_WRITE);
 cached_script!(resolved_delete_script, scripts::RESOLVED_DELETE);
 cached_script!(resolved_refresh_script, scripts::RESOLVED_REFRESH);
@@ -126,6 +127,9 @@ const PROVISIONER_VERSION_KEY: &str = "obleth:provisioner:version";
 /// a provisioner can poll green for days while every tick fails against
 /// slurmrestd and holds all replica state frozen.
 const PROVISIONER_TICK_KEY: &str = "obleth:provisioner:tick";
+/// Lease of the periodic resolver refresh: the one gateway that holds it
+/// refreshes the shared caches for all (see [`RedisStore::hold_lease`]).
+pub const REWARM_LEASE_KEY: &str = "obleth:rewarm_lease";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RedisError {
@@ -605,6 +609,25 @@ impl RedisStore {
     ) -> Result<()> {
         self.tenant_set_ex(AUTO_TURN_PREFIX, tenant, hash, value, ttl_secs)
             .await
+    }
+
+    /// Take the lease at `key` for `holder`, or renew it when `holder`
+    /// already has it, for `ttl`. False while another holds it; a holder
+    /// that stops renewing loses it when `ttl` runs out.
+    pub async fn hold_lease(
+        &self,
+        key: &str,
+        holder: &str,
+        ttl: std::time::Duration,
+    ) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let held: i64 = lease_script()
+            .key(key)
+            .arg(holder)
+            .arg(ttl.as_millis().max(1) as u64)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(held == 1)
     }
 
     fn crash_key(model: &str, fingerprint: &str) -> String {
