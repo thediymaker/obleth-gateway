@@ -333,14 +333,35 @@ pub(crate) fn cached_prompt_tokens(usage: &serde_json::Value) -> u64 {
 
 /// Usage a buffered chat completion reports, if any.
 pub(crate) fn completion_body_usage(body: &serde_json::Value) -> Option<UpstreamUsage> {
-    let usage = body.get("usage")?;
-    let input = usage.get("prompt_tokens")?.as_u64()? as u32;
-    let output = usage
-        .get("completion_tokens")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let cached = cached_prompt_tokens(usage) as u32;
-    Some(UpstreamUsage::new(input, output, cached))
+    reported_usage(body.get("usage")?)
+}
+
+/// The counts of one OpenAI-style `usage` object, when they hold together:
+/// `prompt_tokens` and `completion_tokens` both whole numbers. An object with
+/// no `completion_tokens` at all is input-only usage (embeddings), as long as
+/// any `total_tokens` beside it is the prompt alone. Anything else (a `null`
+/// or non-numeric count, a total that implies output it does not state) is
+/// not usage settlement can trust, and `None` lets the estimate stand in.
+pub(crate) fn reported_usage(usage: &serde_json::Value) -> Option<UpstreamUsage> {
+    let count = |key: &str| {
+        usage
+            .get(key)
+            .map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+    };
+    let input = count("prompt_tokens")??;
+    let output = match count("completion_tokens") {
+        Some(output) => output?,
+        None => match count("total_tokens") {
+            None => 0,
+            Some(Some(total)) if total == input => 0,
+            Some(_) => return None,
+        },
+    };
+    Some(UpstreamUsage::new(
+        input,
+        output,
+        cached_prompt_tokens(usage) as u32,
+    ))
 }
 
 /// Owned admission snapshot: cancellation bookkeeping must not borrow the body
