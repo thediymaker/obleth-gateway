@@ -92,7 +92,7 @@ impl UpstreamLoad {
         }
     }
 
-    fn in_flight(&self, model: &str, base: &str) -> usize {
+    pub(crate) fn in_flight(&self, model: &str, base: &str) -> usize {
         self.in_flight
             .lock()
             .ok()

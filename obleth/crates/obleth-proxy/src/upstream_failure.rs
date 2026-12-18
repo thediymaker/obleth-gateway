@@ -993,6 +993,7 @@ mod pipeline {
     use axum::body::Body;
     use axum::extract::State;
     use axum::http::{header, Method, Request, Response, StatusCode};
+    use axum::response::IntoResponse;
     use axum::routing::post;
     use axum::{Json, Router};
     use moka::future::Cache;
@@ -1998,5 +1999,95 @@ mod pipeline {
         assert_eq!(small_hits.load(Ordering::SeqCst), 1);
         assert_eq!(gw.requests_with_status("4xx"), 1);
         assert_eq!(gw.requests_with_status("5xx"), 0);
+    }
+
+    /// An upstream whose first `busy` requests are answered `429` with
+    /// `Retry-After: retry_after`, and every later one `200` with a
+    /// completion. The counter is the number of requests.
+    async fn spawn_busy_upstream(
+        busy: usize,
+        retry_after: &'static str,
+    ) -> (Arc<AtomicUsize>, String) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let counter = counter.clone();
+                async move {
+                    if counter.fetch_add(1, Ordering::SeqCst) < busy {
+                        return Response::builder()
+                            .status(StatusCode::TOO_MANY_REQUESTS)
+                            .header(header::RETRY_AFTER, retry_after)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                json!({"error": {"message": "busy", "code": 429}}).to_string(),
+                            ))
+                            .unwrap();
+                    }
+                    let answer = json!({
+                        "id": "c1", "object": "chat.completion",
+                        "choices": [{"index": 0, "finish_reason": "stop",
+                                     "message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+                    });
+                    Json(answer).into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (hits, format!("http://{addr}/v1"))
+    }
+
+    impl Gateway {
+        /// Settled requests of every status.
+        fn settled(&self) -> u64 {
+            ["2xx", "3xx", "4xx", "5xx"]
+                .iter()
+                .map(|class| self.requests_with_status(class))
+                .sum()
+        }
+    }
+
+    async fn retrying_model(gw: &Gateway, name: &str, base: &str) {
+        let mut model = route(name, base);
+        model.cache_enabled = false;
+        model.max_retries = 3;
+        model.retry_backoff_ms = 0;
+        gw.register(model).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_as_long_as_the_upstreams_retry_after_and_settles_once() {
+        let Some(gw) = gateway().await else { return };
+        let (hits, base) = spawn_busy_upstream(1, "1").await;
+        retrying_model(&gw, "busy-briefly", &base).await;
+        let (secret, _) = gw.tenant().await;
+
+        let started = std::time::Instant::now();
+        let (status, _, text) = gw.chat(&secret, &request("busy-briefly", false)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(gw.requests_with_status("2xx"), 1);
+        assert_eq!(gw.settled(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_past_the_retry_window_is_not_waited_for() {
+        let Some(gw) = gateway().await else { return };
+        let (hits, base) = spawn_busy_upstream(usize::MAX, "3600").await;
+        retrying_model(&gw, "busy-for-long", &base).await;
+        let (secret, _) = gw.tenant().await;
+
+        let started = std::time::Instant::now();
+        let (status, _, text) = gw.chat(&secret, &request("busy-for-long", false)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gw.requests_with_status("4xx"), 1);
+        assert_eq!(gw.settled(), 1);
     }
 }
