@@ -1554,7 +1554,8 @@ async fn run_pipeline(
     // strings cannot each mint scheduler state.
     // Boxed: like the reservation below, the admission's state would otherwise
     // sit inline in this function's already large future.
-    req_meta.wait_estimate_ms = wait_estimate_ms(&state, route.as_deref());
+    req_meta.wait_estimate_ms =
+        wait_estimate_ms(&state, route.as_deref(), batch.as_ref(), &resolved);
     let admitted = match Box::pin(admit(
         &state,
         Admit {
@@ -4322,10 +4323,30 @@ pub(crate) struct RequestMeta {
 
 /// What the model's queue expects an arriving request to wait, for the
 /// ledger: zero while the model has room, or before it has seen enough
-/// requests finish to say.
-pub(crate) fn wait_estimate_ms(state: &AppState, route: Option<&ResolvedModel>) -> u32 {
+/// requests finish to say. Zero for background work too: the estimate is of
+/// the interactive queue, which background work waits behind.
+pub(crate) fn wait_estimate_ms(
+    state: &AppState,
+    route: Option<&ResolvedModel>,
+    batch: Option<&BackgroundShare>,
+    resolved: &ResolvedKey,
+) -> u32 {
+    interactive_wait_ms(route, batch, resolved, |model| {
+        state.fairshare.model_wait(model)
+    })
+}
+
+fn interactive_wait_ms(
+    route: Option<&ResolvedModel>,
+    batch: Option<&BackgroundShare>,
+    resolved: &ResolvedKey,
+    wait_for: impl FnOnce(&str) -> Option<Duration>,
+) -> u32 {
+    if background_admission(route, batch, resolved, || 0.0).is_some() {
+        return 0;
+    }
     route
-        .and_then(|r| state.fairshare.model_wait(&r.model_name))
+        .and_then(|r| wait_for(&r.model_name))
         .map_or(0, |wait| {
             u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)
         })
@@ -6738,6 +6759,31 @@ mod tests {
             .expect("batch item");
         assert_eq!(item.share, 0.25);
         assert_eq!(item.wait, Duration::from_secs(7));
+    }
+
+    /// The ledger's wait estimate is the interactive queue's: an interactive
+    /// request records it, and background work, which waits behind that
+    /// queue, records none.
+    #[test]
+    fn only_interactive_requests_record_the_wait_estimate() {
+        let (route, other) = (minimal_model("m"), minimal_model("other"));
+        let mut resolved = key_with_schedule("UTC", None, None, None);
+        let wait = |model: &str| (model == "m").then_some(Duration::from_millis(1_500));
+        let estimate =
+            |route, batch, key: &ResolvedKey| super::interactive_wait_ms(route, batch, key, wait);
+        assert_eq!(estimate(Some(&route), None, &resolved), 1_500);
+        // No route, or a model with no wait on record: nothing to say.
+        assert_eq!(estimate(None, None, &resolved), 0);
+        assert_eq!(estimate(Some(&other), None, &resolved), 0);
+        // A batch item, and a background key's request.
+        let batch = super::BackgroundShare {
+            share: 0.25,
+            admission_wait: Duration::from_secs(7),
+            slot: None,
+        };
+        assert_eq!(estimate(Some(&route), Some(&batch), &resolved), 0);
+        resolved.background = true;
+        assert_eq!(estimate(Some(&route), None, &resolved), 0);
     }
 
     /// A background key's request, admitted the way the pipeline admits it,
