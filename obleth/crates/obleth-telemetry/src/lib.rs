@@ -1089,6 +1089,30 @@ async fn run_batches<S: BatchSink>(
     }
 }
 
+/// The ClickHouse tests run against, from `OBLETH_TEST_CLICKHOUSE_URL`.
+/// Without it a test skips and says so on stderr (past the test harness's
+/// capture), unless `OBLETH_TEST_REQUIRE_CLICKHOUSE=1`, as in CI, where a
+/// missing server fails the test instead of letting it pass unchecked.
+#[doc(hidden)]
+pub fn test_clickhouse_url() -> Option<String> {
+    use std::io::Write;
+    if let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") {
+        if !url.is_empty() {
+            return Some(url);
+        }
+    }
+    assert!(
+        std::env::var("OBLETH_TEST_REQUIRE_CLICKHOUSE").as_deref() != Ok("1"),
+        "OBLETH_TEST_REQUIRE_CLICKHOUSE=1 but OBLETH_TEST_CLICKHOUSE_URL is not set"
+    );
+    let test = std::thread::current().name().unwrap_or("test").to_string();
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipping {test}: set OBLETH_TEST_CLICKHOUSE_URL to run it against ClickHouse"
+    );
+    None
+}
+
 /// True when `name` is a safe bare SQL identifier (letters, digits, underscore,
 /// not starting with a digit). Used to guard identifiers that must be string-
 /// interpolated into ClickHouse DDL.
@@ -2589,8 +2613,9 @@ mod accounting_tests {
 }
 
 /// Run against a real ClickHouse by setting `OBLETH_TEST_CLICKHOUSE_URL`
-/// (e.g. `http://127.0.0.1:18123`); without it these return early. Each test
-/// works in its own uniquely named database and drops only that database.
+/// (e.g. `http://127.0.0.1:18123`); without it these skip (see
+/// [`test_clickhouse_url`]). Each test works in its own uniquely named
+/// database and drops only that database.
 #[cfg(test)]
 mod schema_tests {
     use super::*;
@@ -2677,7 +2702,7 @@ mod clickhouse_tests {
     use super::*;
 
     fn fixture() -> Option<(Client, String)> {
-        let url = std::env::var("OBLETH_TEST_CLICKHOUSE_URL").ok()?;
+        let url = test_clickhouse_url()?;
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
         Some((Client::default().with_url(url), database))
     }

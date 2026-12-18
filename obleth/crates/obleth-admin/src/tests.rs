@@ -4567,8 +4567,7 @@ async fn keys_pages_sort_and_filter_on_the_server() {
 /// tiles read the same window. Runs with a real ClickHouse only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn keys_use_orders_rank_in_clickhouse() {
-    let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-        eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+    let Some(url) = obleth_telemetry::test_clickhouse_url() else {
         return;
     };
     let database = format!("obleth_test_{}", Uuid::new_v4().simple());

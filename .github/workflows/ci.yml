@@ -37,9 +37,24 @@ jobs:
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s
           --health-timeout 5s --health-retries 10
+      clickhouse:
+        # The release the chart and Compose run.
+        image: clickhouse/clickhouse-server:26.8.53.10
+        env:
+          # The tests connect as `default` with no password from outside the
+          # container, which the image otherwise refuses.
+          CLICKHOUSE_SKIP_USER_SETUP: "1"
+        ports: ["8123:8123"]
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "wget --spider -q http://localhost:8123/ping" --health-interval 3s
+          --health-timeout 3s --health-retries 20
     env:
       OBLETH_TEST_DATABASE_URL: postgres://obleth:obleth@localhost:5432/obleth_test
       OBLETH_TEST_REDIS_URL: redis://localhost:6379
+      OBLETH_TEST_CLICKHOUSE_URL: http://localhost:8123
+      # The ClickHouse tests fail, rather than skip, if the service is missing.
+      OBLETH_TEST_REQUIRE_CLICKHOUSE: "1"
       # The object store tests' bucket (SeaweedFS, started below).
       OBLETH_TEST_S3_BUCKET: obleth-test
       OBLETH_TEST_S3_ENDPOINT: http://127.0.0.1:8333
@@ -89,7 +104,7 @@ jobs:
         working-directory: benchmark-backend
         run: cargo fmt --check
       - working-directory: benchmark-backend
-        run: cargo check --locked
+        run: cargo test --locked
 
   obench:
     runs-on: ubuntu-latest

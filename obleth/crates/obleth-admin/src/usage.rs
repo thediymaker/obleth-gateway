@@ -3799,8 +3799,9 @@ mod alias_tests {
 }
 
 /// Run against a real ClickHouse by setting `OBLETH_TEST_CLICKHOUSE_URL`
-/// (e.g. `http://127.0.0.1:18123`); without it this returns early. Works in
-/// its own uniquely named database and drops only that database.
+/// (e.g. `http://127.0.0.1:18123`); without it these skip (see
+/// `obleth_telemetry::test_clickhouse_url`). Each works in its own uniquely
+/// named database and drops only that database.
 #[cfg(test)]
 mod clickhouse_tests {
     use super::*;
@@ -3824,8 +3825,7 @@ mod clickhouse_tests {
 
     #[tokio::test]
     async fn key_sources_and_rejections_read_what_the_gateway_wrote() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -3949,8 +3949,7 @@ mod clickhouse_tests {
     /// and `first_use_ms` finds its oldest row.
     #[tokio::test]
     async fn request_type_narrows_the_usage_reads() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4033,8 +4032,7 @@ mod clickhouse_tests {
     /// first token over the same two requests.
     #[tokio::test]
     async fn every_first_token_average_counts_the_same_requests() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4152,8 +4150,7 @@ mod clickhouse_tests {
     /// and per-tenant rows.
     #[tokio::test]
     async fn the_overview_read_matches_the_reads_it_replaces() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4292,8 +4289,7 @@ mod clickhouse_tests {
     /// for failures) returned.
     #[tokio::test]
     async fn log_facets_match_one_query_per_facet() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4405,8 +4401,7 @@ mod clickhouse_tests {
     /// as one read of every column did, ties on the millisecond included.
     #[tokio::test]
     async fn log_pages_match_a_single_full_read() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4494,8 +4489,7 @@ mod clickhouse_tests {
 
     #[tokio::test]
     async fn usage_reads_run_on_clickhouse_and_honour_the_window() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
