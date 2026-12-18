@@ -555,29 +555,31 @@ impl BatchSink for Flusher {
 }
 
 impl Flusher {
-    /// Insert, or spill to the WAL on any failure. Records are dropped only
-    /// when the WAL itself refuses them (disk/segment cap).
+    /// Insert, or spill to the WAL on any failure, in batches the WAL can hold
+    /// whole (see [`wal::batches`]). Records are dropped only when the WAL
+    /// refuses them: at its disk or segment cap, or a single record larger
+    /// than a replay batch.
     async fn flush(&mut self, buf: &mut Vec<UsageRecord>, setup_schema: bool) {
         if buf.is_empty() {
             return;
         }
-        let mut batch = std::mem::take(buf);
-        if !self.clickhouse_ready(setup_schema).await {
-            self.write_wal(&batch).await;
-            batch.clear();
-            *buf = batch;
-            return;
-        }
-        match self.insert(&batch).await {
-            Ok(()) => self.backoff.reset(),
-            Err(e) => {
-                self.backoff.fail();
-                tracing::warn!(error = %e, count = batch.len(), "clickhouse insert failed");
-                self.write_wal(&batch).await;
+        let mut records = std::mem::take(buf);
+        for batch in wal::batches(&records) {
+            if !self.clickhouse_ready(setup_schema).await {
+                self.write_wal(batch).await;
+                continue;
+            }
+            match self.insert(batch).await {
+                Ok(()) => self.backoff.reset(),
+                Err(e) => {
+                    self.backoff.fail();
+                    tracing::warn!(error = %e, count = batch.len(), "clickhouse insert failed");
+                    self.write_wal(batch).await;
+                }
             }
         }
-        batch.clear();
-        *buf = batch;
+        records.clear();
+        *buf = records;
     }
 
     /// False while backing off, or until schema setup (skipped at boot because
@@ -2024,26 +2026,107 @@ mod conv_tests {
     /// call so the test doesn't need to wait it out.
     #[tokio::test]
     async fn schema_setup_failures_are_counted() {
+        let mut flusher = offline_flusher("unused-test-wal");
+        for expected in 1..=3u64 {
+            flusher.backoff = Backoff::default();
+            assert!(!flusher.clickhouse_ready(true).await);
+            assert_eq!(flusher.schema_failures, expected);
+        }
+    }
+
+    /// A flusher whose ClickHouse refuses connections and has no schema.
+    fn offline_flusher(wal_path: &str) -> Flusher {
         let client = Client::default().with_url("http://127.0.0.1:1");
-        let mut flusher = Flusher {
+        Flusher {
             client: client.clone(),
             schema_client: client,
             database: "obleth".to_string(),
             schema_ready: Arc::new(AtomicBool::new(false)),
-            wal: wal::Wal::new("unused-test-wal"),
-            wal_path: "unused-test-wal".to_string(),
+            wal: wal::Wal::new(wal_path),
+            wal_path: wal_path.to_string(),
             flush_interval: Duration::from_millis(100),
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: Arc::default(),
             schema_failures: 0,
             last_schema_warn: None,
-        };
-        for expected in 1..=3u64 {
-            flusher.backoff = Backoff::default();
-            assert!(!flusher.clickhouse_ready(true).await);
-            assert_eq!(flusher.schema_failures, expected);
         }
+    }
+
+    /// The ids and deduplication token of each batch the WAL replays.
+    async fn replayed_batches(wal: &wal::Wal) -> Vec<(Vec<Uuid>, String)> {
+        let mut replayed = Vec::new();
+        while let Some(batch) = wal.next_batch().await.unwrap() {
+            let ids = batch.records.iter().map(|r| r.request_id).collect();
+            replayed.push((ids, dedup_token(&batch.records)));
+            wal.commit(&batch).await.unwrap();
+        }
+        replayed
+    }
+
+    /// A full batch of rows carrying the longest client-supplied fields, in
+    /// four-byte characters, is more than one spill batch of bytes. It is
+    /// split before the insert is tried, so every row spills, and each batch
+    /// replays with the rows and deduplication token its insert had.
+    #[tokio::test]
+    async fn wide_rows_spill_in_batches_that_replay_unchanged() {
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let mut flusher = offline_flusher(directory.join("usage.jsonl").to_str().unwrap());
+        let wide = "\u{1F600}";
+        let rows: Vec<UsageRecord> = (0..BATCH_MAX)
+            .map(|_| {
+                let mut rec = record();
+                rec.session_id = wide.repeat(200);
+                rec.end_user = wide.repeat(128);
+                rec.user_agent = wide.repeat(256);
+                rec.error_reason = wide.repeat(300);
+                rec
+            })
+            .collect();
+        let expected: Vec<(Vec<Uuid>, String)> = wal::batches(&rows)
+            .into_iter()
+            .map(|b| (b.iter().map(|r| r.request_id).collect(), dedup_token(b)))
+            .collect();
+        assert!(expected.len() > 1, "the rows need more than one batch");
+
+        let mut buf = rows;
+        flusher.flush(&mut buf, false).await;
+        assert!(buf.is_empty());
+        let stats = &flusher.stats;
+        assert_eq!(
+            stats.lost(Stream::Usage, Outcome::Spilled),
+            BATCH_MAX as u64
+        );
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 0);
+        assert_eq!(replayed_batches(&flusher.wal).await, expected);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// Only a record too large to spill even alone is dropped; the records
+    /// around it spill.
+    #[tokio::test]
+    async fn an_unspillable_record_is_dropped_alone() {
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let mut flusher = offline_flusher(directory.join("usage.jsonl").to_str().unwrap());
+        let mut huge = record();
+        huge.error_reason = "x".repeat(2 * 1024 * 1024);
+        let (before, after) = (record(), record());
+        let mut buf = vec![before.clone(), huge, after.clone()];
+        flusher.flush(&mut buf, false).await;
+        let stats = &flusher.stats;
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 2);
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 1);
+        let replayed: Vec<Uuid> = replayed_batches(&flusher.wal)
+            .await
+            .into_iter()
+            .flat_map(|(ids, _)| ids)
+            .collect();
+        assert_eq!(replayed, [before.request_id, after.request_id]);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
     }
 
     #[test]

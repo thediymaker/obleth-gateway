@@ -98,6 +98,8 @@ impl Wal {
     }
 
     /// Refuse new spill at the cap; never evict older accounting silently.
+    /// A batch from [`batches`] always fits unless it is one record that is
+    /// alone larger than a replay batch.
     pub async fn append(&self, records: &[UsageRecord]) -> io::Result<()> {
         let mut bytes = Vec::new();
         for record in records {
@@ -106,7 +108,11 @@ impl Wal {
         }
         bytes.push(b'\n');
         if bytes.len() > REPLAY_BYTES {
-            return Err(io::Error::other("telemetry spill batch exceeds 1 MiB"));
+            return Err(io::Error::other(if records.len() == 1 {
+                "usage record alone exceeds the 1 MiB telemetry spill batch"
+            } else {
+                "telemetry spill batch exceeds 1 MiB"
+            }));
         }
         let files = self.files().await?;
         let mut total = bytes.len() as u64;
@@ -205,6 +211,52 @@ impl Wal {
             write_checkpoint(&batch.path, batch.end).await?;
         }
         Ok(())
+    }
+}
+
+/// Split `records` into the insert batches the WAL holds whole: at most
+/// `BATCH_MAX` rows and one replay batch of bytes each. Splitting before the
+/// first insert attempt keeps a batch's rows, and so its deduplication token,
+/// the same whether it is inserted now or replayed later. A record too large
+/// for a replay batch on its own gets a batch of its own.
+pub(crate) fn batches(records: &[UsageRecord]) -> Vec<&[UsageRecord]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    // The blank line that ends every batch.
+    let mut bytes = 1;
+    for (i, record) in records.iter().enumerate() {
+        let len = spilled_len(record);
+        if i > start && (i - start == super::BATCH_MAX || bytes + len > REPLAY_BYTES) {
+            out.push(&records[start..i]);
+            start = i;
+            bytes = 1;
+        }
+        bytes += len;
+    }
+    if start < records.len() {
+        out.push(&records[start..]);
+    }
+    out
+}
+
+/// The bytes `record` takes in a segment, its newline included, as `append`
+/// writes it.
+fn spilled_len(record: &UsageRecord) -> usize {
+    struct Count(usize);
+    impl io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    match serde_json::to_writer(&mut count, record) {
+        Ok(()) => count.0 + 1,
+        // `append` fails on it too; alone, it fails without taking others along.
+        Err(_) => REPLAY_BYTES,
     }
 }
 
@@ -420,6 +472,21 @@ mod tests {
             wal.commit(&batch).await.unwrap();
         }
         out
+    }
+
+    #[test]
+    fn batches_are_bounded_by_rows_and_bytes() {
+        let records: Vec<_> = (0..1201).map(|_| record()).collect();
+        let sizes: Vec<_> = batches(&records).iter().map(|b| b.len()).collect();
+        assert_eq!(sizes, [500, 500, 201]);
+
+        let mut wide = record();
+        wide.error_reason = "x".repeat(REPLAY_BYTES / 3);
+        let mut huge = record();
+        huge.error_reason = "x".repeat(REPLAY_BYTES);
+        let records = vec![wide.clone(), wide.clone(), wide, record(), huge, record()];
+        let sizes: Vec<_> = batches(&records).iter().map(|b| b.len()).collect();
+        assert_eq!(sizes, [2, 2, 1, 1]);
     }
 
     #[tokio::test]
