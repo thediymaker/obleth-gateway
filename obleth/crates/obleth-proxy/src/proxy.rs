@@ -876,6 +876,7 @@ async fn run_pipeline(
                     )
                     .is_some()
                 },
+                |c| crate::router::has_room(c, &busyness, &weights),
             )
         });
         let pool: &[crate::router::Candidate] = choice
