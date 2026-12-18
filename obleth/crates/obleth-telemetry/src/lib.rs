@@ -39,10 +39,9 @@ const PLATFORM_ERRORS_CLAIM: &str = "platform_errors_claim_v1";
 const BACKFILL_CLAIM_SETTLE: Duration = Duration::from_secs(2);
 /// Upper bound on `TelemetrySink::shutdown` draining both flushers.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
-/// A failing schema setup retries on every flush tick (~1s); cap how often
-/// that repeats as a `warn!` so a down/misconfigured ClickHouse doesn't spam
-/// the log, while still keeping it visible at the default log level (before
-/// this it was `debug!`, which production never shows).
+/// A failing schema setup retries with backoff; cap how often that repeats
+/// as a `warn!` so a down/misconfigured ClickHouse doesn't spam the log,
+/// while still keeping it visible at the default log level.
 const SCHEMA_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// Consecutive schema-setup failures after which we escalate once to
 /// `error!`. Failing this persistently is much more likely a configuration
@@ -353,12 +352,14 @@ pub struct TelemetrySink {
 }
 
 impl TelemetrySink {
-    /// Connect, ensure schema exists, and spawn the background flusher.
+    /// Spawn the background flushers and the schema setup, without waiting
+    /// for ClickHouse.
     ///
-    /// An unreachable ClickHouse does not fail start: the sink comes up in
-    /// spill mode (usage goes to the WAL, spans are dropped) and the flusher
-    /// retries schema setup with backoff before its first insert. Only an
-    /// invalid database name is an error.
+    /// The sink starts in spill mode (usage goes to the WAL, spans are
+    /// dropped) while a background task applies the schema, retrying with
+    /// backoff for as long as ClickHouse is unreachable or the setup fails.
+    /// Once it succeeds rows are inserted directly and the spill replays.
+    /// Only an invalid database name is an error.
     ///
     /// Rows are inserted every `flush_interval`, or sooner once `BATCH_MAX`
     /// are buffered. A failed insert always spills to the WAL:
@@ -379,38 +380,40 @@ impl TelemetrySink {
         if !password.is_empty() {
             schema_client = schema_client.with_password(password);
         }
-        let schema_ready = match apply_schema(&schema_client, database).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "clickhouse unavailable at boot; spilling usage to the WAL and retrying schema setup"
-                );
-                false
-            }
-        };
-        let schema_ready = Arc::new(AtomicBool::new(schema_ready));
+        let schema_ready = Arc::new(AtomicBool::new(false));
+        let setup = SchemaSetup::new(schema_client.clone(), database, &schema_ready, wal_path);
         // The schema client stays database-less: a `database` URL parameter
         // naming a database that does not exist yet fails every statement,
         // including the `CREATE DATABASE` that would fix it.
-        let client = schema_client.clone().with_database(database);
+        Ok(Self::spawn(
+            schema_client.with_database(database),
+            schema_ready,
+            wal_path,
+            flush_interval,
+            setup.run(),
+        ))
+    }
 
+    /// Spawn the flushers, and `setup`, which sets `schema_ready` once the
+    /// schema is applied.
+    fn spawn(
+        client: Client,
+        schema_ready: Arc<AtomicBool>,
+        wal_path: &str,
+        flush_interval: Duration,
+        setup: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(10_000);
         let (tx_spans, rx_spans) = mpsc::channel::<SpanRecord>(10_000);
         let stats = Arc::new(TelemetryStats::default());
         let flusher = Flusher {
             client: client.clone(),
-            schema_client,
-            database: database.to_string(),
             schema_ready: schema_ready.clone(),
             wal: wal::Wal::new(wal_path),
-            wal_path: wal_path.to_string(),
             flush_interval,
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: stats.clone(),
-            schema_failures: 0,
-            last_schema_warn: None,
         };
         let spans_flusher = SpansFlusher {
             client,
@@ -443,7 +446,8 @@ impl TelemetrySink {
             None,
         ));
         tokio::spawn(rejections.clone().run());
-        Ok(TelemetrySink {
+        tokio::spawn(setup);
+        TelemetrySink {
             tx,
             tx_spans,
             drain,
@@ -451,18 +455,29 @@ impl TelemetrySink {
             stats,
             schema_ready,
             rejections,
-        })
+        }
     }
 
     pub fn stats(&self) -> Arc<TelemetryStats> {
         self.stats.clone()
     }
 
-    /// Whether the ClickHouse schema is applied right now — `false` means
-    /// usage rows are spilling to the WAL, either because setup hasn't
-    /// succeeded since boot or because it is currently down.
+    /// Whether the ClickHouse schema is applied — `false` means schema setup
+    /// has not succeeded since start and usage rows are spilling to the WAL.
     pub fn schema_ready(&self) -> bool {
         self.schema_ready.load(Ordering::Acquire)
+    }
+
+    /// Wait up to `within` for the schema to be applied; true once it is.
+    pub async fn wait_for_schema(&self, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while !self.schema_ready() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
     }
 
     /// Non-blocking emit. Drops (and counts) the record if the buffer is full so
@@ -519,33 +534,100 @@ impl TelemetrySink {
     }
 }
 
+/// Applies the schema in the background, retrying with backoff until it
+/// succeeds, then sets `ready`. Setup is never cut short: it may run a long
+/// backfill, and nothing waits on it.
+struct SchemaSetup {
+    client: Client,
+    database: String,
+    ready: Arc<AtomicBool>,
+    /// Where usage is spilling meanwhile, named when setup keeps failing.
+    wal_path: String,
+    /// Consecutive failures. Drives the warn rate limit and the one-time
+    /// escalation to `error!`.
+    failures: u64,
+    last_warn: Option<tokio::time::Instant>,
+}
+
+impl SchemaSetup {
+    fn new(client: Client, database: &str, ready: &Arc<AtomicBool>, wal_path: &str) -> Self {
+        Self {
+            client,
+            database: database.to_string(),
+            ready: ready.clone(),
+            wal_path: wal_path.to_string(),
+            failures: 0,
+            last_warn: None,
+        }
+    }
+
+    async fn run(mut self) {
+        let mut backoff = Backoff::default();
+        while !self.attempt().await {
+            backoff.fail();
+            tokio::time::sleep_until(backoff.next).await;
+        }
+    }
+
+    /// One setup attempt, in a task of its own so even a panic only counts
+    /// as a failed attempt. True once the schema is applied.
+    async fn attempt(&mut self) -> bool {
+        let (client, database) = (self.client.clone(), self.database.clone());
+        let error = match tokio::spawn(async move { apply_schema(&client, &database).await }).await
+        {
+            Ok(Ok(())) => {
+                self.ready.store(true, Ordering::Release);
+                tracing::info!("clickhouse schema applied; leaving telemetry spill mode");
+                return true;
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => format!("schema setup task failed: {e}"),
+        };
+        self.failures += 1;
+        let now = tokio::time::Instant::now();
+        let should_warn = match self.last_warn {
+            Some(last) => now.saturating_duration_since(last) >= SCHEMA_WARN_INTERVAL,
+            None => true,
+        };
+        if should_warn {
+            self.last_warn = Some(now);
+            tracing::warn!(
+                error = %error,
+                attempts = self.failures,
+                "clickhouse schema setup failing; usage rows spill to the WAL meanwhile"
+            );
+        } else {
+            tracing::debug!(error = %error, attempts = self.failures, "clickhouse schema setup still failing");
+        }
+        if self.failures == SCHEMA_FAILURE_ALERT_THRESHOLD {
+            tracing::error!(
+                attempts = self.failures,
+                wal_path = %self.wal_path,
+                "clickhouse schema setup failing for {} attempts; usage rows are spilling to {}",
+                self.failures,
+                self.wal_path
+            );
+        }
+        false
+    }
+}
+
 struct Flusher {
     client: Client,
-    schema_client: Client,
-    database: String,
+    /// Set by [`SchemaSetup`]; until then every row spills.
     schema_ready: Arc<AtomicBool>,
     wal: wal::Wal,
-    /// Kept alongside `wal` (which doesn't expose its path) so a persistent
-    /// schema failure can name where usage is spilling to.
-    wal_path: String,
     flush_interval: Duration,
     backoff: Backoff,
     replay_backoff: Backoff,
     stats: Arc<TelemetryStats>,
-    /// Consecutive schema-setup failures since the last success; resets on
-    /// the next success. Drives the warn rate limit and the one-time escalation
-    /// to `error!`.
-    schema_failures: u64,
-    last_schema_warn: Option<tokio::time::Instant>,
 }
 
 impl BatchSink for Flusher {
     type Item = UsageRecord;
 
-    async fn flush(&mut self, buf: &mut Vec<UsageRecord>, steady: bool) {
-        // Shutdown has a fixed budget: no untimed schema setup (claim sleep,
-        // backfill) then; spill instead.
-        Flusher::flush(self, buf, steady).await;
+    async fn flush(&mut self, buf: &mut Vec<UsageRecord>) {
+        Flusher::flush(self, buf).await;
     }
 
     async fn side_work(&mut self) {
@@ -559,13 +641,13 @@ impl Flusher {
     /// whole (see [`wal::batches`]). Records are dropped only when the WAL
     /// refuses them: at its disk or segment cap, or a single record larger
     /// than a replay batch.
-    async fn flush(&mut self, buf: &mut Vec<UsageRecord>, setup_schema: bool) {
+    async fn flush(&mut self, buf: &mut Vec<UsageRecord>) {
         if buf.is_empty() {
             return;
         }
         let mut records = std::mem::take(buf);
         for batch in wal::batches(&records) {
-            if !self.clickhouse_ready(setup_schema).await {
+            if !self.clickhouse_ready() {
                 self.write_wal(batch).await;
                 continue;
             }
@@ -582,57 +664,9 @@ impl Flusher {
         *buf = records;
     }
 
-    /// False while backing off, or until schema setup (skipped at boot because
-    /// ClickHouse was down) has succeeded. With `setup_schema` false a missing
-    /// schema is reported as not ready rather than retried.
-    async fn clickhouse_ready(&mut self, setup_schema: bool) -> bool {
-        if !self.backoff.ready() {
-            return false;
-        }
-        if self.schema_ready.load(Ordering::Acquire) {
-            return true;
-        }
-        if !setup_schema {
-            return false;
-        }
-        match apply_schema(&self.schema_client, &self.database).await {
-            Ok(()) => {
-                self.schema_ready.store(true, Ordering::Release);
-                self.schema_failures = 0;
-                self.last_schema_warn = None;
-                tracing::info!("clickhouse schema applied; leaving telemetry spill mode");
-                true
-            }
-            Err(e) => {
-                self.backoff.fail();
-                self.schema_failures += 1;
-                let now = tokio::time::Instant::now();
-                let should_warn = match self.last_schema_warn {
-                    Some(last) => now.saturating_duration_since(last) >= SCHEMA_WARN_INTERVAL,
-                    None => true,
-                };
-                if should_warn {
-                    self.last_schema_warn = Some(now);
-                    tracing::warn!(
-                        error = %e,
-                        attempts = self.schema_failures,
-                        "clickhouse schema setup failing"
-                    );
-                } else {
-                    tracing::debug!(error = %e, attempts = self.schema_failures, "clickhouse schema setup still failing");
-                }
-                if self.schema_failures == SCHEMA_FAILURE_ALERT_THRESHOLD {
-                    tracing::error!(
-                        attempts = self.schema_failures,
-                        wal_path = %self.wal_path,
-                        "clickhouse schema setup failing for {} attempts; usage rows are spilling to {}",
-                        self.schema_failures,
-                        self.wal_path
-                    );
-                }
-                false
-            }
-        }
+    /// False while backing off, or until schema setup has succeeded.
+    fn clickhouse_ready(&self) -> bool {
+        self.backoff.ready() && self.schema_ready.load(Ordering::Acquire)
     }
 
     async fn insert(&self, batch: &[UsageRecord]) -> Result<(), TelemetryError> {
@@ -660,7 +694,7 @@ impl Flusher {
     }
 
     async fn replay_wal(&mut self) {
-        if !self.replay_backoff.ready() || !self.clickhouse_ready(true).await {
+        if !self.replay_backoff.ready() || !self.clickhouse_ready() {
             return;
         }
         let batch = match self.wal.next_batch().await {
@@ -908,7 +942,7 @@ struct SpansFlusher {
 impl BatchSink for SpansFlusher {
     type Item = SpanRecord;
 
-    async fn flush(&mut self, buf: &mut Vec<SpanRecord>, _steady: bool) {
+    async fn flush(&mut self, buf: &mut Vec<SpanRecord>) {
         SpansFlusher::flush(self, buf).await;
     }
 }
@@ -971,13 +1005,8 @@ where
 trait BatchSink: Send {
     type Item: Send;
 
-    /// Write out `buf` (left empty). `steady` is false while draining or
-    /// closing, when a sink must not start slow work.
-    fn flush(
-        &mut self,
-        buf: &mut Vec<Self::Item>,
-        steady: bool,
-    ) -> impl std::future::Future<Output = ()> + Send;
+    /// Write out `buf` (left empty).
+    fn flush(&mut self, buf: &mut Vec<Self::Item>) -> impl std::future::Future<Output = ()> + Send;
 
     /// Work on its own timer ([`run_batches`]'s `side_every`); none by default.
     fn side_work(&mut self) -> impl std::future::Future<Output = ()> + Send {
@@ -1021,25 +1050,25 @@ async fn run_batches<S: BatchSink>(
                 while let Ok(rec) = rx.try_recv() {
                     buf.push(rec);
                     if buf.len() >= BATCH_MAX {
-                        sink.flush(&mut buf, false).await;
+                        sink.flush(&mut buf).await;
                     }
                 }
-                sink.flush(&mut buf, false).await;
+                sink.flush(&mut buf).await;
                 let _ = ack.send(());
             }
             maybe = rx.recv() => match maybe {
                 Some(rec) => {
                     buf.push(rec);
                     if buf.len() >= BATCH_MAX {
-                        sink.flush(&mut buf, true).await;
+                        sink.flush(&mut buf).await;
                     }
                 }
                 None => {
-                    sink.flush(&mut buf, false).await;
+                    sink.flush(&mut buf).await;
                     break;
                 }
             },
-            _ = ticker.tick() => sink.flush(&mut buf, true).await,
+            _ = ticker.tick() => sink.flush(&mut buf).await,
             _ = side_tick => sink.side_work().await,
         }
     }
@@ -1059,7 +1088,8 @@ fn is_valid_identifier(name: &str) -> bool {
 }
 
 /// Probe reachability under a timeout, then run the (untimed) schema setup:
-/// cancelling it midway could interrupt the one-time rollup backfill.
+/// cancelling it midway could interrupt the one-time rollup backfill, and it
+/// runs in the background (see [`SchemaSetup`]), so nothing waits on it.
 async fn apply_schema(client: &Client, database: &str) -> Result<(), TelemetryError> {
     tokio::time::timeout(SCHEMA_PROBE_TIMEOUT, client.query("SELECT 1").execute())
         .await
@@ -2022,34 +2052,71 @@ mod conv_tests {
 
     /// A schema setup that keeps failing must count every attempt (drives the
     /// error-level escalation at `SCHEMA_FAILURE_ALERT_THRESHOLD`) rather than
-    /// silently retrying at `debug` forever. The backoff is reset before each
-    /// call so the test doesn't need to wait it out.
+    /// silently retrying at `debug` forever.
     #[tokio::test]
     async fn schema_setup_failures_are_counted() {
-        let mut flusher = offline_flusher("unused-test-wal");
+        let ready = Arc::new(AtomicBool::new(false));
+        let client = Client::default().with_url("http://127.0.0.1:1");
+        let mut setup = SchemaSetup::new(client, "obleth", &ready, "unused-test-wal");
         for expected in 1..=3u64 {
-            flusher.backoff = Backoff::default();
-            assert!(!flusher.clickhouse_ready(true).await);
-            assert_eq!(flusher.schema_failures, expected);
+            assert!(!setup.attempt().await);
+            assert_eq!(setup.failures, expected);
         }
+        assert!(!ready.load(Ordering::Acquire));
+    }
+
+    /// Start returns at once even when ClickHouse accepts connections but
+    /// never answers, and rows spill meanwhile.
+    #[tokio::test]
+    async fn start_does_not_wait_for_schema_setup() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Accept and hold every connection without a reply.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let wal_path = directory.join("usage.jsonl");
+        let sink = tokio::time::timeout(
+            Duration::from_millis(500),
+            TelemetrySink::start(
+                &url,
+                "obleth",
+                "default",
+                "",
+                wal_path.to_str().unwrap(),
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("start must not wait for ClickHouse")
+        .unwrap();
+        assert!(!sink.schema_ready());
+        for _ in 0..5 {
+            sink.record(record());
+        }
+        sink.shutdown().await;
+        let stats = sink.stats();
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 5);
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 0);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
     }
 
     /// A flusher whose ClickHouse refuses connections and has no schema.
     fn offline_flusher(wal_path: &str) -> Flusher {
-        let client = Client::default().with_url("http://127.0.0.1:1");
         Flusher {
-            client: client.clone(),
-            schema_client: client,
-            database: "obleth".to_string(),
+            client: Client::default().with_url("http://127.0.0.1:1"),
             schema_ready: Arc::new(AtomicBool::new(false)),
             wal: wal::Wal::new(wal_path),
-            wal_path: wal_path.to_string(),
             flush_interval: Duration::from_millis(100),
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: Arc::default(),
-            schema_failures: 0,
-            last_schema_warn: None,
         }
     }
 
@@ -2092,7 +2159,7 @@ mod conv_tests {
         assert!(expected.len() > 1, "the rows need more than one batch");
 
         let mut buf = rows;
-        flusher.flush(&mut buf, false).await;
+        flusher.flush(&mut buf).await;
         assert!(buf.is_empty());
         let stats = &flusher.stats;
         assert_eq!(
@@ -2116,7 +2183,7 @@ mod conv_tests {
         huge.error_reason = "x".repeat(2 * 1024 * 1024);
         let (before, after) = (record(), record());
         let mut buf = vec![before.clone(), huge, after.clone()];
-        flusher.flush(&mut buf, false).await;
+        flusher.flush(&mut buf).await;
         let stats = &flusher.stats;
         assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 2);
         assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 1);
@@ -2679,17 +2746,12 @@ mod clickhouse_tests {
     fn flusher(client: &Client, database: &str) -> Flusher {
         Flusher {
             client: client.clone().with_database(database),
-            schema_client: client.clone(),
-            database: database.to_string(),
             schema_ready: Arc::new(AtomicBool::new(true)),
             wal: wal::Wal::new("unused-test-wal"),
-            wal_path: "unused-test-wal".to_string(),
             flush_interval: Duration::from_millis(100),
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: Arc::default(),
-            schema_failures: 0,
-            last_schema_warn: None,
         }
     }
 
@@ -3025,6 +3087,7 @@ mod clickhouse_tests {
         )
         .await
         .unwrap();
+        assert!(sink.wait_for_schema(Duration::from_secs(30)).await);
         for id in 1..=30 {
             sink.record(record(id));
         }
@@ -3032,6 +3095,56 @@ mod clickhouse_tests {
         let usage = format!("SELECT count() FROM {database}.usage");
         assert_eq!(scalar(&client, &usage).await, 30);
         assert_eq!(sink.stats().lost(Stream::Usage, Outcome::Spilled), 0);
+        drop_database(&client, &database).await;
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// While schema setup is held back, rows spill instead of waiting or
+    /// being dropped; once it is applied they replay, every one of them.
+    #[tokio::test]
+    async fn rows_spill_until_the_schema_is_applied_then_replay() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        let directory = std::env::temp_dir().join(format!("obleth-sink-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let wal_path = directory.join("usage.jsonl");
+        let wal_path = wal_path.to_str().unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let setup = SchemaSetup::new(client.clone(), &database, &ready, wal_path);
+        let (release, held) = oneshot::channel::<()>();
+        let sink = TelemetrySink::spawn(
+            client.clone().with_database(&database),
+            ready,
+            wal_path,
+            Duration::from_millis(100),
+            async move {
+                let _ = held.await;
+                setup.run().await;
+            },
+        );
+        for id in 1..=20 {
+            sink.record(record(id));
+        }
+        let stats = sink.stats();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while stats.lost(Stream::Usage, Outcome::Spilled) < 20
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 20);
+        assert!(!sink.schema_ready());
+
+        release.send(()).unwrap();
+        assert!(sink.wait_for_schema(Duration::from_secs(30)).await);
+        let usage = format!("SELECT count() FROM {database}.usage");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while scalar(&client, &usage).await < 20 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(scalar(&client, &usage).await, 20);
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 0);
         drop_database(&client, &database).await;
         let _ = tokio::fs::remove_dir_all(&directory).await;
     }

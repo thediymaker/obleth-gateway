@@ -4617,6 +4617,11 @@ async fn keys_use_orders_rank_in_clickhouse() {
     )
     .await
     .expect("sink");
+    assert!(
+        sink.wait_for_schema(std::time::Duration::from_secs(30))
+            .await,
+        "schema applied"
+    );
     let hour = 3_600_000;
     let now = usage::now_ms();
     let record = |key: Uuid, ts_ms: i64, cost: f64| {

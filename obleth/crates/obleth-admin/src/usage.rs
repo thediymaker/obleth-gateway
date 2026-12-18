@@ -3841,6 +3841,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let key = Uuid::new_v4();
         let now = now_ms();
         let day = 86_400_000;
@@ -3961,6 +3966,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let (key, now) = (Uuid::new_v4(), now_ms());
         let row = |kind: &str, ts_ms: i64, cost_usd: f64| {
             let mut rec = usage(key, ts_ms, "203.0.113.9", "203.0.113.0/24", "DE");
@@ -4040,6 +4050,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let key = Uuid::new_v4();
         let now = now_ms();
         let reply = |ttft_ms: u32, streamed: bool, status_code: u16, cache: &str| {
@@ -4154,6 +4169,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let minute = 60_000;
         let now = now_ms();
         let tenants = [Uuid::new_v4(), Uuid::new_v4(), Uuid::nil()];
@@ -4289,6 +4309,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let now = now_ms();
         let tenants: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
         // More models and keys than a facet lists, so the limit applies.
@@ -4397,6 +4422,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let now = now_ms();
         for i in 0..40i64 {
             // Three rows per millisecond, and every fourth row another model.
@@ -4481,6 +4511,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let hour = 3_600_000;
         let now = now_ms();

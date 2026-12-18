@@ -104,9 +104,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("redis connected");
 
     // Not wrapped in `retry`: `start` only errs on a config problem (an
-    // invalid database name) that retrying can't fix, and an unreachable
-    // ClickHouse is not an error here — the sink comes up in spill mode and
-    // the flusher retries schema setup on its own (see obleth-telemetry).
+    // invalid database name) that retrying can't fix. It does not wait for
+    // ClickHouse: the sink spills to the WAL while schema setup runs, and
+    // retries, in the background (see obleth-telemetry).
     let telemetry = TelemetrySink::start(
         &cfg.clickhouse_url,
         &cfg.clickhouse_db,
@@ -116,13 +116,7 @@ async fn main() -> anyhow::Result<()> {
         cfg.telemetry_flush_interval,
     )
     .await?;
-    if telemetry.schema_ready() {
-        tracing::info!("clickhouse connected + schema applied");
-    } else {
-        tracing::warn!(
-            "telemetry started in spill mode; ClickHouse schema deferred until reachable"
-        );
-    }
+    tracing::info!("telemetry started; ClickHouse schema setup runs in the background");
 
     // ---- warm the hot cache from the source of truth ----
     // Each namespace is copied from a snapshot taken before Postgres is read,
