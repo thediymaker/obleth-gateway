@@ -353,7 +353,10 @@ return { tokens, cost }
 //   slots' ids are in a sorted set (`obleth:fairshare:holds`) scored by
 //   expiry on the Redis clock, and every slot script, and the heartbeat,
 //   frees the ones that ran out (`purge_holds`), as a dead replica's
-//   holdings are freed. A second sorted set (`obleth:fairshare:recent`)
+//   holdings are freed. Each pool's held slot ids are also in a sorted set
+//   of its own (`obleth:fairshare:holds:<pool>`, the same scores), changed
+//   with the first in the same scripts, so freeing one pool's held slots
+//   reads only that pool's. A second sorted set (`obleth:fairshare:recent`)
 //   scores each session's hold id by when its last step finished, so a
 //   step can be told to have followed straight on from the one before
 //   whichever replica either ran on, and a hash (`obleth:fairshare:chain`)
@@ -378,8 +381,10 @@ return { tokens, cost }
 // ---------------------------------------------------------------------------
 
 /// Lua helpers shared by the slot scripts: the Redis clock in ms, a counter
-/// adjustment that deletes the field at zero, the release wakeup, and the
-/// reclaim of one replica's holdings.
+/// adjustment that deletes the field at zero, the release wakeup, the
+/// reclaim of one replica's holdings, and the freeing of held slots, which
+/// keeps each pool's index of them (`pool_holds`) in step with the set of
+/// all of them.
 macro_rules! slot_helpers {
     () => {
         r#"
@@ -415,23 +420,30 @@ local function reclaim(totals, held, channel, now)
   end
   redis.call('DEL', held)
 end
-local function purge_holds(totals, holds, prefix, channel, now)
-  local expired = redis.call('ZRANGEBYSCORE', holds, '-inf', now)
-  for _, id in ipairs(expired) do
-    reclaim(totals, prefix .. id, channel, now)
-  end
-  if #expired > 0 then redis.call('ZREMRANGEBYSCORE', holds, '-inf', now) end
+local function pool_holds(holds, pool)
+  return holds .. ':' .. pool
 end
-local function free_pool_holds(totals, holds, prefix, channel, now, pool, keep)
-  local lead = pool .. '|'
-  local freed = {}
-  for _, id in ipairs(redis.call('ZRANGE', holds, 0, -1)) do
-    if id ~= keep and string.sub(id, 1, #lead) == lead then
-      reclaim(totals, prefix .. id, channel, now)
-      freed[#freed + 1] = id
+local function free_hold(totals, holds, prefix, channel, now, id)
+  local hold = prefix .. id
+  for _, f in ipairs(redis.call('HKEYS', hold)) do
+    if string.sub(f, 1, 2) == 'h|' then
+      redis.call('ZREM', pool_holds(holds, string.sub(f, 3)), id)
     end
   end
-  if #freed > 0 then redis.call('ZREM', holds, unpack(freed)) end
+  reclaim(totals, hold, channel, now)
+  redis.call('ZREM', holds, id)
+end
+local function purge_holds(totals, holds, prefix, channel, now)
+  for _, id in ipairs(redis.call('ZRANGEBYSCORE', holds, '-inf', now)) do
+    free_hold(totals, holds, prefix, channel, now, id)
+  end
+end
+local function free_pool_holds(totals, holds, prefix, channel, now, pool, keep)
+  for _, id in ipairs(redis.call('ZRANGE', pool_holds(holds, pool), 0, -1)) do
+    if id ~= keep then
+      free_hold(totals, holds, prefix, channel, now, id)
+    end
+  end
 end
 "#
     };
@@ -442,7 +454,8 @@ end
 /// one round trip.
 ///
 /// KEYS[1] = replica set (sorted set: member = instance id, score = expiry ms)
-/// KEYS[2] = slot totals hash, KEYS[3] = held slot ids (sorted set)
+/// KEYS[2] = slot totals hash, KEYS[3] = held slot ids (sorted set; each
+/// pool's own is its name with `:<pool>` appended)
 /// ARGV[1] = instance id
 /// ARGV[2] = heartbeat TTL in ms
 /// ARGV[3] = holdings hash prefix (the instance id is appended)
@@ -535,7 +548,8 @@ return out
 /// Take one cluster-wide slot, checked against every limit at once.
 ///
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
-/// KEYS[3] = replica set, KEYS[4] = held slot ids
+/// KEYS[3] = replica set, KEYS[4] = held slot ids (and, with `:<pool>`
+/// appended, each pool's)
 /// ARGV[1] = instance id, ARGV[2] = pool id, ARGV[3] = tenant, ARGV[4] = key
 /// ARGV[5] = pool cap, ARGV[6] = global cap,
 /// ARGV[7] = tenant cap (0: none), ARGV[8] = key cap (0: none)
@@ -626,6 +640,7 @@ if ARGV[12] ~= '' then
       local n = tonumber(h[i + 1]) or 0
       if string.sub(h[i], 1, 2) == 'h|' then
         adjust(totals, h[i], -n)
+        redis.call('ZREM', pool_holds(KEYS[4], string.sub(h[i], 3)), ARGV[12])
       else
         redis.call('HINCRBY', held, h[i], n)
       end
@@ -740,7 +755,8 @@ return { freed, tonumber(c[1]) or 0, tonumber(c[2]) or 0 }
 /// giving it back.
 ///
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
-/// KEYS[3] = held slot ids, KEYS[4] = sessions' last finished steps,
+/// KEYS[3] = held slot ids (and, with `:<pool>` appended, each pool's),
+/// KEYS[4] = sessions' last finished steps,
 /// KEYS[5] = sessions' holds in a row while waited on
 /// ARGV[1] = pool id, ARGV[2] = tenant, ARGV[3] = key, ARGV[4] = release
 /// channel, ARGV[5] = held slot hash prefix, ARGV[6] = hold id,
@@ -808,6 +824,7 @@ if chained
   redis.call('HINCRBY', hold, hf, 1)
   redis.call('HINCRBY', totals, hf, 1)
   redis.call('ZADD', holds, now + tonumber(ARGV[7]), ARGV[6])
+  redis.call('ZADD', pool_holds(holds, pool), now + tonumber(ARGV[7]), ARGV[6])
   if waited then
     redis.call('HSET', chain, ARGV[6], run + 1)
   else
