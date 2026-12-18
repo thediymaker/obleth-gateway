@@ -125,8 +125,11 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // ---- warm the hot cache from the source of truth ----
+    // Each namespace is copied from a snapshot taken before Postgres is read,
+    // so an admin change saved meanwhile is not undone (see `warm_resolver`).
+    let snapshot = redis.resolver_snapshot().await;
     match store.all_resolved_keys().await {
-        Ok(keys) => match redis.put_resolved_bulk(Resolver::Keys, &keys).await {
+        Ok(keys) => match warm_resolver(&redis, Resolver::Keys, &keys, snapshot).await {
             Ok(()) => tracing::info!(count = keys.len(), "warmed key cache"),
             Err(e) => tracing::warn!(error = %e, "failed to warm keys into redis"),
         },
@@ -597,6 +600,7 @@ async fn main() -> anyhow::Result<()> {
     // autoscalers can count it with the engines' load.
     backlog::spawn(app_state.clone());
 
+    let snapshot = redis.resolver_snapshot().await;
     match store.all_resolved_models().await {
         Ok(models) => {
             // One key per addressable name: the canonical `model_name` plus
@@ -611,7 +615,7 @@ async fn main() -> anyhow::Result<()> {
             }
             let count = models.len();
             let by_name = obleth_admin::rewarm::models_by_name(models);
-            if let Err(e) = redis.put_resolved_bulk(Resolver::Models, &by_name).await {
+            if let Err(e) = warm_resolver(&redis, Resolver::Models, &by_name, snapshot).await {
                 tracing::warn!(error = %e, "failed to warm models into redis");
             }
             tracing::info!(count, "warmed model cache");
@@ -662,12 +666,10 @@ async fn main() -> anyhow::Result<()> {
     // needed here.
     obleth_admin::knowledge::indexer::spawn_indexer(store.clone(), http.clone());
 
+    let snapshot = redis.resolver_snapshot().await;
     match store.all_resolved_mcp_servers().await {
         Ok(servers) => {
-            if let Err(e) = redis
-                .put_resolved_bulk(Resolver::McpServers, &servers)
-                .await
-            {
+            if let Err(e) = warm_resolver(&redis, Resolver::McpServers, &servers, snapshot).await {
                 tracing::warn!(error = %e, "failed to warm mcp servers into redis");
             }
             for (name, resolved) in &servers {
@@ -1408,6 +1410,20 @@ fn spawn_invalidation_listener(
             .run_invalidation_listener(on_message, on_subscribed)
             .await;
     });
+}
+
+/// Copy one resolver namespace into Redis at boot from `snapshot`, taken
+/// before its rows were read: an entry an admin change wrote since keeps it.
+async fn warm_resolver<T: serde::Serialize>(
+    redis: &RedisStore,
+    resolver: Resolver,
+    entries: &[(String, T)],
+    snapshot: Result<obleth_redis::Snapshot, obleth_redis::RedisError>,
+) -> Result<(), obleth_redis::RedisError> {
+    redis
+        .refresh_resolved_bulk(resolver, entries, &snapshot?)
+        .await
+        .map(drop)
 }
 
 /// `Instant::now() + period` panics on overflow, which would silently kill

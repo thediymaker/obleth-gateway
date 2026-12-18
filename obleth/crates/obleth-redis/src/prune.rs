@@ -7,44 +7,20 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{RedisStore, Resolver, Result};
+use super::{RedisStore, Resolver, Result, Snapshot};
 
 const SCAN_BATCH: usize = 500;
 
 impl RedisStore {
-    pub async fn prune_stale_resolved_keys(
-        &self,
-        known_hashes: &HashSet<String>,
-    ) -> Result<Vec<String>> {
-        self.prune_one(Resolver::Keys, known_hashes).await
-    }
-
-    pub async fn prune_stale_resolved_models(
-        &self,
-        known_names: &HashSet<String>,
-    ) -> Result<Vec<String>> {
-        self.prune_one(Resolver::Models, known_names).await
-    }
-
-    pub async fn prune_stale_resolved_mcp_servers(
-        &self,
-        known_names: &HashSet<String>,
-    ) -> Result<Vec<String>> {
-        self.prune_one(Resolver::McpServers, known_names).await
-    }
-
-    async fn prune_one(&self, resolver: Resolver, known: &HashSet<String>) -> Result<Vec<String>> {
-        let mut pruned = self.prune_stale_resolved(&[(resolver, known)]).await?;
-        Ok(pruned.remove(&resolver).unwrap_or_default())
-    }
-
-    /// Delete every entry of the given namespaces that its `known` set does
-    /// not list, in one SCAN of the keyspace however many namespaces are
-    /// asked for (each SCAN walks the whole keyspace; `MATCH` only filters
-    /// what it returns). Returns the ids deleted, per namespace.
+    /// Delete every entry of the given namespaces that its `known` set (read
+    /// from Postgres after `snapshot`) does not list, except one an admin
+    /// change fenced since, in one SCAN of the keyspace however many
+    /// namespaces are asked for (each SCAN walks the whole keyspace; `MATCH`
+    /// only filters what it returns). Returns the ids deleted, per namespace.
     pub async fn prune_stale_resolved(
         &self,
         known: &[(Resolver, &HashSet<String>)],
+        snapshot: &Snapshot,
     ) -> Result<HashMap<Resolver, Vec<String>>> {
         let mut conn = self.conn.clone();
         let pattern = format!("{}*", common_prefix(known.iter().map(|(r, _)| r.prefix())));
@@ -73,18 +49,16 @@ impl RedisStore {
             }
             cursor = next;
         }
-        for (resolver, ids) in &mut stale {
+        let mut pruned = HashMap::new();
+        for (resolver, mut ids) in stale {
             ids.sort();
             ids.dedup();
-            let keys: Vec<String> = ids
-                .iter()
-                .map(|id| format!("{}{id}", resolver.prefix()))
-                .collect();
-            for chunk in keys.chunks(SCAN_BATCH) {
-                let _: () = redis::cmd("DEL").arg(chunk).query_async(&mut conn).await?;
-            }
+            let deleted = self
+                .refresh_delete_resolved(resolver, &ids, snapshot)
+                .await?;
+            pruned.insert(resolver, deleted);
         }
-        Ok(stale)
+        Ok(pruned)
     }
 }
 
@@ -126,12 +100,17 @@ mod tests {
         }
 
         async fn prune(self, store: &RedisStore, known: &HashSet<String>) -> Vec<String> {
-            match self {
-                Namespace::Keys => store.prune_stale_resolved_keys(known).await,
-                Namespace::Models => store.prune_stale_resolved_models(known).await,
-                Namespace::McpServers => store.prune_stale_resolved_mcp_servers(known).await,
-            }
-            .unwrap()
+            let resolver = match self {
+                Namespace::Keys => Resolver::Keys,
+                Namespace::Models => Resolver::Models,
+                Namespace::McpServers => Resolver::McpServers,
+            };
+            let snapshot = store.resolver_snapshot().await.unwrap();
+            let mut pruned = store
+                .prune_stale_resolved(&[(resolver, known)], &snapshot)
+                .await
+                .unwrap();
+            pruned.remove(&resolver).unwrap_or_default()
         }
     }
 
@@ -270,7 +249,8 @@ mod tests {
         let asked: Vec<(Resolver, &HashSet<String>)> =
             resolvers.iter().map(|r| (*r, &known[r])).collect();
 
-        let pruned = store.prune_stale_resolved(&asked).await.unwrap();
+        let snapshot = store.resolver_snapshot().await.unwrap();
+        let pruned = store.prune_stale_resolved(&asked, &snapshot).await.unwrap();
 
         for r in resolvers {
             assert_eq!(pruned[&r], vec![format!("stale-{tag}")], "{r:?}");

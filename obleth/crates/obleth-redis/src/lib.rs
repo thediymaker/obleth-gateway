@@ -21,7 +21,7 @@ pub use obleth_config::config::RedisTimeouts;
 use obleth_config::{CachedResponse, ResolvedKey, ResolvedMcpServer, ResolvedModel};
 use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::AsyncCommands;
-pub use resolver::{Invalidation, Resolver, SavedSetting};
+pub use resolver::{Invalidation, Resolver, SavedSetting, Snapshot};
 use uuid::Uuid;
 
 /// Lua scripts are wrapped in `redis::Script` once (constructing one SHA-1
@@ -47,6 +47,13 @@ cached_script!(slot_release_script, scripts::SLOT_RELEASE);
 cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
 cached_script!(crash_strike_script, scripts::CRASH_STRIKE);
+cached_script!(resolved_write_script, scripts::RESOLVED_WRITE);
+cached_script!(resolved_delete_script, scripts::RESOLVED_DELETE);
+cached_script!(resolved_refresh_script, scripts::RESOLVED_REFRESH);
+cached_script!(
+    resolved_refresh_delete_script,
+    scripts::RESOLVED_REFRESH_DELETE
+);
 
 /// Resolved keys, by key hash. Versioned: an entry is only ever written by a
 /// build that knows every security field of `ResolvedKey`. When a field like
@@ -334,21 +341,16 @@ impl RedisStore {
         self.get_json(Self::key_cache(hash)).await
     }
 
-    /// Write/refresh the cached resolved key (called by the Management API sync).
+    /// Write/refresh the cached resolved key (called by the Management API
+    /// sync), as an admin change (see [`RedisStore::put_resolved_bulk`]).
     pub async fn put_resolved_key(&self, hash: &str, key: &ResolvedKey) -> Result<()> {
-        self.set_json(Self::key_cache(hash), key).await
+        self.put_resolved_bulk(Resolver::Keys, &[(hash.to_string(), key)])
+            .await
     }
 
     pub async fn delete_resolved_key(&self, hash: &str) -> Result<()> {
-        let mut conn = self.conn.clone();
-        let _: () = conn
-            .del(&[
-                Self::key_cache(hash),
-                format!("{}{hash}", LEGACY_KEY_PREFIXES[0]),
-                format!("{}{hash}", LEGACY_KEY_PREFIXES[1]),
-            ])
-            .await?;
-        Ok(())
+        self.delete_resolved_bulk(Resolver::Keys, &[hash.to_string()])
+            .await
     }
 
     fn model_cache(name: &str) -> String {
@@ -360,13 +362,13 @@ impl RedisStore {
     }
 
     pub async fn put_resolved_model(&self, name: &str, model: &ResolvedModel) -> Result<()> {
-        self.set_json(Self::model_cache(name), model).await
+        self.put_resolved_bulk(Resolver::Models, &[(name.to_string(), model)])
+            .await
     }
 
     pub async fn delete_resolved_model(&self, name: &str) -> Result<()> {
-        let mut conn = self.conn.clone();
-        let _: () = conn.del(Self::model_cache(name)).await?;
-        Ok(())
+        self.delete_resolved_bulk(Resolver::Models, &[name.to_string()])
+            .await
     }
 
     fn mcp_cache(name: &str) -> String {
@@ -382,7 +384,8 @@ impl RedisStore {
         name: &str,
         server: &ResolvedMcpServer,
     ) -> Result<()> {
-        self.set_json(Self::mcp_cache(name), server).await
+        self.put_resolved_bulk(Resolver::McpServers, &[(name.to_string(), server)])
+            .await
     }
 
     /// `GET key`, parsed as JSON; `None` when the key is absent.
@@ -392,18 +395,9 @@ impl RedisStore {
         Ok(raw.map(|json| serde_json::from_str(&json)).transpose()?)
     }
 
-    /// `SET key` to `value` as JSON, with no TTL.
-    async fn set_json<T: serde::Serialize>(&self, key: String, value: &T) -> Result<()> {
-        let mut conn = self.conn.clone();
-        let json = serde_json::to_string(value)?;
-        let _: () = conn.set(key, json).await?;
-        Ok(())
-    }
-
     pub async fn delete_resolved_mcp_server(&self, name: &str) -> Result<()> {
-        let mut conn = self.conn.clone();
-        let _: () = conn.del(Self::mcp_cache(name)).await?;
-        Ok(())
+        self.delete_resolved_bulk(Resolver::McpServers, &[name.to_string()])
+            .await
     }
 
     fn response_cache_key(key: &str) -> String {

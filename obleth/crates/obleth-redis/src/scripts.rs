@@ -919,3 +919,80 @@ redis.call('EXPIRE', KEYS[1], tonumber(ARGV[2]))
 return n
 "#
 );
+
+/// Write resolver entries as an admin change: each value, and a fence that
+/// stamps the entry with a new revision for `ARGV[1]` ms. A refresh whose
+/// snapshot predates that revision leaves the entry alone (see
+/// [`RESOLVED_REFRESH`]).
+///
+/// KEYS[1] = revision counter, then per entry: its fence, then its value key
+/// ARGV[1] = fence ttl ms, then one value per entry
+pub const RESOLVED_WRITE: &str = r#"
+local rev = redis.call('INCR', KEYS[1])
+for i = 2, #KEYS, 2 do
+  redis.call('SET', KEYS[i], rev, 'PX', tonumber(ARGV[1]))
+  redis.call('SET', KEYS[i + 1], ARGV[i / 2 + 1])
+end
+return rev
+"#;
+
+/// Delete resolver entries as an admin change, fencing each as
+/// [`RESOLVED_WRITE`] does, so a refresh from an older snapshot cannot bring
+/// one back.
+///
+/// KEYS[1] = revision counter, then per entry: its fence, then its
+/// `ARGV[2]` keys
+/// ARGV[1] = fence ttl ms, ARGV[2] = keys per entry
+pub const RESOLVED_DELETE: &str = r#"
+local rev = redis.call('INCR', KEYS[1])
+local per = tonumber(ARGV[2]) + 1
+for i = 2, #KEYS, per do
+  redis.call('SET', KEYS[i], rev, 'PX', tonumber(ARGV[1]))
+  for j = i + 1, i + per - 1 do
+    redis.call('DEL', KEYS[j])
+  end
+end
+return rev
+"#;
+
+/// Write resolver entries from a snapshot of Postgres taken at revision
+/// `ARGV[1]`: an entry fenced by a later admin change keeps that change, and
+/// an entry already holding the value is not written again.
+///
+/// KEYS: per entry, its fence, then its value key
+/// ARGV[1] = snapshot revision, then one value per entry
+/// Returns the 1-based positions of the entries written.
+pub const RESOLVED_REFRESH: &str = r#"
+local since = tonumber(ARGV[1])
+local written = {}
+for i = 1, #KEYS, 2 do
+  local n = (i + 1) / 2
+  local fence = redis.call('GET', KEYS[i])
+  if not fence or tonumber(fence) <= since then
+    local value = ARGV[n + 1]
+    if redis.call('GET', KEYS[i + 1]) ~= value then
+      redis.call('SET', KEYS[i + 1], value)
+      written[#written + 1] = n
+    end
+  end
+end
+return written
+"#;
+
+/// Delete resolver entries a snapshot of Postgres taken at revision
+/// `ARGV[1]` no longer lists, except one fenced by a later admin change.
+///
+/// KEYS: per entry, its fence, then its value key
+/// ARGV[1] = snapshot revision
+/// Returns the 1-based positions of the entries deleted.
+pub const RESOLVED_REFRESH_DELETE: &str = r#"
+local since = tonumber(ARGV[1])
+local deleted = {}
+for i = 1, #KEYS, 2 do
+  local fence = redis.call('GET', KEYS[i])
+  if (not fence or tonumber(fence) <= since) and redis.call('DEL', KEYS[i + 1]) == 1 then
+    deleted[#deleted + 1] = (i + 1) / 2
+  end
+end
+return deleted
+"#;
