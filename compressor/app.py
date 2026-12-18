@@ -2,7 +2,8 @@
 compressor scoring sidecar — FastAPI application.
 
 POST /score   — score sentence batches
-GET  /health  — liveness + revision
+GET  /health  — liveness: always 200, with whether the model loaded
+GET  /ready   — readiness: 200 once the model is loaded, 503 while it is not
 
 Inference runs at most `COMPRESSOR_CONCURRENCY` requests at a time (default 1:
 one inference already uses every thread the pod has). Up to
@@ -21,7 +22,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Response
 from pydantic import BaseModel
 
 from model import DeadlineExceeded
@@ -50,9 +51,11 @@ class ScoreResponse(BaseModel):
 
 
 class HealthResponse(BaseModel):
+    # "ok" with a loaded model, "error" when it could not be loaded.
     status: str
     model: str
     revision: str
+    error: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -102,12 +105,14 @@ gate = Gate(
 # Module-level scorer — None until startup succeeds or tests inject a fake.
 # Tests can do:  import app; app.scorer = FakeScorer()
 scorer: Optional[object] = None  # type: ignore[type-arg]
+# Why the scorer could not be loaded, for /health and /ready.
+load_error: Optional[str] = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Load the scorer on startup; degrade to None (503 on /score) if absent."""
-    global scorer
+    """Load the scorer on startup; degrade to None (not ready, 503 on /score) if absent."""
+    global scorer, load_error
     model_dir = os.environ.get("COMPRESSOR_MODEL_DIR", "/models")
     try:
         from model import Scorer  # noqa: PLC0415
@@ -117,6 +122,7 @@ async def lifespan(_app: FastAPI):
     except Exception as exc:  # noqa: BLE001
         log.warning("Scorer unavailable (%s). /score will return 503.", exc)
         scorer = None
+        load_error = str(exc)
     yield
 
 
@@ -128,11 +134,33 @@ app = FastAPI(title="compressor", version="0.1.0", lifespan=lifespan)
 # ---------------------------------------------------------------------------
 
 
+# What /score answers when there is no model. The gateway tells it from a full
+# queue ("busy") by this detail: one is a fault, the other load shedding.
+NOT_LOADED = "model not loaded"
+
+
+def _health() -> HealthResponse:
+    model = os.environ.get("COMPRESSOR_MODEL_NAME", "compressor")
+    if scorer is None:
+        error = f"{NOT_LOADED}: {load_error}" if load_error else NOT_LOADED
+        return HealthResponse(status="error", model=model, revision="unknown", error=error)
+    return HealthResponse(status="ok", model=model, revision=scorer.revision)  # type: ignore[union-attr]
+
+
 @app.get("/health", response_model=HealthResponse)
 def health() -> HealthResponse:
-    rev = scorer.revision if scorer is not None else "unknown"  # type: ignore[union-attr]
-    model = os.environ.get("COMPRESSOR_MODEL_NAME", "compressor")
-    return HealthResponse(status="ok", model=model, revision=rev)
+    """Liveness: the process answers. A missing model does not restart the pod
+    (it would not load on the next start either); /ready keeps it out of
+    service instead."""
+    return _health()
+
+
+@app.get("/ready", response_model=HealthResponse)
+def ready(response: Response) -> HealthResponse:
+    body = _health()
+    if body.status != "ok":
+        response.status_code = 503
+    return body
 
 
 @app.post("/score", response_model=ScoreResponse)
@@ -142,7 +170,7 @@ def score(
 ) -> ScoreResponse:
     arrived = time.monotonic()
     if scorer is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
+        raise HTTPException(status_code=503, detail=NOT_LOADED)
 
     if not body.segments:
         return ScoreResponse(results=[])

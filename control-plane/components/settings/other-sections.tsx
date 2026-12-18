@@ -264,9 +264,9 @@ export function AboutSection({ version, slurm, compressor }: { version: VersionI
           <span className="text-muted-foreground">Only needed to launch models on Slurm.</span>
         )}
       </Row>
-      <Row label="Compressor" mark={compressor?.configured ? (compressor.reachable ? <StatusPill glyph="on">Answering</StatusPill> : <Pill inverted>Not answering</Pill>) : <StatusPill glyph="off">None</StatusPill>}>
+      <Row label="Compressor" mark={compressor?.configured ? (compressor.ready ? <StatusPill glyph="on">Answering</StatusPill> : <Pill inverted>{compressor.reachable ? "Not ready" : "Not answering"}</Pill>) : <StatusPill glyph="off">None</StatusPill>}>
         {compressor?.configured ? (
-          <span className={cn(!compressor.reachable && "font-medium")}>{compressor.reachable ? <><span className="font-mono text-[12px]">{compressor.model ?? "model"}{compressor.revision ? ` · ${compressor.revision.slice(0, 7)}` : ""}</span><span className="text-muted-foreground"> · {compressor.url}</span></> : compressor.error ?? `${compressor.url} doesn't answer`}</span>
+          <span className={cn(!compressor.ready && "font-medium")}>{compressor.ready ? <><span className="font-mono text-[12px]">{compressor.model ?? "model"}{compressor.revision ? ` · ${compressor.revision.slice(0, 7)}` : ""}</span><span className="text-muted-foreground"> · {compressor.url}</span></> : compressor.error ?? `${compressor.url} doesn't answer`}</span>
         ) : (
           <span className="text-muted-foreground">Not set up. Lossy compression needs it (OBLETH_COMPRESSOR_URL).</span>
         )}

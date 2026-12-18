@@ -21,6 +21,8 @@ pub struct CompressorClient {
 
 /// Largest `/score` answer read; a sidecar answering more is an error.
 const SCORE_RESPONSE_MAX: usize = 1024 * 1024;
+/// Largest 503 answer read for its reason.
+const REFUSAL_MAX: usize = 4 * 1024;
 /// Consecutive timeouts after which the sidecar is left alone for
 /// [`BREAKER_HOLD`]: a stalled sidecar must not add its timeout to every
 /// request, and a short hold lets a recovering one back soon.
@@ -48,10 +50,11 @@ pub enum ScoreOutcome {
     Neural,
     /// The sidecar did not answer within its timeout.
     Timeout,
-    /// The sidecar could not be reached, answered an error, or an unreadable body.
+    /// The sidecar could not be reached, answered an error (including a 503
+    /// saying its model is not loaded), or an unreadable body.
     Error,
-    /// The sidecar turned the call away: its queue was full (503) or the
-    /// timeout the gateway sent passed before it finished (504). Load
+    /// The sidecar turned the call away: its queue was full (503 "busy") or
+    /// the timeout the gateway sent passed before it finished (504). Load
     /// shedding, not a fault.
     Busy,
     /// Not asked: the breaker is open after consecutive timeouts.
@@ -178,17 +181,28 @@ impl CompressorClient {
                 "did not answer in time".to_owned(),
             ),
             Err(e) => (None, ScoreOutcome::Error, e.without_url().to_string()),
-            Ok(resp)
-                if matches!(
-                    resp.status(),
-                    reqwest::StatusCode::SERVICE_UNAVAILABLE | reqwest::StatusCode::GATEWAY_TIMEOUT
-                ) =>
-            {
-                (
-                    None,
-                    ScoreOutcome::Busy,
-                    format!("answered {}", resp.status()),
-                )
+            Ok(resp) if resp.status() == reqwest::StatusCode::GATEWAY_TIMEOUT => (
+                None,
+                ScoreOutcome::Busy,
+                format!("answered {}", resp.status()),
+            ),
+            Ok(resp) if resp.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                let detail = super::read_body_capped(resp, REFUSAL_MAX)
+                    .await
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                    .and_then(|v| v["detail"].as_str().map(str::to_owned));
+                match detail.as_deref() {
+                    // A full queue: load shedding.
+                    Some("busy") => (None, ScoreOutcome::Busy, "answered busy".to_owned()),
+                    // Anything else, such as a sidecar without its model, is a fault.
+                    Some(detail) => (
+                        None,
+                        ScoreOutcome::Error,
+                        format!("is unavailable: {detail}"),
+                    ),
+                    None => (None, ScoreOutcome::Error, "answered 503".to_owned()),
+                }
             }
             Ok(resp) if !resp.status().is_success() => (
                 None,
@@ -477,11 +491,13 @@ mod tests {
         );
     }
     /// The call carries the gateway's timeout, and a sidecar that sheds it
-    /// (503 when its queue is full, 504 when the timeout passed) reads as
-    /// busy: no scores, no warning, and no step toward the breaker.
+    /// (503 "busy" when its queue is full, 504 when the timeout passed) reads
+    /// as busy: no scores, no warning, and no step toward the breaker.
     #[tokio::test]
     async fn a_shedding_sidecar_is_busy_and_gets_the_timeout() {
-        use axum::{http::HeaderMap, http::StatusCode, routing::post, Router};
+        use axum::{
+            http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post, Json, Router,
+        };
         let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = sent.clone();
         let app = Router::new().route(
@@ -497,9 +513,13 @@ mod tests {
                     let mut seen = seen.lock().unwrap();
                     seen.push(timeout);
                     if seen.len() % 2 == 1 {
-                        StatusCode::SERVICE_UNAVAILABLE
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({"detail": "busy"})),
+                        )
+                            .into_response()
                     } else {
-                        StatusCode::GATEWAY_TIMEOUT
+                        StatusCode::GATEWAY_TIMEOUT.into_response()
                     }
                 }
             }),
@@ -523,6 +543,39 @@ mod tests {
             "never short-circuited"
         );
         assert!(sent.iter().all(|t| t == "750"), "{sent:?}");
+    }
+
+    /// A sidecar whose model did not load answers 503 too, but says so: that
+    /// is a fault, not a full queue, as is a 503 from anything in between.
+    #[tokio::test]
+    async fn a_sidecar_without_its_model_is_an_error_not_busy() {
+        use axum::{http::StatusCode, routing::post, Json, Router};
+        let app = Router::new()
+            .route(
+                "/a/score",
+                post(|| async {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(serde_json::json!({"detail": "model not loaded"})),
+                    )
+                }),
+            )
+            .route(
+                "/b/score",
+                post(|| async { (StatusCode::SERVICE_UNAVAILABLE, "no healthy upstream") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::new();
+        let batches = vec![vec!["one".to_owned()]];
+        for path in ["a", "b"] {
+            let scored = client(&format!("{url}/{path}"), 750)
+                .score(&http, &batches)
+                .await;
+            assert_eq!(scored.outcome, ScoreOutcome::Error, "{path}");
+            assert!(scored.scores.is_none());
+        }
     }
 
     #[test]

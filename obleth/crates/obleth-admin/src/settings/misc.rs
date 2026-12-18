@@ -76,20 +76,24 @@ impl From<CharoSettingsView> for obleth_config::CharoSettings {
 /// operator config (`OBLETH_COMPRESSOR_URL`), not stored in the DB, so this is a
 /// live on-demand probe of the sidecar's `/health` — mirroring how the Slurm tab
 /// surfaces provisioner health. Fail-soft: any error yields `reachable=false`
-/// with the reason, never an error response.
+/// (or `ready=false` for a sidecar without its model) with the reason, never an
+/// error response.
 #[derive(Debug, Serialize, ToSchema)]
 pub struct CompressorStatusView {
     /// True when `OBLETH_COMPRESSOR_URL` is set (the feature is wired at all).
     pub configured: bool,
     /// The configured sidecar base URL (empty when unconfigured).
     pub url: String,
-    /// True when the sidecar answered `/health` with status `"ok"`.
+    /// True when the sidecar answered `/health`.
     pub reachable: bool,
+    /// True when it also reported status `"ok"`: its model is loaded and it
+    /// scores. A reachable sidecar that is not ready says why in `error`.
+    pub ready: bool,
     /// Model name the sidecar reports (e.g. `"kompress-v2-base"`).
     pub model: Option<String>,
     /// Model commit revision the sidecar reports.
     pub revision: Option<String>,
-    /// Human-readable reason when the sidecar is configured but not reachable.
+    /// Human-readable reason when the sidecar is configured but not ready.
     pub error: Option<String>,
 }
 
@@ -105,6 +109,7 @@ pub(crate) async fn get_compressor_status(
             configured: false,
             url: String::new(),
             reachable: false,
+            ready: false,
             model: None,
             revision: None,
             error: None,
@@ -123,6 +128,7 @@ pub(crate) async fn get_compressor_status(
             configured: true,
             url,
             reachable: false,
+            ready: false,
             model: None,
             revision: None,
             error: Some(error),
@@ -137,20 +143,25 @@ pub(crate) async fn get_compressor_status(
     match client.get(format!("{url}/health")).send().await {
         Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
             Ok(v) => {
-                let ok = v.get("status").and_then(|s| s.as_str()) == Some("ok");
+                let text = |key: &str| v.get(key).and_then(|s| s.as_str()).map(str::to_string);
+                let status = text("status");
+                let ready = status.as_deref() == Some("ok");
                 Ok(Json(CompressorStatusView {
                     configured: true,
                     url,
-                    reachable: ok,
-                    model: v.get("model").and_then(|s| s.as_str()).map(str::to_string),
-                    revision: v
-                        .get("revision")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_string),
-                    error: if ok {
+                    reachable: true,
+                    ready,
+                    model: text("model"),
+                    revision: text("revision"),
+                    error: if ready {
                         None
                     } else {
-                        Some("sidecar reported a non-ok status".to_string())
+                        Some(text("error").unwrap_or_else(|| {
+                            format!(
+                                "sidecar reported status {}",
+                                status.as_deref().unwrap_or("none")
+                            )
+                        }))
                     },
                 }))
             }

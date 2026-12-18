@@ -2161,6 +2161,8 @@ export interface CompressorStatusView {
   configured: boolean;
   url: string;
   reachable: boolean;
+  // Reachable and its model is loaded; when false, `error` says why.
+  ready: boolean;
   model: string | null;
   revision: string | null;
   error: string | null;

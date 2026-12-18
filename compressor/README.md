@@ -72,13 +72,20 @@ Response: one `scores` array per segment, same length, index-aligned:
 - Empty `segments: []` gives `{"results": []}`.
 - A segment with `sentences: []` gives `scores: []`.
 - Scores are floats in `[0, 1]`.
-- `503`: the queue is full. `504`: the timeout passed.
+- `503` with `{"detail": "busy"}`: the queue is full. `504`: the timeout
+  passed. The gateway records both as `busy`.
+- `503` with `{"detail": "model not loaded"}`: the model could not be loaded.
+  The gateway records it as an `error` and logs it.
 
-### `GET /health`
+### `GET /health` and `GET /ready`
 
 ```json
-{"status": "ok", "model": "chopratejas/kompress-v2-base", "revision": "<git-sha>"}
+{"status": "ok", "model": "chopratejas/kompress-v2-base", "revision": "<git-sha>", "error": null}
 ```
+
+Without a model, `status` is `"error"` and `error` says why. `/health` (the
+liveness probe) answers `200` either way; `/ready` (the readiness probe)
+answers `503` until the model is loaded, so a pod without one gets no traffic.
 
 `revision` is the Hub commit written to `revision.txt` at build time, or
 `"unknown"`.
