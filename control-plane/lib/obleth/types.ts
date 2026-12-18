@@ -2316,6 +2316,8 @@ export interface RestoreReport {
   mcp_servers: RestoreCounts;
   app_settings: RestoreCounts;
   warnings: string[];
+  // The restore was saved, but the gateways' cache was not rebuilt from it.
+  cache_sync_error?: string;
 }
 
 export interface TestAlertResult {

@@ -2875,6 +2875,135 @@ async fn delete_key_is_a_502_when_the_eviction_fails() {
     );
 }
 
+/// A restore whose cache rebuild fails still stands and is audited once: the
+/// answer says the cache was not rebuilt, and the resync that retries it does
+/// not restore again. Failure is injected with a Redis ACL user denied writes
+/// and PUBLISH.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_restore_is_audited_once_when_the_cache_rebuild_fails() {
+    let Ok(redis_url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    if redis_url.contains('@') || !redis_url.starts_with("redis://") {
+        eprintln!("skipping: needs a credential-free redis:// OBLETH_TEST_REDIS_URL");
+        return;
+    }
+    let user = format!("obleth-test-nowrite-{}", Uuid::new_v4().simple());
+    let client = ::redis::Client::open(redis_url.as_str()).expect("redis client");
+    let mut conn = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("redis connect");
+    let _: () = ::redis::cmd("ACL")
+        .arg("SETUSER")
+        .arg(&user)
+        .arg("on")
+        .arg("nopass")
+        .arg("~*")
+        .arg("&*")
+        .arg("+@all")
+        .arg("-@write")
+        .arg("-publish")
+        .query_async(&mut conn)
+        .await
+        .expect("create restricted ACL user");
+    let restricted = redis_url.replacen("redis://", &format!("redis://{user}:x@"), 1);
+    let drop_user = |mut conn: ::redis::aio::MultiplexedConnection| {
+        let user = user.clone();
+        async move {
+            let _: ::redis::RedisResult<()> = ::redis::cmd("ACL")
+                .arg("DELUSER")
+                .arg(&user)
+                .query_async(&mut conn)
+                .await;
+        }
+    };
+    let Some(t) = test_admin_app_on(&restricted).await else {
+        drop_user(conn).await;
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL to run");
+        return;
+    };
+
+    let actor = format!("restorer-{}", Uuid::new_v4().simple());
+    let recipe = Uuid::new_v4();
+    let backup = serde_json::json!({
+        "format": obleth_config::BACKUP_FORMAT,
+        "version": obleth_config::BACKUP_VERSION,
+        "exported_at": chrono::Utc::now(),
+        "gateway_version": "test",
+        "encryption": {
+            "cipher_enabled": false,
+            "key_check": null,
+            "api_key_pepper_set": obleth_config::pepper_is_set(),
+        },
+        "data": {
+            "recipes": [{
+                "id": recipe,
+                "name": format!("r-{recipe}"),
+                "body": "{}",
+                "created_at": chrono::Utc::now(),
+            }],
+        },
+    });
+    let mut restore = json_request("POST", "/api/v1/backup/restore", backup);
+    restore
+        .headers_mut()
+        .insert("x-obleth-audit-actor", actor.parse().unwrap());
+    let (restored_status, restored) = send(&t.app, restore).await;
+    let restores = |store: Store| {
+        let actor = actor.clone();
+        async move {
+            store
+                .list_audit_filtered(&obleth_store::AuditFilter {
+                    actor: Some(actor),
+                    actions: Some(vec!["restore_backup".into()]),
+                    limit: 10,
+                    ..Default::default()
+                })
+                .await
+                .expect("audit")
+                .len()
+        }
+    };
+    let audited = restores(t.store.clone()).await;
+    let saved = t.store.get_recipe(recipe).await;
+
+    // The retry, with a Redis that takes writes.
+    let resync = axum::http::Request::post("/api/v1/resync")
+        .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+        .body(axum::body::Body::empty())
+        .expect("build request");
+    let replica = router(harness::state_with_issuers(
+        t.store.clone(),
+        RedisStore::connect(&redis_url)
+            .await
+            .expect("connect redis"),
+        vec![],
+    ));
+    let (resynced_status, resynced) = send(&replica, resync).await;
+    let audited_after = restores(t.store.clone()).await;
+
+    let _ = t.store.delete_recipe(recipe).await;
+    drop_user(conn).await;
+
+    assert_eq!(restored_status, StatusCode::OK, "{restored}");
+    assert!(
+        restored["cache_sync_error"]
+            .as_str()
+            .is_some_and(|e| e.contains(RESYNC_ROUTE)),
+        "{restored}"
+    );
+    assert_eq!(restored["recipes"]["inserted"], 1, "{restored}");
+    assert!(
+        saved.is_ok_and(|r| r.is_some()),
+        "the restore was committed"
+    );
+    assert_eq!(audited, 1, "the restore is audited once");
+    assert_eq!(resynced_status, StatusCode::OK, "{resynced}");
+    assert_eq!(audited_after, 1, "the resync does not restore again");
+}
+
 /// A tenant made in, or moved to, a group that does not exist yet starts
 /// that group at weight 100, in the same write, and the new group is
 /// audited. A blank group name and a tenant name already taken are 4xx

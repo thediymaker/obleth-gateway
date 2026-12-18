@@ -3,9 +3,11 @@
 //! Export returns one JSON document with every configuration table — enough to
 //! recreate an instance, minus usage history. Restore merges such a document
 //! back in atomically (upsert by id, never delete), verifies the encryption
-//! key up front via the backup's `key_check` sentinel, and re-syncs the Redis
-//! hot caches afterwards so the data plane picks the restored config up
-//! immediately.
+//! key up front via the backup's `key_check` sentinel, records itself in the
+//! audit log in the same transaction, and re-syncs the Redis hot caches
+//! afterwards so the data plane picks the restored config up immediately. A
+//! failed re-sync is reported in the answer (`cache_sync_error`), not as an
+//! error: the restore stands, and `POST /api/v1/resync` retries only the sync.
 
 use axum::extract::State;
 use axum::http::HeaderMap;
@@ -18,7 +20,7 @@ use obleth_redis::SavedSetting;
 use obleth_store::CryptoError;
 
 use crate::ssrf::{SsrfPolicy, VERIFY_TEMPLATE_PLACEHOLDERS};
-use crate::{resync_resolvers, AdminError, AdminState, Result};
+use crate::{audit_actor, resync_resolvers, AdminError, AdminState, Result};
 
 #[utoipa::path(
     get, path = "/api/v1/backup/export", tag = "backup",
@@ -115,30 +117,16 @@ pub(crate) async fn restore_backup(
     // the individual forms enforce — before the first write.
     validate_backup_destinations(&state.ssrf, &body.data).await?;
 
-    let mut report = state.store.restore_backup_data(&body.data).await?;
-
     // A pepper mismatch can't be detected from the opaque hashes; surface it
     // as a warning so the operator knows restored keys may need rotation.
+    let mut warnings = Vec::new();
     if !body.data.api_keys.is_empty() && body.encryption.api_key_pepper_set != pepper_is_set() {
-        report.warnings.push(
+        warnings.push(
             "the backup and this instance differ on OBLETH_API_KEY_PEPPER; restored API keys \
              will not authenticate until the pepper matches or the keys are rotated"
                 .to_string(),
         );
     }
-
-    // Re-sync the Redis hot caches so the data plane sees the restored config
-    // without waiting for its periodic refresh: the same pass as
-    // POST /api/v1/resync, which also prunes entries the backup no longer has.
-    resync_resolvers(&state).await?;
-    // Alert settings and the global ceiling apply from memory: reload them
-    // here and tell the other replicas. Auto-router, boons and retention are
-    // picked up by the proxy's poll loop.
-    state.replica_settings().reload_all().await;
-    for which in [SavedSetting::Alerts, SavedSetting::Capacity] {
-        crate::publish_setting(&state, which).await;
-    }
-
     let mut detail = entity_counts(&body.data);
     if let Some(obj) = detail.as_object_mut() {
         obj.insert(
@@ -149,11 +137,30 @@ pub(crate) async fn restore_backup(
             "source_gateway_version".into(),
             serde_json::json!(body.gateway_version),
         );
-        obj.insert("warnings".into(), serde_json::json!(report.warnings));
+        obj.insert("warnings".into(), serde_json::json!(warnings));
     }
-    state
-        .audit(&headers, "restore_backup", "gateway", "backup", detail)
+    // The audit row commits with the restore.
+    let mut report = state
+        .store
+        .restore_backup_data(&body.data, &audit_actor(&headers), detail)
         .await?;
+    report.warnings.extend(warnings);
+
+    // Re-sync the Redis hot caches so the data plane sees the restored config
+    // without waiting for its periodic refresh: the same pass as
+    // POST /api/v1/resync, which also prunes entries the backup no longer has.
+    // The restore stands either way; a failure is reported for that retry.
+    if let Err(e) = resync_resolvers(&state).await {
+        tracing::warn!(error = %e, "a restored backup was saved but the resolver cache was not rebuilt");
+        report.cache_sync_error = Some(e.to_string());
+    }
+    // Alert settings and the global ceiling apply from memory: reload them
+    // here and tell the other replicas. Auto-router, boons and retention are
+    // picked up by the proxy's poll loop.
+    state.replica_settings().reload_all().await;
+    for which in [SavedSetting::Alerts, SavedSetting::Capacity] {
+        crate::publish_setting(&state, which).await;
+    }
 
     Ok(Json(report))
 }

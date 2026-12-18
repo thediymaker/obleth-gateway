@@ -47,6 +47,31 @@ fn audit_from_row(row: &PgRow) -> Result<AuditEntry> {
 }
 
 impl Store {
+    /// Same insert as [`Store::record_audit`], but runs inside the caller's
+    /// transaction so the audit row commits atomically with the mutation it
+    /// describes (or rolls back with it).
+    pub(crate) async fn record_audit_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        actor: &str,
+        action: &str,
+        entity_type: &str,
+        entity_id: &str,
+        detail: serde_json::Value,
+    ) -> Result<()> {
+        sqlx::query(
+            "insert into audit_log (actor, action, entity_type, entity_id, detail)
+             values ($1, $2, $3, $4, $5)",
+        )
+        .bind(actor)
+        .bind(action)
+        .bind(entity_type)
+        .bind(entity_id)
+        .bind(detail)
+        .execute(&mut **tx)
+        .await?;
+        Ok(())
+    }
+
     pub async fn record_audit(
         &self,
         actor: &str,

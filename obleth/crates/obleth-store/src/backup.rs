@@ -297,8 +297,15 @@ impl Store {
     /// key in foreign-key order, never delete. Plaintext secrets from a
     /// cipher-disabled exporter are encrypted with the local key on write;
     /// already-encrypted values are written verbatim (the caller has verified
-    /// the key matches via [`Store::verify_backup_key_check`]).
-    pub async fn restore_backup_data(&self, data: &BackupData) -> Result<RestoreReport> {
+    /// the key matches via [`Store::verify_backup_key_check`]). The
+    /// `restore_backup` audit row, by `actor` with `detail`, commits in the
+    /// same transaction: a restore that lands is always recorded.
+    pub async fn restore_backup_data(
+        &self,
+        data: &BackupData,
+        actor: &str,
+        detail: serde_json::Value,
+    ) -> Result<RestoreReport> {
         let mut tx = self.pool.begin().await?;
         let mut report = RestoreReport::default();
 
@@ -895,6 +902,15 @@ impl Store {
             tally(&mut report.recipes, &row)?;
         }
 
+        Self::record_audit_tx(
+            &mut tx,
+            actor,
+            "restore_backup",
+            "gateway",
+            "backup",
+            detail,
+        )
+        .await?;
         tx.commit().await?;
         Ok(report)
     }
@@ -1206,7 +1222,10 @@ mod tests {
             .await
             .expect("list")
             .is_empty());
-        let report = store.restore_backup_data(&data).await.expect("restore");
+        let report = store
+            .restore_backup_data(&data, "test", serde_json::json!({}))
+            .await
+            .expect("restore");
         assert_eq!(report.tenant_members.inserted, 1);
         assert_eq!(
             store.get_tenant(tenant.id).await.expect("tenant").kind,
@@ -1228,7 +1247,10 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].key.id, owned.key.id);
         // A second restore changes nothing and counts the row as updated.
-        let again = store.restore_backup_data(&data).await.expect("restore 2");
+        let again = store
+            .restore_backup_data(&data, "test", serde_json::json!({}))
+            .await
+            .expect("restore 2");
         assert_eq!(
             (again.tenant_members.inserted, again.tenant_members.updated),
             (0, 1)
@@ -1467,7 +1489,7 @@ mod tests {
             .expect("drift managed");
         store.delete_recipe(recipe.id).await.expect("delete recipe");
         let report = store
-            .restore_backup_data(&data)
+            .restore_backup_data(&data, "test", serde_json::json!({}))
             .await
             .expect("restore managed");
         assert!(report.managed_models.updated >= 1);
@@ -1601,7 +1623,10 @@ mod tests {
         .execute(&store.pool)
         .await
         .expect("drift end_user_fairshare");
-        let report = store.restore_backup_data(&data).await.expect("restore");
+        let report = store
+            .restore_backup_data(&data, "test", serde_json::json!({}))
+            .await
+            .expect("restore");
         assert!(report.tenants.updated >= 1);
         let restored_key = store.keys_by_ids(&[key.id]).await.expect("keys by id");
         assert!(
@@ -1677,7 +1702,10 @@ mod tests {
         // Delete the key, restore again: it comes back as an insert and the
         // original secret's hash resolves like before the deletion.
         store.delete_key(key.id).await.expect("delete key");
-        let report = store.restore_backup_data(&data).await.expect("restore 2");
+        let report = store
+            .restore_backup_data(&data, "test", serde_json::json!({}))
+            .await
+            .expect("restore 2");
         assert!(report.api_keys.inserted >= 1);
         let resolved = store
             .resolved_key_by_hash(&hash)
@@ -1744,7 +1772,10 @@ mod tests {
         // Restoring the export must succeed (not abort on the key_hash /
         // identity unique-index collision) and leave exactly one row for
         // this identity, matching the backup's original id.
-        let report = store.restore_backup_data(&data).await.expect("restore 3");
+        let report = store
+            .restore_backup_data(&data, "test", serde_json::json!({}))
+            .await
+            .expect("restore 3");
         assert!(report.api_keys.inserted >= 1);
 
         let keys = store.list_keys(Some(tenant.id)).await.expect("list keys");
