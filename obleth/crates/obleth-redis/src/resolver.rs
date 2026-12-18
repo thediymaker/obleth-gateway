@@ -1,18 +1,61 @@
 //! The resolver caches (`obleth:key3:*`, `obleth:model:*`, `obleth:mcp:*`) in
 //! bulk, and the invalidation messages that tell every gateway to drop its
 //! in-process copy of an entry.
+//!
+//! Two kinds of write reach these entries: an admin change, written as it is
+//! saved, and a refresh that copies a snapshot of Postgres over them. A
+//! refresh must never undo a change saved after its snapshot was read, so
+//! every admin write or delete stamps its entries with a new revision (a
+//! short-lived fence), and a refresh writes or deletes only entries no change
+//! has fenced since its [`Snapshot`].
+
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
 use super::{
-    RedisStore, Result, INVALIDATE_CHANNEL, KEY_PREFIX, LEGACY_KEY_PREFIXES, MCP_PREFIX,
-    MODEL_PREFIX,
+    resolved_delete_script, resolved_refresh_delete_script, resolved_refresh_script,
+    resolved_write_script, RedisError, RedisStore, Result, INVALIDATE_CHANNEL, KEY_PREFIX,
+    LEGACY_KEY_PREFIXES, MCP_PREFIX, MODEL_PREFIX,
 };
 
-/// Commands per pipelined round trip in a bulk write. The connection is
-/// shared with the request path, so a chunk is kept small enough not to hold
-/// request commands behind it for long.
+/// Entries per round trip in a bulk write. The connection is shared with the
+/// request path, so a chunk is kept small enough not to hold request commands
+/// behind it for long.
 const PIPELINE_CHUNK: usize = 200;
+
+/// Counts admin changes to the resolver caches: the revision a fence holds.
+const RESOLVER_REVISION_KEY: &str = "obleth:resolver_rev";
+/// The fence of one entry: `obleth:fence:` + the entry's Redis key.
+const FENCE_PREFIX: &str = "obleth:fence:";
+/// How long a fence holds. A refresh takes seconds; one whose snapshot is
+/// older than half this writes nothing, so a fence never expires under it.
+const FENCE_TTL: Duration = Duration::from_secs(600);
+
+/// Where admin changes stood when a refresh began reading Postgres. Taken
+/// before the read: a change saved after it fences its entries with a later
+/// revision, and the refresh leaves them alone.
+#[derive(Debug, Clone, Copy)]
+pub struct Snapshot {
+    revision: u64,
+    taken: Instant,
+}
+
+impl Snapshot {
+    fn current(&self) -> Result<u64> {
+        if self.taken.elapsed() > FENCE_TTL / 2 {
+            return Err(RedisError::Redis(redis::RedisError::from((
+                redis::ErrorKind::ClientError,
+                "resolver snapshot is too old to refresh from",
+            ))));
+        }
+        Ok(self.revision)
+    }
+}
+
+fn fence(key: &str) -> String {
+    format!("{FENCE_PREFIX}{key}")
+}
 
 /// One resolver namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,6 +84,10 @@ impl Resolver {
             Resolver::Models => Invalidation::Model(id.to_string()),
             Resolver::McpServers => Invalidation::Mcp(id.to_string()),
         }
+    }
+
+    fn redis_key(self, id: &str) -> String {
+        format!("{}{id}", self.prefix())
     }
 
     /// Every Redis key entry `id` may live under (an API key also under the
@@ -155,8 +202,9 @@ impl RedisStore {
         Ok(())
     }
 
-    /// Write many entries of one namespace, pipelined: a few round trips for
-    /// thousands of keys instead of one each.
+    /// Write many entries of one namespace as an admin change: a few round
+    /// trips for thousands of keys instead of one each, each entry fenced
+    /// against a refresh from an older snapshot.
     pub async fn put_resolved_bulk<T: Serialize>(
         &self,
         resolver: Resolver,
@@ -164,30 +212,109 @@ impl RedisStore {
     ) -> Result<()> {
         let mut conn = self.conn.clone();
         for chunk in entries.chunks(PIPELINE_CHUNK) {
-            let mut pipe = redis::pipe();
+            let mut invocation = resolved_write_script().prepare_invoke();
+            invocation
+                .key(RESOLVER_REVISION_KEY)
+                .arg(FENCE_TTL.as_millis() as u64);
             for (id, value) in chunk {
-                pipe.set(
-                    format!("{}{id}", resolver.prefix()),
-                    serde_json::to_string(value)?,
-                )
-                .ignore();
+                let key = resolver.redis_key(id);
+                invocation
+                    .key(fence(&key))
+                    .key(key)
+                    .arg(serde_json::to_string(value)?);
             }
-            let _: () = pipe.query_async(&mut conn).await?;
+            let _: u64 = invocation.invoke_async(&mut conn).await?;
         }
         Ok(())
     }
 
-    /// Delete many entries of one namespace, pipelined.
+    /// Delete many entries of one namespace as an admin change, fenced as
+    /// [`RedisStore::put_resolved_bulk`] fences a write.
     pub async fn delete_resolved_bulk(&self, resolver: Resolver, ids: &[String]) -> Result<()> {
         let mut conn = self.conn.clone();
+        let per_entry = resolver.redis_keys("").len();
         for chunk in ids.chunks(PIPELINE_CHUNK) {
-            let keys: Vec<String> = chunk
-                .iter()
-                .flat_map(|id| resolver.redis_keys(id))
-                .collect();
-            let _: () = redis::cmd("DEL").arg(keys).query_async(&mut conn).await?;
+            let mut invocation = resolved_delete_script().prepare_invoke();
+            invocation
+                .key(RESOLVER_REVISION_KEY)
+                .arg(FENCE_TTL.as_millis() as u64)
+                .arg(per_entry);
+            for id in chunk {
+                invocation.key(fence(&resolver.redis_key(id)));
+                for key in resolver.redis_keys(id) {
+                    invocation.key(key);
+                }
+            }
+            let _: u64 = invocation.invoke_async(&mut conn).await?;
         }
         Ok(())
+    }
+
+    /// A [`Snapshot`] for a refresh about to read Postgres.
+    pub async fn resolver_snapshot(&self) -> Result<Snapshot> {
+        let mut conn = self.conn.clone();
+        let revision: Option<u64> = redis::cmd("GET")
+            .arg(RESOLVER_REVISION_KEY)
+            .query_async(&mut conn)
+            .await?;
+        Ok(Snapshot {
+            revision: revision.unwrap_or(0),
+            taken: Instant::now(),
+        })
+    }
+
+    /// Write many entries of one namespace from `snapshot`: an entry an admin
+    /// change fenced after it keeps that change, and one already holding its
+    /// value is not written. Returns the ids written.
+    pub async fn refresh_resolved_bulk<T: Serialize>(
+        &self,
+        resolver: Resolver,
+        entries: &[(String, T)],
+        snapshot: &Snapshot,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.clone();
+        let mut written = Vec::new();
+        for chunk in entries.chunks(PIPELINE_CHUNK) {
+            let mut invocation = resolved_refresh_script().prepare_invoke();
+            invocation.arg(snapshot.current()?);
+            for (id, value) in chunk {
+                let key = resolver.redis_key(id);
+                invocation
+                    .key(fence(&key))
+                    .key(key)
+                    .arg(serde_json::to_string(value)?);
+            }
+            let at: Vec<usize> = invocation.invoke_async(&mut conn).await?;
+            written.extend(at.into_iter().map(|n| chunk[n - 1].0.clone()));
+        }
+        Ok(written)
+    }
+
+    /// Delete entries of one namespace that `snapshot` no longer lists, under
+    /// every key each may live at, except those an admin change fenced after
+    /// it. Returns the ids deleted.
+    pub async fn refresh_delete_resolved(
+        &self,
+        resolver: Resolver,
+        ids: &[String],
+        snapshot: &Snapshot,
+    ) -> Result<Vec<String>> {
+        let mut conn = self.conn.clone();
+        let mut deleted = Vec::new();
+        let per_entry = resolver.redis_keys("").len();
+        for chunk in ids.chunks(PIPELINE_CHUNK) {
+            let mut invocation = resolved_refresh_delete_script().prepare_invoke();
+            invocation.arg(snapshot.current()?).arg(per_entry);
+            for id in chunk {
+                invocation.key(fence(&resolver.redis_key(id)));
+                for key in resolver.redis_keys(id) {
+                    invocation.key(key);
+                }
+            }
+            let at: Vec<usize> = invocation.invoke_async(&mut conn).await?;
+            deleted.extend(at.into_iter().map(|n| chunk[n - 1].clone()));
+        }
+        Ok(deleted)
     }
 }
 
@@ -232,6 +359,141 @@ mod tests {
             vec!["obleth:key3:h", "obleth:key:h", "obleth:key2:h"]
         );
         assert_eq!(Resolver::Models.redis_keys("m"), vec!["obleth:model:m"]);
+    }
+
+    /// A refresh paused between reading Postgres and writing Redis keeps
+    /// an edit and a removal saved meanwhile, writes what nothing changed,
+    /// and skips a value Redis already holds; one from a later snapshot
+    /// writes again. Integration test; runs only when `OBLETH_TEST_REDIS_URL`
+    /// is set.
+    #[tokio::test]
+    async fn a_refresh_never_undoes_a_later_admin_change() {
+        use redis::AsyncCommands;
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let _serial = crate::test_util::RESOLVER_TEST_LOCK.lock().await;
+        let store = RedisStore::connect(&url).await.expect("connect");
+        let tag = uuid::Uuid::new_v4();
+        let [edited, removed, readded, untouched] =
+            ["edited", "removed", "readded", "untouched"].map(|n| format!("fence-{n}-{tag}"));
+        let old = serde_json::json!({ "v": "old" });
+        let new = serde_json::json!({ "v": "new" });
+        let entries =
+            |ids: &[&String], v: &serde_json::Value| -> Vec<(String, serde_json::Value)> {
+                ids.iter().map(|id| ((*id).clone(), v.clone())).collect()
+            };
+        store
+            .put_resolved_bulk(Resolver::Models, &entries(&[&edited, &removed], &old))
+            .await
+            .unwrap();
+
+        // The refresh reads Postgres (the old rows) after this...
+        let snapshot = store.resolver_snapshot().await.unwrap();
+        // ...and meanwhile an admin edits one entry, removes one, and adds
+        // one back that the old rows do not list.
+        store
+            .put_resolved_bulk(Resolver::Models, &entries(&[&edited, &readded], &new))
+            .await
+            .unwrap();
+        store
+            .delete_resolved_bulk(Resolver::Models, std::slice::from_ref(&removed))
+            .await
+            .unwrap();
+
+        let written = store
+            .refresh_resolved_bulk(
+                Resolver::Models,
+                &entries(&[&edited, &removed, &untouched], &old),
+                &snapshot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(written, vec![untouched.clone()]);
+        let deleted = store
+            .refresh_delete_resolved(Resolver::Models, std::slice::from_ref(&readded), &snapshot)
+            .await
+            .unwrap();
+        assert!(deleted.is_empty(), "{deleted:?}");
+
+        let mut conn = store.conn.clone();
+        let read = |id: &String| {
+            let mut conn = conn.clone();
+            let key = Resolver::Models.redis_key(id);
+            async move { conn.get::<_, Option<String>>(key).await.unwrap() }
+        };
+        assert_eq!(read(&edited).await.as_deref(), Some(r#"{"v":"new"}"#));
+        assert_eq!(read(&removed).await, None, "a removal is not brought back");
+        assert_eq!(read(&readded).await.as_deref(), Some(r#"{"v":"new"}"#));
+        assert_eq!(read(&untouched).await.as_deref(), Some(r#"{"v":"old"}"#));
+
+        // A refresh that read Postgres after the changes writes what differs.
+        let later = store.resolver_snapshot().await.unwrap();
+        let rows = [
+            (edited.clone(), old.clone()),
+            (untouched.clone(), old.clone()),
+        ];
+        let written = store
+            .refresh_resolved_bulk(Resolver::Models, &rows, &later)
+            .await
+            .unwrap();
+        assert_eq!(written, vec![edited.clone()]);
+
+        // A snapshot a fence may have outlived writes nothing.
+        let stale = Snapshot {
+            taken: Instant::now() - FENCE_TTL,
+            ..later
+        };
+        assert!(store
+            .refresh_resolved_bulk(Resolver::Models, &rows, &stale)
+            .await
+            .is_err());
+
+        let ids = [edited, removed, readded, untouched];
+        let mut keys: Vec<String> = ids
+            .iter()
+            .map(|id| Resolver::Models.redis_key(id))
+            .collect();
+        keys.extend(ids.iter().map(|id| fence(&Resolver::Models.redis_key(id))));
+        let _: () = conn.del(keys).await.unwrap();
+    }
+
+    /// A key the snapshot no longer lists is deleted under the namespaces of
+    /// older releases too, as a revoke deletes it. Integration test; runs
+    /// only when `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn a_refresh_deletes_a_stale_key_under_every_namespace() {
+        use redis::AsyncCommands;
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let _serial = crate::test_util::RESOLVER_TEST_LOCK.lock().await;
+        let store = RedisStore::connect(&url).await.expect("connect");
+        let mut conn = store.conn.clone();
+        let [current, legacy_only] =
+            ["current", "legacy"].map(|n| format!("stale-{n}-{}", uuid::Uuid::new_v4()));
+        let keys: Vec<String> = Resolver::Keys
+            .redis_keys(&current)
+            .into_iter()
+            .chain(Resolver::Keys.redis_keys(&legacy_only).into_iter().skip(1))
+            .collect();
+        for key in &keys {
+            let _: () = conn.set(key, "{}").await.unwrap();
+        }
+        let snapshot = store.resolver_snapshot().await.unwrap();
+        let deleted = store
+            .refresh_delete_resolved(
+                Resolver::Keys,
+                &[current.clone(), legacy_only.clone()],
+                &snapshot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, [current, legacy_only]);
+        let left: usize = conn.exists(&keys).await.unwrap();
+        assert_eq!(left, 0);
     }
 
     /// 10,000 keys go in and out in chunks of [`PIPELINE_CHUNK`] commands,

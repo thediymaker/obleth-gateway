@@ -245,6 +245,90 @@ describe("the request log", () => {
   });
 });
 
+describe("paging back through a busy log", () => {
+  // A feed of numbered requests, newest first, read the way the gateway reads
+  // it: within the window, strictly older than the (time, id) cursor.
+  let feed: UsageLogEntry[];
+  let failNext = false;
+  const id = (n: number) => `r${String(n).padStart(4, "0")}`;
+  const add = (from: number, to: number, ts: (n: number) => number) => {
+    for (let n = from; n <= to; n++) feed.push(entry({ request_id: id(n), model: id(n), ts_ms: ts(n) }));
+  };
+  const pages = () => calls.filter((c) => c.startsWith("/api/live/usage/logs?") && c.includes("before_ms="));
+  const shown = () => [...host.querySelectorAll("tbody tr")].map((tr) => tr.textContent);
+  const button = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === label);
+  const click = async (label: string) => {
+    await act(async () => button(label)!.click());
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+  };
+
+  beforeEach(() => {
+    feed = [];
+    failNext = false;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      calls.push(url);
+      const q = new URL(url, "http://x").searchParams;
+      if (url.includes("/histogram")) return { ok: true, json: async () => ({ bucket_ms: 60_000, buckets: [] }) } as unknown as Response;
+      if (url.includes("/facets")) return { ok: true, json: async () => ({ status_codes: [], models: [], tenants: [], keys: [], request_types: [], error_classes: [], failures: [] }) } as unknown as Response;
+      if (q.has("before_ms") && failNext) {
+        failNext = false;
+        return { ok: false, status: 503, json: async () => ({}) } as unknown as Response;
+      }
+      const until = Number(q.get("until_ms") ?? Infinity);
+      const before = q.has("before_ms") ? [Number(q.get("before_ms")), q.get("before_request_id")!] as const : null;
+      const page = feed
+        .filter((r) => r.ts_ms <= until && (!before || r.ts_ms < before[0] || (r.ts_ms === before[0] && r.request_id < before[1])))
+        .sort((a, b) => b.ts_ms - a.ts_ms || (a.request_id < b.request_id ? 1 : -1))
+        .slice(0, Number(q.get("limit") ?? 50));
+      return { ok: true, json: async () => page } as unknown as Response;
+    }));
+  });
+
+  // Each row's model names its request, so the list can be read back in order.
+  const ids = () => [...host.querySelectorAll("tbody tr td:nth-child(3) span:first-child")].map((s) => s.textContent);
+
+  it("continues from the rows on screen when newer requests arrive before paging", async () => {
+    const base = Date.now() - 600_000;
+    add(0, 119, (n) => base + n * 1_000);
+    await render();
+    expect(shown()).toHaveLength(50);
+    // Three requests arrive after the last poll, then the list pages back.
+    add(120, 122, (n) => Date.now() - 1_000 + n - 120);
+    await click("Load older");
+    expect(button("Paused")).toBeDefined();
+    const got = ids();
+    expect(got).toEqual(Array.from({ length: 100 }, (_, i) => id(119 - i)));
+    expect(new Set(got).size).toBe(100);
+  });
+
+  it("keeps its place after a failed page and tries again from it", async () => {
+    const base = Date.now() - 600_000;
+    add(0, 119, (n) => base + n * 1_000);
+    await render();
+    failNext = true;
+    await click("Load older");
+    expect(host.textContent).toContain("Couldn't load older requests.");
+    expect(shown()).toHaveLength(50);
+    await click("Try again");
+    expect(host.textContent).not.toContain("Couldn't load older requests.");
+    expect(ids()).toEqual(Array.from({ length: 100 }, (_, i) => id(119 - i)));
+    const [failed, retried] = pages();
+    expect(retried).toBe(failed);
+  });
+
+  it("stops at an empty page", async () => {
+    const base = Date.now() - 600_000;
+    add(0, 99, (n) => base + n * 1_000);
+    await render();
+    await click("Load older");
+    expect(shown()).toHaveLength(100);
+    expect(button("Load older")).toBeDefined();
+    await click("Load older");
+    expect(shown()).toHaveLength(100);
+    expect(button("That's all")!.disabled).toBe(true);
+  });
+});
+
 describe("when the gateway can't be read", () => {
   it("says so in the header, the breakdown and the list, instead of 0 requests", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status: 502, json: async () => ({}) }) as Response));

@@ -27,6 +27,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
 });
 
 const show = () => act(async () => root.render(<AppShell username="ada@example.org" version="1"><p>page</p></AppShell>));
@@ -68,4 +69,17 @@ it("still opens the next page at the top after going back within one page", asyn
   nav.path = "/models/glm";
   await show();
   expect(scrolled).toHaveBeenCalledWith({ top: 0 });
+});
+
+it("works without browser storage: reading is refused and writing is over quota", async () => {
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("denied", "SecurityError"); });
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+  await show();
+  expect(host.textContent).toContain("page");
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse sidebar"]')!.click());
+  expect(host.querySelector('button[aria-label="Expand sidebar"]')).not.toBeNull();
+  nav.path = "/models/glm";
+  await show();
+  expect(host.textContent).toContain("page");
+  expect(host.querySelector('button[aria-label="Expand sidebar"]')).not.toBeNull();
 });

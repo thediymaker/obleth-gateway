@@ -130,6 +130,27 @@ impl Candidate {
     }
 }
 
+/// How full `c` is: the requests holding or waiting for its slots over its
+/// cap (the model's `max_in_flight`, else the router's soft cap). Above 1
+/// while requests queue for it.
+pub fn load_ratio(
+    c: &Candidate,
+    busyness: &HashMap<String, usize>,
+    weights: &RouterWeights,
+) -> f64 {
+    let load = busyness.get(&c.model.model_name).copied().unwrap_or(0) as f64;
+    let cap = match c.model.max_in_flight {
+        Some(cap) if cap > 0 => cap as f64,
+        _ => weights.soft_cap,
+    };
+    load / cap
+}
+
+/// Whether `c` can take another request without it waiting.
+pub fn has_room(c: &Candidate, busyness: &HashMap<String, usize>, weights: &RouterWeights) -> bool {
+    load_ratio(c, busyness, weights) < 1.0
+}
+
 /// The tags the classifier is offered for an `auto` request: every tag a
 /// candidate the caller may use carries, once each, sorted. The candidates
 /// come from a query with no order, and the classifier's cache key hashes the
@@ -686,21 +707,13 @@ fn evaluate<'a>(
     // next one up: load spills upward, never down. When no tier has room,
     // every survivor competes as before.
     let eligible: Vec<&Candidate> = if weights.right_size && weights.difficulty_enabled {
-        let has_room = |c: &Candidate| {
-            let in_flight = busyness.get(&c.model.model_name).copied().unwrap_or(0) as f64;
-            let cap = match c.model.max_in_flight {
-                Some(cap) if cap > 0 => cap as f64,
-                _ => weights.soft_cap,
-            };
-            in_flight < cap
-        };
         let mut tiers: Vec<u8> = eligible.iter().map(|c| c.strength(&tier_domains)).collect();
         tiers.sort_unstable();
         tiers.dedup();
         let target = tiers.into_iter().find(|tier| {
             eligible
                 .iter()
-                .any(|c| c.strength(&tier_domains) == *tier && has_room(c))
+                .any(|c| c.strength(&tier_domains) == *tier && has_room(c, busyness, weights))
         });
         match target {
             Some(target) => {
@@ -748,12 +761,10 @@ fn evaluate<'a>(
 
     let mut scored: Vec<ScoredRef<'a>> = Vec::with_capacity(eligible.len());
     for (cand, cost) in eligible.iter().zip(costs.iter()) {
-        let in_flight = busyness.get(&cand.model.model_name).copied().unwrap_or(0) as f64;
-        let cap = match cand.model.max_in_flight {
-            Some(cap) if cap > 0 => cap as f64,
-            _ => weights.soft_cap,
-        };
-        let spare = (1.0 - (in_flight / cap)).clamp(0.0, 1.0);
+        // Below zero once requests queue for a model, down to -1 for a queue
+        // as long as its cap: among models that are all full, the shortest
+        // queue wins.
+        let spare = (1.0 - load_ratio(cand, busyness, weights)).clamp(-1.0, 1.0);
 
         // Cheaper is better; if all costs are equal everyone scores 1.0.
         let cost_score = if cost_span > f64::EPSILON {
@@ -779,8 +790,14 @@ fn evaluate<'a>(
             )
         };
         // Operator thumb on the scale. Clamped so a typo cannot zero out or
-        // explode a model's chances.
+        // explode a model's chances. A score below zero (a model with a
+        // queue) is divided by it, so a higher bias always raises the score.
         let bias = cand.model.route_bias.clamp(0.1, 3.0);
+        let score = if score < 0.0 {
+            score / bias
+        } else {
+            score * bias
+        };
         scored.push(ScoredRef {
             cand,
             // Narration only — no stage reads it. Skipped on the serving path.
@@ -794,7 +811,7 @@ fn evaluate<'a>(
             est_cost: *cost,
             tag_score,
             bias,
-            score: score * bias,
+            score,
         });
     }
 
@@ -2246,6 +2263,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen.model_name, "b");
+    }
+
+    #[test]
+    fn among_full_models_the_shortest_queue_wins() {
+        // Equal in every other way, both at their cap: the one with fewer
+        // requests waiting for it is the better pick, even though the other
+        // is cheaper.
+        let mut cheap = model("cheap");
+        cheap.max_in_flight = Some(4);
+        cheap.input_cost_per_token = 0.1;
+        cheap.output_cost_per_token = 0.1;
+        let mut dear = model("dear");
+        dear.max_in_flight = Some(4);
+        dear.input_cost_per_token = 0.2;
+        dear.output_cost_per_token = 0.2;
+        let candidates = vec![healthy(cheap), healthy(dear)];
+        let busyness: HashMap<String, usize> =
+            [("cheap".to_string(), 4 + 6), ("dear".to_string(), 4 + 1)].into();
+        let chosen = select_model(
+            &candidates,
+            &RequestFeatures::default(),
+            &busyness,
+            &HashMap::new(),
+            None,
+            &[],
+            BoonGrants::default(),
+            &RouterWeights::default(),
+            0.0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(chosen.model_name, "dear");
+    }
+
+    #[test]
+    fn a_higher_bias_still_favours_a_model_among_queued_ones() {
+        // Both have the same queue, so both score below zero; the one the
+        // operator favours must still win.
+        let mut plain = model("alpha");
+        plain.max_in_flight = Some(4);
+        let mut favoured = model("beta");
+        favoured.max_in_flight = Some(4);
+        favoured.route_bias = 2.0;
+        let candidates = vec![healthy(plain), healthy(favoured)];
+        let busyness: HashMap<String, usize> =
+            [("alpha".to_string(), 8), ("beta".to_string(), 8)].into();
+        let weights = RouterWeights {
+            cost: 0.0,
+            ..RouterWeights::default()
+        };
+        let chosen = select_model(
+            &candidates,
+            &RequestFeatures::default(),
+            &busyness,
+            &HashMap::new(),
+            None,
+            &[],
+            BoonGrants::default(),
+            &weights,
+            0.0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(chosen.model_name, "beta");
+    }
+
+    #[test]
+    fn a_model_has_room_until_its_cap_is_taken() {
+        let mut m = model("m");
+        m.max_in_flight = Some(2);
+        let c = healthy(m);
+        let weights = RouterWeights::default();
+        let load = |n: usize| -> HashMap<String, usize> { [("m".to_string(), n)].into() };
+        assert!(has_room(&c, &load(0), &weights));
+        assert!(has_room(&c, &load(1), &weights));
+        assert!(!has_room(&c, &load(2), &weights));
+        assert!(!has_room(&c, &load(5), &weights));
     }
 
     #[test]

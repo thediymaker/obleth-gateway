@@ -40,6 +40,33 @@ def test_health_ok(client):
     assert body["model"] == "compressor"
 
 
+def test_ready_with_a_model(client):
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    assert resp.json()["status"] == "ok"
+    assert resp.json()["error"] is None
+
+
+def test_without_a_model_the_pod_is_alive_but_not_ready(client, monkeypatch):
+    import app as app_module
+
+    monkeypatch.setattr(app_module, "scorer", None)
+    monkeypatch.setattr(app_module, "load_error", "model.onnx missing")
+
+    live = client.get("/health")
+    assert live.status_code == 200, "liveness does not restart a pod for a missing model"
+    assert live.json()["status"] == "error"
+
+    ready = client.get("/ready")
+    assert ready.status_code == 503
+    assert ready.json()["status"] == "error"
+    assert ready.json()["error"] == "model not loaded: model.onnx missing"
+
+    scored = client.post("/score", json={"segments": [{"sentences": ["a"]}]})
+    assert scored.status_code == 503
+    assert scored.json()["detail"] == "model not loaded", "not the full-queue answer"
+
+
 def test_score_aligned(client):
     payload = {
         "segments": [

@@ -1443,6 +1443,144 @@ async fn unrouted_requests_share_one_pool() {
     drop((a.permit, b.permit, routed.permit));
 }
 
+#[tokio::test]
+async fn a_model_load_counts_the_requests_waiting_for_it() {
+    let fs = FairShare::start(
+        Arc::new(StaticCapacity::new(8)),
+        FairshareAlgorithm::Weighted,
+        4,
+    );
+    let t = Uuid::new_v4();
+    let capped = || {
+        let mut req = AdmitRequest::new(t, "m", 1);
+        req.model_max_in_flight = Some(1);
+        req
+    };
+    let first = fs.admit(capped()).await.unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let fs = fs.clone();
+            let req = capped();
+            tokio::spawn(async move { fs.admit(req).await })
+        })
+        .collect();
+    wait_for_snapshot(&fs, "two requests queued", |s| s.global_queued == 2).await;
+    assert_eq!(fs.model_load().get("m").copied(), Some(3));
+
+    // A queued request taking the freed slot leaves the load where it was.
+    drop(first.permit);
+    wait_for_snapshot(&fs, "one request queued", |s| s.global_queued == 1).await;
+    assert_eq!(fs.model_load().get("m").copied(), Some(2));
+
+    for w in waiting {
+        w.abort();
+    }
+}
+
+/// Waiters who gave up stop counting as soon as the slot they waited for
+/// frees, without waiting for housekeeping.
+#[tokio::test]
+async fn a_model_load_drops_waiters_who_gave_up() {
+    let fs = FairShare::start(
+        Arc::new(StaticCapacity::new(8)),
+        FairshareAlgorithm::Weighted,
+        4,
+    );
+    let t = Uuid::new_v4();
+    let capped = || {
+        let mut req = AdmitRequest::new(t, "m", 1);
+        req.model_max_in_flight = Some(1);
+        req
+    };
+    let first = fs.admit(capped()).await.unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let fs = fs.clone();
+            let req = capped();
+            tokio::spawn(async move { fs.admit(req).await })
+        })
+        .collect();
+    wait_for_snapshot(&fs, "two requests queued", |s| s.global_queued == 2).await;
+    for w in waiting {
+        w.abort();
+        let _ = w.await;
+    }
+    drop(first.permit);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while fs.model_load().contains_key("m") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "load still counts waiters who gave up: {:?}",
+            fs.model_load()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A full model publishes what an arrival should expect to wait, from how
+/// long its requests have been holding their places, once five have finished.
+/// The checks are on what the estimate is made of, not on the clock: each hold
+/// lasts at least its sleep, and every waiting key adds one more hold.
+#[tokio::test]
+async fn a_full_model_says_how_long_an_arrival_is_expected_to_wait() {
+    const HOLD: Duration = Duration::from_millis(40);
+    let fs = FairShare::start(
+        Arc::new(StaticCapacity::new(8)),
+        FairshareAlgorithm::Weighted,
+        4,
+    );
+    let t = Uuid::new_v4();
+    let [a, b, c] = [0; 3].map(|_| Uuid::new_v4());
+    let capped = |key: Uuid| {
+        let mut req = AdmitRequest::new(t, "m", 1);
+        req.model_max_in_flight = Some(1);
+        req.key = key;
+        req
+    };
+    // Nothing waits, and nothing has finished: no estimate.
+    assert_eq!(fs.model_wait("m"), None);
+    // Four requests each hold the one place for at least `HOLD`.
+    for _ in 0..4 {
+        let held = fs.admit(capped(a)).await.unwrap();
+        tokio::time::sleep(HOLD).await;
+        drop(held.permit);
+    }
+    wait_for_snapshot(&fs, "the place is free", |s| s.global_in_flight == 0).await;
+    assert_eq!(fs.model_wait("m"), None, "a model with room has no wait");
+    // Full, but only four have finished: too few to say.
+    let fifth = fs.admit(capped(a)).await.unwrap();
+    wait_for_snapshot(&fs, "the place is taken", |s| s.global_in_flight == 1).await;
+    assert_eq!(fs.model_wait("m"), None, "four holds are too few");
+    tokio::time::sleep(HOLD).await;
+    drop(fifth.permit);
+    wait_for_snapshot(&fs, "the place is free", |s| s.global_in_flight == 0).await;
+    // Full with nobody waiting yet: an arrival waits one mean hold.
+    let first = fs.admit(capped(a)).await.unwrap();
+    wait_for_snapshot(&fs, "the place is taken", |s| s.global_in_flight == 1).await;
+    let alone = fs.model_wait("m").expect("a full model after five holds");
+    assert!(alone >= HOLD, "{alone:?}");
+    // With two keys waiting: a turn for each of them first, so three.
+    let waiting: Vec<_> = [b, c]
+        .into_iter()
+        .map(|key| {
+            let fs = fs.clone();
+            let req = capped(key);
+            tokio::spawn(async move { fs.admit(req).await })
+        })
+        .collect();
+    wait_for_snapshot(&fs, "two requests queued", |s| s.global_queued == 2).await;
+    let behind_two = fs.model_wait("m").expect("a full model with a queue");
+    let apart = behind_two.abs_diff(alone * 3);
+    assert!(
+        apart < Duration::from_micros(10),
+        "{behind_two:?} is not three of {alone:?}"
+    );
+    for w in waiting {
+        w.abort();
+    }
+    drop(first.permit);
+}
+
 /// Poll snapshots until `done` holds, without sending any `Sample`: the
 /// scheduler's own housekeeping timer must do the work.
 async fn wait_for_snapshot(

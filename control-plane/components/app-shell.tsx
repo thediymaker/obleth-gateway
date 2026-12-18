@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { authClient } from "@/lib/auth/client";
-import { useEffect, useMemo, useRef, useState, type UIEvent } from "react";
+import { useEffect, useMemo, useRef, type UIEvent } from "react";
 import {
   BookOpen,
   Rocket,
@@ -27,6 +27,7 @@ import {
   Users,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import { useSidebarCollapsed } from "@/lib/browser-storage";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { OblethLogo } from "@/components/obleth-logo";
@@ -126,8 +127,7 @@ export function AppShell({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const [collapsed, setCollapsed] = useState(false);
-  const [hydrated, setHydrated] = useState(false);
+  const [sidebarCollapsed, toggleSidebar] = useSidebarCollapsed(SIDEBAR_STORAGE_KEY);
   const main = useRef<HTMLElement>(null);
   const shownPath = useRef(pathname);
   const poppedTo = useRef<string | null>(null);
@@ -155,24 +155,6 @@ export function AppShell({
     if (shownPath.current === pathname) leftAt.current.set(pathname, e.currentTarget.scrollTop);
   };
 
-  useEffect(() => {
-    const stored = localStorage.getItem(SIDEBAR_STORAGE_KEY);
-    if (stored !== null) {
-      setCollapsed(stored === "true");
-    } else {
-      setCollapsed(window.matchMedia("(max-width: 767px)").matches);
-    }
-    setHydrated(true);
-  }, []);
-
-  function toggleSidebar() {
-    setCollapsed((prev) => {
-      const next = !prev;
-      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
-      return next;
-    });
-  }
-
   async function logout() {
     await authClient.signOut();
     router.push("/login");
@@ -185,7 +167,6 @@ export function AppShell({
   }, [pathname]);
 
   const initials = userInitials(username);
-  const sidebarCollapsed = hydrated && collapsed;
 
   return (
     <TooltipProvider delayDuration={300}>

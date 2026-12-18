@@ -336,10 +336,16 @@ pub fn render_summary(summary: &Summary, ui_base: &str) -> String {
     } else {
         String::new()
     };
+    // Answers that came with a 200 but broke off or carried an error.
+    let incomplete = if summary.incomplete > 0 {
+        format!(", {} incomplete", summary.incomplete)
+    } else {
+        String::new()
+    };
     format!(
         "verdict: {verdict}\n\
          requests: {} ok / {} attempts  ({:.0} req/s)\n\
-         errors: {} ({:.2}%)   429: {}\n\
+         errors: {} ({:.2}%{incomplete})   429: {}\n\
          ttfb ms:  p50={} p90={} p99={}\n\
          total ms: p50={} p99={}\n\
          tokens: in {} out {}{est}\n\
@@ -380,6 +386,7 @@ mod tests {
             out_tokens: 7,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 0.05);
         let out = render_summary(&sum, "http://localhost:3000");
@@ -433,6 +440,7 @@ mod tests {
             out_tokens: 20,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(2.0, 0.05);
         let out = render_summary(&sum, "http://localhost:3000");
@@ -746,6 +754,7 @@ mod tests {
             out_tokens: 0,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 0.05);
         let out = render_summary(&sum, "http://localhost:3000");

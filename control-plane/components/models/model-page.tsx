@@ -21,6 +21,7 @@ import type { BoonBlockers } from "@/lib/boon-availability";
 import { deploymentHref } from "@/lib/deployments-model";
 import { awaitingFirstPass, contextLabel, lifecycleLabel, lifecycleStatus, MODEL_TYPE_NAMES, type ModelOverviewData, modelStatus, reasoningNavCount, RUNS_LABELS, runsOn, searchSettings, SECTION_LABEL, type SettingEntry, type SettingsSectionId, STATUS_LABELS } from "@/lib/models-model";
 import type { CapacityDiscoveryView, McpServer, ModelEndpoint, ModelHealthCheck, ModelHealthDetail, ModelHealthSummary, ModelRoute, UsageLogFacet } from "@/lib/obleth";
+import { modelHealthDetailKey, refreshModelHealth } from "@/lib/live-queries";
 import { cn, getJson } from "@/lib/utils";
 import { ReadNotice } from "@/components/ui/read-state";
 import { Pill } from "@/components/ui/pill";
@@ -178,7 +179,7 @@ export function ModelPage({
   const [active, setActive] = useState<NavId>("overview");
 
   const detailQuery = useQuery({
-    queryKey: ["model-health-detail", model.id],
+    queryKey: modelHealthDetailKey(model.id),
     queryFn: () => getJson<ModelHealthDetail>(`/api/live/models/${model.id}/health`),
     refetchInterval: 20_000,
   });
@@ -207,7 +208,7 @@ export function ModelPage({
   const textual = chat || model.model_type === "embedding";
 
   const refreshHealth = useCallback(async () => {
-    await queryClient.invalidateQueries({ queryKey: ["model-health-detail", model.id] });
+    await refreshModelHealth(queryClient, [model.id]);
     router.refresh();
   }, [queryClient, model.id, router]);
 

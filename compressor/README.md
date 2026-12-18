@@ -72,16 +72,23 @@ Response: one `scores` array per segment, same length, index-aligned:
 - Empty `segments: []` gives `{"results": []}`.
 - A segment with `sentences: []` gives `scores: []`.
 - Scores are floats in `[0, 1]`.
-- `503`: the queue is full. `504`: the timeout passed.
+- `503` with `{"detail": "busy"}`: the queue is full. `504`: the timeout
+  passed. The gateway records both as `busy`.
+- `503` with `{"detail": "model not loaded"}`: the model could not be loaded.
+  The gateway records it as an `error` and logs it.
 
-### `GET /health`
+### `GET /health` and `GET /ready`
 
 ```json
-{"status": "ok", "model": "chopratejas/kompress-v2-base", "revision": "<git-sha>"}
+{"status": "ok", "model": "chopratejas/kompress-v2-base", "revision": "<git-sha>", "error": null}
 ```
 
-`revision` is the Hub commit written to `revision.txt` at build time, or
-`"unknown"`.
+Without a model, `status` is `"error"` and `error` says why. `/health` (the
+liveness probe) answers `200` either way; `/ready` (the readiness probe)
+answers `503` until the model is loaded, so a pod without one gets no traffic.
+
+`revision` is the Hub commit the build fetched the model from, written to
+`revision.txt`; `"unknown"` only when there is no model.
 
 ## Environment variables
 
@@ -107,6 +114,7 @@ only that directory.
 |-----------|---------|-------------|
 | `COMPRESSOR_SOURCE` | `onnx` | `onnx` downloads a pre-built file; `export` exports a token-classification model with torch (for example LLMLingua-2) |
 | `MODEL_ID` | `chopratejas/kompress-v2-base` | Hub repo |
+| `MODEL_REVISION` | a pinned commit of the default repo | Commit, branch or tag of `MODEL_ID`; set it whenever you change `MODEL_ID`. The build resolves it to one commit, fetches every file from it and fails if it cannot |
 | `ONNX_FILE` | `onnx/kompress-fp32.onnx` | File to download when the source is `onnx` |
 
 ```sh

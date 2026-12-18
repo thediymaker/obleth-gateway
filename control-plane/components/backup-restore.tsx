@@ -151,6 +151,11 @@ export function BackupRestore() {
                 );
               })}
             </ul>
+            {report.cache_sync_error ? (
+              <p className="font-medium">
+                The gateways&apos; cache wasn&apos;t rebuilt, so they may keep the old settings until it is: use Reconcile cache under Settings, Data and backups. ({report.cache_sync_error})
+              </p>
+            ) : null}
             {report.warnings?.length ? (
               <ul className="space-y-1 font-medium">
                 {report.warnings.map((w) => (

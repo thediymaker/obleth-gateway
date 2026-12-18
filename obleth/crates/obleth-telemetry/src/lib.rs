@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clickhouse::{Client, Row};
 use obleth_config::{KeyRejection, KeyRejectionReason, UsageRecord};
@@ -26,23 +26,21 @@ const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 /// client has no connect timeout, and a blackholed host would otherwise hang
 /// boot (or the flusher) for the OS TCP timeout.
 const SCHEMA_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// `usage_meta` key recording that `usage_daily` has been seeded from history.
-const BACKFILL_MARKER: &str = "backfilled_v1";
-/// `usage_meta` key under which booting replicas elect one backfiller.
-const BACKFILL_CLAIM: &str = "backfill_claim_v1";
-/// `usage_meta` key recording that `usage_daily` rows written before it
-/// counted platform failures have been given their count.
-const PLATFORM_ERRORS_MARKER: &str = "platform_errors_v1";
-/// `usage_meta` key under which booting replicas elect who adds that count.
-const PLATFORM_ERRORS_CLAIM: &str = "platform_errors_claim_v1";
+/// `usage_meta` key recording that `usage_daily` has been reconciled with the
+/// raw ledger; `{ROLLUP_RECONCILED}_{YYYYMM}` records each month done.
+const ROLLUP_RECONCILED: &str = "rollup_reconciled_v1";
+/// `usage_meta` key under which replicas elect the one that reconciles.
+const ROLLUP_RECONCILE_CLAIM: &str = "rollup_reconcile_claim_v1";
 /// How long a claimant waits for concurrent claims to become visible.
-const BACKFILL_CLAIM_SETTLE: Duration = Duration::from_secs(2);
-/// Upper bound on `TelemetrySink::shutdown` draining both flushers.
+const CLAIM_SETTLE: Duration = Duration::from_secs(2);
+/// A claim not renewed for this long belongs to a replica that stopped.
+const CLAIM_LEASE: Duration = Duration::from_secs(300);
+/// Upper bound on `TelemetrySink::shutdown` draining both flushers and
+/// replaying what the WAL holds.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
-/// A failing schema setup retries on every flush tick (~1s); cap how often
-/// that repeats as a `warn!` so a down/misconfigured ClickHouse doesn't spam
-/// the log, while still keeping it visible at the default log level (before
-/// this it was `debug!`, which production never shows).
+/// A failing schema setup retries with backoff; cap how often that repeats
+/// as a `warn!` so a down/misconfigured ClickHouse doesn't spam the log,
+/// while still keeping it visible at the default log level.
 const SCHEMA_WARN_INTERVAL: Duration = Duration::from_secs(60);
 /// Consecutive schema-setup failures after which we escalate once to
 /// `error!`. Failing this persistently is much more likely a configuration
@@ -103,6 +101,7 @@ struct UsageRow<'a> {
     cached_input_tokens: u32,
     estimated_tokens: u32,
     queue_wait_ms: u32,
+    wait_estimate_ms: u32,
     ttft_ms: u32,
     total_ms: u32,
     status_code: u16,
@@ -148,6 +147,7 @@ impl<'a> From<&'a UsageRecord> for UsageRow<'a> {
             cached_input_tokens: r.cached_input_tokens,
             estimated_tokens: r.estimated_tokens,
             queue_wait_ms: r.queue_wait_ms,
+            wait_estimate_ms: r.wait_estimate_ms,
             ttft_ms: r.ttft_ms,
             total_ms: r.total_ms,
             status_code: r.status_code,
@@ -296,6 +296,9 @@ pub struct TelemetryStats {
     usage_spilled: AtomicU64,
     spans_dropped: AtomicU64,
     rejections_dropped: AtomicU64,
+    /// Unix milliseconds at which the oldest spill still waiting for replay
+    /// was written; 0 when nothing waits.
+    oldest_spill_ms: AtomicU64,
 }
 
 impl TelemetryStats {
@@ -327,6 +330,26 @@ impl TelemetryStats {
         self.cell(stream, outcome).load(Ordering::Relaxed)
     }
 
+    /// How long the oldest spill still waiting for replay has waited, as of
+    /// the flusher's last look (about once a second); zero when none waits.
+    pub fn oldest_spill_age(&self) -> Duration {
+        match self.oldest_spill_ms.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            ms => SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(Duration::from_millis(ms)),
+        }
+    }
+
+    fn set_oldest_spill(&self, written: Option<SystemTime>) {
+        let ms = written.map_or(0, |at| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(1, |since| (since.as_millis() as u64).max(1))
+        });
+        self.oldest_spill_ms.store(ms, Ordering::Relaxed);
+    }
+
     /// Every ledger cell with its running total, for export as a counter.
     pub fn losses(&self) -> impl Iterator<Item = (Stream, Outcome, u64)> + '_ {
         Self::LOSSES
@@ -353,12 +376,14 @@ pub struct TelemetrySink {
 }
 
 impl TelemetrySink {
-    /// Connect, ensure schema exists, and spawn the background flusher.
+    /// Spawn the background flushers and the schema setup, without waiting
+    /// for ClickHouse.
     ///
-    /// An unreachable ClickHouse does not fail start: the sink comes up in
-    /// spill mode (usage goes to the WAL, spans are dropped) and the flusher
-    /// retries schema setup with backoff before its first insert. Only an
-    /// invalid database name is an error.
+    /// The sink starts in spill mode (usage goes to the WAL, spans are
+    /// dropped) while a background task applies the schema, retrying with
+    /// backoff for as long as ClickHouse is unreachable or the setup fails.
+    /// Once it succeeds rows are inserted directly and the spill replays.
+    /// Only an invalid database name is an error.
     ///
     /// Rows are inserted every `flush_interval`, or sooner once `BATCH_MAX`
     /// are buffered. A failed insert always spills to the WAL:
@@ -379,38 +404,40 @@ impl TelemetrySink {
         if !password.is_empty() {
             schema_client = schema_client.with_password(password);
         }
-        let schema_ready = match apply_schema(&schema_client, database).await {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "clickhouse unavailable at boot; spilling usage to the WAL and retrying schema setup"
-                );
-                false
-            }
-        };
-        let schema_ready = Arc::new(AtomicBool::new(schema_ready));
+        let schema_ready = Arc::new(AtomicBool::new(false));
+        let setup = SchemaSetup::new(schema_client.clone(), database, &schema_ready, wal_path);
         // The schema client stays database-less: a `database` URL parameter
         // naming a database that does not exist yet fails every statement,
         // including the `CREATE DATABASE` that would fix it.
-        let client = schema_client.clone().with_database(database);
+        Ok(Self::spawn(
+            schema_client.with_database(database),
+            schema_ready,
+            wal_path,
+            flush_interval,
+            setup.run(),
+        ))
+    }
 
+    /// Spawn the flushers, and `setup`, which sets `schema_ready` once the
+    /// schema is applied.
+    fn spawn(
+        client: Client,
+        schema_ready: Arc<AtomicBool>,
+        wal_path: &str,
+        flush_interval: Duration,
+        setup: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel(10_000);
         let (tx_spans, rx_spans) = mpsc::channel::<SpanRecord>(10_000);
         let stats = Arc::new(TelemetryStats::default());
         let flusher = Flusher {
             client: client.clone(),
-            schema_client,
-            database: database.to_string(),
             schema_ready: schema_ready.clone(),
             wal: wal::Wal::new(wal_path),
-            wal_path: wal_path.to_string(),
             flush_interval,
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: stats.clone(),
-            schema_failures: 0,
-            last_schema_warn: None,
         };
         let spans_flusher = SpansFlusher {
             client,
@@ -443,7 +470,8 @@ impl TelemetrySink {
             None,
         ));
         tokio::spawn(rejections.clone().run());
-        Ok(TelemetrySink {
+        tokio::spawn(setup);
+        TelemetrySink {
             tx,
             tx_spans,
             drain,
@@ -451,18 +479,29 @@ impl TelemetrySink {
             stats,
             schema_ready,
             rejections,
-        })
+        }
     }
 
     pub fn stats(&self) -> Arc<TelemetryStats> {
         self.stats.clone()
     }
 
-    /// Whether the ClickHouse schema is applied right now — `false` means
-    /// usage rows are spilling to the WAL, either because setup hasn't
-    /// succeeded since boot or because it is currently down.
+    /// Whether the ClickHouse schema is applied — `false` means schema setup
+    /// has not succeeded since start and usage rows are spilling to the WAL.
     pub fn schema_ready(&self) -> bool {
         self.schema_ready.load(Ordering::Acquire)
+    }
+
+    /// Wait up to `within` for the schema to be applied; true once it is.
+    pub async fn wait_for_schema(&self, within: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + within;
+        while !self.schema_ready() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        true
     }
 
     /// Non-blocking emit. Drops (and counts) the record if the buffer is full so
@@ -493,144 +532,194 @@ impl TelemetrySink {
 
     /// Write everything recorded so far before the process exits, bounded so a
     /// wedged ledger can't hold exit. Each flusher drains its queue and runs a
-    /// final flush (ClickHouse, or the WAL if the insert fails) before acking.
-    /// `record` keeps working afterwards; the flushers keep running.
+    /// final flush (ClickHouse, or the WAL if the insert fails) before acking;
+    /// the usage flusher then replays the WAL while ClickHouse takes it, so
+    /// spill does not depend on this replica starting again with the same
+    /// disk. `record` keeps working afterwards; the flushers keep running.
     pub async fn shutdown(&self) {
-        let drained = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
-            let mut acks = Vec::new();
-            for drain in [&self.drain, &self.drain_spans] {
+        let drain = |drain: &mpsc::Sender<oneshot::Sender<()>>| {
+            let drain = drain.clone();
+            async move {
                 let (ack, done) = oneshot::channel();
                 if drain.send(ack).await.is_ok() {
-                    acks.push(done);
+                    let _ = done.await;
                 }
             }
-            for done in acks {
-                let _ = done.await;
-            }
-            self.rejections.flush().await;
+        };
+        let drained = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+            tokio::join!(
+                drain(&self.drain),
+                drain(&self.drain_spans),
+                self.rejections.flush()
+            );
         })
         .await;
         if drained.is_err() {
             tracing::warn!(
                 timeout = ?SHUTDOWN_TIMEOUT,
-                "telemetry did not finish flushing before shutdown; queued records may be lost"
+                "telemetry did not finish flushing before shutdown; queued records may be \
+                 lost, and spill not yet replayed stays in the WAL"
             );
         }
     }
 }
 
+/// Applies the schema in the background, retrying with backoff until it
+/// succeeds, then sets `ready` and reconciles the daily rollup. Setup is
+/// never cut short: its one-time seeds can take a while, and nothing waits
+/// on it.
+struct SchemaSetup {
+    client: Client,
+    database: String,
+    ready: Arc<AtomicBool>,
+    /// Where usage is spilling meanwhile, named when setup keeps failing.
+    wal_path: String,
+    /// Consecutive failures. Drives the warn rate limit and the one-time
+    /// escalation to `error!`.
+    failures: u64,
+    last_warn: Option<tokio::time::Instant>,
+}
+
+impl SchemaSetup {
+    fn new(client: Client, database: &str, ready: &Arc<AtomicBool>, wal_path: &str) -> Self {
+        Self {
+            client,
+            database: database.to_string(),
+            ready: ready.clone(),
+            wal_path: wal_path.to_string(),
+            failures: 0,
+            last_warn: None,
+        }
+    }
+
+    /// Apply the schema, then reconcile the daily rollup with the raw
+    /// ledger. Rows are inserted directly as soon as the schema is applied;
+    /// the reconcile only fills in history.
+    async fn run(mut self) {
+        let mut backoff = Backoff::default();
+        while !self.attempt().await {
+            backoff.fail();
+            tokio::time::sleep_until(backoff.next).await;
+        }
+        let mut backoff = Backoff::default();
+        loop {
+            match reconcile_rollup(&self.client, &self.database).await {
+                Ok(true) => return,
+                // Another replica is reconciling; see whether it finished.
+                Ok(false) => tokio::time::sleep(CLAIM_LEASE).await,
+                Err(e) => {
+                    tracing::warn!(error = %e, "usage_daily reconcile failed; retrying");
+                    backoff.fail();
+                    tokio::time::sleep_until(backoff.next).await;
+                }
+            }
+        }
+    }
+
+    /// One setup attempt, in a task of its own so even a panic only counts
+    /// as a failed attempt. True once the schema is applied.
+    async fn attempt(&mut self) -> bool {
+        let (client, database) = (self.client.clone(), self.database.clone());
+        let error = match tokio::spawn(async move { apply_schema(&client, &database).await }).await
+        {
+            Ok(Ok(())) => {
+                self.ready.store(true, Ordering::Release);
+                tracing::info!("clickhouse schema applied; leaving telemetry spill mode");
+                return true;
+            }
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => format!("schema setup task failed: {e}"),
+        };
+        self.failures += 1;
+        let now = tokio::time::Instant::now();
+        let should_warn = match self.last_warn {
+            Some(last) => now.saturating_duration_since(last) >= SCHEMA_WARN_INTERVAL,
+            None => true,
+        };
+        if should_warn {
+            self.last_warn = Some(now);
+            tracing::warn!(
+                error = %error,
+                attempts = self.failures,
+                "clickhouse schema setup failing; usage rows spill to the WAL meanwhile"
+            );
+        } else {
+            tracing::debug!(error = %error, attempts = self.failures, "clickhouse schema setup still failing");
+        }
+        if self.failures == SCHEMA_FAILURE_ALERT_THRESHOLD {
+            tracing::error!(
+                attempts = self.failures,
+                wal_path = %self.wal_path,
+                "clickhouse schema setup failing for {} attempts; usage rows are spilling to {}",
+                self.failures,
+                self.wal_path
+            );
+        }
+        false
+    }
+}
+
 struct Flusher {
     client: Client,
-    schema_client: Client,
-    database: String,
+    /// Set by [`SchemaSetup`]; until then every row spills.
     schema_ready: Arc<AtomicBool>,
     wal: wal::Wal,
-    /// Kept alongside `wal` (which doesn't expose its path) so a persistent
-    /// schema failure can name where usage is spilling to.
-    wal_path: String,
     flush_interval: Duration,
     backoff: Backoff,
     replay_backoff: Backoff,
     stats: Arc<TelemetryStats>,
-    /// Consecutive schema-setup failures since the last success; resets on
-    /// the next success. Drives the warn rate limit and the one-time escalation
-    /// to `error!`.
-    schema_failures: u64,
-    last_schema_warn: Option<tokio::time::Instant>,
 }
 
 impl BatchSink for Flusher {
     type Item = UsageRecord;
 
-    async fn flush(&mut self, buf: &mut Vec<UsageRecord>, steady: bool) {
-        // Shutdown has a fixed budget: no untimed schema setup (claim sleep,
-        // backfill) then; spill instead.
-        Flusher::flush(self, buf, steady).await;
+    async fn flush(&mut self, buf: &mut Vec<UsageRecord>) {
+        Flusher::flush(self, buf).await;
     }
 
     async fn side_work(&mut self) {
         // Spill left by a previous run goes back to ClickHouse.
         self.replay_wal().await;
+        self.note_oldest_spill().await;
+    }
+
+    async fn finish(&mut self) {
+        while self.replay_wal().await {}
+        self.note_oldest_spill().await;
     }
 }
 
 impl Flusher {
-    /// Insert, or spill to the WAL on any failure. Records are dropped only
-    /// when the WAL itself refuses them (disk/segment cap).
-    async fn flush(&mut self, buf: &mut Vec<UsageRecord>, setup_schema: bool) {
+    /// Insert, or spill to the WAL on any failure, in batches the WAL can hold
+    /// whole (see [`wal::batches`]). Records are dropped only when the WAL
+    /// refuses them: at its disk or segment cap, or a single record larger
+    /// than a replay batch.
+    async fn flush(&mut self, buf: &mut Vec<UsageRecord>) {
         if buf.is_empty() {
             return;
         }
-        let mut batch = std::mem::take(buf);
-        if !self.clickhouse_ready(setup_schema).await {
-            self.write_wal(&batch).await;
-            batch.clear();
-            *buf = batch;
-            return;
-        }
-        match self.insert(&batch).await {
-            Ok(()) => self.backoff.reset(),
-            Err(e) => {
-                self.backoff.fail();
-                tracing::warn!(error = %e, count = batch.len(), "clickhouse insert failed");
-                self.write_wal(&batch).await;
+        let mut records = std::mem::take(buf);
+        for batch in wal::batches(&records) {
+            if !self.clickhouse_ready() {
+                self.write_wal(batch).await;
+                continue;
+            }
+            match self.insert(batch).await {
+                Ok(()) => self.backoff.reset(),
+                Err(e) => {
+                    self.backoff.fail();
+                    tracing::warn!(error = %e, count = batch.len(), "clickhouse insert failed");
+                    self.write_wal(batch).await;
+                }
             }
         }
-        batch.clear();
-        *buf = batch;
+        records.clear();
+        *buf = records;
     }
 
-    /// False while backing off, or until schema setup (skipped at boot because
-    /// ClickHouse was down) has succeeded. With `setup_schema` false a missing
-    /// schema is reported as not ready rather than retried.
-    async fn clickhouse_ready(&mut self, setup_schema: bool) -> bool {
-        if !self.backoff.ready() {
-            return false;
-        }
-        if self.schema_ready.load(Ordering::Acquire) {
-            return true;
-        }
-        if !setup_schema {
-            return false;
-        }
-        match apply_schema(&self.schema_client, &self.database).await {
-            Ok(()) => {
-                self.schema_ready.store(true, Ordering::Release);
-                self.schema_failures = 0;
-                self.last_schema_warn = None;
-                tracing::info!("clickhouse schema applied; leaving telemetry spill mode");
-                true
-            }
-            Err(e) => {
-                self.backoff.fail();
-                self.schema_failures += 1;
-                let now = tokio::time::Instant::now();
-                let should_warn = match self.last_schema_warn {
-                    Some(last) => now.saturating_duration_since(last) >= SCHEMA_WARN_INTERVAL,
-                    None => true,
-                };
-                if should_warn {
-                    self.last_schema_warn = Some(now);
-                    tracing::warn!(
-                        error = %e,
-                        attempts = self.schema_failures,
-                        "clickhouse schema setup failing"
-                    );
-                } else {
-                    tracing::debug!(error = %e, attempts = self.schema_failures, "clickhouse schema setup still failing");
-                }
-                if self.schema_failures == SCHEMA_FAILURE_ALERT_THRESHOLD {
-                    tracing::error!(
-                        attempts = self.schema_failures,
-                        wal_path = %self.wal_path,
-                        "clickhouse schema setup failing for {} attempts; usage rows are spilling to {}",
-                        self.schema_failures,
-                        self.wal_path
-                    );
-                }
-                false
-            }
-        }
+    /// False while backing off, or until schema setup has succeeded.
+    fn clickhouse_ready(&self) -> bool {
+        self.backoff.ready() && self.schema_ready.load(Ordering::Acquire)
     }
 
     async fn insert(&self, batch: &[UsageRecord]) -> Result<(), TelemetryError> {
@@ -657,24 +746,25 @@ impl Flusher {
         }
     }
 
-    async fn replay_wal(&mut self) {
-        if !self.replay_backoff.ready() || !self.clickhouse_ready(true).await {
-            return;
+    /// Replay one WAL batch; true when one was replayed and checkpointed.
+    async fn replay_wal(&mut self) -> bool {
+        if !self.replay_backoff.ready() || !self.clickhouse_ready() {
+            return false;
         }
         let batch = match self.wal.next_batch().await {
             Ok(Some(batch)) => batch,
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(e) => {
                 self.replay_backoff.fail();
                 tracing::error!(error = %e, "telemetry WAL read failed; retaining spill");
-                return;
+                return false;
             }
         };
         if !batch.records.is_empty() {
             if let Err(e) = self.insert(&batch.records).await {
                 self.backoff.fail();
                 tracing::warn!(error = %e, "telemetry WAL replay failed");
-                return;
+                return false;
             }
         }
         match self.wal.commit(&batch).await {
@@ -682,11 +772,21 @@ impl Flusher {
                 self.backoff.reset();
                 self.replay_backoff.reset();
                 tracing::info!(count = batch.records.len(), "replayed telemetry WAL batch");
+                true
             }
             Err(e) => {
                 self.replay_backoff.fail();
                 tracing::error!(error = %e, "telemetry WAL checkpoint failed; batch may replay again");
+                false
             }
+        }
+    }
+
+    /// Record in the stats when the oldest spill still waiting was written.
+    async fn note_oldest_spill(&self) {
+        match self.wal.oldest().await {
+            Ok(written) => self.stats.set_oldest_spill(written),
+            Err(e) => tracing::debug!(error = %e, "could not read the telemetry WAL's age"),
         }
     }
 }
@@ -906,7 +1006,7 @@ struct SpansFlusher {
 impl BatchSink for SpansFlusher {
     type Item = SpanRecord;
 
-    async fn flush(&mut self, buf: &mut Vec<SpanRecord>, _steady: bool) {
+    async fn flush(&mut self, buf: &mut Vec<SpanRecord>) {
         SpansFlusher::flush(self, buf).await;
     }
 }
@@ -969,24 +1069,25 @@ where
 trait BatchSink: Send {
     type Item: Send;
 
-    /// Write out `buf` (left empty). `steady` is false while draining or
-    /// closing, when a sink must not start slow work.
-    fn flush(
-        &mut self,
-        buf: &mut Vec<Self::Item>,
-        steady: bool,
-    ) -> impl std::future::Future<Output = ()> + Send;
+    /// Write out `buf` (left empty).
+    fn flush(&mut self, buf: &mut Vec<Self::Item>) -> impl std::future::Future<Output = ()> + Send;
 
     /// Work on its own timer ([`run_batches`]'s `side_every`); none by default.
     fn side_work(&mut self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
+
+    /// Work done after the final flush of a drain, before it is answered;
+    /// none by default.
+    fn finish(&mut self) -> impl std::future::Future<Output = ()> + Send {
         async {}
     }
 }
 
 /// Collect rows from `rx` and flush them every `flush_every` (the first one
 /// interval after start), or as soon as [`BATCH_MAX`] are buffered. A
-/// message on `drain` flushes everything queued before it and is then
-/// answered; a closed `rx` flushes and ends. With `side_every`, the sink's
+/// message on `drain` flushes everything queued before it, runs the sink's
+/// finishing work, and is then answered; a closed `rx` flushes and ends. With `side_every`, the sink's
 /// side work runs on that timer from the start.
 async fn run_batches<S: BatchSink>(
     mut sink: S,
@@ -1019,28 +1120,53 @@ async fn run_batches<S: BatchSink>(
                 while let Ok(rec) = rx.try_recv() {
                     buf.push(rec);
                     if buf.len() >= BATCH_MAX {
-                        sink.flush(&mut buf, false).await;
+                        sink.flush(&mut buf).await;
                     }
                 }
-                sink.flush(&mut buf, false).await;
+                sink.flush(&mut buf).await;
+                sink.finish().await;
                 let _ = ack.send(());
             }
             maybe = rx.recv() => match maybe {
                 Some(rec) => {
                     buf.push(rec);
                     if buf.len() >= BATCH_MAX {
-                        sink.flush(&mut buf, true).await;
+                        sink.flush(&mut buf).await;
                     }
                 }
                 None => {
-                    sink.flush(&mut buf, false).await;
+                    sink.flush(&mut buf).await;
                     break;
                 }
             },
-            _ = ticker.tick() => sink.flush(&mut buf, true).await,
+            _ = ticker.tick() => sink.flush(&mut buf).await,
             _ = side_tick => sink.side_work().await,
         }
     }
+}
+
+/// The ClickHouse tests run against, from `OBLETH_TEST_CLICKHOUSE_URL`.
+/// Without it a test skips and says so on stderr (past the test harness's
+/// capture), unless `OBLETH_TEST_REQUIRE_CLICKHOUSE=1`, as in CI, where a
+/// missing server fails the test instead of letting it pass unchecked.
+#[doc(hidden)]
+pub fn test_clickhouse_url() -> Option<String> {
+    use std::io::Write;
+    if let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") {
+        if !url.is_empty() {
+            return Some(url);
+        }
+    }
+    assert!(
+        std::env::var("OBLETH_TEST_REQUIRE_CLICKHOUSE").as_deref() != Ok("1"),
+        "OBLETH_TEST_REQUIRE_CLICKHOUSE=1 but OBLETH_TEST_CLICKHOUSE_URL is not set"
+    );
+    let test = std::thread::current().name().unwrap_or("test").to_string();
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipping {test}: set OBLETH_TEST_CLICKHOUSE_URL to run it against ClickHouse"
+    );
+    None
 }
 
 /// True when `name` is a safe bare SQL identifier (letters, digits, underscore,
@@ -1056,8 +1182,9 @@ fn is_valid_identifier(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Probe reachability under a timeout, then run the (untimed) schema setup:
-/// cancelling it midway could interrupt the one-time rollup backfill.
+/// Probe reachability under a timeout, then run the schema setup, untimed:
+/// its one-time seeds can take a while, and it runs in the background (see
+/// [`SchemaSetup`]), so nothing waits on it.
 async fn apply_schema(client: &Client, database: &str) -> Result<(), TelemetryError> {
     tokio::time::timeout(SCHEMA_PROBE_TIMEOUT, client.query("SELECT 1").execute())
         .await
@@ -1173,6 +1300,7 @@ const USAGE_COLUMNS: &[(&str, &str, bool)] = &[
     ("cached_input_tokens", "UInt32 DEFAULT 0", true),
     ("estimated_tokens", "UInt32", false),
     ("queue_wait_ms", "UInt32", false),
+    ("wait_estimate_ms", "UInt32 DEFAULT 0", true),
     ("ttft_ms", "UInt32", false),
     ("total_ms", "UInt32", false),
     ("status_code", "UInt16", false),
@@ -1225,7 +1353,7 @@ const USAGE_COLUMNS: &[(&str, &str, bool)] = &[
 
 /// Raise with any change to [`USAGE_COLUMNS`] or [`USAGE_TS_INDEX`], so every
 /// database runs the new `ALTER` once.
-const USAGE_SCHEMA_VERSION: u32 = 1;
+const USAGE_SCHEMA_VERSION: u32 = 2;
 
 /// Raise with any change to the `spans` ALTERs in [`ensure_schema`].
 const SPANS_SCHEMA_VERSION: u32 = 1;
@@ -1272,9 +1400,9 @@ fn usage_alter(database: &str, ip_ttl: &str) -> String {
 /// `usage` rows are pruned on a retention window (default 180 days) to bound
 /// storage, but the aggregates here are kept forever: one row per
 /// `day x tenant x key x model`. A ClickHouse materialized view keeps the
-/// rollup current as new requests land, and a one-time guarded backfill seeds
-/// it from any history that predates the view. `SummingMergeTree` collapses
-/// rows sharing the sort key on merge, so summed columns stay correct.
+/// rollup current as new requests land, and [`reconcile_rollup`] fills in the
+/// history the view did not see. `SummingMergeTree` collapses rows sharing
+/// the sort key on merge, so summed columns stay correct.
 async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), TelemetryError> {
     let table_ddl = format!(
         "CREATE TABLE IF NOT EXISTS {database}.usage_daily (
@@ -1315,8 +1443,6 @@ async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), Tele
         "energy_wh_sum Float64 DEFAULT 0",
         "energy_cost_usd_sum Float64 DEFAULT 0",
         "co2_g_sum Float64 DEFAULT 0",
-        // Added after the others, in this order, so the columns stay in
-        // step with the positional backfill below.
         "platform_error_requests UInt64 DEFAULT 0",
         "ttft_requests UInt64 DEFAULT 0",
     ] {
@@ -1337,101 +1463,13 @@ async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), Tele
         .execute()
         .await?;
 
-    // The aggregation projection shared by the materialized view and the
-    // backfill, so both compute identical columns from the raw ledger.
-    // `total_ms_sum` is accumulated over successful (2xx/3xx) requests only,
-    // so timeouts and upstream errors don't distort the average total time
-    // reported per day; the read side divides it by `success_requests`.
-    // `ttft_ms_sum` and `ttft_requests` cover the requests every first-token
-    // figure averages over (`TTFT_OK_SQL`), and the read divides one by the
-    // other, so the daily average matches the raw reads. `platform_error_requests`
-    // counts the failures that were the platform's, not the caller's (see
-    // `obleth_config::failure`).
-    let rollup_select = format!(
-        "
-        toDate(ts) AS day,
-        tenant_id,
-        key_id,
-        model,
-        count() AS requests,
-        countIf(status_code >= 200 AND status_code < 400) AS success_requests,
-        countIf(status_code >= 400) AS error_requests,
-        sum(input_tokens) AS input_tokens,
-        sum(output_tokens) AS output_tokens,
-        sum(estimated_tokens) AS estimated_tokens,
-        countIf(cache_status = 'hit') AS cache_hits,
-        countIf(cache_status = 'miss') AS cache_misses,
-        sumIf(ttft_ms, {ttft_ok}) AS ttft_ms_sum,
-        sumIf(total_ms, status_code >= 200 AND status_code < 400) AS total_ms_sum,
-        sum(cost_usd) AS cost_usd_sum,
-        sum(energy_wh) AS energy_wh_sum,
-        sum(energy_cost_usd) AS energy_cost_usd_sum,
-        sum(co2_g) AS co2_g_sum,
-        countIf({class} IN {platform}) AS platform_error_requests,
-        countIf({ttft_ok}) AS ttft_requests",
-        class = obleth_config::EFFECTIVE_CLASS_SQL,
-        platform = obleth_config::PLATFORM_CLASSES_SQL,
-        ttft_ok = obleth_config::TTFT_OK_SQL,
-    );
-
-    // Benchmark traffic (synthetic tenants) never enters the permanent rollup:
-    // usage_daily has no request_type dimension and an immutable sort key, so
-    // it cannot be filtered at read time. Health probes DO roll up — their
-    // tokens are deliberately accounted under the nil tenant (model_health.rs).
-    let bench = obleth_config::BENCHMARK_REQUEST_TYPE;
-
-    // One-time backfill BEFORE the view exists, and only when the rollup is
-    // empty, so restarts never double-count (SummingMergeTree would otherwise
-    // re-add existing history) and the view below cannot also capture the same
-    // historical rows. A failed count is an error, never "empty".
-    if meta_count(client, database, BACKFILL_MARKER).await? == 0 {
-        let rolled_up = client
-            .query(&format!("SELECT count() FROM {database}.usage_daily"))
-            .fetch_one::<u64>()
-            .await?;
-        let history = client
-            .query(&format!(
-                "SELECT count() FROM {database}.usage WHERE request_type != ?"
-            ))
-            .bind(bench)
-            .fetch_one::<u64>()
-            .await?;
-        if rolled_up > 0 || history == 0 {
-            meta_put(client, database, BACKFILL_MARKER, "1").await?;
-        } else if won_backfill_claim(client, database).await? {
-            let backfill = format!(
-                "INSERT INTO {database}.usage_daily
-                 SELECT {rollup_select}
-                 FROM {database}.usage
-                 WHERE request_type != '{bench}'
-                 GROUP BY day, tenant_id, key_id, model"
-            );
-            // Content-hash dedup must not drop backfill blocks: the marker and
-            // claim above are what prevent a double backfill.
-            match client
-                .query(&backfill)
-                .with_option("insert_deduplicate", "0")
-                .execute()
-                .await
-            {
-                Ok(()) => {
-                    meta_put(client, database, BACKFILL_MARKER, "1").await?;
-                    // The backfill already counted them.
-                    meta_put(client, database, PLATFORM_ERRORS_MARKER, "1").await?;
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "usage_daily backfill failed; rollup will fill going forward"
-                ),
-            }
-        }
-    }
-
     let mv_select = format!(
-        "SELECT {rollup_select}
+        "SELECT {}
          FROM {database}.usage
-         WHERE request_type != '{bench}'
-         GROUP BY day, tenant_id, key_id, model"
+         WHERE request_type != '{}'
+         GROUP BY day, tenant_id, key_id, model",
+        rollup_select(),
+        obleth_config::BENCHMARK_REQUEST_TYPE,
     );
     // Recreate only when the stored definition differs (e.g. the success-only
     // latency sums). Every drop opens a window in which rows written by other
@@ -1456,61 +1494,178 @@ async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), Tele
             .execute()
             .await?;
     }
-    count_earlier_platform_errors(client, database).await?;
     Ok(())
 }
 
-/// Give rollup rows written before `platform_error_requests` existed their
-/// count, once per deployment.
-///
-/// The view counts every row inserted since it was created with the column,
-/// so the history is the raw ledger before that moment. `SummingMergeTree`
-/// adds rows that share a key, so the count goes in as rows of its own with
-/// every other column 0. Rows already pruned from the raw ledger stay at 0.
-/// A request finished just before the view was created but flushed just
-/// after is counted twice; a flush lasts seconds, and that is accepted.
-async fn count_earlier_platform_errors(
-    client: &Client,
-    database: &str,
-) -> Result<(), TelemetryError> {
-    if meta_count(client, database, PLATFORM_ERRORS_MARKER).await? > 0 {
-        return Ok(());
-    }
-    if !won_claim(client, database, PLATFORM_ERRORS_CLAIM).await? {
-        return Ok(());
-    }
-    let view_created_ms = client
-        .query(
-            "SELECT toUnixTimestamp(metadata_modification_time) * 1000 FROM system.tables
-             WHERE database = ? AND name = 'usage_daily_mv'",
-        )
-        .bind(database)
-        .fetch_one::<i64>()
-        .await?;
-    let insert = format!(
-        "INSERT INTO {database}.usage_daily (day, tenant_id, key_id, model, platform_error_requests)
-         SELECT toDate(ts) AS day, tenant_id, key_id, model,
-                countIf({class} IN {platform}) AS platform_error_requests
-         FROM {database}.usage
-         WHERE request_type != '{bench}' AND ts_ms < {view_created_ms}
-         GROUP BY day, tenant_id, key_id, model
-         HAVING platform_error_requests > 0",
+/// The `usage_daily` columns summed per (day, tenant, key, model), as counts.
+const ROLLUP_COUNTS: [&str; 12] = [
+    "requests",
+    "success_requests",
+    "error_requests",
+    "input_tokens",
+    "output_tokens",
+    "estimated_tokens",
+    "cache_hits",
+    "cache_misses",
+    "ttft_ms_sum",
+    "total_ms_sum",
+    "platform_error_requests",
+    "ttft_requests",
+];
+
+/// The `usage_daily` columns summed per (day, tenant, key, model), as floats.
+const ROLLUP_FLOATS: [&str; 4] = [
+    "cost_usd_sum",
+    "energy_wh_sum",
+    "energy_cost_usd_sum",
+    "co2_g_sum",
+];
+
+/// The aggregation projection shared by the materialized view and the
+/// reconcile, so both compute identical columns from the raw ledger.
+/// `total_ms_sum` is accumulated over successful (2xx/3xx) requests only, so
+/// timeouts and upstream errors don't distort the average total time reported
+/// per day; the read side divides it by `success_requests`. `ttft_ms_sum` and
+/// `ttft_requests` cover the requests every first-token figure averages over
+/// (`TTFT_OK_SQL`), and the read divides one by the other, so the daily
+/// average matches the raw reads. `platform_error_requests` counts the
+/// failures that were the platform's, not the caller's (see
+/// `obleth_config::failure`).
+fn rollup_select() -> String {
+    format!(
+        "
+        toDate(ts) AS day,
+        tenant_id,
+        key_id,
+        model,
+        count() AS requests,
+        countIf(status_code >= 200 AND status_code < 400) AS success_requests,
+        countIf(status_code >= 400) AS error_requests,
+        sum(input_tokens) AS input_tokens,
+        sum(output_tokens) AS output_tokens,
+        sum(estimated_tokens) AS estimated_tokens,
+        countIf(cache_status = 'hit') AS cache_hits,
+        countIf(cache_status = 'miss') AS cache_misses,
+        sumIf(ttft_ms, {ttft_ok}) AS ttft_ms_sum,
+        sumIf(total_ms, status_code >= 200 AND status_code < 400) AS total_ms_sum,
+        sum(cost_usd) AS cost_usd_sum,
+        sum(energy_wh) AS energy_wh_sum,
+        sum(energy_cost_usd) AS energy_cost_usd_sum,
+        sum(co2_g) AS co2_g_sum,
+        countIf({class} IN {platform}) AS platform_error_requests,
+        countIf({ttft_ok}) AS ttft_requests",
         class = obleth_config::EFFECTIVE_CLASS_SQL,
         platform = obleth_config::PLATFORM_CLASSES_SQL,
-        bench = obleth_config::BENCHMARK_REQUEST_TYPE,
-    );
-    match client
-        .query(&insert)
-        .with_option("insert_deduplicate", "0")
-        .execute()
-        .await
-    {
-        Ok(()) => meta_put(client, database, PLATFORM_ERRORS_MARKER, "1").await?,
-        Err(e) => tracing::warn!(
-            error = %e,
-            "usage_daily platform failure count for earlier days failed; it counts going forward"
-        ),
+        ttft_ok = obleth_config::TTFT_OK_SQL,
+    )
+}
+
+/// Bring `usage_daily` up to the raw ledger, once per deployment: true when
+/// done (now or before), false when another replica holds the claim.
+///
+/// The view only sees rows inserted after it was created, so history from
+/// before it (or from a window in which it was being recreated) is missing
+/// from the rollup. Each month is reconciled on its own and recorded done,
+/// so an interrupted run resumes where it stopped. A month is reconciled by
+/// adding, per (day, tenant, key, model), what the raw ledger counts beyond
+/// what the rollup already holds; running it again adds nothing, so neither
+/// a retry nor the view's own rows are ever counted twice. Groups the rollup
+/// holds more of than the raw ledger (days already pruned from it) are left
+/// alone. Benchmark traffic never enters the rollup (see the view).
+async fn reconcile_rollup(client: &Client, database: &str) -> Result<bool, TelemetryError> {
+    if meta_count(client, database, ROLLUP_RECONCILED).await? > 0 {
+        return Ok(true);
     }
+    let Some(claim) = won_claim(client, database, ROLLUP_RECONCILE_CLAIM).await? else {
+        return Ok(false);
+    };
+    let months = client
+        .query(&format!(
+            "SELECT DISTINCT toYYYYMM(ts) AS month FROM {database}.usage
+             WHERE request_type != ? ORDER BY month"
+        ))
+        .bind(obleth_config::BENCHMARK_REQUEST_TYPE)
+        .fetch_all::<u32>()
+        .await?;
+    for month in months {
+        let done = format!("{ROLLUP_RECONCILED}_{month}");
+        if meta_count(client, database, &done).await? > 0 {
+            continue;
+        }
+        reconcile_month(client, database, month).await?;
+        meta_put(client, database, &done, "1").await?;
+        // Renew the claim, so a long run keeps it.
+        meta_put(client, database, ROLLUP_RECONCILE_CLAIM, &claim).await?;
+        tracing::info!(month, "usage_daily reconciled with the raw ledger");
+    }
+    meta_put(client, database, ROLLUP_RECONCILED, "1").await?;
+    Ok(true)
+}
+
+/// Add to `usage_daily` what the raw ledger counts for `month` (YYYYMM)
+/// beyond what the rollup already holds. Counts are topped up column by
+/// column; the float sums move only with the request count, so rounding
+/// differences between two sums of the same rows add nothing. The insert
+/// carries a token per month, so a replica that computed the same difference
+/// at the same time (its claim lapsed) has its copy discarded. A row written
+/// in the instant between the two reads can still be counted twice.
+async fn reconcile_month(
+    client: &Client,
+    database: &str,
+    month: u32,
+) -> Result<(), TelemetryError> {
+    let columns = ROLLUP_COUNTS
+        .iter()
+        .chain(ROLLUP_FLOATS.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    let added = ROLLUP_COUNTS
+        .iter()
+        .map(|c| format!("greatest(raw.{c}, rolled.{c}) - rolled.{c}"))
+        .chain(
+            ROLLUP_FLOATS
+                .iter()
+                .map(|c| format!("if(raw.requests > rolled.requests, raw.{c} - rolled.{c}, 0)")),
+        )
+        .collect::<Vec<_>>();
+    let missing = ROLLUP_COUNTS
+        .iter()
+        .map(|c| format!("raw.{c} > rolled.{c}"))
+        .collect::<Vec<_>>();
+    let rolled_sums = columns
+        .iter()
+        .map(|c| format!("sum({c}) AS {c}"))
+        .collect::<Vec<_>>();
+    let sql = format!(
+        "INSERT INTO {database}.usage_daily (day, tenant_id, key_id, model, {columns})
+         SELECT day, tenant_id, key_id, model, {added}
+         FROM (
+             SELECT {select} FROM {database}.usage
+             WHERE request_type != '{bench}' AND toYYYYMM(ts) = {month}
+             GROUP BY day, tenant_id, key_id, model
+         ) AS raw
+         LEFT JOIN (
+             SELECT day, tenant_id, key_id, model, {rolled_sums}
+             FROM {database}.usage_daily
+             WHERE toYYYYMM(day) = {month}
+             GROUP BY day, tenant_id, key_id, model
+         ) AS rolled USING (day, tenant_id, key_id, model)
+         WHERE {missing}",
+        columns = columns.join(", "),
+        added = added.join(", "),
+        select = rollup_select(),
+        bench = obleth_config::BENCHMARK_REQUEST_TYPE,
+        rolled_sums = rolled_sums.join(", "),
+        missing = missing.join(" OR "),
+    );
+    client
+        .query(&sql)
+        .with_option(
+            "insert_deduplication_token",
+            format!("{ROLLUP_RECONCILED}-{month}"),
+        )
+        .execute()
+        .await?;
     Ok(())
 }
 
@@ -1774,37 +1929,37 @@ async fn meta_put(
     Ok(())
 }
 
-/// ClickHouse has no compare-and-set, so replicas booting together elect the
-/// backfiller: each records a random claim, waits for concurrent claims to
-/// land, and only the smallest recent claim proceeds. Claims older than a few
-/// minutes belong to a replica that died before finishing and are ignored.
-///
-/// Trade-offs, accepted because the backfill runs once per deployment:
-/// - A claim from a replica that crashed less than 5 minutes ago can still
-///   win, so nobody backfills on this boot. The rollup then fills going
-///   forward only, which is the same loss as the old "backfill failed" path.
-/// - A replica whose claim becomes visible only after the settle window (a
-///   very slow insert) can also see itself as the smallest claim, so both
-///   backfill and history is counted twice. The window makes this unlikely,
-///   not impossible.
-async fn won_backfill_claim(client: &Client, database: &str) -> Result<bool, TelemetryError> {
-    won_claim(client, database, BACKFILL_CLAIM).await
-}
-
-/// The election [`won_backfill_claim`] describes, under any claim key.
-async fn won_claim(client: &Client, database: &str, key: &str) -> Result<bool, TelemetryError> {
-    let claim = Uuid::new_v4().to_string();
+/// ClickHouse has no compare-and-set, so replicas elect one to do a job:
+/// each records a claim stamped with the server's clock, waits for
+/// concurrent claims to land, and only the earliest live claim proceeds,
+/// returned so its holder can renew it. A claim made after another was
+/// already visible is later, so it loses even if the first claimant has long
+/// since decided it won. A claim not renewed within [`CLAIM_LEASE`] belongs
+/// to a replica that stopped, and is ignored.
+async fn won_claim(
+    client: &Client,
+    database: &str,
+    key: &str,
+) -> Result<Option<String>, TelemetryError> {
+    let now_ms = client
+        .query("SELECT toUnixTimestamp64Milli(now64(3))")
+        .fetch_one::<i64>()
+        .await?;
+    let claim = format!("{now_ms:020}-{}", Uuid::new_v4());
     meta_put(client, database, key, &claim).await?;
-    tokio::time::sleep(BACKFILL_CLAIM_SETTLE).await;
+    tokio::time::sleep(CLAIM_SETTLE).await;
     let winner = client
         .query(&format!(
-            "SELECT min(value) FROM {database}.usage_meta
-             WHERE key = ? AND updated_at > now64(3) - INTERVAL 5 MINUTE"
+            "SELECT min(value) FROM (
+                 SELECT value FROM {database}.usage_meta WHERE key = ?
+                 GROUP BY value HAVING max(updated_at) > now64(3) - toIntervalSecond(?)
+             )"
         ))
         .bind(key)
+        .bind(CLAIM_LEASE.as_secs())
         .fetch_one::<String>()
         .await?;
-    Ok(winner == claim)
+    Ok((winner == claim).then_some(claim))
 }
 
 #[cfg(test)]
@@ -1843,6 +1998,7 @@ mod conv_tests {
             cached_input_tokens: 0,
             estimated_tokens: 2,
             queue_wait_ms: 0,
+            wait_estimate_ms: 0,
             ttft_ms: 0,
             total_ms: 1,
             status_code: 200,
@@ -2020,30 +2176,168 @@ mod conv_tests {
 
     /// A schema setup that keeps failing must count every attempt (drives the
     /// error-level escalation at `SCHEMA_FAILURE_ALERT_THRESHOLD`) rather than
-    /// silently retrying at `debug` forever. The backoff is reset before each
-    /// call so the test doesn't need to wait it out.
+    /// silently retrying at `debug` forever.
     #[tokio::test]
     async fn schema_setup_failures_are_counted() {
+        let ready = Arc::new(AtomicBool::new(false));
         let client = Client::default().with_url("http://127.0.0.1:1");
-        let mut flusher = Flusher {
-            client: client.clone(),
-            schema_client: client,
-            database: "obleth".to_string(),
+        let mut setup = SchemaSetup::new(client, "obleth", &ready, "unused-test-wal");
+        for expected in 1..=3u64 {
+            assert!(!setup.attempt().await);
+            assert_eq!(setup.failures, expected);
+        }
+        assert!(!ready.load(Ordering::Acquire));
+    }
+
+    /// Start returns at once even when ClickHouse accepts connections but
+    /// never answers, and rows spill meanwhile.
+    #[tokio::test]
+    async fn start_does_not_wait_for_schema_setup() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Accept and hold every connection without a reply.
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                held.push(socket);
+            }
+        });
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let wal_path = directory.join("usage.jsonl");
+        let sink = tokio::time::timeout(
+            Duration::from_millis(500),
+            TelemetrySink::start(
+                &url,
+                "obleth",
+                "default",
+                "",
+                wal_path.to_str().unwrap(),
+                Duration::from_millis(100),
+            ),
+        )
+        .await
+        .expect("start must not wait for ClickHouse")
+        .unwrap();
+        assert!(!sink.schema_ready());
+        for _ in 0..5 {
+            sink.record(record());
+        }
+        sink.shutdown().await;
+        let stats = sink.stats();
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 5);
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 0);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// A flusher whose ClickHouse refuses connections and has no schema.
+    fn offline_flusher(wal_path: &str) -> Flusher {
+        Flusher {
+            client: Client::default().with_url("http://127.0.0.1:1"),
             schema_ready: Arc::new(AtomicBool::new(false)),
-            wal: wal::Wal::new("unused-test-wal"),
-            wal_path: "unused-test-wal".to_string(),
+            wal: wal::Wal::new(wal_path),
             flush_interval: Duration::from_millis(100),
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: Arc::default(),
-            schema_failures: 0,
-            last_schema_warn: None,
-        };
-        for expected in 1..=3u64 {
-            flusher.backoff = Backoff::default();
-            assert!(!flusher.clickhouse_ready(true).await);
-            assert_eq!(flusher.schema_failures, expected);
         }
+    }
+
+    /// The ids and deduplication token of each batch the WAL replays.
+    async fn replayed_batches(wal: &wal::Wal) -> Vec<(Vec<Uuid>, String)> {
+        let mut replayed = Vec::new();
+        while let Some(batch) = wal.next_batch().await.unwrap() {
+            let ids = batch.records.iter().map(|r| r.request_id).collect();
+            replayed.push((ids, dedup_token(&batch.records)));
+            wal.commit(&batch).await.unwrap();
+        }
+        replayed
+    }
+
+    /// A full batch of rows carrying the longest client-supplied fields, in
+    /// four-byte characters, is more than one spill batch of bytes. It is
+    /// split before the insert is tried, so every row spills, and each batch
+    /// replays with the rows and deduplication token its insert had.
+    #[tokio::test]
+    async fn wide_rows_spill_in_batches_that_replay_unchanged() {
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let mut flusher = offline_flusher(directory.join("usage.jsonl").to_str().unwrap());
+        let wide = "\u{1F600}";
+        let rows: Vec<UsageRecord> = (0..BATCH_MAX)
+            .map(|_| {
+                let mut rec = record();
+                rec.session_id = wide.repeat(200);
+                rec.end_user = wide.repeat(128);
+                rec.user_agent = wide.repeat(256);
+                rec.error_reason = wide.repeat(300);
+                rec
+            })
+            .collect();
+        let expected: Vec<(Vec<Uuid>, String)> = wal::batches(&rows)
+            .into_iter()
+            .map(|b| (b.iter().map(|r| r.request_id).collect(), dedup_token(b)))
+            .collect();
+        assert!(expected.len() > 1, "the rows need more than one batch");
+
+        let mut buf = rows;
+        flusher.flush(&mut buf).await;
+        assert!(buf.is_empty());
+        let stats = &flusher.stats;
+        assert_eq!(
+            stats.lost(Stream::Usage, Outcome::Spilled),
+            BATCH_MAX as u64
+        );
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 0);
+        assert_eq!(replayed_batches(&flusher.wal).await, expected);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// The stats say how long the oldest spill has waited, and nothing once
+    /// it has replayed.
+    #[tokio::test]
+    async fn the_oldest_spill_is_noted_until_it_replays() {
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let mut flusher = offline_flusher(directory.join("usage.jsonl").to_str().unwrap());
+        flusher.side_work().await;
+        assert_eq!(flusher.stats.oldest_spill_ms.load(Ordering::Relaxed), 0);
+        flusher.flush(&mut vec![record()]).await;
+        flusher.side_work().await;
+        assert!(flusher.stats.oldest_spill_ms.load(Ordering::Relaxed) > 0);
+        assert!(flusher.stats.oldest_spill_age() < Duration::from_secs(60));
+        replayed_batches(&flusher.wal).await;
+        flusher.side_work().await;
+        assert_eq!(flusher.stats.oldest_spill_age(), Duration::ZERO);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// Only a record too large to spill even alone is dropped; the records
+    /// around it spill.
+    #[tokio::test]
+    async fn an_unspillable_record_is_dropped_alone() {
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let mut flusher = offline_flusher(directory.join("usage.jsonl").to_str().unwrap());
+        let mut huge = record();
+        huge.error_reason = "x".repeat(2 * 1024 * 1024);
+        let (before, after) = (record(), record());
+        let mut buf = vec![before.clone(), huge, after.clone()];
+        flusher.flush(&mut buf).await;
+        let stats = &flusher.stats;
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 2);
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 1);
+        let replayed: Vec<Uuid> = replayed_batches(&flusher.wal)
+            .await
+            .into_iter()
+            .flat_map(|(ids, _)| ids)
+            .collect();
+        assert_eq!(replayed, [before.request_id, after.request_id]);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
     }
 
     #[test]
@@ -2073,6 +2367,7 @@ mod conv_tests {
             cached_input_tokens: 0,
             estimated_tokens: 0,
             queue_wait_ms: 0,
+            wait_estimate_ms: 0,
             ttft_ms: 0,
             total_ms: 0,
             status_code: 200,
@@ -2121,6 +2416,7 @@ mod conv_tests {
             cached_input_tokens: 0,
             estimated_tokens: 0,
             queue_wait_ms: 0,
+            wait_estimate_ms: 0,
             ttft_ms: 0,
             total_ms: 0,
             status_code: 200,
@@ -2397,8 +2693,9 @@ mod accounting_tests {
 }
 
 /// Run against a real ClickHouse by setting `OBLETH_TEST_CLICKHOUSE_URL`
-/// (e.g. `http://127.0.0.1:18123`); without it these return early. Each test
-/// works in its own uniquely named database and drops only that database.
+/// (e.g. `http://127.0.0.1:18123`); without it these skip (see
+/// [`test_clickhouse_url`]). Each test works in its own uniquely named
+/// database and drops only that database.
 #[cfg(test)]
 mod schema_tests {
     use super::*;
@@ -2421,7 +2718,8 @@ mod schema_tests {
             request_id UUID, tenant_id UUID, key_id UUID, model String,
             admission LowCardinality(String), weight Int64, input_tokens UInt32,
             output_tokens UInt32, cached_input_tokens UInt32 DEFAULT 0,
-            estimated_tokens UInt32, queue_wait_ms UInt32, ttft_ms UInt32,
+            estimated_tokens UInt32, queue_wait_ms UInt32,
+            wait_estimate_ms UInt32 DEFAULT 0, ttft_ms UInt32,
             total_ms UInt32, status_code UInt16,
             cache_status LowCardinality(String) DEFAULT 'off',
             cost_usd Float64 DEFAULT 0, energy_wh Float64 DEFAULT 0,
@@ -2464,14 +2762,14 @@ mod schema_tests {
         let digest = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
-        assert_eq!((USAGE_SCHEMA_VERSION, digest), (1, 18303805652280320402));
+        assert_eq!((USAGE_SCHEMA_VERSION, digest), (2, 8049009289959515487));
     }
 
     #[test]
     fn older_tables_are_altered_in_one_statement() {
         let alter = usage_alter("db", "TTL x");
         assert!(alter.starts_with("ALTER TABLE db.usage ADD INDEX IF NOT EXISTS idx_ts_ms"));
-        assert_eq!(alter.matches("ADD COLUMN IF NOT EXISTS").count(), 25);
+        assert_eq!(alter.matches("ADD COLUMN IF NOT EXISTS").count(), 26);
         assert!(alter.contains("ADD COLUMN IF NOT EXISTS user_agent String DEFAULT '' TTL x"));
         assert!(
             !alter.contains(" request_id "),
@@ -2485,7 +2783,7 @@ mod clickhouse_tests {
     use super::*;
 
     fn fixture() -> Option<(Client, String)> {
-        let url = std::env::var("OBLETH_TEST_CLICKHOUSE_URL").ok()?;
+        let url = test_clickhouse_url()?;
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
         Some((Client::default().with_url(url), database))
     }
@@ -2596,17 +2894,12 @@ mod clickhouse_tests {
     fn flusher(client: &Client, database: &str) -> Flusher {
         Flusher {
             client: client.clone().with_database(database),
-            schema_client: client.clone(),
-            database: database.to_string(),
             schema_ready: Arc::new(AtomicBool::new(true)),
             wal: wal::Wal::new("unused-test-wal"),
-            wal_path: "unused-test-wal".to_string(),
             flush_interval: Duration::from_millis(100),
             backoff: Backoff::default(),
             replay_backoff: Backoff::default(),
             stats: Arc::default(),
-            schema_failures: 0,
-            last_schema_warn: None,
         }
     }
 
@@ -2885,8 +3178,119 @@ mod clickhouse_tests {
         drop_database(&client, &database).await;
     }
 
+    /// (day, tenant, key, model) groups whose rollup differs from what the
+    /// raw ledger sums to.
+    async fn mismatched_groups(client: &Client, database: &str) -> u64 {
+        let sums = ROLLUP_COUNTS
+            .iter()
+            .chain(ROLLUP_FLOATS.iter())
+            .map(|c| format!("sum({c}) AS {c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let differs = ROLLUP_COUNTS
+            .iter()
+            .map(|c| format!("raw.{c} != rolled.{c}"))
+            .chain(
+                ROLLUP_FLOATS
+                    .iter()
+                    .map(|c| format!("abs(raw.{c} - rolled.{c}) > 1e-9")),
+            )
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT count() FROM (
+                 SELECT {select} FROM {database}.usage WHERE request_type != '{bench}'
+                 GROUP BY day, tenant_id, key_id, model
+             ) AS raw
+             FULL OUTER JOIN (
+                 SELECT day, tenant_id, key_id, model, {sums} FROM {database}.usage_daily
+                 GROUP BY day, tenant_id, key_id, model
+             ) AS rolled USING (day, tenant_id, key_id, model)
+             WHERE {differs}",
+            select = rollup_select(),
+            bench = obleth_config::BENCHMARK_REQUEST_TYPE,
+        );
+        scalar(client, &sql).await
+    }
+
+    /// History the rollup lacks is filled in from the raw ledger month by
+    /// month: after a run that stopped partway (one month done, another
+    /// half inserted), new traffic, and two more starts, every daily sum
+    /// matches the raw ledger.
     #[tokio::test]
-    async fn concurrent_boots_backfill_history_once() {
+    async fn the_rollup_is_reconciled_with_the_raw_ledger() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        ensure_schema(&client, &database).await.unwrap();
+        let flusher = flusher(&client, &database);
+        // The 10th of January, February and March 2025.
+        let months = [1_736_467_200_000i64, 1_739_145_600_000, 1_741_564_800_000];
+        let row = |id: u128, ts_ms: i64| {
+            let mut rec = record(id);
+            rec.ts_ms = ts_ms;
+            rec.key_id = Uuid::from_u128(id % 2);
+            rec.input_tokens = id as u32;
+            rec.cost_usd = 0.1 * id as f64;
+            if id.is_multiple_of(5) {
+                rec.status_code = 502;
+                rec.error_class = "upstream_error".into();
+            }
+            rec
+        };
+        // History written before the view existed.
+        client
+            .query(&format!("DROP VIEW {database}.usage_daily_mv"))
+            .execute()
+            .await
+            .unwrap();
+        let history: Vec<_> = (1..=30u128)
+            .map(|id| row(id, months[id as usize % 3] + id as i64 * 3_600_000))
+            .collect();
+        flusher.insert(&history).await.unwrap();
+        ensure_schema(&client, &database).await.unwrap();
+
+        // A run that stopped partway: January done, and February's insert
+        // cut short after one key's rows.
+        reconcile_month(&client, &database, 202501).await.unwrap();
+        meta_put(
+            &client,
+            &database,
+            &format!("{ROLLUP_RECONCILED}_202501"),
+            "1",
+        )
+        .await
+        .unwrap();
+        client
+            .query(&format!(
+                "INSERT INTO {database}.usage_daily
+                 SELECT {} FROM {database}.usage
+                 WHERE toYYYYMM(ts) = 202502 AND key_id = toUUID('{}')
+                 GROUP BY day, tenant_id, key_id, model",
+                rollup_select(),
+                Uuid::from_u128(1)
+            ))
+            .execute()
+            .await
+            .unwrap();
+        assert!(mismatched_groups(&client, &database).await > 0);
+
+        // New traffic reaches the rollup through the view.
+        flusher
+            .insert(&[row(101, months[1]), row(102, rec_now_ms())])
+            .await
+            .unwrap();
+        // Two starts.
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert_eq!(mismatched_groups(&client, &database).await, 0);
+        let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
+        assert_eq!(scalar(&client, &sum).await, 32);
+        drop_database(&client, &database).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reconciles_count_history_once() {
         let Some((client, database)) = fixture() else {
             return;
         };
@@ -2896,30 +3300,59 @@ mod clickhouse_tests {
             .insert(&(1..=10).map(record).collect::<Vec<_>>())
             .await
             .unwrap();
-        // Recreate the pre-rollup state: history in `usage`, nothing rolled up.
-        for sql in [
-            format!("DROP VIEW {database}.usage_daily_mv"),
-            format!("TRUNCATE TABLE {database}.usage_daily"),
-            format!("TRUNCATE TABLE {database}.usage_meta"),
-        ] {
-            client.query(&sql).execute().await.unwrap();
-        }
-        let (a, b) = tokio::join!(
-            ensure_schema(&client, &database),
-            ensure_schema(&client, &database)
-        );
-        a.unwrap();
-        b.unwrap();
-        let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
-        assert_eq!(scalar(&client, &sum).await, 10);
-        // Later boots see the marker and never re-aggregate.
+        // History in `usage`, nothing rolled up.
         client
-            .query(&format!("DROP VIEW {database}.usage_daily_mv"))
+            .query(&format!("TRUNCATE TABLE {database}.usage_daily"))
             .execute()
             .await
             .unwrap();
-        ensure_schema(&client, &database).await.unwrap();
+        let (a, b) = tokio::join!(
+            reconcile_rollup(&client, &database),
+            reconcile_rollup(&client, &database)
+        );
+        // One reconciles; the other finds the claim taken.
+        assert_eq!(
+            [a.unwrap(), b.unwrap()]
+                .iter()
+                .filter(|done| **done)
+                .count(),
+            1
+        );
+        let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
         assert_eq!(scalar(&client, &sum).await, 10);
+        // Later starts see the marker; a reconcile run again anyway finds
+        // nothing missing.
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        client
+            .query(&format!(
+                "ALTER TABLE {database}.usage_meta DELETE WHERE startsWith(key, 'rollup_reconcile') \
+                 SETTINGS mutations_sync = 2"
+            ))
+            .execute()
+            .await
+            .unwrap();
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert_eq!(scalar(&client, &sum).await, 10);
+        drop_database(&client, &database).await;
+    }
+
+    /// Of claims made together exactly one wins, and a claim made after it
+    /// loses, even though the winner decided before the claim existed.
+    #[tokio::test]
+    async fn only_the_earliest_live_claim_wins() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        ensure_schema(&client, &database).await.unwrap();
+        let (a, b) = tokio::join!(
+            won_claim(&client, &database, "test_claim"),
+            won_claim(&client, &database, "test_claim")
+        );
+        assert_eq!([a.unwrap(), b.unwrap()].iter().flatten().count(), 1);
+        assert_eq!(
+            won_claim(&client, &database, "test_claim").await.unwrap(),
+            None
+        );
         drop_database(&client, &database).await;
     }
 
@@ -2942,6 +3375,7 @@ mod clickhouse_tests {
         )
         .await
         .unwrap();
+        assert!(sink.wait_for_schema(Duration::from_secs(30)).await);
         for id in 1..=30 {
             sink.record(record(id));
         }
@@ -2949,6 +3383,93 @@ mod clickhouse_tests {
         let usage = format!("SELECT count() FROM {database}.usage");
         assert_eq!(scalar(&client, &usage).await, 30);
         assert_eq!(sink.stats().lost(Stream::Usage, Outcome::Spilled), 0);
+        drop_database(&client, &database).await;
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// Spill already in the WAL is in ClickHouse by the time shutdown returns,
+    /// without waiting for the once-a-second replay to get through it.
+    #[tokio::test]
+    async fn shutdown_replays_the_wal() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        let directory = std::env::temp_dir().join(format!("obleth-sink-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let wal_path = directory.join("usage.jsonl");
+        let wal_path = wal_path.to_str().unwrap();
+        let spill = wal::Wal::new(wal_path);
+        for first in [0u128, 500, 1000, 1500] {
+            let batch: Vec<_> = (first + 1..=first + 500).map(record).collect();
+            spill.append(&batch).await.unwrap();
+        }
+        let url = test_clickhouse_url().unwrap();
+        let sink = TelemetrySink::start(
+            &url,
+            &database,
+            "default",
+            "",
+            wal_path,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(sink.wait_for_schema(Duration::from_secs(30)).await);
+        sink.shutdown().await;
+        let usage = format!("SELECT count() FROM {database}.usage");
+        assert_eq!(scalar(&client, &usage).await, 2000);
+        assert!(spill.next_batch().await.unwrap().is_none());
+        assert_eq!(sink.stats().oldest_spill_age(), Duration::ZERO);
+        drop_database(&client, &database).await;
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// While schema setup is held back, rows spill instead of waiting or
+    /// being dropped; once it is applied they replay, every one of them.
+    #[tokio::test]
+    async fn rows_spill_until_the_schema_is_applied_then_replay() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        let directory = std::env::temp_dir().join(format!("obleth-sink-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let wal_path = directory.join("usage.jsonl");
+        let wal_path = wal_path.to_str().unwrap();
+        let ready = Arc::new(AtomicBool::new(false));
+        let setup = SchemaSetup::new(client.clone(), &database, &ready, wal_path);
+        let (release, held) = oneshot::channel::<()>();
+        let sink = TelemetrySink::spawn(
+            client.clone().with_database(&database),
+            ready,
+            wal_path,
+            Duration::from_millis(100),
+            async move {
+                let _ = held.await;
+                setup.run().await;
+            },
+        );
+        for id in 1..=20 {
+            sink.record(record(id));
+        }
+        let stats = sink.stats();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while stats.lost(Stream::Usage, Outcome::Spilled) < 20
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Spilled), 20);
+        assert!(!sink.schema_ready());
+
+        release.send(()).unwrap();
+        assert!(sink.wait_for_schema(Duration::from_secs(30)).await);
+        let usage = format!("SELECT count() FROM {database}.usage");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        while scalar(&client, &usage).await < 20 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(scalar(&client, &usage).await, 20);
+        assert_eq!(stats.lost(Stream::Usage, Outcome::Dropped), 0);
         drop_database(&client, &database).await;
         let _ = tokio::fs::remove_dir_all(&directory).await;
     }

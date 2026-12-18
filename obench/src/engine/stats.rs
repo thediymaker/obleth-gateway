@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
-/// Cap on stored gap samples (memory guard); stall counting is never capped.
-pub const GAP_SAMPLE_CAP: usize = 200_000;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+
+/// Most samples of each kind kept for percentiles (memory guard); every
+/// sample is still counted, and stall counting is never capped.
+pub const SAMPLE_CAP: usize = 100_000;
 /// An inter-chunk gap at or above this is a mid-stream stall.
 pub const STALL_GAP_MS: u64 = 1_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RequestOutcome {
     pub status: u16,
     pub ttfb_ms: u64,
@@ -14,6 +18,9 @@ pub struct RequestOutcome {
     pub out_tokens: u64,
     pub usage_estimated: bool,
     pub gaps_ms: Vec<u64>,
+    /// Why a 200 answer did not arrive whole (see `load::incomplete`); such a
+    /// request counts as an error, not a success.
+    pub incomplete: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,18 +34,72 @@ pub struct Stats {
     pub ok: u64,
     pub rejected: u64,
     pub error: u64,
-    pub ttfb: Vec<u64>,
-    pub total: Vec<u64>,
+    /// Answers that came with a 200 but not whole, by cause; each is also
+    /// counted in `error`.
+    pub incomplete: BTreeMap<&'static str, u64>,
+    pub ttfb: Reservoir<u64>,
+    pub total: Reservoir<u64>,
     pub statuses: BTreeMap<u16, u64>,
     pub in_tokens: u64,
     pub out_tokens: u64,
     pub any_estimated: bool,
     /// True if a sample window saw zero completions while load was active.
     pub stalled: bool,
-    pub gaps: Vec<u64>,
+    pub gaps: Reservoir<u64>,
     pub stall_events: u64,
     /// Per-request decode speed (out tokens / decode second), 200s only.
-    pub decode_tps: Vec<f64>,
+    pub decode_tps: Reservoir<f64>,
+}
+
+/// A uniform random sample of at most `cap` of the values pushed (Vitter's
+/// algorithm R): once full, the n-th value replaces a kept one with
+/// probability cap/n, so a long run's percentiles weigh its late traffic as
+/// much as its early traffic, in bounded memory.
+#[derive(Clone, Debug)]
+pub struct Reservoir<T> {
+    kept: Vec<T>,
+    seen: u64,
+    cap: usize,
+    rng: StdRng,
+}
+
+impl<T> Default for Reservoir<T> {
+    fn default() -> Self {
+        Self::with_cap(SAMPLE_CAP)
+    }
+}
+
+impl<T> Reservoir<T> {
+    pub fn with_cap(cap: usize) -> Self {
+        Reservoir {
+            kept: Vec::new(),
+            seen: 0,
+            cap,
+            // A fixed seed: the same run keeps the same samples.
+            rng: StdRng::seed_from_u64(0x0be7c4),
+        }
+    }
+
+    pub fn push(&mut self, v: T) {
+        self.seen += 1;
+        if self.kept.len() < self.cap {
+            self.kept.push(v);
+        } else {
+            let slot = self.rng.gen_range(0..self.seen);
+            if let Some(kept) = self.kept.get_mut(slot as usize) {
+                *kept = v;
+            }
+        }
+    }
+
+    /// Every value pushed, kept or not.
+    pub fn seen(&self) -> u64 {
+        self.seen
+    }
+
+    pub fn kept(&self) -> &[T] {
+        &self.kept
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,6 +108,8 @@ pub struct Summary {
     pub completed: u64,
     pub rejected: u64,
     pub errors: u64,
+    /// Of `errors`, answers that came with a 200 but not whole.
+    pub incomplete: u64,
     pub error_rate: f64,
     pub req_per_s: f64,
     pub p50_ttfb_ms: u64,
@@ -86,13 +149,14 @@ pub fn is_stall(consecutive_zeros: u32, threshold: u32, conc: u32, stopped: bool
     !stopped && conc > 0 && consecutive_zeros >= threshold
 }
 
-/// Nearest-rank percentile over samples sorted ascending. Matches the .mjs harness.
+/// Nearest-rank percentile over samples sorted ascending: the smallest
+/// sample at or above `p`% of them, the `ceil(p/100 * n)`-th.
 fn nearest_rank<T: Copy + Default>(sorted: &[T], p: f64) -> T {
     if sorted.is_empty() {
         return T::default();
     }
-    let idx = ((p / 100.0) * sorted.len() as f64).floor() as usize;
-    sorted[idx.min(sorted.len() - 1)]
+    let rank = (p * sorted.len() as f64 / 100.0).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
 /// The counters of a run: cheap to copy out from under the stats lock.
@@ -101,6 +165,7 @@ pub struct Counts {
     pub ok: u64,
     pub rejected: u64,
     pub error: u64,
+    pub incomplete: u64,
     pub in_tokens: u64,
     pub out_tokens: u64,
     pub any_estimated: bool,
@@ -109,13 +174,16 @@ pub struct Counts {
 }
 
 /// The latency and speed samples of a run, copied out so they can be sorted
-/// without holding the stats lock the load workers need.
+/// without holding the stats lock the load workers need; at most
+/// `SAMPLE_CAP` of each, with how many were measured.
 #[derive(Clone, Debug, Default)]
 pub struct Samples {
     pub ttfb: Vec<u64>,
     pub total: Vec<u64>,
     pub gaps: Vec<u64>,
     pub decode_tps: Vec<f64>,
+    pub gaps_seen: u64,
+    pub decode_seen: u64,
 }
 
 /// The percentiles of one set of samples.
@@ -152,10 +220,10 @@ impl Samples {
             p99_total_ms: nearest_rank(&self.total, 99.0),
             p50_gap_ms: nearest_rank(&self.gaps, 50.0),
             p99_gap_ms: nearest_rank(&self.gaps, 99.0),
-            gap_samples: self.gaps.len() as u64,
+            gap_samples: self.gaps_seen,
             p50_decode_tps: nearest_rank(&self.decode_tps, 50.0),
             p10_decode_tps: nearest_rank(&self.decode_tps, 10.0),
-            decode_samples: self.decode_tps.len() as u64,
+            decode_samples: self.decode_seen,
         }
     }
 }
@@ -163,6 +231,12 @@ impl Samples {
 impl Stats {
     pub fn record(&mut self, r: &RequestOutcome) {
         *self.statuses.entry(r.status).or_insert(0) += 1;
+        if let Some(cause) = r.incomplete {
+            self.error += 1;
+            *self.incomplete.entry(cause).or_insert(0) += 1;
+            self.stall_events += r.gaps_ms.iter().filter(|&&g| g >= STALL_GAP_MS).count() as u64;
+            return;
+        }
         match r.status {
             200 => {
                 self.ok += 1;
@@ -182,9 +256,7 @@ impl Stats {
                     if g >= STALL_GAP_MS {
                         self.stall_events += 1;
                     }
-                    if self.gaps.len() < GAP_SAMPLE_CAP {
-                        self.gaps.push(g);
-                    }
+                    self.gaps.push(g);
                 }
             }
             429 => self.rejected += 1,
@@ -197,6 +269,7 @@ impl Stats {
             ok: self.ok,
             rejected: self.rejected,
             error: self.error,
+            incomplete: self.incomplete.values().sum(),
             in_tokens: self.in_tokens,
             out_tokens: self.out_tokens,
             any_estimated: self.any_estimated,
@@ -207,10 +280,12 @@ impl Stats {
 
     pub fn samples(&self) -> Samples {
         Samples {
-            ttfb: self.ttfb.clone(),
-            total: self.total.clone(),
-            gaps: self.gaps.clone(),
-            decode_tps: self.decode_tps.clone(),
+            ttfb: self.ttfb.kept().to_vec(),
+            total: self.total.kept().to_vec(),
+            gaps: self.gaps.kept().to_vec(),
+            decode_tps: self.decode_tps.kept().to_vec(),
+            gaps_seen: self.gaps.seen(),
+            decode_seen: self.decode_tps.seen(),
         }
     }
 
@@ -262,6 +337,7 @@ impl Summary {
             completed: counts.ok,
             rejected: counts.rejected,
             errors: counts.error,
+            incomplete: counts.incomplete,
             error_rate,
             req_per_s: per_second(counts.ok),
             p50_ttfb_ms: tails.p50_ttfb_ms,
@@ -298,6 +374,7 @@ mod tests {
             out_tokens: 20,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         }
     }
 
@@ -307,6 +384,34 @@ mod tests {
         assert_eq!(nearest_rank(&v, 50.0), 30);
         assert_eq!(nearest_rank(&v, 99.0), 50);
         assert_eq!(nearest_rank::<u64>(&[], 50.0), 0);
+        // 1..=100: the p-th percentile is the p-th sample, so p99 is not
+        // the maximum.
+        let v: Vec<u64> = (1..=100).collect();
+        assert_eq!(nearest_rank(&v, 50.0), 50);
+        assert_eq!(nearest_rank(&v, 99.0), 99);
+        assert_eq!(nearest_rank(&v, 100.0), 100);
+        assert_eq!(nearest_rank(&v, 0.0), 1);
+    }
+
+    #[test]
+    fn a_slow_phase_after_a_long_fast_one_moves_the_tail() {
+        let mut s = Stats {
+            total: Reservoir::with_cap(1_000),
+            ..Default::default()
+        };
+        for _ in 0..30_000 {
+            s.record(&ok(10, 100));
+        }
+        for _ in 0..10_000 {
+            s.record(&ok(10, 5_000));
+        }
+        // A quarter of the run was slow: its p99 is slow, and the kept
+        // samples hold about a quarter of them.
+        let sum = s.summarize(1.0, 1.0);
+        assert_eq!(sum.p99_total_ms, 5_000);
+        assert_eq!(sum.p50_total_ms, 100);
+        let slow = s.total.kept().iter().filter(|&&t| t == 5_000).count();
+        assert!((150..=350).contains(&slow), "{slow} of 1000 kept are slow");
     }
 
     #[test]
@@ -355,6 +460,7 @@ mod tests {
                 out_tokens: 0,
                 usage_estimated: false,
                 gaps_ms: Vec::new(),
+                incomplete: None,
             });
         }
         let sum = s.summarize(10.0, 0.05);
@@ -374,6 +480,23 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_answer_is_an_error_and_no_sample() {
+        let mut s = Stats::default();
+        s.record(&ok(10, 20));
+        let mut cut = ok(500, 9_000);
+        cut.gaps_ms = vec![5, 1_500];
+        cut.incomplete = Some("body cut off");
+        s.record(&cut);
+        let sum = s.summarize(1.0, 1.0);
+        assert_eq!((sum.completed, sum.errors, sum.incomplete), (1, 1, 1));
+        assert_eq!(s.incomplete.get("body cut off"), Some(&1));
+        assert_eq!(sum.p99_total_ms, 20, "its latency is not a success's");
+        assert_eq!(sum.out_tokens, 20, "nor its tokens");
+        assert_eq!(sum.gap_samples, 0);
+        assert_eq!(sum.stall_events, 1, "its stall still counts");
+    }
+
+    #[test]
     fn rejected_429_is_not_an_error() {
         let mut s = Stats::default();
         s.record(&RequestOutcome {
@@ -384,6 +507,7 @@ mod tests {
             out_tokens: 0,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 0.0);
         assert_eq!(sum.errors, 0);
@@ -417,9 +541,10 @@ mod tests {
     fn gap_reservoir_is_capped() {
         let mut s = Stats::default();
         let mut o = ok(10, 20);
-        o.gaps_ms = vec![5; GAP_SAMPLE_CAP + 100];
+        o.gaps_ms = vec![5; SAMPLE_CAP + 100];
         s.record(&o);
-        assert_eq!(s.gaps.len(), GAP_SAMPLE_CAP);
+        assert_eq!(s.gaps.kept().len(), SAMPLE_CAP);
+        assert_eq!(s.gaps.seen(), SAMPLE_CAP as u64 + 100);
         // stall counting is NOT capped
         let mut o2 = ok(10, 20);
         o2.gaps_ms = vec![2000; 3];
@@ -504,6 +629,7 @@ mod tests {
             out_tokens: 20,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(2.0, 0.05);
         assert_eq!(sum.decode_samples, 1);
@@ -525,6 +651,7 @@ mod tests {
             out_tokens: 0,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         // Non-streamed single chunk: ttfb == total, decode time 0.
         s.record(&RequestOutcome {
@@ -535,6 +662,7 @@ mod tests {
             out_tokens: 4,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 0.05);
         assert_eq!(sum.decode_samples, 0);
@@ -557,11 +685,12 @@ mod tests {
                 out_tokens: tps_target,
                 usage_estimated: false,
                 gaps_ms: Vec::new(),
+                incomplete: None,
             });
         }
         let sum = s.summarize(10.0, 0.05);
         assert_eq!(sum.decode_samples, 10);
         assert!(sum.p10_decode_tps <= sum.p50_decode_tps);
-        assert!((sum.p10_decode_tps - 20.0).abs() < 0.001); // nearest-rank: idx floor(0.1*10)=1 → 20
+        assert!((sum.p10_decode_tps - 10.0).abs() < 0.001); // nearest-rank: the ceil(0.1*10)=1st → 10
     }
 }

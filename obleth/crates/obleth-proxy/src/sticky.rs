@@ -159,7 +159,10 @@ pub(crate) struct Choice {
 
 /// Narrow the candidates for this turn. `serves` says whether a pool would
 /// produce a pick for this request (the router's hard filters), so the floor
-/// can clamp down past models that cannot take it.
+/// can clamp down past models that cannot take it. `has_room` says whether a
+/// model can take a request without it waiting: a conversation stays on its
+/// model only while that model has room, or while no model at the
+/// conversation's level or above has any.
 pub(crate) fn choose(
     candidates: &[Candidate],
     record: Option<&TurnRecord>,
@@ -167,6 +170,7 @@ pub(crate) fn choose(
     intent: &Intent,
     observed: &Observed,
     serves: impl Fn(&[Candidate]) -> bool,
+    has_room: impl Fn(&Candidate) -> bool,
 ) -> Choice {
     let Some(record) = record else {
         return Choice {
@@ -188,6 +192,21 @@ pub(crate) fn choose(
         domains: plan.domains.clone(),
         strikes: plan.strikes,
     };
+    // The models at or above `floor` other than `model` that have room and
+    // can take the request, when there are any: where a turn goes when the
+    // model it would stay on is full. Never a lower level.
+    let roomier = |model: &Candidate, floor: u8| {
+        let peers: Vec<Candidate> = sticky::floor_pool(
+            candidates,
+            &plan.domains,
+            floor,
+            Some(model.model.model_name.as_str()),
+        )
+        .into_iter()
+        .filter(|c| has_room(c))
+        .collect();
+        (!peers.is_empty() && serves(&peers)).then_some(peers)
+    };
 
     // Back to a topic this conversation has been through: the model that
     // served it then takes it again (code, then docs, then code goes back to
@@ -205,13 +224,18 @@ pub(crate) fn choose(
         let returning = returning.filter(|(c, _)| c.strength(&plan.domains) >= intent.difficulty);
         if let Some((c, rung)) = returning {
             let only = std::slice::from_ref(c);
+            let floor = rung
+                .max(intent.difficulty)
+                .min(obleth_config::MAX_TIER_LEVEL);
             if serves(only) {
+                let (pool, reason) = match (!has_room(c)).then(|| roomier(c, floor)).flatten() {
+                    Some(peers) => (peers, Reason::Busy),
+                    None => (only.to_vec(), Reason::Returned),
+                };
                 return Choice {
-                    pool: Some(only.to_vec()),
-                    reason: Reason::Returned,
-                    floor: rung
-                        .max(intent.difficulty)
-                        .min(obleth_config::MAX_TIER_LEVEL),
+                    pool: Some(pool),
+                    reason,
+                    floor,
                     domains: plan.domains.clone(),
                     strikes: 0,
                 };
@@ -238,6 +262,11 @@ pub(crate) fn choose(
         if let Some(c) = incumbent {
             let only = std::slice::from_ref(c);
             if serves(only) {
+                if !has_room(c) {
+                    if let Some(peers) = roomier(c, plan.floor) {
+                        return choice(Some(peers), Reason::Busy);
+                    }
+                }
                 return choice(Some(only.to_vec()), Reason::Kept);
             }
         }
@@ -594,9 +623,53 @@ mod tests {
             &coding(1),
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Kept);
         assert_eq!(names(&choice), ["mid"]);
+    }
+
+    #[test]
+    fn a_full_incumbent_hands_the_turn_to_a_peer_at_its_level_with_room() {
+        let all = vec![
+            candidate("small", 1),
+            candidate("big-a", 3),
+            candidate("big-b", 3),
+            candidate("big-c", 3),
+        ];
+        let room = |c: &Candidate| c.model.model_name != "big-a" && c.model.model_name != "big-c";
+        let choice = choose(
+            &all,
+            Some(&record("big-a", 3)),
+            None,
+            &coding(1),
+            &Observed::default(),
+            |_| true,
+            room,
+        );
+        assert_eq!(choice.reason, Reason::Busy);
+        assert_eq!(names(&choice), ["big-b"]);
+    }
+
+    #[test]
+    fn a_full_incumbent_keeps_the_turn_when_only_lower_levels_have_room() {
+        let all = vec![
+            candidate("small", 1),
+            candidate("big-a", 3),
+            candidate("big-b", 3),
+        ];
+        let room = |c: &Candidate| c.model.model_name == "small";
+        let choice = choose(
+            &all,
+            Some(&record("big-a", 3)),
+            None,
+            &coding(1),
+            &Observed::default(),
+            |_| true,
+            room,
+        );
+        assert_eq!(choice.reason, Reason::Kept);
+        assert_eq!(names(&choice), ["big-a"]);
     }
 
     #[test]
@@ -617,6 +690,7 @@ mod tests {
             &coding(1),
             &observed,
             |_| true,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Escalated(sticky::Signal::Complaint));
         assert_eq!(names(&choice), ["mid", "big"]);
@@ -633,6 +707,7 @@ mod tests {
             None,
             &coding(1),
             &observed,
+            |_| true,
             |_| true,
         );
         assert_eq!(names(&choice), ["big-b"]);
@@ -653,6 +728,7 @@ mod tests {
             &coding(1),
             &Observed::default(),
             serves,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Forced);
         assert_eq!(names(&choice), ["mid", "big"]);
@@ -679,6 +755,7 @@ mod tests {
             &coding(1),
             &observed,
             serves,
+            |_| true,
         );
         assert_eq!(names(&choice), ["small", "big"]);
     }
@@ -693,6 +770,7 @@ mod tests {
             &coding(3),
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(strong.reason, Reason::Kept);
         let weak = choose(
@@ -701,6 +779,7 @@ mod tests {
             None,
             &coding(3),
             &Observed::default(),
+            |_| true,
             |_| true,
         );
         assert_eq!(weak.reason, Reason::Harder);
@@ -726,6 +805,7 @@ mod tests {
             &writing,
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(held.reason, Reason::Kept);
         assert_eq!(held.domains, vec!["writing".to_string()]);
@@ -735,6 +815,7 @@ mod tests {
             None,
             &writing,
             &Observed::default(),
+            |_| true,
             |_| true,
         );
         assert_eq!(moved.reason, Reason::Topic);
@@ -809,6 +890,7 @@ mod tests {
             &tagged("coding", 2),
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         // north-mini holds coding, but glm is stronger there.
         assert_eq!(choice.reason, Reason::Topic);
@@ -827,6 +909,7 @@ mod tests {
                 None,
                 &intent,
                 &Observed::default(),
+                |_| true,
                 |_| true,
             );
             assert_eq!(choice.reason, Reason::Kept);
@@ -848,6 +931,7 @@ mod tests {
             &tagged("writing", 2),
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         // glm holds writing at 2, but hemmingway is stronger there.
         assert_eq!(docs.reason, Reason::Topic);
@@ -860,6 +944,7 @@ mod tests {
             Some(&session),
             &tagged("coding", 1),
             &Observed::default(),
+            |_| true,
             |_| true,
         );
         assert_eq!(code.reason, Reason::Returned);
@@ -886,6 +971,7 @@ mod tests {
             &build,
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Topic);
         assert_eq!(names(&choice), ["glm"]);
@@ -911,6 +997,7 @@ mod tests {
             &build,
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Topic);
         assert_eq!(choice.floor, 2);
@@ -931,6 +1018,7 @@ mod tests {
             &tagged("coding", 3),
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Topic);
         assert_eq!(names(&choice), ["glm"]);
@@ -950,6 +1038,7 @@ mod tests {
             &tagged("coding", 1),
             &Observed::default(),
             serves,
+            |_| true,
         );
         assert_eq!(code.reason, Reason::Topic);
         assert!(!names(&code).contains(&"hemmingway"));
@@ -968,6 +1057,7 @@ mod tests {
             &tagged("writing", 1),
             &Observed::default(),
             |_| true,
+            |_| true,
         );
         assert_eq!(choice.reason, Reason::Kept);
         assert_eq!(names(&choice), ["both"]);
@@ -985,6 +1075,7 @@ mod tests {
             None,
             &tagged("coding", 1),
             &observed,
+            |_| true,
             |_| true,
         );
         assert_eq!(choice.reason, Reason::Escalated(sticky::Signal::ToolLoop));

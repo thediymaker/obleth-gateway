@@ -8,11 +8,15 @@ pub struct Usage {
 
 /// What a chat completion said about its own size: the usage object when the
 /// upstream sent one, and the length of the answer text for the estimate when
-/// it did not.
+/// it did not; and whether it said it was whole: `ended` when a buffered body
+/// parsed, or a stream sent `[DONE]` or a finish reason, and `error` when it
+/// carried an error object instead of (or after) an answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Reply {
     pub usage: Option<Usage>,
     pub content_chars: usize,
+    pub ended: bool,
+    pub error: bool,
 }
 
 #[derive(Deserialize)]
@@ -29,12 +33,14 @@ struct Envelope {
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<UsageWire>,
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
 struct Choice {
     delta: Option<Text>,
     message: Option<Text>,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +74,8 @@ pub fn from_json(body: &str) -> Reply {
         Ok(env) => Reply {
             usage: env.usage(),
             content_chars: env.content_chars(),
+            ended: true,
+            error: env.error.is_some(),
         },
         Err(_) => Reply::default(),
     }
@@ -105,7 +113,8 @@ impl SseReader {
             return;
         };
         let payload = payload.trim();
-        if payload == "[DONE]" || payload.is_empty() {
+        if payload == "[DONE]" {
+            self.reply.ended = true;
             return;
         }
         let Ok(env) = serde_json::from_str::<Envelope>(payload) else {
@@ -115,6 +124,8 @@ impl SseReader {
             self.reply.usage = Some(u);
         }
         self.reply.content_chars += env.content_chars();
+        self.reply.ended |= env.choices.iter().any(|c| c.finish_reason.is_some());
+        self.reply.error |= env.error.is_some();
     }
 }
 
@@ -147,6 +158,8 @@ mod tests {
                     completion_tokens: 34
                 }),
                 content_chars: 5,
+                ended: true,
+                error: false,
             }
         );
         assert_eq!(from_json("not json"), Reply::default());
@@ -165,6 +178,8 @@ mod tests {
                     completion_tokens: 7
                 }),
                 content_chars: 2,
+                ended: true,
+                error: false,
             }
         );
     }
@@ -199,8 +214,28 @@ mod tests {
                     completion_tokens: 2
                 }),
                 content_chars: 6,
+                ended: true,
+                error: false,
             }
         );
+    }
+
+    #[test]
+    fn an_answer_says_whether_it_ended() {
+        // Cut off after the first chunk: no `[DONE]`, no finish reason.
+        let cut = read("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        assert!(!cut.ended && !cut.error);
+        // A finish reason ends it, usage or not.
+        let finished = read(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        assert!(finished.ended && finished.usage.is_none());
+        // An error event inside the stream.
+        let failed = read("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"error\":{\"message\":\"upstream\"}}\n\ndata: [DONE]\n\n");
+        assert!(failed.error);
+        // A buffered body that ends early does not parse.
+        assert!(!from_json("{\"choices\":[{\"message\":{\"content\":\"h").ended);
+        assert!(from_json("{\"error\":{\"message\":\"no\"}}").error);
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub struct ScoredCandidate {
     pub model: String,
     /// Strength on the request's tier domains (see [`RouteExplain::tier_domains`]).
     pub level: u8,
+    /// Share of the model's cap still free; below zero while requests queue
+    /// for it.
     pub spare: f64,
     pub cost_score: f64,
     /// Estimated dollars for this request on this model (unit prices times

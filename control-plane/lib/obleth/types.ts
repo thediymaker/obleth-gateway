@@ -2161,6 +2161,8 @@ export interface CompressorStatusView {
   configured: boolean;
   url: string;
   reachable: boolean;
+  // Reachable and its model is loaded; when false, `error` says why.
+  ready: boolean;
   model: string | null;
   revision: string | null;
   error: string | null;
@@ -2314,6 +2316,8 @@ export interface RestoreReport {
   mcp_servers: RestoreCounts;
   app_settings: RestoreCounts;
   warnings: string[];
+  // The restore was saved, but the gateways' cache was not rebuilt from it.
+  cache_sync_error?: string;
 }
 
 export interface TestAlertResult {

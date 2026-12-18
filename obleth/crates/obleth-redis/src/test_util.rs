@@ -31,7 +31,14 @@ pub(crate) async fn drop_test_keys(store: &RedisStore, keys: &SlotKeys, instance
     ];
     all.extend(instances.iter().map(|i| keys.held(i)));
     all.extend(instances.iter().map(|i| keys.view(i)));
+    let pools: Vec<String> = conn.keys(format!("{}:*", keys.holds)).await.unwrap();
+    all.extend(pools);
     let _: () = conn.del(all).await.unwrap();
+}
+
+/// The sorted set of the slots held in `pool` (see `scripts::SLOT_HOLD`).
+pub(crate) fn pool_holds_key(keys: &SlotKeys, pool: &str) -> String {
+    format!("{}:{pool}", keys.holds)
 }
 
 /// A TCP relay to the test Redis that can be taken down and brought back

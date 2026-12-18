@@ -2,7 +2,7 @@
 # The Helm chart renders ClickHouse's config from values; Compose mounts
 # deploy/docker/clickhouse/system-logs.xml. Check both say the same with the
 # chart's defaults, and that the metric_log switch still renders valid XML
-# with column-by-column merges.
+# with column-by-column merges. Also check CI tests the release they run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -55,4 +55,12 @@ canonical "$tmp/metric.xml" | grep -q '/clickhouse/metric_log/settings .*vertica
   echo "clickhouse.metricLog=true does not render metric_log with vertical merges" >&2
   exit 1
 }
+# CI tests against the ClickHouse release the chart and Compose run.
+images=$(grep -ho 'clickhouse/clickhouse-server:[^" ]*' \
+  deploy/docker/docker-compose.yml deploy/docker/datastores.compose.yml \
+  deploy/k8s/obleth/values.yaml .github/workflows/ci.yml | sort -u)
+if [ "$(printf '%s\n' "$images" | wc -l)" -ne 1 ]; then
+  printf 'the chart, Compose and CI run different ClickHouse images:\n%s\n' "$images" >&2
+  exit 1
+fi
 echo "ClickHouse config: chart and Compose agree"

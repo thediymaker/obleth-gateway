@@ -268,8 +268,8 @@ export function needsYou(input: {
   if (input.slurm?.clusters.some((c) => c.enabled) && !input.slurm.provisioner.running) {
     out.push({ key: "provisioner", title: "Slurm is on, but the provisioner isn't running", detail: "Nothing is launched or replaced until it checks in.", href: "/deployments?slurm=1", action: "Slurm connection" });
   }
-  if (input.compressor?.configured && !input.compressor.reachable) {
-    out.push({ key: "compressor", title: "The compressor service doesn't answer", detail: input.compressor.error ?? "Lossy compression scores sentences with the built-in heuristic instead.", href: "#about", action: "About" });
+  if (input.compressor?.configured && !input.compressor.ready) {
+    out.push({ key: "compressor", title: input.compressor.reachable ? "The compressor service has no model loaded" : "The compressor service doesn't answer", detail: input.compressor.error ?? "Lossy compression scores sentences with the built-in heuristic instead.", href: "#about", action: "About" });
   }
   return out;
 }

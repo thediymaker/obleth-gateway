@@ -179,10 +179,17 @@ spec:
             periodSeconds: 10
           resources: {{- toYaml .Values.obleth.resources | nindent 12 }}
       volumes:
-        # Per-pod telemetry WAL. Spilled records survive container restarts but
-        # not pod deletion; replay runs once ClickHouse is reachable again.
+        # Telemetry WAL, one per pod (see obleth.walVolume). Replay runs once
+        # ClickHouse is reachable again, and on shutdown.
         - name: wal
+          {{- with .Values.obleth.walVolume }}
+          {{- if and .persistentVolumeClaim (or $.Values.hpa.enabled (gt (int $.Values.obleth.replicas) 1)) }}
+          {{- fail "obleth.walVolume.persistentVolumeClaim fits a single replica: each replica needs a WAL volume of its own (use an ephemeral volumeClaimTemplate)" }}
+          {{- end }}
+          {{- toYaml . | nindent 10 }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
 ---
 apiVersion: v1
 kind: Service

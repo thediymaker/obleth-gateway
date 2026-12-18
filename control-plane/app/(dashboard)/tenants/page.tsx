@@ -2,7 +2,7 @@ import { TenantsList } from "@/components/access/tenants-list";
 import { countKeys } from "@/lib/access-model";
 import { requireAdmin } from "@/lib/auth/roles";
 import { loadPeople } from "@/lib/people-data";
-import { obleth, type BudgetUsage, type UsageAgg, type UsageDailyRow } from "@/lib/obleth";
+import { obleth, type BudgetUsage, type UsageAgg } from "@/lib/obleth";
 import { safe } from "@/lib/safe";
 
 export const dynamic = "force-dynamic";
@@ -18,10 +18,14 @@ export default async function TenantsPage() {
     safe(obleth.listKeyFields(["tenant_id", "disabled"] as const), []),
     safe(obleth.usage({ sinceMs: now.getTime() - DAY_MS }), [] as UsageAgg[]),
     safe(obleth.budgetUsage(), [] as BudgetUsage[]),
-    safe(obleth.usageDaily({ startDay: monthStart, endDay: now.toISOString().slice(0, 10), groupBy: "tenant" }), [] as UsageDailyRow[]),
+    // Null when it can't be read, so the spend shows as unknown, not $0.
+    safe(obleth.usageDaily({ startDay: monthStart, endDay: now.toISOString().slice(0, 10), groupBy: "tenant" }), null),
   ]);
-  const monthSpend: Record<string, number> = {};
-  for (const row of month) monthSpend[row.tenant_id] = (monthSpend[row.tenant_id] ?? 0) + Number(row.cost_usd);
+  let monthSpend: Record<string, number> | null = null;
+  if (month) {
+    monthSpend = {};
+    for (const row of month) monthSpend[row.tenant_id] = (monthSpend[row.tenant_id] ?? 0) + Number(row.cost_usd);
+  }
 
   return (
     <TenantsList

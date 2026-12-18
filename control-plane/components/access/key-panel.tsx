@@ -120,6 +120,7 @@ export function KeyPanel({
   onMove,
   onReplaced,
   onNotice,
+  onEdited,
   onChanged,
   named = [],
 }: {
@@ -133,6 +134,9 @@ export function KeyPanel({
   onMove: (key: ApiKey) => void;
   onReplaced: (created: { secret: string; name: string; detail: string }) => void;
   onNotice: (text: string) => void;
+  /** This key's settings or switch changed. */
+  onEdited: () => void;
+  /** Keys were added or removed. */
   onChanged: () => void;
 }) {
   const { confirm, confirmElement } = useConfirm();
@@ -153,7 +157,7 @@ export function KeyPanel({
       }
       const res = await setKeysDisabledAction([k.id], !k.disabled);
       if (res.failed.length) onNotice(res.failed[0].error);
-      onChanged();
+      onEdited();
     });
   }
 
@@ -263,7 +267,7 @@ export function KeyPanel({
           sectionOf={keyFieldSection}
           labelOf={(n) => KEY_LABELS[n] ?? n}
           save={saveKeySettingsAction}
-          onSaved={onChanged}
+          onSaved={onEdited}
           bar="panel"
           ariaLabel={`${k.name} settings`}
         >

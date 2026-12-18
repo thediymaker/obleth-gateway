@@ -262,6 +262,7 @@ mod tests {
             out_tokens: 1,
             usage_estimated: false,
             gaps_ms: vec![],
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 1.0);
         assert!(!leg_is_empty(&sum));

@@ -284,3 +284,22 @@ nodeSelector: {{- toYaml . | nindent 2 }}
 tolerations: {{- toYaml . | nindent 2 }}
 {{- end }}
 {{- end -}}
+
+{{/*
+A compressor count from values, as a whole number: (list .Values.compressor
+"key" default min). A missing or empty key gives the default, and an explicit 0
+is kept (a 0 waiting room means a busy scorer answers at once). Anything that is
+not a whole number of at least min fails the render.
+*/}}
+{{- define "obleth.compressorCount" -}}
+{{- $vals := index . 0 -}}
+{{- $key := index . 1 -}}
+{{- $v := index . 2 -}}
+{{- if and (hasKey $vals $key) (not (kindIs "invalid" (index $vals $key))) -}}
+{{- $v = index $vals $key -}}
+{{- end -}}
+{{- if or (not (regexMatch "^[0-9]+$" (toString $v))) (lt (int $v) (int (index . 3))) -}}
+{{- fail (printf "compressor.%s must be a whole number of at least %d, not %v" $key (int (index . 3)) $v) -}}
+{{- end -}}
+{{- int $v -}}
+{{- end -}}

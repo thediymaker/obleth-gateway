@@ -62,8 +62,8 @@ function nearReason(r: TenantRow): string | null {
 /** One tenant's row. Memoised: typing in the search leaves it alone. */
 const TenantListRow = memo(function TenantListRow({ row: r, monthSpend, onOpen }: {
   row: TenantRow;
-  /** This calendar month's spend. */
-  monthSpend: number;
+  /** This calendar month's spend; null when it can't be read. */
+  monthSpend: number | null;
   onOpen: (href: string) => void;
 }) {
   const t = r.tenant;
@@ -91,7 +91,7 @@ const TenantListRow = memo(function TenantListRow({ row: r, monthSpend, onOpen }
         <span className="text-right font-mono text-[12px] text-muted-foreground">0</span>
       )}
       <span className="flex min-w-0 flex-col gap-1">
-        <span className="truncate font-mono text-[12px]">{r.budget ? r.budget.label : `${money(monthSpend)} · no budget`}</span>
+        <span className="truncate font-mono text-[12px]">{r.budget ? r.budget.label : `${monthSpend === null ? "—" : money(monthSpend)} · no budget`}</span>
         <BudgetBar share={r.budget ? r.budget.share : null} />
       </span>
       <span className="truncate text-[12px] text-secondary-foreground" title={limitsLabel(t)}>
@@ -120,8 +120,8 @@ export function TenantsList({
   inTenants?: { tenantId: string }[];
   usage24h: UsageAgg[];
   budgets: BudgetUsage[];
-  /** Spend this calendar month, by tenant id. */
-  monthSpend: Record<string, number>;
+  /** Spend this calendar month, by tenant id; null when it can't be read. */
+  monthSpend: Record<string, number> | null;
 }) {
   const router = useRouter();
   const fairshare = useFairshareLive();
@@ -143,7 +143,7 @@ export function TenantsList({
 
   const totalRequests = rows.reduce((n, r) => n + r.requests24h, 0);
   const busiest = [...rows].sort((a, b) => b.requests24h - a.requests24h)[0];
-  const spend = Object.values(monthSpend).reduce((n, v) => n + v, 0);
+  const spend = monthSpend && Object.values(monthSpend).reduce((n, v) => n + v, 0);
   // The day of the month is the viewer's: it is printed once the page is in the browser.
   const mounted = useMounted();
   const dayOfMonth = new Date().getDate();
@@ -184,7 +184,7 @@ export function TenantsList({
           href={totalRequests ? logsHref({ window: "24h" }) : undefined}
           detail={busiest && totalRequests ? `${busiest.tenant.name} ${Math.round((busiest.requests24h / totalRequests) * 100)}%` : null}
         />
-        <Tile label="Spend · this month" value={money(spend)} detail={spend && mounted ? `${money(spend / dayOfMonth)} a day` : null} />
+        <Tile label="Spend · this month" value={spend === null ? "—" : money(spend)} detail={spend === null ? "Can't read spend right now" : spend && mounted ? `${money(spend / dayOfMonth)} a day` : null} />
         <Tile
           label="Near a limit"
           value={near.length}
@@ -223,7 +223,7 @@ export function TenantsList({
               <span>Tenant</span><span>Status</span><span>Group · weight</span><span className="text-right">Keys</span><span className="text-right">Users</span><span className="text-right">Req · 24h</span><span>Spend vs budget</span><span>Limits</span><span>Access</span>
             </div>
             {shown.length === 0 && <p className="border-t border-border px-[18px] py-8 text-center text-[13px] text-muted-foreground">{tenants.length ? "No tenant matches these filters." : "No tenants yet. Add one to hand out keys."}</p>}
-            {visible.map((r) => <TenantListRow key={r.tenant.id} row={r} monthSpend={monthSpend[r.tenant.id] ?? 0} onOpen={open} />)}
+            {visible.map((r) => <TenantListRow key={r.tenant.id} row={r} monthSpend={monthSpend && (monthSpend[r.tenant.id] ?? 0)} onOpen={open} />)}
           </div>
         </div>
         <ListFooter shown={visible.length} total={shown.length} noun="tenants" more={more} onMore={showMore} action="Show more" />

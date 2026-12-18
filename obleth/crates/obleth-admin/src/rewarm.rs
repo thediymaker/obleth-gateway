@@ -3,14 +3,17 @@
 //! what the prune caught mid-change. One routine for the gateway's periodic
 //! re-warm and the admin resync (`POST /api/v1/resync`).
 //!
-//! Each namespace is written pipelined; all three are pruned in one SCAN; a
+//! Each namespace is written in bulk; all three are pruned in one SCAN; a
 //! namespace whose load or push failed is left out of the prune, so a failed
-//! push never prunes entries it did not write.
+//! push never prunes entries it did not write. Every write and delete is made
+//! from a [`Snapshot`] taken before Postgres was read, so an admin change
+//! saved meanwhile is never undone; the entries a pass changes are announced
+//! to every gateway.
 
 use std::collections::{HashMap, HashSet};
 
 use obleth_config::{ResolvedKey, ResolvedMcpServer, ResolvedModel};
-use obleth_redis::{Invalidation, RedisStore, Resolver};
+use obleth_redis::{Invalidation, RedisStore, Resolver, Snapshot};
 use obleth_store::{Store, StoreError};
 
 /// How one namespace ended up.
@@ -50,19 +53,46 @@ pub enum Reread {
 
 /// One pass over all three namespaces.
 pub async fn push_and_prune(store: &Store, redis: &RedisStore, reread: Reread) -> Pass {
-    let keys = push(redis, Resolver::Keys, store.all_resolved_keys().await).await;
+    let snapshot = match redis.resolver_snapshot().await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "redis re-warm: Redis unreachable; retrying next pass");
+            let failed = || Err(format!("reading Redis failed: {e}"));
+            return Pass {
+                keys: failed(),
+                models: failed(),
+                mcp: failed(),
+            };
+        }
+    };
+    let snapshot = &snapshot;
+    let keys = push(
+        redis,
+        Resolver::Keys,
+        store.all_resolved_keys().await,
+        snapshot,
+    )
+    .await;
     let models = store.all_resolved_models().await;
     let model_rows = models.as_ref().map_or(0, Vec::len);
-    let models = push(redis, Resolver::Models, models.map(models_by_name)).await;
+    let models = push(
+        redis,
+        Resolver::Models,
+        models.map(models_by_name),
+        snapshot,
+    )
+    .await;
     let mcp = push(
         redis,
         Resolver::McpServers,
         store.all_resolved_mcp_servers().await,
+        snapshot,
     )
     .await;
     let [keys, mut models, mcp] = prune_and_settle(
         redis,
         reread,
+        snapshot,
         (keys, || store.all_resolved_keys()),
         (models, || async {
             store.all_resolved_models().await.map(models_by_name)
@@ -82,30 +112,43 @@ type Step<T, F> = (Result<Vec<(String, T)>, String>, F);
 
 type Reloaded<T> = Result<Vec<(String, T)>, StoreError>;
 
-/// Write `loaded` into `resolver`'s namespace, pipelined.
+/// Write `loaded`, read after `snapshot`, into `resolver`'s namespace, and
+/// tell every gateway which entries changed.
 async fn push<T: serde::Serialize>(
     redis: &RedisStore,
     resolver: Resolver,
     loaded: Reloaded<T>,
+    snapshot: &Snapshot,
 ) -> Result<Vec<(String, T)>, String> {
     let entries = loaded.map_err(|e| {
         tracing::warn!(error = %e, ?resolver, "redis re-warm: load failed");
         format!("reading {resolver:?} from Postgres failed: {e}")
     })?;
-    redis
-        .put_resolved_bulk(resolver, &entries)
+    let written = redis
+        .refresh_resolved_bulk(resolver, &entries, snapshot)
         .await
         .map_err(|e| {
             tracing::warn!(error = %e, ?resolver, "redis re-warm: push failed; retrying next pass");
             format!("writing {resolver:?} to Redis failed: {e}")
         })?;
+    announce(redis, resolver, &written).await;
     Ok(entries)
+}
+
+/// Tell every gateway to drop its copy of `ids`. Best effort: a gateway
+/// that misses it reads the entry again when its own copy expires.
+async fn announce(redis: &RedisStore, resolver: Resolver, ids: &[String]) {
+    let targets: Vec<Invalidation> = ids.iter().map(|id| resolver.invalidation(id)).collect();
+    if let Err(e) = redis.publish_invalidations(&targets).await {
+        tracing::warn!(error = %e, ?resolver, "redis re-warm: could not announce changed entries");
+    }
 }
 
 /// Prune every pushed namespace in one SCAN, then settle each.
 async fn prune_and_settle<FK, FKF, FM, FMF, FS, FSF>(
     redis: &RedisStore,
     reread: Reread,
+    snapshot: &Snapshot,
     keys: Step<ResolvedKey, FK>,
     models: Step<ResolvedModel, FM>,
     mcp: Step<ResolvedMcpServer, FS>,
@@ -128,7 +171,7 @@ where
     let mut pruned = if asked.is_empty() {
         HashMap::new()
     } else {
-        match redis.prune_stale_resolved(&asked).await {
+        match redis.prune_stale_resolved(&asked, snapshot).await {
             Ok(p) => p,
             Err(e) => {
                 tracing::warn!(error = %e, "redis re-warm: prune failed; retrying next pass");
@@ -224,14 +267,19 @@ where
     if pruned.is_empty() && reread == Reread::WhenPruned {
         return done(pushed, Vec::new());
     }
-    let invalidate = |ids: &[String]| -> Vec<Invalidation> {
-        ids.iter().map(|id| resolver.invalidation(id)).collect()
+    // The re-read is a snapshot of its own: a change saved after it wins.
+    let reread = match redis.resolver_snapshot().await {
+        Ok(snapshot) => reload()
+            .await
+            .map(|fresh| (snapshot, fresh))
+            .map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
     };
-    let fresh = match reload().await {
-        Ok(f) => f,
+    let (snapshot, fresh) = match reread {
+        Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, ?resolver, "redis re-warm: re-read after prune failed; a wrongly pruned entry may be missing until the next pass");
-            let _ = redis.publish_invalidations(&invalidate(&pruned)).await;
+            announce(redis, resolver, &pruned).await;
             return done(pushed, pruned);
         }
     };
@@ -243,17 +291,19 @@ where
         .into_iter()
         .filter_map(|id| fresh_by_id.get(id.as_str()).map(|v| (id, *v)))
         .collect();
-    match redis.put_resolved_bulk(resolver, &restored).await {
-        Ok(()) => {
-            let ids: Vec<String> = restored.into_iter().map(|(id, _)| id).collect();
-            let _ = redis.publish_invalidations(&invalidate(&ids)).await;
-        }
+    match redis
+        .refresh_resolved_bulk(resolver, &restored, &snapshot)
+        .await
+    {
+        Ok(written) => announce(redis, resolver, &written).await,
         Err(e) => {
             tracing::warn!(error = %e, ?resolver, "redis re-warm: restoring wrongly pruned entries failed")
         }
     }
-    let _ = redis.delete_resolved_bulk(resolver, &evict).await;
-    let _ = redis.publish_invalidations(&invalidate(&evict)).await;
+    let _ = redis
+        .refresh_delete_resolved(resolver, &evict, &snapshot)
+        .await;
+    announce(redis, resolver, &evict).await;
     done(fresh.into_iter().map(|(id, _)| id).collect(), evict)
 }
 
@@ -400,7 +450,7 @@ mod tests {
 
         // The pass's own snapshot predates the create: only `kept` and
         // (already-gone-from-Postgres) nothing for `revoked_hash`.
-        let snapshot = vec![(kept_hash.clone(), kept_key.clone())];
+        let rows = vec![(kept_hash.clone(), kept_key.clone())];
         // The post-prune reload runs later: Postgres now also has `created`,
         // and still doesn't have `revoked`.
         let reread = vec![
@@ -408,11 +458,13 @@ mod tests {
             (created_hash.clone(), created_key),
         ];
 
-        let pushed = push(&redis, Resolver::Keys, Ok(snapshot)).await;
+        let snapshot = redis.resolver_snapshot().await.unwrap();
+        let pushed = push(&redis, Resolver::Keys, Ok(rows), &snapshot).await;
         assert!(pushed.is_ok());
         let counts = prune_and_settle(
             &redis,
             Reread::WhenPruned,
+            &snapshot,
             (pushed, move || async move { Ok(reread) }),
             (Err("not this pass".into()), || async { Ok(Vec::new()) }),
             (Err("not this pass".into()), || async { Ok(Vec::new()) }),

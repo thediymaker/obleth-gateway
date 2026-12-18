@@ -3799,8 +3799,9 @@ mod alias_tests {
 }
 
 /// Run against a real ClickHouse by setting `OBLETH_TEST_CLICKHOUSE_URL`
-/// (e.g. `http://127.0.0.1:18123`); without it this returns early. Works in
-/// its own uniquely named database and drops only that database.
+/// (e.g. `http://127.0.0.1:18123`); without it these skip (see
+/// `obleth_telemetry::test_clickhouse_url`). Each works in its own uniquely
+/// named database and drops only that database.
 #[cfg(test)]
 mod clickhouse_tests {
     use super::*;
@@ -3824,8 +3825,7 @@ mod clickhouse_tests {
 
     #[tokio::test]
     async fn key_sources_and_rejections_read_what_the_gateway_wrote() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -3841,6 +3841,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let key = Uuid::new_v4();
         let now = now_ms();
         let day = 86_400_000;
@@ -3944,8 +3949,7 @@ mod clickhouse_tests {
     /// and `first_use_ms` finds its oldest row.
     #[tokio::test]
     async fn request_type_narrows_the_usage_reads() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -3961,6 +3965,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let (key, now) = (Uuid::new_v4(), now_ms());
         let row = |kind: &str, ts_ms: i64, cost_usd: f64| {
             let mut rec = usage(key, ts_ms, "203.0.113.9", "203.0.113.0/24", "DE");
@@ -4023,8 +4032,7 @@ mod clickhouse_tests {
     /// first token over the same two requests.
     #[tokio::test]
     async fn every_first_token_average_counts_the_same_requests() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4040,6 +4048,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let key = Uuid::new_v4();
         let now = now_ms();
         let reply = |ttft_ms: u32, streamed: bool, status_code: u16, cache: &str| {
@@ -4137,8 +4150,7 @@ mod clickhouse_tests {
     /// and per-tenant rows.
     #[tokio::test]
     async fn the_overview_read_matches_the_reads_it_replaces() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4154,6 +4166,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let minute = 60_000;
         let now = now_ms();
         let tenants = [Uuid::new_v4(), Uuid::new_v4(), Uuid::nil()];
@@ -4272,8 +4289,7 @@ mod clickhouse_tests {
     /// for failures) returned.
     #[tokio::test]
     async fn log_facets_match_one_query_per_facet() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4289,6 +4305,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let now = now_ms();
         let tenants: Vec<Uuid> = (0..3).map(|_| Uuid::new_v4()).collect();
         // More models and keys than a facet lists, so the limit applies.
@@ -4380,8 +4401,7 @@ mod clickhouse_tests {
     /// as one read of every column did, ties on the millisecond included.
     #[tokio::test]
     async fn log_pages_match_a_single_full_read() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4397,6 +4417,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let now = now_ms();
         for i in 0..40i64 {
             // Three rows per millisecond, and every fourth row another model.
@@ -4464,8 +4489,7 @@ mod clickhouse_tests {
 
     #[tokio::test]
     async fn usage_reads_run_on_clickhouse_and_honour_the_window() {
-        let Ok(url) = std::env::var("OBLETH_TEST_CLICKHOUSE_URL") else {
-            eprintln!("skipping: set OBLETH_TEST_CLICKHOUSE_URL to run");
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
             return;
         };
         let database = format!("obleth_test_{}", Uuid::new_v4().simple());
@@ -4481,6 +4505,11 @@ mod clickhouse_tests {
         )
         .await
         .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await,
+            "schema applied"
+        );
         let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
         let hour = 3_600_000;
         let now = now_ms();

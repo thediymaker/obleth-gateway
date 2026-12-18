@@ -66,6 +66,10 @@ pub(crate) enum Ctl {
     ViewPublished {
         result: Result<(), SlotError>,
     },
+    CountsRead {
+        pools: Vec<PoolKey>,
+        result: Result<(usize, Vec<usize>), SlotError>,
+    },
 }
 
 /// This replica's view, with what a merge needs to know about it.
@@ -112,6 +116,8 @@ pub(crate) struct SharedCtl {
     publishing_view: bool,
     /// The last view publish failed; logged once until one works.
     view_failing: bool,
+    /// A read of quiet pools' cluster counts is outstanding.
+    reading_counts: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -153,6 +159,25 @@ pub(crate) struct Scheduler {
     pub(crate) ctl_tx: mpsc::UnboundedSender<Ctl>,
     pub(crate) stats: Arc<Stats>,
     pub(crate) model_load: Arc<RwLock<HashMap<String, usize>>>,
+    /// Per model with requests waiting, how long one arriving now is expected
+    /// to wait for a place ([`expected_wait`]).
+    pub(crate) model_wait: Arc<RwLock<HashMap<String, Duration>>>,
+}
+
+/// How long a request arriving at a full pool is expected to wait. Requests
+/// here hold `occupancy` places for `hold` each on average, so one comes free
+/// every `hold / occupancy`; fair queueing serves the waiting keys in turn, so
+/// the arrival's turn comes after about one grant to each of the
+/// `waiting_keys` already there. `share` is how many gateways the freed places
+/// are spread over: each sees its own waiters and about one in `share` grants.
+pub(crate) fn expected_wait(
+    occupancy: usize,
+    share: usize,
+    waiting_keys: usize,
+    hold: Duration,
+) -> Duration {
+    let turns = (waiting_keys + 1) * share.max(1);
+    hold.mul_f64(turns as f64 / occupancy.max(1) as f64)
 }
 
 impl Scheduler {
@@ -550,6 +575,7 @@ impl Scheduler {
                     next_view: Instant::now(),
                     publishing_view: false,
                     view_failing: false,
+                    reading_counts: false,
                 });
                 self.apply_mode();
                 self.maybe_start_reconcile();
@@ -597,6 +623,7 @@ impl Scheduler {
                 self.publish_stats();
             }
             Ctl::ViewPublished { result } => self.view_published(result),
+            Ctl::CountsRead { pools, result } => self.counts_read(pools, result),
         }
     }
 
@@ -703,6 +730,7 @@ impl Scheduler {
         let grant = !self.quiescing();
         let now = Instant::now();
         let mut given_up = Vec::new();
+        let mut served = Vec::new();
         for (key, pool) in self.pools.iter_mut() {
             if pool.affinity.held() == 0 {
                 continue;
@@ -713,7 +741,13 @@ impl Scheduler {
             if grant {
                 let (granted, dropped) = pool.redeem_queued();
                 self.queued_total = self.queued_total.saturating_sub(granted + dropped);
+                if granted + dropped > 0 {
+                    served.push(key.clone());
+                }
             }
+        }
+        for key in &served {
+            self.publish_model_load(key);
         }
         for (key, hold) in given_up {
             self.release_slot(&key, hold.tenant, hold.key, 1);
@@ -786,8 +820,62 @@ impl Scheduler {
         self.dispatch_all();
         if view_due {
             self.publish_view();
+            self.read_quiet_counts();
         }
         self.publish_stats();
+    }
+
+    /// Read the cluster's count again for the pools this replica has nothing
+    /// in. A pool's count comes back with each of this replica's own claims
+    /// and releases there; once it stops using a pool, the last count it saw
+    /// would stand however the other gateways' requests came and went, and
+    /// the load and wait published from it with it. Off the request path,
+    /// with the view; a read that fails is made again at the next one.
+    fn read_quiet_counts(&mut self) {
+        if self.mode != SlotMode::Shared {
+            return;
+        }
+        let pools: Vec<PoolKey> = self
+            .pools
+            .iter()
+            .filter(|(_, p)| p.cluster_in_flight.is_some() && p.quiet())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let Some(s) = self.shared.as_mut() else {
+            return;
+        };
+        if pools.is_empty() || s.reading_counts {
+            return;
+        }
+        s.reading_counts = true;
+        let fut = s
+            .backend
+            .totals(pools.iter().map(PoolKey::slot_id).collect());
+        spawn_op(&self.ctl_tx, s.config.op_timeout, fut, move |result| {
+            Ctl::CountsRead { pools, result }
+        });
+    }
+
+    fn counts_read(&mut self, pools: Vec<PoolKey>, result: Result<(usize, Vec<usize>), SlotError>) {
+        if let Some(s) = self.shared.as_mut() {
+            s.reading_counts = false;
+        }
+        let Ok((_, counts)) = result else {
+            return;
+        };
+        if self.mode != SlotMode::Shared {
+            return;
+        }
+        for (key, count) in pools.into_iter().zip(counts) {
+            // A pool this replica has used since has a count of its own.
+            let Some(pool) = self.pools.get_mut(&key).filter(|p| p.quiet()) else {
+                continue;
+            };
+            if pool.cluster_in_flight.is_some_and(|seen| seen != count) {
+                pool.cluster_in_flight = Some(count);
+                self.publish_model_load(&key);
+            }
+        }
     }
 
     /// Publish this replica's view for the cluster-wide dashboard. Off the
@@ -870,6 +958,8 @@ impl Scheduler {
         }
         let ceiling = self.ceiling();
         let mut claims: Vec<(PoolKey, u64, SlotClaim)> = Vec::new();
+        // Pools that only lost waiters who had gone: their load fell too.
+        let mut emptied: Vec<PoolKey> = Vec::new();
         let mut progressed = !global_blocked;
         while progressed && self.in_flight < ceiling && self.queued_total > 0 {
             progressed = false;
@@ -903,6 +993,9 @@ impl Scheduler {
                 }
                 self.queued_total = self.queued_total.saturating_sub(dropped);
                 let Some((tenant, key_id, waiter)) = next else {
+                    if dropped > 0 {
+                        emptied.push(key);
+                    }
                     continue;
                 };
                 let id = self.next_op_id;
@@ -968,6 +1061,9 @@ impl Scheduler {
                 self.queued_total = self.queued_total.saturating_sub(1);
                 claims.push((key.clone(), id, claim));
             }
+        }
+        for pool in &emptied {
+            self.publish_model_load(pool);
         }
         for (pool, id, claim) in claims {
             self.publish_model_load(&pool);
@@ -1128,6 +1224,7 @@ impl Scheduler {
                         s.cluster_in_flight = Some(counts.global);
                         s.global_blocked = false;
                     }
+                    self.publish_model_load(&key);
                 }
             }
             Err(e) => self.shared_failed(&e.to_string()),
@@ -1150,6 +1247,7 @@ impl Scheduler {
             if let Some(pool) = self.pools.get_mut(&key) {
                 pool.cluster_in_flight = Some(counts.pool);
             }
+            self.publish_model_load(&key);
         }
         self.maybe_start_reconcile();
         self.dispatch_all();
@@ -1313,6 +1411,10 @@ impl Scheduler {
         self.queued_total = self.queued_total.saturating_sub(dropped);
         if dropped > 0 {
             self.dispatch_all();
+            let keys: Vec<PoolKey> = self.pools.keys().cloned().collect();
+            for key in &keys {
+                self.publish_model_load(key);
+            }
         }
 
         let ttl = self.idle_pool_ttl;
@@ -1393,7 +1495,8 @@ impl Scheduler {
                     self.queued_total = self.queued_total.saturating_sub(1);
                     self.note_unrecorded();
                     progressed = true;
-                    let key = self.pool_order[idx].clone();
+                }
+                if granted || dropped > 0 {
                     self.publish_model_load(&key);
                 }
             }
@@ -1407,22 +1510,55 @@ impl Scheduler {
         let (PoolKey::Model(model) | PoolKey::Background(model)) = key else {
             return;
         };
-        let in_flight = [
-            PoolKey::Model(model.clone()),
-            PoolKey::Background(model.clone()),
-        ]
-        .iter()
-        .filter_map(|k| self.pools.get(k).map(|p| p.in_flight))
-        .reduce(|a, b| a + b);
+        let interactive = self.pools.get(&PoolKey::Model(model.clone()));
+        let background = self.pools.get(&PoolKey::Background(model.clone()));
+        // With shared slots, a pool's occupancy is the cluster's, not this
+        // replica's share of it. Requests waiting for the model count too, so
+        // a full model with a queue reads busier than one that is just full;
+        // background waiters yield to interactive work and are left out.
+        let occupancy = |p: &Pool| match p.cluster_in_flight {
+            Some(n) if self.mode == SlotMode::Shared => n,
+            _ => p.in_flight,
+        };
+        let load = interactive.map_or(0, |p| occupancy(p) + p.queued_total)
+            + background.map_or(0, occupancy);
         if let Ok(mut shared) = self.model_load.write() {
-            match in_flight {
-                Some(n) if n > 0 => {
-                    shared.insert(model.clone(), n);
-                }
-                _ => {
-                    shared.remove(model);
-                }
+            if load > 0 {
+                shared.insert(model.clone(), load);
+            } else {
+                shared.remove(model);
             }
+        }
+        // A wait only where an arrival would wait: requests already do, or
+        // every place is taken. Elsewhere it is admitted at once. With shared
+        // slots the places are the cluster's and their grants are spread over
+        // the gateways; otherwise both are local.
+        let shared_slots = self.mode == SlotMode::Shared;
+        let waits = |p: &&Pool| p.queued_total > 0 || p.full(shared_slots);
+        let wait = interactive.filter(waits).and_then(|p| {
+            let share = if shared_slots { self.replicas } else { 1 };
+            Some(expected_wait(
+                occupancy(p),
+                share,
+                p.waiting_keys(),
+                p.mean_hold()?,
+            ))
+        });
+        // Most models have no queue and no wait on record, which a read
+        // settles: the write lock is taken only when there is a change to make.
+        if wait.is_none()
+            && self
+                .model_wait
+                .read()
+                .is_ok_and(|shared| !shared.contains_key(model))
+        {
+            return;
+        }
+        if let Ok(mut shared) = self.model_wait.write() {
+            match wait {
+                Some(wait) => shared.insert(model.clone(), wait),
+                None => shared.remove(model),
+            };
         }
     }
 
@@ -1603,5 +1739,23 @@ pub(crate) async fn bounded<T>(timeout: Duration, fut: SlotFuture<T>) -> Result<
         Err(_) => Err(SlotError(format!(
             "shared slot backend did not answer within {timeout:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::expected_wait;
+    use std::time::Duration;
+
+    #[test]
+    fn an_arrival_waits_a_turn_for_each_waiting_key_and_its_own() {
+        let hold = Duration::from_secs(100);
+        // 100 places held 100 s each: one comes free a second.
+        assert_eq!(expected_wait(100, 1, 0, hold), Duration::from_secs(1));
+        assert_eq!(expected_wait(100, 1, 9, hold), Duration::from_secs(10));
+        // Three gateways share the freed places.
+        assert_eq!(expected_wait(100, 3, 9, hold), Duration::from_secs(30));
+        // Nothing counted as held still gives a finite wait.
+        assert_eq!(expected_wait(0, 0, 0, hold), hold);
     }
 }

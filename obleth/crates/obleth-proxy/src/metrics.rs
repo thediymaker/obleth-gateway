@@ -27,6 +27,7 @@ pub struct Metrics {
     capacity_discovery_servers: IntGaugeVec,
     background_backlog: IntGaugeVec,
     telemetry_rows_lost: IntCounterVec,
+    telemetry_spill_age: IntGauge,
     cache_lookups: IntCounterVec,
     tokens_saved: IntCounter,
     pub(crate) compression_tokens_saved: IntCounter,
@@ -171,6 +172,11 @@ impl Metrics {
             &["stream", "outcome"],
         )
         .unwrap();
+        let telemetry_spill_age = IntGauge::new(
+            "obleth_telemetry_spill_oldest_age_seconds",
+            "How long the oldest usage spill on this replica has waited in the WAL for ClickHouse; 0 when none waits",
+        )
+        .unwrap();
         let cache_lookups = IntCounterVec::new(
             Opts::new(
                 "obleth_cache_lookups_total",
@@ -278,6 +284,9 @@ impl Metrics {
         registry
             .register(Box::new(telemetry_rows_lost.clone()))
             .unwrap();
+        registry
+            .register(Box::new(telemetry_spill_age.clone()))
+            .unwrap();
         registry.register(Box::new(cache_lookups.clone())).unwrap();
         registry.register(Box::new(tokens_saved.clone())).unwrap();
         registry
@@ -335,6 +344,7 @@ impl Metrics {
             capacity_discovery_servers,
             background_backlog,
             telemetry_rows_lost,
+            telemetry_spill_age,
             cache_lookups,
             tokens_saved,
             compression_tokens_saved,
@@ -425,6 +435,12 @@ impl Metrics {
                 counter.inc_by(total - exported);
             }
         }
+    }
+
+    /// Export how long the oldest usage spill has waited for replay.
+    pub fn set_telemetry_spill_age(&self, stats: &obleth_telemetry::TelemetryStats) {
+        self.telemetry_spill_age
+            .set(stats.oldest_spill_age().as_secs() as i64);
     }
 
     /// Export the background backlog per upstream model. A model missing
@@ -604,6 +620,12 @@ mod tests {
         assert_eq!(
             value("stream=\"usage\"", "outcome=\"dropped\"").as_deref(),
             Some("0")
+        );
+        m.set_telemetry_spill_age(&stats);
+        assert!(
+            m.encode()
+                .contains("obleth_telemetry_spill_oldest_age_seconds 0"),
+            "nothing waits"
         );
     }
 

@@ -533,6 +533,11 @@ pub struct RestoreReport {
     pub recipes: RestoreCounts,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Set when the restore was saved (and audited) but rebuilding the data
+    /// plane's cache from it failed: the gateways may serve the old config
+    /// until `POST /api/v1/resync` rebuilds it, which does not restore again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_sync_error: Option<String>,
 }
 
 #[cfg(test)]

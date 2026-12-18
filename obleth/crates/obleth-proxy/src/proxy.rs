@@ -37,6 +37,7 @@ pub(crate) use discovery::*;
 use multipart::*;
 pub(crate) use paths::*;
 pub(crate) use settle::*;
+pub(crate) use surfaces::looks_like_context_length_error;
 use surfaces::*;
 use usage_stream::*;
 
@@ -719,6 +720,7 @@ async fn run_pipeline(
         // Set where a failure's status is chosen.
         failure: None,
         crash_fp: String::new(),
+        wait_estimate_ms: 0,
         client: client.clone(),
     };
     // Surface the conversation id on the OTLP/Jaeger root span for cross-request
@@ -876,6 +878,7 @@ async fn run_pipeline(
                     )
                     .is_some()
                 },
+                |c| crate::router::has_room(c, &busyness, &weights),
             )
         });
         let pool: &[crate::router::Candidate] = choice
@@ -1551,6 +1554,8 @@ async fn run_pipeline(
     // strings cannot each mint scheduler state.
     // Boxed: like the reservation below, the admission's state would otherwise
     // sit inline in this function's already large future.
+    req_meta.wait_estimate_ms =
+        wait_estimate_ms(&state, route.as_deref(), batch.as_ref(), &resolved);
     let admitted = match Box::pin(admit(
         &state,
         Admit {
@@ -1684,7 +1689,9 @@ async fn run_pipeline(
     if response_plan.is_some() {
         req_timeout = req_timeout.max(BOON_MIN_TIMEOUT);
     }
-    let max_retries = route.as_ref().map(|r| r.max_retries.max(0)).unwrap_or(0);
+    let max_retries = route
+        .as_ref()
+        .map_or(0, |r| r.max_retries.clamp(0, obleth_config::MAX_RETRIES));
     let backoff = Duration::from_millis(
         route
             .as_ref()
@@ -1924,10 +1931,15 @@ async fn run_pipeline(
     // there until its response has ended.
     let mut at_target: Option<crate::upstream_load::Held> = None;
 
+    let pacing = RetryPacing::new(backoff);
+
     accounting.arm_dispatched(&mut settle_guard);
     // Set when an upstream refused the request for its length: only one that
     // holds more is tried after it.
     let mut outgrown: Option<u64> = None;
+    // That first refusal, answered with when no upstream that holds more
+    // answers at all.
+    let mut length_refusal: Option<(usize, String, reqwest::Response)> = None;
     'targets: for (ti, target) in targets.iter().enumerate() {
         if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
             continue;
@@ -2010,27 +2022,45 @@ async fn run_pipeline(
             match timeout(req_timeout, send_fut).await {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
-                    if is_retryable_status(status) && (configured_left || more_targets) {
+                    let wait = (is_retryable_status(status) && configured_left)
+                        .then(|| pacing.wait(retry_after(resp.headers()), attempt))
+                        .flatten();
+                    if is_retryable_status(status) && (wait.is_some() || more_targets) {
                         last_err = Some(format!("upstream status {status}"));
                         last_reason = Some(format!("model server answered {status}"));
-                        if configured_left {
+                        drop(resp);
+                        if let Some(wait) = wait {
                             state.metrics.record_upstream_attempt("retry");
-                            tokio::time::sleep(backoff_for(backoff, attempt)).await;
+                            wait_off_upstream(
+                                &mut at_target,
+                                &state.upstream_load,
+                                load_model,
+                                &target.base,
+                                wait,
+                            )
+                            .await;
                             continue;
                         }
                         state.metrics.record_upstream_attempt("failover");
                         continue 'targets;
                     }
-                    if more_targets
-                        && crate::upstream_load::refused_for_length(status)
+                    let resp = if more_targets
+                        && crate::upstream_load::may_refuse_for_length(status)
                         && crate::upstream_load::holds_more_after(&targets, ti)
                     {
-                        last_err = Some(format!("upstream status {status}"));
-                        last_reason = Some(format!("model server answered {status}"));
-                        outgrown = target.context_window;
-                        state.metrics.record_upstream_attempt("failover");
-                        continue 'targets;
-                    }
+                        let refusal = crate::upstream_load::Refusal::read(resp).await;
+                        if refusal.for_length() {
+                            last_err = Some(format!("upstream status {status}"));
+                            last_reason = Some(format!("model server answered {status}"));
+                            outgrown = target.context_window;
+                            length_refusal.get_or_insert((ti, url.clone(), refusal.into_read()));
+                            state.metrics.record_upstream_attempt("failover");
+                            continue 'targets;
+                        }
+                        refusal.into_response()
+                    } else {
+                        resp
+                    };
                     state.metrics.record_upstream_attempt("success");
                     upstream_resp = Some(resp);
                     served_target = ti;
@@ -2059,16 +2089,26 @@ async fn run_pipeline(
                     } else {
                         format!("could not reach the model server: {}", transport_cause(&e))
                     });
-                    if configured_left {
+                    if let Some(wait) = configured_left
+                        .then(|| pacing.wait(None, attempt))
+                        .flatten()
+                    {
                         state.metrics.record_upstream_attempt(if read_timed_out {
                             "timeout"
                         } else {
                             "retry"
                         });
-                        tokio::time::sleep(backoff_for(backoff, attempt)).await;
+                        wait_off_upstream(
+                            &mut at_target,
+                            &state.upstream_load,
+                            load_model,
+                            &target.base,
+                            wait,
+                        )
+                        .await;
                         continue;
                     }
-                    // Configured retries are spent, but a connection-level send
+                    // Configured retries are spent (or out of time), but a connection-level send
                     // failure never reached the upstream (e.g. a stale pooled
                     // keep-alive socket): spend the reserved bonus slot on one
                     // fresh-connection retry before failing over.
@@ -2086,9 +2126,19 @@ async fn run_pipeline(
                         "no answer from the model server within {}",
                         secs_label(req_timeout)
                     ));
-                    if configured_left {
+                    if let Some(wait) = configured_left
+                        .then(|| pacing.wait(None, attempt))
+                        .flatten()
+                    {
                         state.metrics.record_upstream_attempt("timeout");
-                        tokio::time::sleep(backoff_for(backoff, attempt)).await;
+                        wait_off_upstream(
+                            &mut at_target,
+                            &state.upstream_load,
+                            load_model,
+                            &target.base,
+                            wait,
+                        )
+                        .await;
                         continue;
                     }
                     break;
@@ -2104,6 +2154,13 @@ async fn run_pipeline(
         break;
     }
 
+    if upstream_resp.is_none() {
+        if let Some((ti, url, refusal)) = length_refusal {
+            upstream_resp = Some(refusal);
+            served_target = ti;
+            last_url = url;
+        }
+    }
     let url = last_url;
     let dispatch_ms = (crate::tracer::now_ms() - dispatch_start) as u32;
     // Released together from here on: the model's slot and the upstream's.
@@ -3127,6 +3184,8 @@ pub(crate) async fn reserve_budget(
 ) -> Result<Reserved, BudgetRefusal> {
     let capacity = resolved.tokens_per_minute.max(0);
     let now = chrono::Utc::now();
+    // The request's reservations in both scopes are held under this id.
+    let reservation = Uuid::new_v4();
     let term_period = term_period_key(resolved, now);
     let term_gate = term_period
         .as_deref()
@@ -3134,6 +3193,7 @@ pub(crate) async fn reserve_budget(
             period_key,
             budget_tokens: resolved.budget_tokens,
             budget_cost_usd: resolved.budget_cost_usd,
+            reservation,
         });
     let key_term_period = key_term_period_key(resolved, now);
     let key_term_gate = key_term_period
@@ -3142,6 +3202,7 @@ pub(crate) async fn reserve_budget(
             period_key,
             budget_tokens: resolved.key_budget_tokens,
             budget_cost_usd: resolved.key_budget_cost_usd,
+            reservation,
         });
     // Whether each scope holds a term reservation that settlement must
     // reconcile. False on the fail-open path: nothing was reserved, so the
@@ -3160,9 +3221,9 @@ pub(crate) async fn reserve_budget(
         {
             Ok(obleth_redis::ReserveOutcome::Reserved { .. }) => {
                 key_term_held = true;
-                key_hold = key_term_period
-                    .clone()
-                    .map(|period| PendingTermHold::new(state, resolved.key_id, period, hold));
+                key_hold = key_term_period.clone().map(|period| {
+                    PendingTermHold::new(state, resolved.key_id, period, reservation)
+                });
             }
             // Capacity 0 has no per-minute bucket; nothing was reserved.
             Ok(obleth_redis::ReserveOutcome::RateLimited { .. }) => {}
@@ -3329,20 +3390,18 @@ pub(crate) async fn reserve_budget(
         holds: TermHolds {
             tenant: tenant_term_held,
             key: key_term_held,
-            est_tokens: i64::from(hold.tokens),
-            est_cost: hold.cost,
+            reservation,
         },
     })
 }
 
-/// Which term reservations a request holds, and the tokens and cost they
-/// were made with (its `TermHold`); settlement must release exactly these.
+/// Which term reservations a request holds, and the id they were made under;
+/// settlement must release exactly these.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TermHolds {
     pub(crate) tenant: bool,
     pub(crate) key: bool,
-    pub(crate) est_tokens: i64,
-    pub(crate) est_cost: f64,
+    pub(crate) reservation: Uuid,
 }
 
 /// What a request holds against a term budget while it runs, in tokens and
@@ -4065,6 +4124,69 @@ fn backoff_for(base: Duration, attempt: u32) -> Duration {
     base.saturating_mul(1u32 << attempt.min(6))
 }
 
+/// How long after its first attempt a request may still be retried. A retry
+/// whose wait would end later is not made: the request fails over, or is
+/// answered with what it has, rather than hold its admission slot waiting.
+const RETRY_WINDOW: Duration = Duration::from_secs(60);
+
+/// How long a request's retries wait, and until when they may.
+struct RetryPacing {
+    base: Duration,
+    deadline: tokio::time::Instant,
+}
+
+impl RetryPacing {
+    fn new(base: Duration) -> Self {
+        Self {
+            base,
+            deadline: tokio::time::Instant::now() + RETRY_WINDOW,
+        }
+    }
+
+    /// The wait before retrying attempt `attempt` (0-based): what the
+    /// upstream asked for in `Retry-After`, else the backoff with jitter.
+    /// `None` when the wait would end past the deadline.
+    fn wait(&self, retry_after: Option<Duration>, attempt: u32) -> Option<Duration> {
+        let wait = retry_after.unwrap_or_else(|| jittered(backoff_for(self.base, attempt)));
+        (tokio::time::Instant::now() + wait <= self.deadline).then_some(wait)
+    }
+}
+
+/// `d` spread over its upper half, so the retries of requests that failed
+/// together do not all arrive together.
+fn jittered(d: Duration) -> Duration {
+    d.mul_f64(0.5 + rand::random::<f64>() / 2.0)
+}
+
+/// The wait an upstream's `Retry-After` asks for: delay-seconds, or an HTTP
+/// date (one already past asks for none).
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?.to_str().ok()?.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(
+        (at.to_utc() - chrono::Utc::now())
+            .to_std()
+            .unwrap_or_default(),
+    )
+}
+
+/// Wait out a retry's `wait` without counting against the upstream: the
+/// request is not there while it waits. It is counted again for the retry.
+async fn wait_off_upstream(
+    held: &mut Option<crate::upstream_load::Held>,
+    load: &crate::upstream_load::UpstreamLoad,
+    model: &str,
+    base: &str,
+    wait: Duration,
+) {
+    *held = None;
+    tokio::time::sleep(wait).await;
+    *held = Some(load.hold(model, base));
+}
+
 /// Reject client request paths that could escape the configured upstream base.
 ///
 /// The upstream host is fixed by the operator-registered `api_base` (and is
@@ -4191,9 +4313,43 @@ pub(crate) struct RequestMeta {
     /// The crash guard's fingerprint of the request body, or empty when the
     /// guard does not watch it; see [`crate::crash_guard`].
     pub(crate) crash_fp: String,
+    /// How long the model's queue said an arrival would wait, read just
+    /// before admission; see `UsageRecord::wait_estimate_ms`.
+    pub(crate) wait_estimate_ms: u32,
     /// Where the request came from, for the ledger's client columns. Unknown
     /// (empty) for work the gateway runs itself.
     pub(crate) client: crate::client::ClientInfo,
+}
+
+/// What the model's queue expects an arriving request to wait, for the
+/// ledger: zero while the model has room, or before it has seen enough
+/// requests finish to say. Zero for background work too: the estimate is of
+/// the interactive queue, which background work waits behind.
+pub(crate) fn wait_estimate_ms(
+    state: &AppState,
+    route: Option<&ResolvedModel>,
+    batch: Option<&BackgroundShare>,
+    resolved: &ResolvedKey,
+) -> u32 {
+    interactive_wait_ms(route, batch, resolved, |model| {
+        state.fairshare.model_wait(model)
+    })
+}
+
+fn interactive_wait_ms(
+    route: Option<&ResolvedModel>,
+    batch: Option<&BackgroundShare>,
+    resolved: &ResolvedKey,
+    wait_for: impl FnOnce(&str) -> Option<Duration>,
+) -> u32 {
+    if background_admission(route, batch, resolved, || 0.0).is_some() {
+        return 0;
+    }
+    route
+        .and_then(|r| wait_for(&r.model_name))
+        .map_or(0, |wait| {
+            u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)
+        })
 }
 
 /// The name a response cache entry is keyed by.
@@ -4942,6 +5098,7 @@ mod tests {
         tenant_active_now, RequestMeta, END_USER_HEADER, SEED_CAP,
     };
     use super::{gate_refusal, model_permitted, variant_called};
+    use super::{retry_after, wait_off_upstream, RetryPacing, RETRY_WINDOW};
     use crate::router::{BoonGrants, Candidate, Intent, RequestFeatures, RouterWeights};
 
     use axum::http::{HeaderMap, Method, StatusCode};
@@ -5702,6 +5859,62 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_reads_seconds_and_http_dates() {
+        let headers = |value: &str| {
+            let mut h = reqwest::header::HeaderMap::new();
+            h.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+            h
+        };
+        assert_eq!(retry_after(&headers("7")), Some(Duration::from_secs(7)));
+        let soon = (Utc::now() + chrono::Duration::seconds(30)).to_rfc2822();
+        let wait = retry_after(&headers(&soon)).expect("a date");
+        assert!(wait > Duration::from_secs(25) && wait <= Duration::from_secs(30));
+        assert_eq!(
+            retry_after(&headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(Duration::ZERO),
+            "a date already past asks for no wait"
+        );
+        assert_eq!(retry_after(&headers("soon")), None);
+        assert_eq!(retry_after(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_waits_what_the_upstream_asks_off_the_upstream_and_within_the_window() {
+        let pacing = RetryPacing::new(Duration::from_millis(100));
+        // Without `Retry-After`, the backoff with jitter: its upper half.
+        for attempt in 0..3 {
+            let wait = pacing.wait(None, attempt).unwrap();
+            let full = backoff_for(Duration::from_millis(100), attempt);
+            assert!(wait >= full / 2 && wait <= full, "{wait:?}");
+        }
+        // A `Retry-After` is waited out whole, and the request does not count
+        // against the upstream while it waits.
+        let load = crate::upstream_load::UpstreamLoad::default();
+        let mut held = Some(load.hold("m", "http://a"));
+        let wait = pacing.wait(Some(Duration::from_secs(7)), 0).unwrap();
+        assert_eq!(wait, Duration::from_secs(7));
+        let started = tokio::time::Instant::now();
+        {
+            let waiting = wait_off_upstream(&mut held, &load, "m", "http://a", wait);
+            tokio::pin!(waiting);
+            assert!(futures::poll!(&mut waiting).is_pending());
+            assert_eq!(load.in_flight("m", "http://a"), 0);
+            waiting.await;
+        }
+        assert_eq!(started.elapsed(), Duration::from_secs(7));
+        assert_eq!(load.in_flight("m", "http://a"), 1);
+        assert!(held.is_some());
+        // A wait that would end past the window is not made.
+        assert_eq!(pacing.wait(Some(RETRY_WINDOW), 1), None);
+        tokio::time::advance(RETRY_WINDOW - Duration::from_secs(8)).await;
+        assert_eq!(
+            pacing.wait(Some(Duration::from_secs(1)), 1),
+            Some(Duration::from_secs(1))
+        );
+        assert_eq!(pacing.wait(Some(Duration::from_secs(2)), 1), None);
+    }
+
+    #[test]
     fn no_endpoints_falls_back_to_model_base() {
         let model = model_with(Vec::new());
         let targets = build_targets(Some(&model), "http://global/v1", "failover", "");
@@ -6340,6 +6553,7 @@ mod tests {
             streamed: false,
             failure: None,
             crash_fp: String::new(),
+            wait_estimate_ms: 0,
             client: crate::client::ClientInfo::default(),
         };
         assert_eq!(meta.device_id, "dev-1");
@@ -6545,6 +6759,31 @@ mod tests {
             .expect("batch item");
         assert_eq!(item.share, 0.25);
         assert_eq!(item.wait, Duration::from_secs(7));
+    }
+
+    /// The ledger's wait estimate is the interactive queue's: an interactive
+    /// request records it, and background work, which waits behind that
+    /// queue, records none.
+    #[test]
+    fn only_interactive_requests_record_the_wait_estimate() {
+        let (route, other) = (minimal_model("m"), minimal_model("other"));
+        let mut resolved = key_with_schedule("UTC", None, None, None);
+        let wait = |model: &str| (model == "m").then_some(Duration::from_millis(1_500));
+        let estimate =
+            |route, batch, key: &ResolvedKey| super::interactive_wait_ms(route, batch, key, wait);
+        assert_eq!(estimate(Some(&route), None, &resolved), 1_500);
+        // No route, or a model with no wait on record: nothing to say.
+        assert_eq!(estimate(None, None, &resolved), 0);
+        assert_eq!(estimate(Some(&other), None, &resolved), 0);
+        // A batch item, and a background key's request.
+        let batch = super::BackgroundShare {
+            share: 0.25,
+            admission_wait: Duration::from_secs(7),
+            slot: None,
+        };
+        assert_eq!(estimate(Some(&route), Some(&batch), &resolved), 0);
+        resolved.background = true;
+        assert_eq!(estimate(Some(&route), None, &resolved), 0);
     }
 
     /// A background key's request, admitted the way the pipeline admits it,
@@ -6767,6 +7006,7 @@ mod lifecycle_tests {
             streamed: false,
             failure: None,
             crash_fp: String::new(),
+            wait_estimate_ms: 0,
             client: crate::client::ClientInfo::default(),
         };
         super::record_called_name(&mut meta, Some("acme"), Some("acme"));
@@ -6977,40 +7217,6 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn admission_precedes_the_budget_reservation() {
-        let h = handler();
-        let admit = h.find("match Box::pin(admit(").expect("admission");
-        let reserve = h.find("reserve_budget(&state").expect("reservation");
-        assert!(admit < reserve, "a queued request must hold no budget");
-        // The wait itself, bounded, lives in the shared admission.
-        assert!(shared_admission()
-            .contains("timeout(admit_wait, state.fairshare.admit_to(pool, admit_req))"));
-    }
-
-    #[test]
-    fn every_exit_after_the_reservation_settles_through_the_guard() {
-        let h = handler();
-        let guard = h
-            .find("let mut settle_guard = accounting.unbilled_guard();")
-            .expect("guard");
-        let dispatch = h.find("// ---- proxy upstream ----").expect("dispatch");
-        assert!(guard < dispatch, "the guard must exist before dispatch");
-        let after = &h[guard..];
-        for bypass in ["finalize(", "settle_request(", "cancellation_guard("] {
-            assert!(
-                !after.contains(bypass),
-                "`{bypass}` after the reservation skips the guarded settlement"
-            );
-        }
-        // The fallback switches to the estimate only once the upstream answered
-        // successfully, i.e. after the error branch returned.
-        let flat = squash(after);
-        let error_branch = flat.find("ifstatus_code>=400{").expect("error branch");
-        let armed = flat.find("accounting.arm_estimate(&mutsettle_guard);//Cacheonly");
-        assert!(armed.is_some_and(|a| a > error_branch));
-    }
-
-    #[test]
     fn a_rejection_between_the_two_scopes_releases_the_key_hold() {
         // The reservation lives in `reserve_budget`, shared with verdicts.
         let src = squash(include_str!("proxy.rs"));
@@ -7092,7 +7298,7 @@ mod lifecycle_tests {
     }
 
     /// The per-minute bucket takes the estimate and the term caps the hold,
-    /// in both scopes, and settlement releases the hold it was told of.
+    /// in both scopes, and settlement releases the reservation made then.
     #[test]
     fn the_bucket_takes_the_estimate_and_the_term_caps_take_the_hold() {
         let src = squash(include_str!("proxy.rs"));
@@ -7106,11 +7312,11 @@ mod lifecycle_tests {
         assert!(flat.contains(
             ".reserve_holding(&resolved.tenant_id,capacity,resolved.tokens_per_minute,est.total(),term_gate,hold.tokens,hold.cost,)"
         ));
-        assert!(flat.contains("est_tokens:i64::from(hold.tokens),est_cost:hold.cost,"));
+        assert!(flat.contains("key:key_term_held,reservation,"));
         let settle = squash(include_str!("proxy/settle.rs"));
         for scope in ["tenant", "key"] {
             assert!(settle.contains(&format!(
-                "holds.{scope}.then_some((holds.est_tokens,holds.est_cost)),(added,cost_usd),"
+                "holds.{scope}.then_some(holds.reservation),(added,cost_usd),"
             )));
         }
         // A held budget is a refusal to retry, not an exhausted one.

@@ -3,7 +3,7 @@
 import { memo, useCallback, useEffect, useMemo, useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, Download, Plus, Upload, X } from "lucide-react";
 import { checkModelsHealthAction, deleteModelsAction, setModelsEnabledAction, type BulkModelResult } from "@/app/actions";
 import { useCapacityDiscovery, useFairshareLive, usePoolLoad } from "@/components/fairshare/hooks";
@@ -19,6 +19,7 @@ import { buildModelRows, contextLabel, EMPTY_FILTERS, filterRows, groupCounts, L
 import type { CacheStats, ModelFamily, ModelHealthSummary, ModelRoute, UsageModelAgg } from "@/lib/obleth";
 import { compact, formatMs, plural } from "@/lib/format";
 import { logsHref } from "@/lib/log-links";
+import { modelHealthQuery, refreshModelHealth } from "@/lib/live-queries";
 import { cn, getJson } from "@/lib/utils";
 import { ReadNotice, readFailed } from "@/components/ui/read-state";
 import { Segmented } from "@/components/ui/segmented";
@@ -62,12 +63,8 @@ export function ModelsList({
   const [notice, setNotice] = useState<{ text: string; failed: BulkModelResult["failed"] } | null>(null);
   const [pending, start] = useTransition();
 
-  const healthQuery = useQuery({
-    queryKey: ["models-health"],
-    queryFn: () => getJson<ModelHealthSummary[]>("/api/live/models/health"),
-    initialData: initialHealth,
-    refetchInterval: 20_000,
-  });
+  const queryClient = useQueryClient();
+  const healthQuery = useQuery({ ...modelHealthQuery, initialData: initialHealth, refetchInterval: 20_000 });
   const usageQuery = useQuery({
     queryKey: ["usage-models", "24h"],
     queryFn: () => getJson<UsageModelAgg[]>(`/api/live/usage/models?since_ms=${Date.now() - DAY_MS}`),
@@ -115,7 +112,10 @@ export function ModelsList({
   function bulk(kind: "check" | "on" | "off" | "delete") {
     const ids = [...selected];
     start(async () => {
-      if (kind === "check") report("Checked", await checkModelsHealthAction(ids));
+      if (kind === "check") {
+        report("Checked", await checkModelsHealthAction(ids));
+        await refreshModelHealth(queryClient, ids);
+      }
       if (kind === "on") report("Turned on", await setModelsEnabledAction(ids, true));
       if (kind === "off") {
         const ok = await confirm({

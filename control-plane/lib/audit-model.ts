@@ -82,8 +82,25 @@ const SETTINGS_TABS: Record<string, string> = {
   set_usage_retention: "data",
 };
 
-/** Where an event's thing lives in the dashboard, or null when it has no page (or is gone). */
-export function thingHref(e: Pick<AuditEntry, "entity_type" | "entity_id" | "action">, names: Record<string, string>, alive: Set<string>): string | null {
+/**
+ * The ids of the things that exist now, by entity type. Only types whose list
+ * was read are here, so a thing of any other type is unknown, never deleted.
+ */
+export type LiveThings = Record<string, string[]>;
+export type LiveSets = Map<string, Set<string>>;
+
+export function liveSets(live: LiveThings): LiveSets {
+  return new Map(Object.entries(live).map(([type, ids]) => [type, new Set(ids)]));
+}
+
+/** Whether an event's thing exists now, is gone, or can't be told because its type's list wasn't read. */
+export function thingState(e: Pick<AuditEntry, "entity_type" | "entity_id">, live: LiveSets): "live" | "deleted" | "unknown" {
+  const ids = live.get(e.entity_type);
+  return !ids ? "unknown" : ids.has(e.entity_id) ? "live" : "deleted";
+}
+
+/** Where an event's thing lives in the dashboard, or null when it has no page (or isn't known to exist). */
+export function thingHref(e: Pick<AuditEntry, "entity_type" | "entity_id" | "action">, names: Record<string, string>, live: LiveSets): string | null {
   const name = names[e.entity_id];
   if (e.entity_type === "settings") {
     if (e.action === "set_knowledge_settings") return "/knowledge?tab=retrieval";
@@ -91,7 +108,7 @@ export function thingHref(e: Pick<AuditEntry, "entity_type" | "entity_id" | "act
     return `/settings${SETTINGS_TABS[e.action] ? `?tab=${SETTINGS_TABS[e.action]}` : ""}`;
   }
   if (e.entity_type === "slurm_cluster") return e.action === "delete_slurm_cluster" ? null : "/deployments?slurm=1";
-  if (!alive.has(e.entity_id)) return null;
+  if (thingState(e, live) !== "live") return null;
   switch (e.entity_type) {
     case "model":
       return name ? `/models/${encodeURIComponent(name)}` : null;

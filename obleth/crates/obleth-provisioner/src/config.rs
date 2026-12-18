@@ -7,6 +7,8 @@
 //! each loop (see `obleth_client::HttpObleth::sync_clusters`). Nothing
 //! cluster-specific is compiled in.
 
+use std::num::NonZeroU16;
+
 #[derive(Debug, Clone)]
 pub struct ProvisionerConfig {
     pub admin_base_url: String,
@@ -34,7 +36,9 @@ pub struct ProvisionerConfig {
     /// inference-based endpoint check is a separate zombie signal (see
     /// `plan::self_heal_candidates`).
     pub restart_after_failures: i64,
-    pub port_span: i64,
+    /// Ports in each replica's window (`OBLETH_PORT_SPAN`): the launch script
+    /// binds the first free one and the health probe tries them all.
+    pub port_span: NonZeroU16,
     /// Slurm job lookups a tick runs at once. Each is one slurmrestd call;
     /// the bound keeps a large fleet from flooding slurmrestd.
     pub lookup_concurrency: usize,
@@ -59,13 +63,20 @@ impl ProvisionerConfig {
             lost_retention_secs: opt("OBLETH_PROVISIONER_LOST_RETENTION_SECS", "900").parse()?,
             restart_after_failures: opt("OBLETH_PROVISIONER_RESTART_AFTER_FAILURES", "20")
                 .parse()?,
-            port_span: opt("OBLETH_PORT_SPAN", "8").parse()?,
+            port_span: port_span(&opt("OBLETH_PORT_SPAN", "8"))?,
             lookup_concurrency: opt("OBLETH_PROVISIONER_LOOKUP_CONCURRENCY", "8")
                 .parse::<usize>()?
                 .max(1),
             job_name_prefix: opt("OBLETH_PROVISIONER_JOB_PREFIX", "obleth-"),
         })
     }
+}
+
+/// A replica's port window has at least one port and no more than there are.
+fn port_span(v: &str) -> anyhow::Result<NonZeroU16> {
+    v.trim().parse().map_err(|_| {
+        anyhow::anyhow!("OBLETH_PORT_SPAN must be a number of ports from 1 to 65535, not `{v}`")
+    })
 }
 
 #[cfg(test)]
@@ -84,5 +95,16 @@ mod tests {
         assert_eq!(c.restart_after_failures, 20);
         assert_eq!(c.lookup_concurrency, 8);
         assert_eq!(c.job_name_prefix, "obleth-");
+        assert_eq!(c.port_span.get(), 8);
+    }
+
+    #[test]
+    fn a_port_span_without_ports_is_refused_by_name() {
+        for bad in ["0", "-1", "65536", "eight"] {
+            let e = port_span(bad).unwrap_err().to_string();
+            assert!(e.contains("OBLETH_PORT_SPAN"), "{bad}: {e}");
+        }
+        assert_eq!(port_span(" 1 ").unwrap().get(), 1);
+        assert_eq!(port_span("65535").unwrap().get(), 65_535);
     }
 }

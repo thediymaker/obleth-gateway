@@ -80,7 +80,7 @@ fn field_text_chars(chunk: &[u8], key: &[u8]) -> usize {
 /// `TAIL_CAP` bytes. Works on raw bytes with `copy_within` so a long stream
 /// never re-allocates per chunk; the one UTF-8 conversion happens at stream
 /// end (a partial char at the buffer start is replaced lossily there, which is
-/// harmless — `extract_usage` only scans for ASCII JSON keys).
+/// harmless — `extract_usage` only reads the usage object near the end).
 pub(super) fn append_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
     if chunk.len() >= TAIL_CAP {
         tail.clear();
@@ -95,36 +95,23 @@ pub(super) fn append_tail(tail: &mut Vec<u8>, chunk: &[u8]) {
     tail.extend_from_slice(chunk);
 }
 
-/// Pull `prompt_tokens` / `completion_tokens` out of the (possibly streamed)
-/// response tail. Returns `None` if the upstream didn't report usage.
+/// The usage the (possibly streamed) response tail reports: the counts of the
+/// last usage object in it, read together. `None` when the upstream reported
+/// none, or when that last object is cut off, malformed, or only part of the
+/// usage (see [`reported_usage`]); the caller then falls back to its estimate.
 ///
-/// Embedding responses report `prompt_tokens` (and `total_tokens`) but no
-/// `completion_tokens`; those are treated as input-only usage.
-///
-/// Cached prompt tokens come from the usage object holding that last
-/// `prompt_tokens`, so a stream that reports usage on several chunks never
-/// pairs one chunk's prompt count with another chunk's cache detail.
+/// The last usage object is the one around the tail's last `prompt_tokens` or
+/// `completion_tokens` key, so a stream that reports usage on several chunks
+/// never pairs one chunk's prompt count with another chunk's output or cache
+/// detail. Embedding responses report `prompt_tokens` (and `total_tokens`)
+/// but no `completion_tokens`; those are input-only usage.
 pub(super) fn extract_usage(tail: &str) -> Option<UpstreamUsage> {
-    let input = find_int_after(tail, "\"prompt_tokens\"");
-    let output = find_int_after(tail, "\"completion_tokens\"");
-    let (input, output) = match (input, output) {
-        (Some(i), Some(o)) => (i, o),
-        // Embeddings and other input-only modalities: count prompt tokens.
-        (Some(i), None) => (i, 0),
-        _ => return None,
-    };
-    Some(UpstreamUsage::new(input, output, tail_cached_tokens(tail)))
-}
-
-/// Cached prompt tokens of the JSON object around the tail's last
-/// `prompt_tokens`; 0 when it reports none, is cut off, or does not parse.
-fn tail_cached_tokens(tail: &str) -> u32 {
-    let Some(at) = tail.rfind("\"prompt_tokens\"") else {
-        return 0;
-    };
-    enclosing_json_object(tail, at)
-        .and_then(|object| serde_json::from_str::<serde_json::Value>(object).ok())
-        .map_or(0, |usage| cached_prompt_tokens(&usage) as u32)
+    let at = ["\"prompt_tokens\"", "\"completion_tokens\""]
+        .iter()
+        .filter_map(|key| tail.rfind(key))
+        .max()?;
+    let usage = serde_json::from_str(enclosing_json_object(tail, at)?).ok()?;
+    reported_usage(&usage)
 }
 
 /// The JSON object that byte offset `at` sits in: from the nearest `{` before
@@ -173,17 +160,6 @@ fn enclosing_json_object(text: &str, at: usize) -> Option<&str> {
         }
     }
     None
-}
-
-fn find_int_after(haystack: &str, key: &str) -> Option<u32> {
-    let idx = haystack.rfind(key)? + key.len();
-    let rest = &haystack[idx..];
-    let digits: String = rest
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
 }
 
 #[cfg(test)]
@@ -322,10 +298,83 @@ mod tests {
         // belong to the same object.
         let reordered = r#"data: {"choices":[],"usage":{"prompt_tokens_details":{"cached_tokens":3},"completion_tokens":2,"prompt_tokens":10}}"#;
         assert_eq!(extract_usage(reordered), Some(UpstreamUsage::new(10, 2, 3)));
+    }
 
-        // A usage object cut off at the end of the tail reports no cache
-        // detail rather than a guess, and keeps the old prompt reading.
-        let cut = r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tok"#;
-        assert_eq!(extract_usage(cut), Some(UpstreamUsage::uncached(10, 2)));
+    /// Settlement for a clean stream whose tail is `tail`, with 28 characters
+    /// of text streamed: reported usage, or the admission estimate without it.
+    fn settled_tokens(tail: &str) -> UpstreamUsage {
+        let est = CostEstimate {
+            input_tokens: 30,
+            estimated_output_tokens: 8192,
+            open_ended: false,
+        };
+        drained_settlement(200, None, extract_usage(tail), 28, est).tokens
+    }
+
+    const ESTIMATE: UpstreamUsage = UpstreamUsage::uncached(30, 8192);
+
+    #[test]
+    fn a_null_output_count_is_not_read_from_the_next_number() {
+        // `total_tokens` after a `null` output count is not the output.
+        let tail = r#"data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":null,"total_tokens":25}}"#;
+        assert_eq!(extract_usage(tail), None);
+        assert_eq!(settled_tokens(tail), ESTIMATE);
+    }
+
+    #[test]
+    fn counts_from_two_partial_usage_events_are_never_combined() {
+        // One event reports the prompt, a later one the output: neither is a
+        // whole usage object.
+        let tail = concat!(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10}}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"completion_tokens":7,"total_tokens":17}}"#,
+            "\n\n",
+            "data: [DONE]\n\n",
+        );
+        assert_eq!(extract_usage(tail), None);
+        assert_eq!(settled_tokens(tail), ESTIMATE);
+        // A prompt-only object whose total implies output is partial too.
+        let total = r#"data: {"choices":[],"usage":{"prompt_tokens":10,"total_tokens":17}}"#;
+        assert_eq!(extract_usage(total), None);
+    }
+
+    #[test]
+    fn a_truncated_final_usage_event_is_not_read() {
+        // Cut off at the end of the tail: no guess from its first counts,
+        // and no fall-back to an earlier event's partial counts.
+        let tail = concat!(
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":1}}"#,
+            "\n\n",
+            r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tok"#,
+        );
+        assert_eq!(extract_usage(tail), None);
+        assert_eq!(settled_tokens(tail), ESTIMATE);
+        // Malformed counts are not usage either.
+        for usage in [
+            serde_json::json!({ "prompt_tokens": "10", "completion_tokens": 2 }),
+            serde_json::json!({ "prompt_tokens": 10, "completion_tokens": -2 }),
+            serde_json::json!({ "prompt_tokens": 10, "completion_tokens": 2.5 }),
+            serde_json::json!({ "prompt_tokens": 1u64 << 40, "completion_tokens": 2 }),
+        ] {
+            assert_eq!(extract_usage(&stream_tail(usage.clone())), None, "{usage}");
+        }
+    }
+
+    #[test]
+    fn zero_output_and_input_only_usage_are_read() {
+        let zero = stream_tail(serde_json::json!({
+            "prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10,
+        }));
+        assert_eq!(extract_usage(&zero), Some(UpstreamUsage::uncached(10, 0)));
+        assert_eq!(settled_tokens(&zero), UpstreamUsage::uncached(10, 0));
+        // An embedding response: prompt tokens only, with or without a total.
+        let embedding = r#"{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0.1,-0.2]}],"usage":{"prompt_tokens":12,"total_tokens":12}}"#;
+        assert_eq!(
+            extract_usage(embedding),
+            Some(UpstreamUsage::uncached(12, 0))
+        );
+        let bare = r#"{"data":[],"usage":{"prompt_tokens":12}}"#;
+        assert_eq!(extract_usage(bare), Some(UpstreamUsage::uncached(12, 0)));
     }
 }

@@ -3,6 +3,7 @@ use crate::obleth_client::{OblethClient, ReplicaPatch};
 use crate::resolve::HostResolver;
 use crate::slurm::{job_submit_from_spec, SlurmClient};
 use obleth_config::ManagedModelSpec;
+use std::num::NonZeroU16;
 
 /// Apply one action.
 ///
@@ -32,7 +33,7 @@ pub async fn apply(
     model_name: &str,
     submit_spec: Option<&ManagedModelSpec>,
     job_prefix: &str,
-    port_span: i64,
+    port_span: NonZeroU16,
     port_base: i64,
     slurm: &dyn SlurmClient,
     obleth: &dyn OblethClient,
@@ -292,6 +293,8 @@ mod tests {
     use std::sync::{atomic::AtomicU64, Mutex};
     use uuid::Uuid;
 
+    const SPAN: NonZeroU16 = NonZeroU16::new(8).unwrap();
+
     /// In-memory fake for executor/loop tests — no network.
     struct MockSlurm {
         jobs: Mutex<Vec<JobInfo>>,
@@ -400,7 +403,7 @@ mod tests {
             "nemotron",
             Some(&s),
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -427,7 +430,7 @@ mod tests {
             "nemotron",
             Some(&s),
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -464,7 +467,7 @@ mod tests {
             "nemotron",
             Some(&s),
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -490,7 +493,7 @@ mod tests {
             "nemotron",
             None,
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -527,7 +530,7 @@ mod tests {
             "nemotron",
             Some(&s),
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -588,7 +591,7 @@ mod tests {
             "nemotron",
             None,
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -628,7 +631,7 @@ mod tests {
             "nemotron",
             None,
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -670,7 +673,7 @@ mod tests {
             "nemotron",
             None,
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -712,7 +715,7 @@ mod tests {
             "nemotron",
             None,
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -739,7 +742,7 @@ mod tests {
             "nemotron",
             Some(&s),
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -766,7 +769,7 @@ mod tests {
             "nemotron",
             Some(&s),
             "obleth-",
-            8,
+            SPAN,
             8000,
             &slurm,
             &obleth,
@@ -793,7 +796,7 @@ mod tests {
             "nemotron",
             None,
             "obleth-",
-            8,
+            SPAN,
             8000,
             slurm,
             obleth,

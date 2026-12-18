@@ -212,6 +212,7 @@ async fn handle(
         streamed: false,
         failure: None,
         crash_fp: String::new(),
+        wait_estimate_ms: 0,
         client,
     };
 

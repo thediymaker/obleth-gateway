@@ -23,7 +23,16 @@ pub(crate) async fn resync_resolvers(state: &AdminState) -> Result<ResyncReport>
         pass.mcp.unwrap_or_default(),
     );
     // Every gateway drops what it holds in process and reads the new rows.
-    state.redis.publish_invalidation(&Invalidation::All).await?;
+    state
+        .redis
+        .publish_invalidation(&Invalidation::All)
+        .await
+        .map_err(|e| {
+            AdminError::CacheSync(format!(
+                "the resolver cache was rebuilt, but the gateways were not told to drop \
+                 their copies ({e}); run {RESYNC_ROUTE} again"
+            ))
+        })?;
     if let Some(tx) = &state.local_cache_tx {
         for hash in keys.ids.iter().chain(&keys.evicted) {
             let _ = tx.send(hash.clone());

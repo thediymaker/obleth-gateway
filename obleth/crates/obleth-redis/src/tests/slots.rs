@@ -377,6 +377,11 @@ async fn slot_holds_keep_counting_move_to_the_claimant_and_run_out() {
     assert!(fields.is_empty(), "everything given back: {fields:?}");
     let ids: Vec<String> = conn.zrange(&keys.holds, 0, -1).await.unwrap();
     assert!(ids.is_empty());
+    let ids: Vec<String> = conn
+        .zrange(pool_holds_key(&keys, "m:h"), 0, -1)
+        .await
+        .unwrap();
+    assert!(ids.is_empty(), "the pool's index agrees");
     let left: bool = conn
         .exists(format!("{}m:h|k/1", keys.hold_prefix))
         .await
@@ -488,6 +493,75 @@ async fn a_starving_claim_frees_held_slots_and_stops_new_ones() {
     let (held, counts) = store.slot_hold(&keys, "b", &next, &hold).await.unwrap();
     assert!(!held);
     assert_eq!(counts.pool, 0);
+    drop_test_keys(&store, &keys, &["a", "b"]).await;
+}
+
+/// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+/// A starving claim frees the held slots of its own pool only, and every
+/// way a held slot ends (taken over, freed, run out) leaves the set of all
+/// held slots and its pool's index in agreement.
+#[tokio::test]
+async fn a_starving_claim_frees_only_its_own_pools_held_slots() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let keys = replica_test_key();
+    live(&store, &keys, &["a", "b"]).await;
+    let mut conn = store.conn.clone();
+    let ids = |key: String| {
+        let mut conn = conn.clone();
+        async move {
+            let mut ids: Vec<String> = conn.zrange(key, 0, -1).await.unwrap();
+            ids.sort();
+            ids
+        }
+    };
+    // A session held for in each of three pools, the last briefly.
+    for (pool, id, ttl) in [
+        ("m:s", "m:s|k/s", 60_000),
+        ("m:t", "m:t|k/t", 60_000),
+        ("m:u", "m:u|k/u", 200),
+    ] {
+        let c = claim(pool, 4, 100);
+        let hold = slot_hold(id, ttl, 2);
+        let slot = take_slot(&store, &keys, "a", &c).await;
+        store.slot_hold(&keys, "a", &slot, &hold).await.unwrap();
+        let slot = take_slot(&store, &keys, "a", &c).await;
+        let (held, _) = store.slot_hold(&keys, "a", &slot, &hold).await.unwrap();
+        assert!(held);
+        assert_eq!(ids(pool_holds_key(&keys, pool)).await, vec![id.to_string()]);
+    }
+
+    let starving = SlotClaim {
+        starving: true,
+        ..claim("m:s", 4, 100)
+    };
+    let (outcome, _) = store.slot_acquire(&keys, "b", &starving).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Granted);
+    assert_eq!(totals_field(&store, &keys, "h|m:s").await, 0);
+    assert_eq!(totals_field(&store, &keys, "h|m:t").await, 1);
+    assert!(ids(pool_holds_key(&keys, "m:s")).await.is_empty());
+    assert_eq!(
+        ids(keys.holds.clone()).await,
+        vec!["m:t|k/t".to_string(), "m:u|k/u".to_string()]
+    );
+
+    // m:u's runs out and m:t's is taken over: nothing is left anywhere.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    live(&store, &keys, &["a"]).await;
+    assert!(ids(pool_holds_key(&keys, "m:u")).await.is_empty());
+    assert_eq!(totals_field(&store, &keys, "h|m:u").await, 0);
+    let next = SlotClaim {
+        hold: Some("m:t|k/t".into()),
+        redeem_only: true,
+        ..claim("m:t", 4, 100)
+    };
+    let (outcome, _) = store.slot_acquire(&keys, "b", &next).await.unwrap();
+    assert_eq!(outcome, AcquireOutcome::Redeemed);
+    assert!(ids(pool_holds_key(&keys, "m:t")).await.is_empty());
+    assert!(ids(keys.holds.clone()).await.is_empty());
+    let pools: Vec<String> = conn.keys(format!("{}:*", keys.holds)).await.unwrap();
+    assert!(pools.is_empty(), "{pools:?}");
     drop_test_keys(&store, &keys, &["a", "b"]).await;
 }
 

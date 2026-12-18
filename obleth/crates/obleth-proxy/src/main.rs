@@ -104,9 +104,9 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("redis connected");
 
     // Not wrapped in `retry`: `start` only errs on a config problem (an
-    // invalid database name) that retrying can't fix, and an unreachable
-    // ClickHouse is not an error here — the sink comes up in spill mode and
-    // the flusher retries schema setup on its own (see obleth-telemetry).
+    // invalid database name) that retrying can't fix. It does not wait for
+    // ClickHouse: the sink spills to the WAL while schema setup runs, and
+    // retries, in the background (see obleth-telemetry).
     let telemetry = TelemetrySink::start(
         &cfg.clickhouse_url,
         &cfg.clickhouse_db,
@@ -116,17 +116,14 @@ async fn main() -> anyhow::Result<()> {
         cfg.telemetry_flush_interval,
     )
     .await?;
-    if telemetry.schema_ready() {
-        tracing::info!("clickhouse connected + schema applied");
-    } else {
-        tracing::warn!(
-            "telemetry started in spill mode; ClickHouse schema deferred until reachable"
-        );
-    }
+    tracing::info!("telemetry started; ClickHouse schema setup runs in the background");
 
     // ---- warm the hot cache from the source of truth ----
+    // Each namespace is copied from a snapshot taken before Postgres is read,
+    // so an admin change saved meanwhile is not undone (see `warm_resolver`).
+    let snapshot = redis.resolver_snapshot().await;
     match store.all_resolved_keys().await {
-        Ok(keys) => match redis.put_resolved_bulk(Resolver::Keys, &keys).await {
+        Ok(keys) => match warm_resolver(&redis, Resolver::Keys, &keys, snapshot).await {
             Ok(()) => tracing::info!(count = keys.len(), "warmed key cache"),
             Err(e) => tracing::warn!(error = %e, "failed to warm keys into redis"),
         },
@@ -597,6 +594,7 @@ async fn main() -> anyhow::Result<()> {
     // autoscalers can count it with the engines' load.
     backlog::spawn(app_state.clone());
 
+    let snapshot = redis.resolver_snapshot().await;
     match store.all_resolved_models().await {
         Ok(models) => {
             // One key per addressable name: the canonical `model_name` plus
@@ -611,7 +609,7 @@ async fn main() -> anyhow::Result<()> {
             }
             let count = models.len();
             let by_name = obleth_admin::rewarm::models_by_name(models);
-            if let Err(e) = redis.put_resolved_bulk(Resolver::Models, &by_name).await {
+            if let Err(e) = warm_resolver(&redis, Resolver::Models, &by_name, snapshot).await {
                 tracing::warn!(error = %e, "failed to warm models into redis");
             }
             tracing::info!(count, "warmed model cache");
@@ -662,12 +660,10 @@ async fn main() -> anyhow::Result<()> {
     // needed here.
     obleth_admin::knowledge::indexer::spawn_indexer(store.clone(), http.clone());
 
+    let snapshot = redis.resolver_snapshot().await;
     match store.all_resolved_mcp_servers().await {
         Ok(servers) => {
-            if let Err(e) = redis
-                .put_resolved_bulk(Resolver::McpServers, &servers)
-                .await
-            {
+            if let Err(e) = warm_resolver(&redis, Resolver::McpServers, &servers, snapshot).await {
                 tracing::warn!(error = %e, "failed to warm mcp servers into redis");
             }
             for (name, resolved) in &servers {
@@ -706,12 +702,21 @@ async fn main() -> anyhow::Result<()> {
         redis_reconnected.clone(),
     );
     spawn_redis_rewarm(
-        store.clone(),
         redis.clone(),
         (cfg.redis_rewarm_secs > 0)
             .then(|| Duration::from_secs(clamped_redis_rewarm_secs(cfg.redis_rewarm_secs))),
         redis_reconnected,
-        [key_misses.clone(), model_misses.clone()],
+        RewarmLease {
+            key: obleth_redis::REWARM_LEASE_KEY.to_owned(),
+            holder: instance.clone(),
+        },
+        {
+            let (store, redis) = (store.clone(), redis.clone());
+            move || {
+                let (store, redis) = (store.clone(), redis.clone());
+                async move { rewarm_redis(&store, &redis).await }
+            }
+        },
     );
 
     // ---- admin (Management API) ----
@@ -1074,6 +1079,7 @@ async fn metrics_handler(
         state.fs.queued.load(Ordering::Relaxed),
     );
     state.metrics.record_telemetry_losses(&state.tele);
+    state.metrics.set_telemetry_spill_age(&state.tele);
     state
         .metrics
         .set_fairshare_replicas(state.fs.replicas.load(Ordering::Relaxed) as i64);
@@ -1410,6 +1416,20 @@ fn spawn_invalidation_listener(
     });
 }
 
+/// Copy one resolver namespace into Redis at boot from `snapshot`, taken
+/// before its rows were read: an entry an admin change wrote since keeps it.
+async fn warm_resolver<T: serde::Serialize>(
+    redis: &RedisStore,
+    resolver: Resolver,
+    entries: &[(String, T)],
+    snapshot: Result<obleth_redis::Snapshot, obleth_redis::RedisError>,
+) -> Result<(), obleth_redis::RedisError> {
+    redis
+        .refresh_resolved_bulk(resolver, entries, &snapshot?)
+        .await
+        .map(drop)
+}
+
 /// `Instant::now() + period` panics on overflow, which would silently kill
 /// the re-warm task (and the reconnect re-warm with it, since both run in
 /// the same spawned task) for a misconfigured `OBLETH_REDIS_REWARM_SECS`. The
@@ -1430,17 +1450,34 @@ fn clamped_redis_rewarm_secs(configured: u64) -> u64 {
     }
 }
 
+/// How long the refresh lease lasts when there is no periodic refresh, only
+/// the one after a reconnect.
+const REWARM_LEASE_WITHOUT_PERIOD: Duration = Duration::from_secs(60);
+
 /// Re-push keys, models and MCP servers from Postgres into Redis on a timer
 /// and after every pub/sub reconnect, so a Redis restart or flush heals
 /// without restarting the gateway. Background only; the request path never
 /// waits on it.
-fn spawn_redis_rewarm(
-    store: Store,
+///
+/// The caches are shared, so one gateway refreshes them for all: the one
+/// holding the lease, which it renews at each pass and loses half a period
+/// after it misses one. The others skip their passes, after a reconnect too
+/// (they dropped their in-process copies on resubscribing, so hold nothing
+/// stale; a Redis that lost its data lost the lease with it, and the first
+/// gateway back takes it). The holder announces every entry it changes, so
+/// the others drop their copies of those.
+fn spawn_redis_rewarm<F, Fut>(
     redis: RedisStore,
     every: Option<Duration>,
     reconnected: Arc<tokio::sync::Notify>,
-    misses: [key_miss::KeyMissCache; 2],
-) {
+    lease: RewarmLease,
+    pass: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send,
+{
+    let ttl = every.map_or(REWARM_LEASE_WITHOUT_PERIOD, |period| period + period / 2);
     tokio::spawn(async move {
         let mut tick = every.map(|period| {
             // Replicas started together would otherwise re-warm together,
@@ -1465,30 +1502,35 @@ fn spawn_redis_rewarm(
                 _ = periodic => {}
                 _ = reconnected.notified() => {}
             }
-            rewarm_redis(&store, &redis, &misses).await;
+            match redis.hold_lease(&lease.key, &lease.holder, ttl).await {
+                Ok(true) => pass().await,
+                Ok(false) => tracing::debug!("redis re-warm: another gateway holds the lease"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "redis re-warm: lease unreadable; retrying next pass")
+                }
+            }
         }
-    });
+    })
 }
 
-/// One re-warm pass (see [`obleth_admin::rewarm`]). A real key looked up
-/// while Redis was missing it (after a restart or flush, before this pass
-/// pushed it back) was remembered as unknown; the push publishes no per-key
-/// invalidation, so every miss is forgotten once Redis holds the keys again.
-async fn rewarm_redis(store: &Store, redis: &RedisStore, misses: &[key_miss::KeyMissCache; 2]) {
+/// The lease [`spawn_redis_rewarm`] refreshes under: its Redis key, and this
+/// gateway's name as its holder.
+struct RewarmLease {
+    key: String,
+    holder: String,
+}
+
+/// One re-warm pass (see [`obleth_admin::rewarm`]). It announces every entry
+/// it writes, so a real key looked up while Redis was missing it (after a
+/// restart or flush), and remembered as unknown, is forgotten by every
+/// gateway once it is back.
+async fn rewarm_redis(store: &Store, redis: &RedisStore) {
     let pass = obleth_admin::rewarm::push_and_prune(
         store,
         redis,
         obleth_admin::rewarm::Reread::WhenPruned,
     )
     .await;
-    // Keys and model names, which a pass also pushes without a message.
-    let [key_misses, model_misses] = misses;
-    if pass.keys.is_ok() {
-        key_misses.clear();
-    }
-    if pass.models.is_ok() {
-        model_misses.clear();
-    }
     let count = |o: &obleth_admin::rewarm::Outcome| o.as_ref().ok().map(|p| p.ids.len());
     tracing::debug!(
         keys = ?count(&pass.keys),
@@ -1743,6 +1785,80 @@ mod registry_refresh_tests {
         ];
         let offenders = overlong_request_timeouts(&candidates, 300);
         assert_eq!(offenders, vec![("long".to_string(), 600)]);
+    }
+}
+
+#[cfg(test)]
+mod rewarm_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Two gateways on one Redis: only the lease holder refreshes, once a
+    /// period, and the other takes over once the holder stops. Integration
+    /// test; runs only when `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn one_gateway_refreshes_and_another_takes_over_when_it_stops() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let redis = RedisStore::connect(&url).await.expect("connect");
+        let key = format!("obleth:test:rewarm_lease:{}", uuid::Uuid::new_v4());
+        let period = Duration::from_millis(200);
+        let start = |holder: &str, passes: Arc<AtomicUsize>| {
+            spawn_redis_rewarm(
+                redis.clone(),
+                Some(period),
+                Arc::new(tokio::sync::Notify::new()),
+                RewarmLease {
+                    key: key.clone(),
+                    holder: holder.to_owned(),
+                },
+                move || {
+                    let passes = passes.clone();
+                    async move {
+                        passes.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            )
+        };
+        let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let task_a = start("a", a.clone());
+        let task_b = start("b", b.clone());
+
+        tokio::time::sleep(period * 10).await;
+        let (ran_a, ran_b) = (a.load(Ordering::SeqCst), b.load(Ordering::SeqCst));
+        assert!(
+            ran_a == 0 || ran_b == 0,
+            "both refreshed: {ran_a} and {ran_b}"
+        );
+        assert!((7..=10).contains(&(ran_a + ran_b)), "{ran_a} + {ran_b}");
+
+        // The holder stops; the other takes the lease once it runs out.
+        let (holder, other, held_by) = if ran_a > 0 {
+            (task_a, task_b, b)
+        } else {
+            (task_b, task_a, a)
+        };
+        holder.abort();
+        tokio::time::sleep(period * 6).await;
+        assert!(held_by.load(Ordering::SeqCst) >= 2, "no takeover");
+
+        other.abort();
+        let mut conn = redis_conn(&url).await;
+        let _: () = ::redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    async fn redis_conn(url: &str) -> ::redis::aio::MultiplexedConnection {
+        ::redis::Client::open(url)
+            .unwrap()
+            .get_multiplexed_async_connection()
+            .await
+            .unwrap()
     }
 }
 

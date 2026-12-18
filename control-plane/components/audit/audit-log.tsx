@@ -19,6 +19,7 @@ import {
   isPerson,
   KIND_LABEL,
   kindOf,
+  liveSets,
   paramsFor,
   previousEntries,
   queryFor,
@@ -26,15 +27,18 @@ import {
   tailOf,
   thingHref,
   thingName,
+  thingState,
   toCsv,
   verbOf,
   type AuditFilters,
   type AuditGroup,
   type AuditKind,
   type AuditRange,
+  type LiveSets,
+  type LiveThings,
 } from "@/lib/audit-model";
 import type { AuditEntry } from "@/lib/obleth";
-import { cn } from "@/lib/utils";
+import { cn, getJson } from "@/lib/utils";
 import { clock, clockSeconds, dateTime } from "@/lib/format";
 import { useMounted } from "@/lib/use-mounted";
 import { Segmented } from "@/components/ui/segmented";
@@ -57,13 +61,14 @@ function Who({ actor }: { actor: string }) {
   );
 }
 
-function Thing({ e, names, alive }: { e: AuditEntry; names: Record<string, string>; alive: Set<string> }) {
+function Thing({ e, names, live }: { e: AuditEntry; names: Record<string, string>; live: LiveSets }) {
   const name = thingName(e, names);
   if (!name) return null;
-  const href = thingHref(e, names, alive);
+  const href = thingHref(e, names, live);
   const mono = !["settings", "tenant"].includes(e.entity_type);
   const cls = cn(mono && "font-mono text-[12.5px]");
-  if (!href) return <span className={cn(cls, !alive.has(e.entity_id) && e.entity_type !== "settings" && "text-secondary-foreground")}>{name}{!alive.has(e.entity_id) && e.entity_type !== "settings" && e.entity_type !== "gateway" ? " (deleted)" : ""}</span>;
+  const deleted = thingState(e, live) === "deleted";
+  if (!href) return <span className={cn(cls, deleted && "text-secondary-foreground")}>{name}{deleted ? " (deleted)" : ""}</span>;
   return <Link href={href} className={cn(cls, "underline decoration-muted-foreground/40 underline-offset-[3px] hover:decoration-foreground")}>{name}</Link>;
 }
 
@@ -95,7 +100,7 @@ function Detail({ e, prev }: { e: AuditEntry; prev: AuditEntry | undefined }) {
 }
 
 /** One burst of changes. Memoised: typing a search or opening another line leaves it alone. */
-const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onToggle }: { g: AuditGroup; names: Record<string, string>; alive: Set<string>; previous: Map<number, AuditEntry>; open: boolean; onToggle: (id: number) => void }) {
+const GroupLine = memo(function GroupLine({ g, names, live, previous, open, onToggle }: { g: AuditGroup; names: Record<string, string>; live: LiveSets; previous: Map<number, AuditEntry>; open: boolean; onToggle: (id: number) => void }) {
   const e = g.events[0];
   const time = clock(e.ts);
   const single = g.events.length === 1;
@@ -111,7 +116,7 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
           <span className={cn(!isPerson(e.actor) && "text-secondary-foreground")}>{actorLabel(e.actor)}</span>{" "}
           {single || sum.sameThing ? (
             <>
-              {verbOf(e)} <Thing e={e} names={names} alive={alive} />
+              {verbOf(e)} <Thing e={e} names={names} live={live} />
               {tail && <> {tail}</>}
               {!single && <span className="text-muted-foreground"> {sum.times === 2 ? "twice" : `${sum.times} times`}</span>}
               {change && <span className="text-muted-foreground">: {change}</span>}
@@ -136,7 +141,7 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
             return (
               <div key={x.id} className="grid grid-cols-[56px_minmax(0,1fr)] gap-3 border-t border-border py-1.5 text-[12.5px] first:border-t-0">
                 <span className="font-mono text-[11px] text-muted-foreground">{clockSeconds(x.ts)}</span>
-                <span className="min-w-0 truncate"><Thing e={x} names={names} alive={alive} />{c && <span className="text-muted-foreground"> · {c}</span>}</span>
+                <span className="min-w-0 truncate"><Thing e={x} names={names} live={live} />{c && <span className="text-muted-foreground"> · {c}</span>}</span>
               </div>
             );
           })}
@@ -146,23 +151,28 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
   );
 });
 
-export function AuditLog({ entries: initial, filters, names, alive: aliveIds, total }: { entries: AuditEntry[]; filters: AuditFilters; names: Record<string, string>; alive: string[]; total: number | null }) {
+/** The audit log. `entries` is null when its first page could not be read. */
+export function AuditLog({ entries: first, filters, names, live: liveIds, total }: { entries: AuditEntry[] | null; filters: AuditFilters; names: Record<string, string>; live: LiveThings; total: number | null }) {
   const router = useRouter();
   const pathname = usePathname();
   // Days and clock times are the reader's own; the list is drawn once the page is in the browser.
   const mounted = useMounted();
+  const unreadable = first === null;
+  const initial = useMemo(() => first ?? [], [first]);
   const [extra, setExtra] = useState<AuditEntry[]>([]);
   const [done, setDone] = useState(initial.length < AUDIT_PAGE);
+  // A page that failed: the rows so far stay, and the next try starts from the same one.
+  const [olderFailed, setOlderFailed] = useState(false);
   const [open, setOpen] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState(filters.q);
   const [loading, start] = useTransition();
-  const alive = useMemo(() => new Set(aliveIds), [aliveIds]);
+  const live = useMemo(() => liveSets(liveIds), [liveIds]);
   const entries = useMemo(() => [...initial, ...extra], [initial, extra]);
   const groups = useMemo(() => groupBursts(entries), [entries]);
   const previous = useMemo(() => previousEntries(entries), [entries]);
   const toggle = useCallback((id: number) => setOpen((o) => { const n = new Set(o); if (n.has(id)) n.delete(id); else n.add(id); return n; }), []);
 
-  useEffect(() => { setExtra([]); setDone(initial.length < AUDIT_PAGE); setOpen(new Set()); }, [initial]);
+  useEffect(() => { setExtra([]); setDone(initial.length < AUDIT_PAGE); setOlderFailed(false); setOpen(new Set()); }, [initial]);
 
   const go = (patch: Partial<AuditFilters>) => router.replace(`${pathname}${paramsFor({ ...filters, ...patch })}`, { scroll: false });
   useEffect(() => {
@@ -180,8 +190,9 @@ export function AuditLog({ entries: initial, filters, names, alive: aliveIds, to
       Object.entries({ actor: q.actor, entity_type: q.entityType, entity_id: q.entityId, since: q.since, q: q.q }).forEach(([k, v]) => { if (v) p.set(k, v); });
       p.set("before_id", String(last.id));
       p.set("limit", String(AUDIT_PAGE));
-      const res = await fetch(`/api/live/audit?${p}`);
-      const rows = res.ok ? ((await res.json()) as AuditEntry[]) : [];
+      const rows = await getJson<AuditEntry[]>(`/api/live/audit?${p}`).catch(() => null);
+      setOlderFailed(!rows);
+      if (!rows) return;
       setExtra((x) => [...x, ...rows]);
       if (rows.length < AUDIT_PAGE) setDone(true);
     });
@@ -223,16 +234,16 @@ export function AuditLog({ entries: initial, filters, names, alive: aliveIds, to
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="flex min-w-0 flex-col gap-1.5">
           <h1 className="text-[26px] font-semibold tracking-tight">Audit</h1>
-          <p className="text-[13px] text-secondary-foreground">Every change made through the dashboard or the admin API · {entries.length}{done ? "" : "+"} {rangeWord}{total != null ? ` · ${total} in all` : ""}</p>
+          <p className="text-[13px] text-secondary-foreground">Every change made through the dashboard or the admin API{unreadable ? "" : ` · ${entries.length}${done ? "" : "+"} ${rangeWord}${total != null ? ` · ${total} in all` : ""}`}</p>
         </div>
         <Button type="button" variant="outline" size="sm" className="h-9" disabled={entries.length === 0} onClick={exportCsv}><Download className="h-4 w-4" />Export</Button>
       </div>
 
       <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
-        <Tile label={`Changes · ${RANGE_LABEL[filters.range].toLowerCase()}`} value={`${entries.length}${done ? "" : "+"}`} detail={mounted && busiest && days.size > 1 ? `${busiest[1]} of them ${busiest[0] === "Today" || busiest[0] === "Yesterday" ? busiest[0].toLowerCase() : `on ${busiest[0]}`}` : null} />
-        <Tile label="People" value={actors.size} detail={topActors.slice(0, 2).map(([a, n]) => `${actorLabel(a)} ${pct(n)}`).join(" · ") || null} />
+        <Tile label={`Changes · ${RANGE_LABEL[filters.range].toLowerCase()}`} value={unreadable ? "—" : `${entries.length}${done ? "" : "+"}`} detail={mounted && busiest && days.size > 1 ? `${busiest[1]} of them ${busiest[0] === "Today" || busiest[0] === "Yesterday" ? busiest[0].toLowerCase() : `on ${busiest[0]}`}` : null} />
+        <Tile label="People" value={unreadable ? "—" : actors.size} detail={topActors.slice(0, 2).map(([a, n]) => `${actorLabel(a)} ${pct(n)}`).join(" · ") || null} />
         <Tile label="Most changed" value={topKind ? KIND_LABEL[topKind[0]] : "—"} detail={topKind ? `${topKind[1]} changes${topThing ? ` · ${names[topThing[0]] ?? "one"} the most, ${topThing[1]}` : ""}` : null} />
-        <Tile label="Deletions" value={deletions.length} detail={deletions.length ? [...delKinds.entries()].map(([k, n]) => `${n} ${k.replace(/_/g, " ")}${n === 1 ? "" : "s"}`).join(", ") : "none"} />
+        <Tile label="Deletions" value={unreadable ? "—" : deletions.length} detail={deletions.length ? [...delKinds.entries()].map(([k, n]) => `${n} ${k.replace(/_/g, " ")}${n === 1 ? "" : "s"}`).join(", ") : unreadable ? null : "none"} />
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -249,7 +260,13 @@ export function AuditLog({ entries: initial, filters, names, alive: aliveIds, to
 
       <section aria-label="Changes" className="overflow-hidden rounded-xl border border-border bg-card">
         {!mounted && <div aria-hidden="true" className="skeleton m-[18px] h-40 rounded-md" />}
-        {mounted && groups.length === 0 && <p className="px-[18px] py-10 text-center text-[13px] text-muted-foreground">{filters.q || filters.who || filters.kind || filters.entity ? "No change matches these filters." : `No changes ${rangeWord}.`}</p>}
+        {mounted && unreadable && (
+          <div role="alert" className="flex flex-col items-center gap-3 px-[18px] py-10 text-center text-[13px] text-muted-foreground">
+            Can&apos;t read the audit log right now.
+            <Button type="button" size="sm" variant="outline" onClick={() => router.refresh()}>Try again</Button>
+          </div>
+        )}
+        {mounted && !unreadable && groups.length === 0 && <p className="px-[18px] py-10 text-center text-[13px] text-muted-foreground">{filters.q || filters.who || filters.kind || filters.entity ? "No change matches these filters." : `No changes ${rangeWord}.`}</p>}
         {(mounted ? groups : []).map((g) => {
           const day = dayLabel(g.events[0].ts);
           const header = day !== lastDay;
@@ -258,14 +275,14 @@ export function AuditLog({ entries: initial, filters, names, alive: aliveIds, to
           return (
             <Fragment key={id}>
               {header && <SectionLabel className="border-t border-border px-[18px] pb-1.5 pt-3.5 first:border-t-0">{day}</SectionLabel>}
-              <GroupLine g={g} names={names} alive={alive} previous={previous} open={open.has(id)} onToggle={toggle} />
+              <GroupLine g={g} names={names} live={live} previous={previous} open={open.has(id)} onToggle={toggle} />
             </Fragment>
           );
         })}
-        <ListFooter shown={entries.length} noun="changes" more={!done} loading={loading} onMore={older} />
+        <ListFooter shown={entries.length} noun="changes" more={!unreadable && !done} loading={loading} onMore={older} action={olderFailed ? "Try again" : undefined} note={olderFailed && !loading ? "couldn't load older changes" : undefined} />
         <div className="flex flex-wrap justify-between gap-2 border-t border-border px-[18px] py-3 text-[12.5px] text-muted-foreground">
           <span>
-            {done && (filters.range === "all" ? "That's everything." : <>That&apos;s {RANGE_LABEL[filters.range].toLowerCase()}. <button type="button" onClick={() => go({ range: "all" })} className="text-secondary-foreground underline underline-offset-[3px] hover:text-foreground">Show all</button></>)}
+            {done && !unreadable && (filters.range === "all" ? "That's everything." : <>That&apos;s {RANGE_LABEL[filters.range].toLowerCase()}. <button type="button" onClick={() => go({ range: "all" })} className="text-secondary-foreground underline underline-offset-[3px] hover:text-foreground">Show all</button></>)}
           </span>
           <span>Dashed avatar: a shared token, not a person</span>
         </div>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { auditHref, buildNames, burstSummary, changeLine, fieldChanges, filtersFromParams, groupBursts, paramsFor, previousEntries, queryFor, recordedChanges, tailOf, thingHref, verbOf } from "./audit-model";
+import { auditHref, buildNames, burstSummary, changeLine, fieldChanges, filtersFromParams, groupBursts, liveSets, paramsFor, previousEntries, queryFor, recordedChanges, tailOf, thingHref, thingState, verbOf } from "./audit-model";
 import type { AuditEntry } from "./obleth";
 
 let id = 1000;
@@ -20,16 +20,25 @@ describe("sentences", () => {
     const names = buildNames({ t1: "service-accounts" }, [deleted, created]);
     expect(names.t9).toBe("e2e-scope-ebead1");
     expect(tailOf(deleted, names)).toBe("and its 1 key");
-    expect(thingHref(deleted, names, new Set(["t1"]))).toBeNull();
+    expect(thingHref(deleted, names, liveSets({ tenant: ["t1"] }))).toBeNull();
     expect(tailOf(ev({ action: "create_key", entity_type: "api_key", detail: { tenant_id: "t1" } }), names)).toBe("in service-accounts");
   });
 
   it("links a thing to its page", () => {
     const names = { m1: "glm-5-3", t1: "rc users" };
-    expect(thingHref(ev({}), names, new Set(["m1"]))).toBe("/models/glm-5-3");
-    expect(thingHref(ev({ entity_type: "tenant", entity_id: "t1" }), names, new Set(["t1"]))).toBe("/tenants/rc%20users");
-    expect(thingHref(ev({ entity_type: "settings", entity_id: "auto_router", action: "set_auto_router_settings" }), names, new Set())).toBe("/settings?tab=routing");
+    expect(thingHref(ev({}), names, liveSets({ model: ["m1"] }))).toBe("/models/glm-5-3");
+    expect(thingHref(ev({ entity_type: "tenant", entity_id: "t1" }), names, liveSets({ tenant: ["t1"] }))).toBe("/tenants/rc%20users");
+    expect(thingHref(ev({ entity_type: "settings", entity_id: "auto_router", action: "set_auto_router_settings" }), names, liveSets({}))).toBe("/settings?tab=routing");
     expect(auditHref("model", "m1")).toBe("/audit?entity=model%3Am1");
+  });
+
+  it("tells a deleted thing only by its own type's list", () => {
+    const live = liveSets({ model: ["m1"], tenant: ["m2"] });
+    expect(thingState(ev({ entity_id: "m1" }), live)).toBe("live");
+    // The same id under another type is not this model.
+    expect(thingState(ev({ entity_id: "m2" }), live)).toBe("deleted");
+    expect(thingState(ev({ entity_type: "knowledge_document", entity_id: "d1" }), live)).toBe("unknown");
+    expect(thingHref(ev({ entity_type: "api_key", entity_id: "k1" }), {}, live)).toBeNull();
   });
 });
 

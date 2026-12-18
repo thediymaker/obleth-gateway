@@ -2,14 +2,12 @@ use crate::domain::*;
 use chrono::{DateTime, Utc};
 use obleth_config::ManagedBackoff;
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU16;
 use uuid::Uuid;
 
 /// How long a replica that is being retired keeps its job after its endpoint
 /// is removed, so requests already in flight can finish.
 pub const DRAIN_GRACE_SECS: i64 = 60;
-
-/// Highest TCP port a window may use.
-const MAX_PORT: i64 = 65_535;
 
 /// Lowest base the window search goes down to when every window above the
 /// serving port is taken.
@@ -22,8 +20,8 @@ const MIN_FALLBACK_PORT: i64 = 1024;
 /// serving ports. When every window above the serving port is taken, the
 /// search continues below it; only when nothing is free at all does it fall
 /// back to the serving port.
-pub fn next_free_window_base(serving_port: i64, span: i64, live_port_bases: &[i64]) -> i64 {
-    let span = span.max(1);
+pub fn next_free_window_base(serving_port: i64, span: NonZeroU16, live_port_bases: &[i64]) -> i64 {
+    let span = i64::from(span.get());
     let free = |b: i64| {
         !live_port_bases
             .iter()
@@ -1118,33 +1116,35 @@ mod tests {
 
     // ---- port windows ----
 
+    const SPAN: NonZeroU16 = NonZeroU16::new(8).unwrap();
+
     #[test]
     fn next_free_window_base_empty_returns_serving_port() {
-        assert_eq!(next_free_window_base(8000, 8, &[]), 8000);
+        assert_eq!(next_free_window_base(8000, SPAN, &[]), 8000);
     }
 
     #[test]
     fn next_free_window_base_skips_taken_slots() {
-        assert_eq!(next_free_window_base(8000, 8, &[8000]), 8008);
-        assert_eq!(next_free_window_base(8000, 8, &[8000, 8008]), 8016);
-        assert_eq!(next_free_window_base(8000, 8, &[8008]), 8000);
+        assert_eq!(next_free_window_base(8000, SPAN, &[8000]), 8008);
+        assert_eq!(next_free_window_base(8000, SPAN, &[8000, 8008]), 8016);
+        assert_eq!(next_free_window_base(8000, SPAN, &[8008]), 8000);
     }
 
     #[test]
     fn windows_never_overlap_across_models_with_different_serving_ports() {
         // Model A holds 8000-8007; model B serves on 8001. B's window must
         // not share a port with A's.
-        let b = next_free_window_base(8001, 8, &[8000]);
+        let b = next_free_window_base(8001, SPAN, &[8000]);
         assert!(b >= 8008, "B got {b}, overlapping A's 8000-8007");
         // And a third model on 8004 clears both.
-        let c = next_free_window_base(8004, 8, &[8000, b]);
+        let c = next_free_window_base(8004, SPAN, &[8000, b]);
         assert!(c + 8 <= 8000 || c >= 8008, "{c}");
         assert!(c + 8 <= b || c >= b + 8, "{c} overlaps {b}");
     }
 
     #[test]
     fn window_search_goes_below_the_serving_port_when_the_top_is_full() {
-        assert_eq!(next_free_window_base(65_528, 8, &[65_528]), 65_520);
+        assert_eq!(next_free_window_base(65_528, SPAN, &[65_528]), 65_520);
     }
 
     // ---- basics ----

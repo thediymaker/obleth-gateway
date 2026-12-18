@@ -1,4 +1,22 @@
+use std::num::NonZeroU16;
+use std::ops::RangeInclusive;
 use uuid::Uuid;
+
+/// Highest TCP port a replica's port window may use.
+pub const MAX_PORT: i64 = 65_535;
+
+/// The ports of the replica window that starts at `base` and is `span` wide,
+/// less any outside the TCP port range. The launch script binds one of these
+/// and the health probe tries each, so the two always agree.
+pub fn window_ports(base: i64, span: NonZeroU16) -> RangeInclusive<u16> {
+    let first = base.max(1);
+    let last = (base + i64::from(span.get()) - 1).min(MAX_PORT);
+    match (u16::try_from(first), u16::try_from(last)) {
+        (Ok(first), Ok(last)) => first..=last,
+        // the whole window lies outside the port range: no ports
+        _ => RangeInclusive::new(1, 0),
+    }
+}
 
 /// Coarse, version-agnostic view of a Slurm job's state. The slurm adapter maps
 /// Slurm's many job_state strings onto these.
@@ -511,6 +529,18 @@ impl CancelReason {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_port_window_keeps_to_the_port_range() {
+        let span = |n| NonZeroU16::new(n).unwrap();
+        assert_eq!(window_ports(8000, span(8)), 8000..=8007);
+        // A one-port window still has its port to bind and probe.
+        assert_eq!(window_ports(8000, span(1)), 8000..=8000);
+        assert_eq!(window_ports(65_530, span(8)), 65_530..=65_535);
+        assert_eq!(window_ports(0, span(8)), 1..=7);
+        assert!(window_ports(70_000, span(8)).is_empty());
+        assert!(window_ports(-20, span(8)).is_empty());
+    }
 
     const REASONS: [CancelReason; 7] = [
         CancelReason::ScaleDown,

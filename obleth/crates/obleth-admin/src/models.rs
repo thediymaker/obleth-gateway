@@ -289,6 +289,8 @@ pub struct SetModelReliability {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<i64>)]
     pub request_timeout_secs: Option<Option<i64>>,
+    /// Extra attempts against the same upstream on a retryable failure,
+    /// 0 to 10.
     #[serde(default)]
     pub max_retries: Option<i64>,
     #[serde(default)]
@@ -1851,8 +1853,18 @@ pub(crate) async fn set_model_reliability(
             id,
             body.request_timeout_secs
                 .unwrap_or(existing.request_timeout_secs),
-            body.max_retries.unwrap_or(existing.max_retries),
-            body.retry_backoff_ms.unwrap_or(existing.retry_backoff_ms),
+            in_range(
+                "max_retries",
+                body.max_retries,
+                0..=obleth_config::MAX_RETRIES,
+                existing.max_retries,
+            )?,
+            at_least(
+                "retry_backoff_ms",
+                body.retry_backoff_ms,
+                0,
+                existing.retry_backoff_ms,
+            )?,
             &selection_mode,
             body.debug_diagnostics.unwrap_or(existing.debug_diagnostics),
         )

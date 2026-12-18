@@ -31,11 +31,18 @@ describe("the settings model", () => {
 
   it("says what needs you, and nothing when all is well", () => {
     const models = [model("glm-5-3", { boons: ["vision", "image_generation", "speculation", "knowledge"], supports_function_calling: true })];
-    const found = needsYou({ ...base, models, knowledge: { enabled: false } as never, slurm: { clusters: [{ enabled: true }], provisioner: { running: false } } as never, compressor: { configured: true, reachable: false, url: "", model: null, revision: null, error: null } });
+    const found = needsYou({ ...base, models, knowledge: { enabled: false } as never, slurm: { clusters: [{ enabled: true }], provisioner: { running: false } } as never, compressor: { configured: true, reachable: false, ready: false, url: "", model: null, revision: null, error: null } });
     expect(found.map((f) => f.key)).toEqual(["alerts", "boon-vision", "knowledge", "provisioner", "compressor"]);
     expect(found[1]).toMatchObject({ title: "glm-5-3 asks for Vision, which is off", href: "#boon-vision" });
     expect(found.find((f) => f.key === "provisioner")!.href).toBe("/deployments?slurm=1");
     expect(needsYou({ ...base, alerts: alerts({ slack_webhook_set: true }) })).toEqual([]);
+  });
+
+  it("tells a compressor without its model from one that doesn't answer", () => {
+    const compressor = { configured: true, reachable: true, ready: false, url: "", model: null, revision: null, error: "model not loaded" };
+    const [found] = needsYou({ ...base, alerts: alerts({ slack_webhook_set: true }), compressor });
+    expect(found).toMatchObject({ key: "compressor", title: "The compressor service has no model loaded", detail: "model not loaded" });
+    expect(needsYou({ ...base, alerts: alerts({ slack_webhook_set: true }), compressor: { ...compressor, ready: true } })).toEqual([]);
   });
 
   it("flags an on boon with no model, and router warnings", () => {

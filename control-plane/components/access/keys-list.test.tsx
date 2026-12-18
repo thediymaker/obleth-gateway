@@ -252,6 +252,67 @@ describe("keys", () => {
     expect(document.body.textContent).toContain("Turned off 1,234 keys.");
   });
 
+  describe("after a key is edited", () => {
+    const client = () => new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = (c: QueryClient, usageWindow: { sinceMs: number; untilMs: number }) => (
+      <QueryClientProvider client={c}>
+        <KeysList tenants={[tenant("t1", "Research")]} first={{ filters: EMPTY_KEY_FILTERS, sort: "last-used", page: page([keyNamed("a")], "c1") }} usageWindow={usageWindow} stats={STATS} initial={{}} />
+      </QueryClientProvider>
+    );
+    // Loads a second page, picks and opens its key, and saves `edit` from the panel.
+    async function editSecondPage(c: QueryClient, field: string, value: string) {
+      await act(async () => root.render(view(c, WINDOW)));
+      answer = (url) => (url.pathname === "/api/live/keys" ? page([{ ...keyNamed("b"), weight: 100 }]) : []);
+      await click("Load more");
+      await settle();
+      await act(async () => host.querySelector<HTMLInputElement>('input[aria-label="Select b"]')!.click());
+      await click("Open b");
+      const input = document.querySelector<HTMLInputElement>(`input[name="${field}"]`)!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { await new Promise((r) => requestAnimationFrame(() => r(null))); });
+      requests = [];
+    }
+
+    it("reads the key alone and keeps the list, its pages, selection and panel", async () => {
+      const c = client();
+      await editSecondPage(c, "weight", "300");
+      answer = (url) => (url.pathname !== "/api/live/keys" ? [] : url.searchParams.get("ids") === "b" ? page([{ ...keyNamed("b"), weight: 300 }]) : page([keyNamed("x")]));
+      await click("Save changes");
+      await settle();
+      // The saved action renders the page again, a little later.
+      await act(async () => root.render(view(c, { sinceMs: 5_000, untilMs: 6_000 })));
+      await settle();
+      expect(listRequests()).toEqual(["/api/live/keys?ids=b&since_ms=1000&until_ms=2000"]);
+      expect(names()).toEqual(["a", "b"]);
+      expect(host.textContent).toContain("2 keys");
+      expect(host.querySelector('[aria-label="Selected keys"]')!.textContent).toContain("1 selected");
+      expect(document.querySelector<HTMLInputElement>('input[name="weight"]')!.value).toBe("300");
+      const row = host.querySelector('button[aria-label="Open b"]')!.closest("div")!;
+      expect(row.textContent).toContain("300");
+    });
+
+    it("reads its pages again, in the same window, when the edit can move the key", async () => {
+      const c = client();
+      await editSecondPage(c, "name", "renamed");
+      answer = (url) =>
+        url.pathname !== "/api/live/keys" ? []
+          : url.searchParams.get("ids") === "b" ? page([keyNamed("renamed", "b")])
+          : url.searchParams.get("cursor") === "c1" ? page([keyNamed("renamed", "b")])
+          : page([keyNamed("a")], "c1");
+      await click("Save changes");
+      await settle();
+      expect(listRequests()).toEqual([
+        "/api/live/keys?ids=b&since_ms=1000&until_ms=2000",
+        "/api/live/keys?sort=last_used&since_ms=1000&until_ms=2000",
+        "/api/live/keys?sort=last_used&since_ms=1000&until_ms=2000&cursor=c1",
+      ]);
+      expect(names()).toEqual(["a", "renamed"]);
+    });
+  });
+
   it("shows where a key may be used from", async () => {
     await render([{ ...key, allowed_networks: ["10.0.0.0/8"] }]);
     expect(host.querySelector('[aria-label="Keys"]')!.textContent).toContain("Only 10.0.0.0/8");

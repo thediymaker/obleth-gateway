@@ -105,6 +105,7 @@ fn mcp_usage_record(
         cached_input_tokens: 0,
         estimated_tokens: 0,
         queue_wait_ms: 0,
+        wait_estimate_ms: 0,
         ttft_ms: 0,
         total_ms,
         status_code,

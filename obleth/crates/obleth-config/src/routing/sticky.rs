@@ -201,6 +201,9 @@ pub enum Reason {
     /// The incumbent could not take the request (down, too small a context,
     /// a missing capability, or no longer allowed).
     Forced,
+    /// The incumbent was full, so the turn went to another model at the
+    /// conversation's level or above that had room.
+    Busy,
 }
 
 impl Reason {
@@ -217,6 +220,7 @@ impl Reason {
             Reason::Topic => "topic",
             Reason::Returned => "returned",
             Reason::Forced => "forced",
+            Reason::Busy => "busy",
         }
     }
 }

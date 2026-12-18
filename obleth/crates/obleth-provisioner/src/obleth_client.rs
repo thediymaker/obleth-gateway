@@ -722,7 +722,7 @@ mod tests {
             warmup_timeout_secs: 0,
             lost_retention_secs: 900,
             restart_after_failures: 0,
-            port_span: 8,
+            port_span: std::num::NonZeroU16::new(8).unwrap(),
             lookup_concurrency: 8,
             job_name_prefix: "obleth-".into(),
         };

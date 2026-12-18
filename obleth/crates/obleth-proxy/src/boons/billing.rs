@@ -109,6 +109,7 @@ fn helper_usage_record(
         cached_input_tokens: 0,
         estimated_tokens: total_tokens,
         queue_wait_ms: 0,
+        wait_estimate_ms: 0,
         ttft_ms: 0,
         total_ms: 0,
         status_code: 200,

@@ -1335,12 +1335,13 @@ async fn probe_replica(
         .await
         .unwrap_or_else(|| node.to_string());
     let ports: Vec<u16> = match job.reported_port {
-        Some(p) => vec![p],
-        None => (r.port_base..r.port_base + cfg.port_span).collect(),
-    }
-    .into_iter()
-    .filter_map(|p| u16::try_from(p).ok().filter(|p| *p > 0))
-    .collect();
+        Some(p) => u16::try_from(p)
+            .ok()
+            .filter(|p| *p > 0)
+            .into_iter()
+            .collect(),
+        None => domain::window_ports(r.port_base, cfg.port_span).collect(),
+    };
     let expected = w.identity.served_names();
     let answers = futures::future::join_all(ports.iter().map(|&p| {
         let (host, expected) = (&host, &expected);
@@ -1616,7 +1617,7 @@ mod tests {
             warmup_timeout_secs: 0,
             lost_retention_secs: 900,
             restart_after_failures: 0,
-            port_span: 8,
+            port_span: std::num::NonZeroU16::new(8).unwrap(),
             lookup_concurrency: 8,
             job_name_prefix: "obleth-".into(),
         }
