@@ -790,8 +790,14 @@ fn evaluate<'a>(
             )
         };
         // Operator thumb on the scale. Clamped so a typo cannot zero out or
-        // explode a model's chances.
+        // explode a model's chances. A score below zero (a model with a
+        // queue) is divided by it, so a higher bias always raises the score.
         let bias = cand.model.route_bias.clamp(0.1, 3.0);
+        let score = if score < 0.0 {
+            score / bias
+        } else {
+            score * bias
+        };
         scored.push(ScoredRef {
             cand,
             // Narration only — no stage reads it. Skipped on the serving path.
@@ -805,7 +811,7 @@ fn evaluate<'a>(
             est_cost: *cost,
             tag_score,
             bias,
-            score: score * bias,
+            score,
         });
     }
 
@@ -2289,6 +2295,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(chosen.model_name, "dear");
+    }
+
+    #[test]
+    fn a_higher_bias_still_favours_a_model_among_queued_ones() {
+        // Both have the same queue, so both score below zero; the one the
+        // operator favours must still win.
+        let mut plain = model("alpha");
+        plain.max_in_flight = Some(4);
+        let mut favoured = model("beta");
+        favoured.max_in_flight = Some(4);
+        favoured.route_bias = 2.0;
+        let candidates = vec![healthy(plain), healthy(favoured)];
+        let busyness: HashMap<String, usize> =
+            [("alpha".to_string(), 8), ("beta".to_string(), 8)].into();
+        let weights = RouterWeights {
+            cost: 0.0,
+            ..RouterWeights::default()
+        };
+        let chosen = select_model(
+            &candidates,
+            &RequestFeatures::default(),
+            &busyness,
+            &HashMap::new(),
+            None,
+            &[],
+            BoonGrants::default(),
+            &weights,
+            0.0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(chosen.model_name, "beta");
     }
 
     #[test]
