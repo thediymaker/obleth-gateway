@@ -1419,3 +1419,72 @@ async fn launched_replicas_share_load_with_the_models_own_base() {
     assert_eq!(s.ready_replicas, Some(2));
     assert_eq!(s.effective_max_in_flight, 16);
 }
+
+/// A Service's servers are read for background work, and one that cannot be
+/// read is reported in the model's status and the counts metrics use.
+#[tokio::test]
+async fn servers_that_cannot_be_read_are_reported() {
+    let metrics = Router::new().route(
+        "/metrics",
+        get(|| async {
+            "vllm:num_requests_running{engine=\"0\"} 4\n\
+             vllm:num_requests_waiting{engine=\"0\"} 0\n\
+             vllm:kv_cache_usage_perc{engine=\"0\"} 0.1\n"
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let live = listener.local_addr().unwrap().port();
+    tokio::spawn(async move { axum::serve(listener, metrics).await.unwrap() });
+    // A port nothing listens on: the second server refuses.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let at = |name: &str, port: u16, uid: &str| {
+        json!({
+            "metadata": {"name": name, "labels": {"kubernetes.io/service-name": "m-served"}},
+            "addressType": "IPv4",
+            "endpoints": [ready(uid, "127.0.0.1")],
+            "ports": [{"name": "http", "port": port, "protocol": "TCP"}]
+        })
+    };
+    let (client, api) = fake_api().await;
+    answer(
+        &api,
+        "inference",
+        "m-served",
+        vec![at("m-served-a", live, "a"), at("m-served-b", closed, "b")],
+    );
+    let handle = settings(&["inference"], TEMPLATE);
+    let mut d = Discoverer::new(Some(Ok(client)), fairshare(), 32);
+
+    d.pass(&handle, vec![kube_target("m")]).await;
+
+    let s = status(&handle, "m");
+    assert_eq!(s.state, STATE_DISCOVERED, "{s:?}");
+    assert_eq!((s.servers_read, s.servers_unread), (Some(1), Some(1)));
+    assert_eq!(
+        s.servers_unread_reason,
+        Some(format!("127.0.0.1:{closed}: could not connect"))
+    );
+    assert_eq!(handle.server_counts(), (1, 1));
+
+    // With server load off, nothing is read or reported.
+    let off = CapacityDiscovery::new(CapacityDiscoveryConfig {
+        server_load: false,
+        ..handle.settings().clone()
+    });
+    let (client, api) = fake_api().await;
+    answer(
+        &api,
+        "inference",
+        "m-served",
+        vec![at("m-served-a", live, "a")],
+    );
+    let mut d = Discoverer::new(Some(Ok(client)), fairshare(), 32);
+    d.pass(&off, vec![kube_target("m")]).await;
+    let s = status(&off, "m");
+    assert_eq!((s.servers_read, s.servers_unread), (None, None));
+    assert_eq!(off.server_counts(), (0, 0));
+}

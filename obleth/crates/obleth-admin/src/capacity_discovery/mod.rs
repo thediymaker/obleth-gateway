@@ -189,6 +189,17 @@ pub struct ModelCapacityStatus {
     pub last_success: Option<DateTime<Utc>>,
     /// Why the model is not `discovered` right now, or why a value is stale.
     pub reason: Option<String>,
+    /// `kubernetes` with server load on (`OBLETH_CAPACITY_DISCOVERY_SERVER_LOAD`)
+    /// and a `per_replica_max_in_flight`: serving servers whose vLLM metrics
+    /// were read on the last pass. `None` when the model's servers are not
+    /// read.
+    pub servers_read: Option<usize>,
+    /// Serving servers whose metrics could not be read on the last pass.
+    /// Each counts as having all its sequences free, so background work is
+    /// held back no more than without server load.
+    pub servers_unread: Option<usize>,
+    /// Why, for the first server that could not be read.
+    pub servers_unread_reason: Option<String>,
 }
 
 impl CapacityDiscovery {
@@ -401,6 +412,19 @@ impl CapacityDiscovery {
             .terminating_replicas
     }
 
+    /// Servers of every model whose metrics were read on the last pass, and
+    /// those that could not be, for metrics.
+    pub fn server_counts(&self) -> (usize, usize) {
+        let mut counts = (0, 0);
+        if let Ok(m) = self.inner.status.read() {
+            for status in m.values() {
+                counts.0 += status.servers_read.unwrap_or(0);
+                counts.1 += status.servers_unread.unwrap_or(0);
+            }
+        }
+        counts
+    }
+
     /// Discovered models per state, for metrics.
     pub fn state_counts(&self) -> [(&'static str, usize); 3] {
         let mut counts = [(STATE_DISCOVERED, 0), (STATE_STALE, 0), (STATE_FALLBACK, 0)];
@@ -560,6 +584,9 @@ pub struct Discoverer {
     rooms_sent: bool,
     /// Models whose servers were queueing at the last reading.
     queueing: BTreeSet<String>,
+    /// Models some of whose servers could not be read at the last reading,
+    /// and whether none could.
+    unread: BTreeMap<String, bool>,
 }
 
 impl Discoverer {
@@ -579,6 +606,7 @@ impl Discoverer {
             metrics: reqwest::Client::new(),
             rooms_sent: false,
             queueing: BTreeSet::new(),
+            unread: BTreeMap::new(),
         }
     }
 
@@ -603,9 +631,9 @@ impl Discoverer {
 
         let mut statuses = BTreeMap::new();
         let mut caps = HashMap::new();
-        // (model, per-replica concurrency, metrics urls) of every model whose
-        // Service was found, for the server-load read after the pass.
-        let mut servers: Vec<(String, usize, Vec<String>)> = Vec::new();
+        // Every model whose Service was found, for the server-load read
+        // after the pass.
+        let mut servers: Vec<server_load::ModelToRead> = Vec::new();
         for t in &targets {
             let mut seen = Seen::default();
             let outcome = match t.source.as_str() {
@@ -623,11 +651,13 @@ impl Discoverer {
                         if let (Some(slices), Some(per_replica)) =
                             (slices, t.per_replica_max_in_flight)
                         {
-                            servers.push((
-                                t.model_name.clone(),
+                            let (urls, no_port) = server_load::metrics_urls(slices);
+                            servers.push(server_load::ModelToRead {
+                                model: t.model_name.clone(),
                                 per_replica,
-                                server_load::metrics_urls(slices),
-                            ));
+                                urls,
+                                no_port,
+                            });
                         }
                         seen = Seen {
                             namespaces: plan.namespaces,
@@ -653,7 +683,6 @@ impl Discoverer {
             statuses.insert(t.model_name.clone(), status);
         }
         self.memory.retain(|name, _| statuses.contains_key(name));
-        handle.publish(statuses);
 
         if self.sent.as_ref() != Some(&caps) {
             self.fairshare.set_model_caps(caps.clone());
@@ -661,7 +690,19 @@ impl Discoverer {
         }
 
         if settings.server_load {
-            let rooms = server_load::read_models(&self.metrics, servers).await;
+            let read = server_load::read_models(&self.metrics, servers).await;
+            for (model, servers) in &read {
+                if let Some(status) = statuses.get_mut(model) {
+                    status.servers_read = Some(servers.read);
+                    status.servers_unread = Some(servers.unread);
+                    status.servers_unread_reason = servers.reason.clone();
+                }
+            }
+            self.log_unread(&read);
+            let rooms: HashMap<String, obleth_fairshare::ServerLoad> = read
+                .into_iter()
+                .filter_map(|(model, servers)| servers.load.map(|load| (model, load)))
+                .collect();
             // Said once when a model's servers start or stop queueing, so
             // a batch that waits can be traced to them.
             let queueing: BTreeSet<String> = rooms
@@ -696,7 +737,51 @@ impl Discoverer {
                 .set_server_room(HashMap::new(), Duration::ZERO);
             self.rooms_sent = false;
             self.queueing.clear();
+            self.unread.clear();
         }
+        handle.publish(statuses);
+    }
+
+    /// Say once when some of a model's servers can no longer be read, when
+    /// none can, and when all can again: a reading that holds nothing back
+    /// is otherwise silent.
+    fn log_unread(&mut self, read: &HashMap<String, server_load::ModelServers>) {
+        let now: BTreeMap<String, bool> = read
+            .iter()
+            .filter(|(_, s)| s.unread > 0)
+            .map(|(model, s)| (model.clone(), s.read == 0))
+            .collect();
+        for (model, none_read) in &now {
+            if self.unread.get(model) == Some(none_read) {
+                continue;
+            }
+            let s = &read[model];
+            let reason = s.reason.as_deref().unwrap_or("");
+            if *none_read {
+                tracing::warn!(
+                    model = %model,
+                    servers = s.unread,
+                    reason,
+                    "none of the model's servers' metrics could be read: its background work \
+                     is not limited by server load"
+                );
+            } else {
+                tracing::warn!(
+                    model = %model,
+                    unread = s.unread,
+                    servers = s.read + s.unread,
+                    reason,
+                    "some of the model's servers' metrics could not be read: they count as \
+                     having all their sequences free"
+                );
+            }
+        }
+        for model in self.unread.keys().filter(|m| !now.contains_key(*m)) {
+            if read.contains_key(model) {
+                tracing::info!(model = %model, "the model's servers' metrics are all read again");
+            }
+        }
+        self.unread = now;
     }
 
     /// Where to look up a kubernetes-source model's Service, and which one.
@@ -784,6 +869,9 @@ impl Discoverer {
             last_refresh: Some(now),
             last_success: None,
             reason: None,
+            servers_read: None,
+            servers_unread: None,
+            servers_unread_reason: None,
         };
         match outcome {
             Outcome::Observed {

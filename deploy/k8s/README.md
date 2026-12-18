@@ -321,9 +321,19 @@ room for: each server's free sequences, within what its KV cache can take at
 the size of the requests it is running, and none on a server that has a
 queue or a full cache. The rest waits at the gateway, where it can go to
 whichever server frees up, counts as waiting work for an autoscaler, and
-has not started its time limit. Interactive requests are not held back, and
-neither is a model whose servers do not answer or are not vLLM. The gateway's
-pods must be able to reach the model pods on the Service's port.
+has not started its time limit. Interactive requests are not held back.
+
+It never holds background work back more than without it: a server whose
+metrics cannot be read (no answer within 3 seconds, refused, not vLLM, or no
+port to read) counts as having all its sequences free, and a model none of
+whose servers answer is not limited at all. Servers that cannot be read are
+reported: a warning in the gateway's log when some or all of a model's
+servers stop answering, the model's capacity status (**Server metrics** on
+its Capacity card, `servers_read` and `servers_unread` in
+`GET /api/v1/capacity/discovery`), and the
+`obleth_capacity_discovery_servers{state="unread"}` gauge. The gateway reads
+each pod directly, so a network policy that admits only an ingress or proxy
+in front of the model pods shows them all as not read.
 
 **Where replicas are counted** (`capacity_source`, per model):
 
