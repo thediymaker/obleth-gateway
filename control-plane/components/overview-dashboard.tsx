@@ -16,7 +16,7 @@ import { FooterTiles, NeedsAttention, RecentChanges, TopTenants } from "@/compon
 import { ModelPeek } from "@/components/overview/model-peek";
 import { TrafficPanel } from "@/components/overview/traffic-panel";
 import { HealthGlyph, Kpi } from "@/components/overview/ui";
-import { capacityDiscoveryQuery, fairshareLiveQuery, modelRoutesQuery } from "@/lib/live-queries";
+import { capacityDiscoveryQuery, fairshareLiveQuery, modelHealthQuery, modelRoutesQuery } from "@/lib/live-queries";
 import { Pill } from "@/components/ui/pill";
 import { Segmented } from "@/components/ui/segmented";
 
@@ -102,7 +102,7 @@ export function OverviewDashboard({
   const modelsQuery = useQuery({ ...modelRoutesQuery, initialData: initialModels, refetchInterval: SLOW_POLL_MS });
   // Pool sizes and cluster-wide counts for models the answering gateway has not served yet.
   const discoveryQuery = useQuery({ ...capacityDiscoveryQuery, refetchInterval: STATS_POLL_MS, retry: false });
-  const healthQuery = useQuery({ queryKey: ["model-health"], queryFn: () => getJson<ModelHealthSummary[]>("/api/live/models/health"), initialData: initialHealth, refetchInterval: HEALTH_POLL_MS });
+  const healthQuery = useQuery({ ...modelHealthQuery, initialData: initialHealth, refetchInterval: HEALTH_POLL_MS });
 
   const win = windowQuery.data ?? initialWindow;
   const context = contextQuery.data ?? initialContext;
@@ -148,8 +148,8 @@ export function OverviewDashboard({
   const fetching = windowQuery.isFetching || contextQuery.isFetching;
 
   function refreshAll() {
-    for (const key of ["overview-window", "overview-context", "fairshare-live", "gateway-stats", "model-routes", "model-health", "capacity-discovery"]) {
-      void queryClient.invalidateQueries({ queryKey: [key] });
+    for (const queryKey of [["overview-window"], ["overview-context"], fairshareLiveQuery.queryKey, ["gateway-stats"], modelRoutesQuery.queryKey, modelHealthQuery.queryKey, capacityDiscoveryQuery.queryKey]) {
+      void queryClient.invalidateQueries({ queryKey });
     }
   }
 
