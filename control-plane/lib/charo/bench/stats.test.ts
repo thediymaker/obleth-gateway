@@ -6,6 +6,11 @@ describe("percentile (nearest-rank, ported from obench stats.rs)", () => {
     expect(percentile([10, 20, 30, 40, 50], 50)).toBe(30);
     expect(percentile([10, 20, 30, 40, 50], 99)).toBe(50);
     expect(percentile([], 50)).toBe(0);
+    const hundred = Array.from({ length: 100 }, (_, i) => i + 1);
+    expect(percentile(hundred, 50)).toBe(50);
+    expect(percentile(hundred, 99)).toBe(99);
+    expect(percentile(hundred, 100)).toBe(100);
+    expect(percentile(hundred, 0)).toBe(1);
   });
 });
 
