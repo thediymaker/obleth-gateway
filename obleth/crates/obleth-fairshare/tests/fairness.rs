@@ -1477,6 +1477,46 @@ async fn a_model_load_counts_the_requests_waiting_for_it() {
     }
 }
 
+/// Waiters who gave up stop counting as soon as the slot they waited for
+/// frees, without waiting for housekeeping.
+#[tokio::test]
+async fn a_model_load_drops_waiters_who_gave_up() {
+    let fs = FairShare::start(
+        Arc::new(StaticCapacity::new(8)),
+        FairshareAlgorithm::Weighted,
+        4,
+    );
+    let t = Uuid::new_v4();
+    let capped = || {
+        let mut req = AdmitRequest::new(t, "m", 1);
+        req.model_max_in_flight = Some(1);
+        req
+    };
+    let first = fs.admit(capped()).await.unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let fs = fs.clone();
+            let req = capped();
+            tokio::spawn(async move { fs.admit(req).await })
+        })
+        .collect();
+    wait_for_snapshot(&fs, "two requests queued", |s| s.global_queued == 2).await;
+    for w in waiting {
+        w.abort();
+        let _ = w.await;
+    }
+    drop(first.permit);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    while fs.model_load().contains_key("m") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "load still counts waiters who gave up: {:?}",
+            fs.model_load()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Poll snapshots until `done` holds, without sending any `Sample`: the
 /// scheduler's own housekeeping timer must do the work.
 async fn wait_for_snapshot(

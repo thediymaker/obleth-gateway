@@ -703,6 +703,7 @@ impl Scheduler {
         let grant = !self.quiescing();
         let now = Instant::now();
         let mut given_up = Vec::new();
+        let mut served = Vec::new();
         for (key, pool) in self.pools.iter_mut() {
             if pool.affinity.held() == 0 {
                 continue;
@@ -713,7 +714,13 @@ impl Scheduler {
             if grant {
                 let (granted, dropped) = pool.redeem_queued();
                 self.queued_total = self.queued_total.saturating_sub(granted + dropped);
+                if granted + dropped > 0 {
+                    served.push(key.clone());
+                }
             }
+        }
+        for key in &served {
+            self.publish_model_load(key);
         }
         for (key, hold) in given_up {
             self.release_slot(&key, hold.tenant, hold.key, 1);
@@ -870,6 +877,8 @@ impl Scheduler {
         }
         let ceiling = self.ceiling();
         let mut claims: Vec<(PoolKey, u64, SlotClaim)> = Vec::new();
+        // Pools that only lost waiters who had gone: their load fell too.
+        let mut emptied: Vec<PoolKey> = Vec::new();
         let mut progressed = !global_blocked;
         while progressed && self.in_flight < ceiling && self.queued_total > 0 {
             progressed = false;
@@ -903,6 +912,9 @@ impl Scheduler {
                 }
                 self.queued_total = self.queued_total.saturating_sub(dropped);
                 let Some((tenant, key_id, waiter)) = next else {
+                    if dropped > 0 {
+                        emptied.push(key);
+                    }
                     continue;
                 };
                 let id = self.next_op_id;
@@ -968,6 +980,9 @@ impl Scheduler {
                 self.queued_total = self.queued_total.saturating_sub(1);
                 claims.push((key.clone(), id, claim));
             }
+        }
+        for pool in &emptied {
+            self.publish_model_load(pool);
         }
         for (pool, id, claim) in claims {
             self.publish_model_load(&pool);
@@ -1399,7 +1414,8 @@ impl Scheduler {
                     self.queued_total = self.queued_total.saturating_sub(1);
                     self.note_unrecorded();
                     progressed = true;
-                    let key = self.pool_order[idx].clone();
+                }
+                if granted || dropped > 0 {
                     self.publish_model_load(&key);
                 }
             }
