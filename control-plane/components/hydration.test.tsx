@@ -171,7 +171,7 @@ it("hydrates the Audit log", async () => {
     { id: 2, ts: new Date(at - 6 * 3_600_000).toISOString(), actor: "admin", action: "create_key", entity_type: "api_key", entity_id: "k1", detail: { tenant_id: "t1", prefix: "sk_22e7" } },
     { id: 1, ts: new Date(at - 30 * 3_600_000).toISOString(), actor: "ada@example.org", action: "update_model", entity_type: "model", entity_id: "m1", detail: {} },
   ];
-  const page = () => <AuditLog entries={entries as never} filters={filtersFromParams({ range: "7d" })} names={{ m1: "alpha", k1: "nightly" }} alive={["m1"]} total={null} />;
+  const page = () => <AuditLog entries={entries as never} filters={filtersFromParams({ range: "7d" })} names={{ m1: "alpha", k1: "nightly" }} live={{ model: ["m1"] }} total={null} />;
   expect(await hydrationProblems(page)).toEqual([]);
 });
 

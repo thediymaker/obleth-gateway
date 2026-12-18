@@ -19,6 +19,7 @@ import {
   isPerson,
   KIND_LABEL,
   kindOf,
+  liveSets,
   paramsFor,
   previousEntries,
   queryFor,
@@ -26,12 +27,15 @@ import {
   tailOf,
   thingHref,
   thingName,
+  thingState,
   toCsv,
   verbOf,
   type AuditFilters,
   type AuditGroup,
   type AuditKind,
   type AuditRange,
+  type LiveSets,
+  type LiveThings,
 } from "@/lib/audit-model";
 import type { AuditEntry } from "@/lib/obleth";
 import { cn, getJson } from "@/lib/utils";
@@ -57,13 +61,14 @@ function Who({ actor }: { actor: string }) {
   );
 }
 
-function Thing({ e, names, alive }: { e: AuditEntry; names: Record<string, string>; alive: Set<string> }) {
+function Thing({ e, names, live }: { e: AuditEntry; names: Record<string, string>; live: LiveSets }) {
   const name = thingName(e, names);
   if (!name) return null;
-  const href = thingHref(e, names, alive);
+  const href = thingHref(e, names, live);
   const mono = !["settings", "tenant"].includes(e.entity_type);
   const cls = cn(mono && "font-mono text-[12.5px]");
-  if (!href) return <span className={cn(cls, !alive.has(e.entity_id) && e.entity_type !== "settings" && "text-secondary-foreground")}>{name}{!alive.has(e.entity_id) && e.entity_type !== "settings" && e.entity_type !== "gateway" ? " (deleted)" : ""}</span>;
+  const deleted = thingState(e, live) === "deleted";
+  if (!href) return <span className={cn(cls, deleted && "text-secondary-foreground")}>{name}{deleted ? " (deleted)" : ""}</span>;
   return <Link href={href} className={cn(cls, "underline decoration-muted-foreground/40 underline-offset-[3px] hover:decoration-foreground")}>{name}</Link>;
 }
 
@@ -95,7 +100,7 @@ function Detail({ e, prev }: { e: AuditEntry; prev: AuditEntry | undefined }) {
 }
 
 /** One burst of changes. Memoised: typing a search or opening another line leaves it alone. */
-const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onToggle }: { g: AuditGroup; names: Record<string, string>; alive: Set<string>; previous: Map<number, AuditEntry>; open: boolean; onToggle: (id: number) => void }) {
+const GroupLine = memo(function GroupLine({ g, names, live, previous, open, onToggle }: { g: AuditGroup; names: Record<string, string>; live: LiveSets; previous: Map<number, AuditEntry>; open: boolean; onToggle: (id: number) => void }) {
   const e = g.events[0];
   const time = clock(e.ts);
   const single = g.events.length === 1;
@@ -111,7 +116,7 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
           <span className={cn(!isPerson(e.actor) && "text-secondary-foreground")}>{actorLabel(e.actor)}</span>{" "}
           {single || sum.sameThing ? (
             <>
-              {verbOf(e)} <Thing e={e} names={names} alive={alive} />
+              {verbOf(e)} <Thing e={e} names={names} live={live} />
               {tail && <> {tail}</>}
               {!single && <span className="text-muted-foreground"> {sum.times === 2 ? "twice" : `${sum.times} times`}</span>}
               {change && <span className="text-muted-foreground">: {change}</span>}
@@ -136,7 +141,7 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
             return (
               <div key={x.id} className="grid grid-cols-[56px_minmax(0,1fr)] gap-3 border-t border-border py-1.5 text-[12.5px] first:border-t-0">
                 <span className="font-mono text-[11px] text-muted-foreground">{clockSeconds(x.ts)}</span>
-                <span className="min-w-0 truncate"><Thing e={x} names={names} alive={alive} />{c && <span className="text-muted-foreground"> · {c}</span>}</span>
+                <span className="min-w-0 truncate"><Thing e={x} names={names} live={live} />{c && <span className="text-muted-foreground"> · {c}</span>}</span>
               </div>
             );
           })}
@@ -147,7 +152,7 @@ const GroupLine = memo(function GroupLine({ g, names, alive, previous, open, onT
 });
 
 /** The audit log. `entries` is null when its first page could not be read. */
-export function AuditLog({ entries: first, filters, names, alive: aliveIds, total }: { entries: AuditEntry[] | null; filters: AuditFilters; names: Record<string, string>; alive: string[]; total: number | null }) {
+export function AuditLog({ entries: first, filters, names, live: liveIds, total }: { entries: AuditEntry[] | null; filters: AuditFilters; names: Record<string, string>; live: LiveThings; total: number | null }) {
   const router = useRouter();
   const pathname = usePathname();
   // Days and clock times are the reader's own; the list is drawn once the page is in the browser.
@@ -161,7 +166,7 @@ export function AuditLog({ entries: first, filters, names, alive: aliveIds, tota
   const [open, setOpen] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState(filters.q);
   const [loading, start] = useTransition();
-  const alive = useMemo(() => new Set(aliveIds), [aliveIds]);
+  const live = useMemo(() => liveSets(liveIds), [liveIds]);
   const entries = useMemo(() => [...initial, ...extra], [initial, extra]);
   const groups = useMemo(() => groupBursts(entries), [entries]);
   const previous = useMemo(() => previousEntries(entries), [entries]);
@@ -270,7 +275,7 @@ export function AuditLog({ entries: first, filters, names, alive: aliveIds, tota
           return (
             <Fragment key={id}>
               {header && <SectionLabel className="border-t border-border px-[18px] pb-1.5 pt-3.5 first:border-t-0">{day}</SectionLabel>}
-              <GroupLine g={g} names={names} alive={alive} previous={previous} open={open.has(id)} onToggle={toggle} />
+              <GroupLine g={g} names={names} live={live} previous={previous} open={open.has(id)} onToggle={toggle} />
             </Fragment>
           );
         })}
