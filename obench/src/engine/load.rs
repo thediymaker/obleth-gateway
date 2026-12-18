@@ -86,13 +86,8 @@ impl LoadClient {
             Ok(r) => r,
             Err(e) => {
                 return RequestOutcome {
-                    status: 0,
-                    ttfb_ms: 0,
                     total_ms: start.elapsed().as_millis() as u64,
-                    in_tokens: 0,
-                    out_tokens: 0,
-                    usage_estimated: false,
-                    gaps_ms: Vec::new(),
+                    ..Default::default()
                 }
                 .with_error(&e.to_string())
             }
@@ -100,7 +95,7 @@ impl LoadClient {
 
         let status = resp.status().as_u16();
         let ttfb_ms = start.elapsed().as_millis() as u64;
-        let text = resp.text().await.unwrap_or_default();
+        let body = resp.text().await;
         let total_ms = start.elapsed().as_millis() as u64;
 
         if status != 200 {
@@ -108,13 +103,14 @@ impl LoadClient {
                 status,
                 ttfb_ms,
                 total_ms,
-                in_tokens: 0,
-                out_tokens: 0,
-                usage_estimated: false,
-                gaps_ms: Vec::new(),
+                ..Default::default()
             };
         }
 
+        let (text, cut) = match body {
+            Ok(text) => (text, false),
+            Err(_) => (String::new(), true),
+        };
         // Parse `usage.prompt_tokens` from the embeddings response.
         let (prompt_tokens, estimated) = parse_embed_usage(&text, req.input_tokens);
         RequestOutcome {
@@ -125,6 +121,7 @@ impl LoadClient {
             out_tokens: 0,
             usage_estimated: estimated,
             gaps_ms: Vec::new(),
+            incomplete: incomplete(cut, &embed_reply(&text)),
         }
     }
 
@@ -157,19 +154,15 @@ impl LoadClient {
             Ok(r) => r,
             Err(e) => {
                 return RequestOutcome {
-                    status: 0,
-                    ttfb_ms: 0,
                     total_ms: start.elapsed().as_millis() as u64,
-                    in_tokens: 0,
-                    out_tokens: 0,
-                    usage_estimated: false,
-                    gaps_ms: Vec::new(),
+                    ..Default::default()
                 }
                 .with_error(&e.to_string())
             }
         };
 
         let status = resp.status().as_u16();
+        let mut cut = false;
         let mut ttfb_ms = 0u64;
         let mut text = String::new();
         let mut sse = usage::SseReader::default();
@@ -194,7 +187,10 @@ impl LoadClient {
                         text.push_str(&String::from_utf8_lossy(&bytes));
                     }
                 }
-                Err(_) => break,
+                Err(_) => {
+                    cut = true;
+                    break;
+                }
             }
         }
         let total_ms = start.elapsed().as_millis() as u64;
@@ -207,10 +203,7 @@ impl LoadClient {
                 status,
                 ttfb_ms,
                 total_ms,
-                in_tokens: 0,
-                out_tokens: 0,
-                usage_estimated: false,
-                gaps_ms: Vec::new(),
+                ..Default::default()
             };
         }
 
@@ -231,7 +224,34 @@ impl LoadClient {
             out_tokens: u.completion_tokens,
             usage_estimated: estimated,
             gaps_ms,
+            incomplete: incomplete(cut, &reply),
         }
+    }
+}
+
+/// Why a 200 answer did not arrive whole, if it did not: it carried an
+/// error, its body broke off, or it never said it had ended. A missing usage
+/// object alone leaves it whole.
+fn incomplete(cut: bool, reply: &usage::Reply) -> Option<&'static str> {
+    if reply.error {
+        Some("error in the answer")
+    } else if cut {
+        Some("body cut off")
+    } else if !reply.ended {
+        Some("answer never ended")
+    } else {
+        None
+    }
+}
+
+/// Whether an embeddings body arrived whole (it parses) and is an answer,
+/// not an error object.
+fn embed_reply(body: &str) -> usage::Reply {
+    let parsed = serde_json::from_str::<serde_json::Value>(body);
+    usage::Reply {
+        ended: parsed.is_ok(),
+        error: parsed.is_ok_and(|v| v.get("error").is_some()),
+        ..Default::default()
     }
 }
 
@@ -330,6 +350,102 @@ pub async fn run_closed_loop_pinned<F>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A server that reads one request and answers it with `response` as
+    /// written, then closes the connection.
+    async fn stub(response: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            // Headers, then as much body as they announce.
+            loop {
+                let n = sock.read(&mut buf).await.unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            sock.write_all(response.as_bytes()).await.unwrap();
+            sock.shutdown().await.ok();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn stream_from(response: &'static str) -> RequestOutcome {
+        let req = ChatRequest {
+            proxy_base: stub(response).await,
+            key: "k".into(),
+            model: "m".into(),
+            input_tokens: 8,
+            output_tokens: 8,
+            stream: true,
+        };
+        LoadClient::new(1).chat(&req).await
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_off_after_its_200_is_incomplete() {
+        let out = stream_from(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n\
+             2e\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\r\n",
+        )
+        .await;
+        assert_eq!(out.status, 200);
+        assert_eq!(out.incomplete, Some("body cut off"));
+    }
+
+    #[tokio::test]
+    async fn an_error_event_in_the_stream_is_incomplete() {
+        let out = stream_from(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n\
+             data: {\"error\":{\"message\":\"upstream failed\"}}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+        assert_eq!(out.incomplete, Some("error in the answer"));
+    }
+
+    #[tokio::test]
+    async fn a_finished_stream_without_usage_is_whole() {
+        let out = stream_from(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n\
+             data: {\"choices\":[{\"delta\":{\"content\":\"abcdefgh\"},\"finish_reason\":\"stop\"}]}\n\n\
+             data: [DONE]\n\n",
+        )
+        .await;
+        assert_eq!(out.incomplete, None);
+        assert!(out.usage_estimated);
+        assert_eq!(out.out_tokens, 2);
+    }
+
+    #[tokio::test]
+    async fn an_embeddings_body_cut_short_is_incomplete() {
+        let req = EmbedRequest {
+            proxy_base: stub(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 400\r\n\r\n{\"data\":[",
+            )
+            .await,
+            key: "k".into(),
+            model: "m".into(),
+            input_tokens: 8,
+        };
+        let out = LoadClient::new(1).embeddings(&req).await;
+        assert_eq!(out.status, 200);
+        assert_eq!(out.incomplete, Some("body cut off"));
+    }
 
     #[test]
     fn embed_usage_parsed_from_response() {

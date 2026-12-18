@@ -5,7 +5,7 @@ pub const GAP_SAMPLE_CAP: usize = 200_000;
 /// An inter-chunk gap at or above this is a mid-stream stall.
 pub const STALL_GAP_MS: u64 = 1_000;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RequestOutcome {
     pub status: u16,
     pub ttfb_ms: u64,
@@ -14,6 +14,9 @@ pub struct RequestOutcome {
     pub out_tokens: u64,
     pub usage_estimated: bool,
     pub gaps_ms: Vec<u64>,
+    /// Why a 200 answer did not arrive whole (see `load::incomplete`); such a
+    /// request counts as an error, not a success.
+    pub incomplete: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +30,9 @@ pub struct Stats {
     pub ok: u64,
     pub rejected: u64,
     pub error: u64,
+    /// Answers that came with a 200 but not whole, by cause; each is also
+    /// counted in `error`.
+    pub incomplete: BTreeMap<&'static str, u64>,
     pub ttfb: Vec<u64>,
     pub total: Vec<u64>,
     pub statuses: BTreeMap<u16, u64>,
@@ -47,6 +53,8 @@ pub struct Summary {
     pub completed: u64,
     pub rejected: u64,
     pub errors: u64,
+    /// Of `errors`, answers that came with a 200 but not whole.
+    pub incomplete: u64,
     pub error_rate: f64,
     pub req_per_s: f64,
     pub p50_ttfb_ms: u64,
@@ -101,6 +109,7 @@ pub struct Counts {
     pub ok: u64,
     pub rejected: u64,
     pub error: u64,
+    pub incomplete: u64,
     pub in_tokens: u64,
     pub out_tokens: u64,
     pub any_estimated: bool,
@@ -163,6 +172,12 @@ impl Samples {
 impl Stats {
     pub fn record(&mut self, r: &RequestOutcome) {
         *self.statuses.entry(r.status).or_insert(0) += 1;
+        if let Some(cause) = r.incomplete {
+            self.error += 1;
+            *self.incomplete.entry(cause).or_insert(0) += 1;
+            self.stall_events += r.gaps_ms.iter().filter(|&&g| g >= STALL_GAP_MS).count() as u64;
+            return;
+        }
         match r.status {
             200 => {
                 self.ok += 1;
@@ -197,6 +212,7 @@ impl Stats {
             ok: self.ok,
             rejected: self.rejected,
             error: self.error,
+            incomplete: self.incomplete.values().sum(),
             in_tokens: self.in_tokens,
             out_tokens: self.out_tokens,
             any_estimated: self.any_estimated,
@@ -262,6 +278,7 @@ impl Summary {
             completed: counts.ok,
             rejected: counts.rejected,
             errors: counts.error,
+            incomplete: counts.incomplete,
             error_rate,
             req_per_s: per_second(counts.ok),
             p50_ttfb_ms: tails.p50_ttfb_ms,
@@ -298,6 +315,7 @@ mod tests {
             out_tokens: 20,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         }
     }
 
@@ -355,6 +373,7 @@ mod tests {
                 out_tokens: 0,
                 usage_estimated: false,
                 gaps_ms: Vec::new(),
+                incomplete: None,
             });
         }
         let sum = s.summarize(10.0, 0.05);
@@ -374,6 +393,23 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_answer_is_an_error_and_no_sample() {
+        let mut s = Stats::default();
+        s.record(&ok(10, 20));
+        let mut cut = ok(500, 9_000);
+        cut.gaps_ms = vec![5, 1_500];
+        cut.incomplete = Some("body cut off");
+        s.record(&cut);
+        let sum = s.summarize(1.0, 1.0);
+        assert_eq!((sum.completed, sum.errors, sum.incomplete), (1, 1, 1));
+        assert_eq!(s.incomplete.get("body cut off"), Some(&1));
+        assert_eq!(sum.p99_total_ms, 20, "its latency is not a success's");
+        assert_eq!(sum.out_tokens, 20, "nor its tokens");
+        assert_eq!(sum.gap_samples, 0);
+        assert_eq!(sum.stall_events, 1, "its stall still counts");
+    }
+
+    #[test]
     fn rejected_429_is_not_an_error() {
         let mut s = Stats::default();
         s.record(&RequestOutcome {
@@ -384,6 +420,7 @@ mod tests {
             out_tokens: 0,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 0.0);
         assert_eq!(sum.errors, 0);
@@ -504,6 +541,7 @@ mod tests {
             out_tokens: 20,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(2.0, 0.05);
         assert_eq!(sum.decode_samples, 1);
@@ -525,6 +563,7 @@ mod tests {
             out_tokens: 0,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         // Non-streamed single chunk: ttfb == total, decode time 0.
         s.record(&RequestOutcome {
@@ -535,6 +574,7 @@ mod tests {
             out_tokens: 4,
             usage_estimated: false,
             gaps_ms: Vec::new(),
+            incomplete: None,
         });
         let sum = s.summarize(1.0, 0.05);
         assert_eq!(sum.decode_samples, 0);
@@ -557,6 +597,7 @@ mod tests {
                 out_tokens: tps_target,
                 usage_estimated: false,
                 gaps_ms: Vec::new(),
+                incomplete: None,
             });
         }
         let sum = s.summarize(10.0, 0.05);
