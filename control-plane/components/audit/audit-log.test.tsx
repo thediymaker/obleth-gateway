@@ -3,17 +3,19 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AuditLog } from "./audit-log";
-import { filtersFromParams } from "@/lib/audit-model";
+import { AUDIT_PAGE, filtersFromParams } from "@/lib/audit-model";
 import type { AuditEntry } from "@/lib/obleth";
 
 const replace = vi.fn();
-vi.mock("next/navigation", () => ({ useRouter: () => ({ replace, push: vi.fn(), refresh: vi.fn() }), usePathname: () => "/audit" }));
+const refresh = vi.fn();
+vi.mock("next/navigation", () => ({ useRouter: () => ({ replace, push: vi.fn(), refresh }), usePathname: () => "/audit" }));
 
 let root: Root;
 let host: HTMLDivElement;
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   replace.mockClear();
+  refresh.mockClear();
   host = document.createElement("div");
   document.body.appendChild(host);
   root = createRoot(host);
@@ -21,6 +23,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  vi.unstubAllGlobals();
 });
 
 const entries: AuditEntry[] = [
@@ -48,5 +51,50 @@ describe("the audit log", () => {
     await act(async () => root.render(<AuditLog entries={entries} filters={filtersFromParams({})} names={names} alive={[]} total={null} />));
     await act(async () => [...host.querySelectorAll("button")].find((b) => b.textContent === "30 days")!.click());
     expect(replace).toHaveBeenCalledWith("/audit?range=30d", { scroll: false });
+  });
+});
+
+describe("when the audit log can't be read", () => {
+  const all = filtersFromParams({ range: "all" });
+  const button = (text: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === text);
+  const settle = () => act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+
+  it("says so, instead of no changes, and tries again", async () => {
+    await act(async () => root.render(<AuditLog entries={null} filters={all} names={names} alive={[]} total={null} />));
+    expect(host.textContent).toContain("Can't read the audit log right now.");
+    expect(host.textContent).not.toContain("No changes");
+    expect(host.textContent).not.toContain("That's everything.");
+    await act(async () => button("Try again")!.click());
+    expect(refresh).toHaveBeenCalled();
+  });
+
+  it("still says there are no changes when the log is empty", async () => {
+    await act(async () => root.render(<AuditLog entries={[]} filters={all} names={names} alive={[]} total={null} />));
+    expect(host.textContent).toContain("No changes in view.");
+    expect(host.textContent).toContain("That's everything.");
+  });
+
+  it("keeps what it has and its place when an older page fails", async () => {
+    const page: AuditEntry[] = Array.from({ length: AUDIT_PAGE }, (_, i) => ({ id: 1_000 - i, ts: "2026-09-25T12:00:00Z", actor: "admin", action: "update_model", entity_type: "model", entity_id: `m${i}`, detail: {} }));
+    const urls: string[] = [];
+    let status = 503;
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      urls.push(url);
+      return new Response(JSON.stringify(status === 200 ? [entries[2]] : { error: "unavailable" }), { status });
+    }));
+    await act(async () => root.render(<AuditLog entries={page} filters={all} names={names} alive={[]} total={null} />));
+    await act(async () => button("Load older")!.click());
+    await settle();
+    expect(host.textContent).toContain(`${AUDIT_PAGE} changes shown · couldn't load older changes`);
+    expect(host.textContent).not.toContain("That's everything.");
+    status = 200;
+    await act(async () => button("Try again")!.click());
+    await settle();
+    expect(urls).toHaveLength(2);
+    expect(urls[1]).toBe(urls[0]);
+    expect(urls[0]).toContain(`before_id=${1_000 - AUDIT_PAGE + 1}`);
+    expect(host.textContent).not.toContain("couldn't load older changes");
+    expect(host.textContent).toContain("That's everything.");
+    expect(host.textContent).toContain(`${AUDIT_PAGE + 1}`);
   });
 });

@@ -10,7 +10,8 @@ export default async function AuditPage({ searchParams }: { searchParams: Promis
   await requireAdmin();
   const filters = filtersFromParams(await searchParams);
   const [entries, models, tenants, keys, mcp, collections] = await Promise.all([
-    safe(obleth.auditQuery({ ...queryFor(filters), limit: AUDIT_PAGE }), [] as AuditEntry[]),
+    // Null when the log can't be read, so an outage doesn't read as no changes.
+    safe(obleth.auditQuery({ ...queryFor(filters), limit: AUDIT_PAGE }), null),
     safe(obleth.listModels(), [] as ModelRoute[]),
     safe(obleth.listTenants(), [] as Tenant[]),
     safe(obleth.listKeyFields(["id", "name", "key_prefix"] as const), []),
@@ -25,6 +26,6 @@ export default async function AuditPage({ searchParams }: { searchParams: Promis
   for (const k of keys) current[k.id] = k.name || k.key_prefix;
   for (const s of mcp) current[s.id] = s.name;
   for (const c of collections) current[c.id] = c.name;
-  const names = buildNames(current, [...entries, ...history]);
+  const names = buildNames(current, [...(entries ?? []), ...history]);
   return <AuditLog key={JSON.stringify(filters)} entries={entries} filters={filters} names={names} alive={Object.keys(current)} total={null} />;
 }
