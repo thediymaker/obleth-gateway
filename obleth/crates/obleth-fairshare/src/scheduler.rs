@@ -1482,6 +1482,16 @@ impl Scheduler {
                 p.mean_hold()?,
             ))
         });
+        // Most models have no queue and no wait on record, which a read
+        // settles: the write lock is taken only when there is a change to make.
+        if wait.is_none()
+            && self
+                .model_wait
+                .read()
+                .is_ok_and(|shared| !shared.contains_key(model))
+        {
+            return;
+        }
         if let Ok(mut shared) = self.model_wait.write() {
             match wait {
                 Some(wait) => shared.insert(model.clone(), wait),
