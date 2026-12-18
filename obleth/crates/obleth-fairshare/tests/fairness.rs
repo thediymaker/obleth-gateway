@@ -1443,6 +1443,40 @@ async fn unrouted_requests_share_one_pool() {
     drop((a.permit, b.permit, routed.permit));
 }
 
+#[tokio::test]
+async fn a_model_load_counts_the_requests_waiting_for_it() {
+    let fs = FairShare::start(
+        Arc::new(StaticCapacity::new(8)),
+        FairshareAlgorithm::Weighted,
+        4,
+    );
+    let t = Uuid::new_v4();
+    let capped = || {
+        let mut req = AdmitRequest::new(t, "m", 1);
+        req.model_max_in_flight = Some(1);
+        req
+    };
+    let first = fs.admit(capped()).await.unwrap();
+    let waiting: Vec<_> = (0..2)
+        .map(|_| {
+            let fs = fs.clone();
+            let req = capped();
+            tokio::spawn(async move { fs.admit(req).await })
+        })
+        .collect();
+    wait_for_snapshot(&fs, "two requests queued", |s| s.global_queued == 2).await;
+    assert_eq!(fs.model_load().get("m").copied(), Some(3));
+
+    // A queued request taking the freed slot leaves the load where it was.
+    drop(first.permit);
+    wait_for_snapshot(&fs, "one request queued", |s| s.global_queued == 1).await;
+    assert_eq!(fs.model_load().get("m").copied(), Some(2));
+
+    for w in waiting {
+        w.abort();
+    }
+}
+
 /// Poll snapshots until `done` holds, without sending any `Sample`: the
 /// scheduler's own housekeeping timer must do the work.
 async fn wait_for_snapshot(

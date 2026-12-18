@@ -570,8 +570,9 @@ impl FairShare {
         self.stats.clone()
     }
 
-    /// Live in-flight request count per model. Cheap; used by the `auto`
-    /// router on every request.
+    /// Live load per model: requests holding its slots (cluster-wide with
+    /// shared slots) plus interactive requests waiting for one. Cheap; used
+    /// by the `auto` router on every request.
     pub fn model_load(&self) -> HashMap<String, usize> {
         self.model_load
             .read()

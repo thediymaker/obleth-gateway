@@ -1128,6 +1128,7 @@ impl Scheduler {
                         s.cluster_in_flight = Some(counts.global);
                         s.global_blocked = false;
                     }
+                    self.publish_model_load(&key);
                 }
             }
             Err(e) => self.shared_failed(&e.to_string()),
@@ -1150,6 +1151,7 @@ impl Scheduler {
             if let Some(pool) = self.pools.get_mut(&key) {
                 pool.cluster_in_flight = Some(counts.pool);
             }
+            self.publish_model_load(&key);
         }
         self.maybe_start_reconcile();
         self.dispatch_all();
@@ -1313,6 +1315,10 @@ impl Scheduler {
         self.queued_total = self.queued_total.saturating_sub(dropped);
         if dropped > 0 {
             self.dispatch_all();
+            let keys: Vec<PoolKey> = self.pools.keys().cloned().collect();
+            for key in &keys {
+                self.publish_model_load(key);
+            }
         }
 
         let ttl = self.idle_pool_ttl;
@@ -1407,21 +1413,23 @@ impl Scheduler {
         let (PoolKey::Model(model) | PoolKey::Background(model)) = key else {
             return;
         };
-        let in_flight = [
-            PoolKey::Model(model.clone()),
-            PoolKey::Background(model.clone()),
-        ]
-        .iter()
-        .filter_map(|k| self.pools.get(k).map(|p| p.in_flight))
-        .reduce(|a, b| a + b);
+        let interactive = self.pools.get(&PoolKey::Model(model.clone()));
+        let background = self.pools.get(&PoolKey::Background(model.clone()));
+        // With shared slots, a pool's occupancy is the cluster's, not this
+        // replica's share of it. Requests waiting for the model count too, so
+        // a full model with a queue reads busier than one that is just full;
+        // background waiters yield to interactive work and are left out.
+        let occupancy = |p: &Pool| match p.cluster_in_flight {
+            Some(n) if self.mode == SlotMode::Shared => n,
+            _ => p.in_flight,
+        };
+        let load = interactive.map_or(0, |p| occupancy(p) + p.queued_total)
+            + background.map_or(0, occupancy);
         if let Ok(mut shared) = self.model_load.write() {
-            match in_flight {
-                Some(n) if n > 0 => {
-                    shared.insert(model.clone(), n);
-                }
-                _ => {
-                    shared.remove(model);
-                }
+            if load > 0 {
+                shared.insert(model.clone(), load);
+            } else {
+                shared.remove(model);
             }
         }
     }
