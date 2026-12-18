@@ -3,7 +3,8 @@ import type { Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { queryRoot } from "@/components/query-root.test-util";
 
-vi.mock("next/navigation", () => ({ usePathname: () => "/portal/models", useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }) }));
+const nav = vi.hoisted(() => ({ path: "/portal/models" }));
+vi.mock("next/navigation", () => ({ usePathname: () => nav.path, useRouter: () => ({ push: vi.fn(), refresh: vi.fn() }) }));
 vi.mock("@/lib/auth/client", () => ({ authClient: { signOut: vi.fn() } }));
 vi.mock("@/app/actions/portal", () => ({ selectPortalTenant: vi.fn(async () => ({ ok: true })) }));
 import { PortalShell } from "./portal-shell";
@@ -15,6 +16,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.stubGlobal("fetch", fetchMock);
   vi.stubGlobal("matchMedia", () => ({ matches: false }));
+  nav.path = "/portal/models";
   host = document.createElement("div");
   document.body.append(host);
   root = queryRoot(host);
@@ -23,6 +25,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 const lab = { id: "t1", name: "lab", level: "linked" as const, personal: false };
@@ -48,4 +51,18 @@ it("with several tenants offers the others, and a manager gets the People page",
   expect(host.querySelector('[aria-label="Tenant: class. Show another tenant"]')).not.toBeNull();
   expect(host.textContent).toContain("Manager");
   expect([...host.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toContain("/portal/people");
+});
+
+it("works without browser storage: reading is refused and writing is over quota", async () => {
+  vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("denied", "SecurityError"); });
+  vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("full", "QuotaExceededError"); });
+  const show = () => act(async () => root.render(<PortalShell username="Ada Lee" tenant={lab} tenants={[lab]} role="user" version="1.0.0"><p>page</p></PortalShell>));
+  await show();
+  expect(host.textContent).toContain("page");
+  await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse sidebar"]')!.click());
+  expect(host.querySelector('button[aria-label="Expand sidebar"]')).not.toBeNull();
+  nav.path = "/portal/keys";
+  await show();
+  expect(host.textContent).toContain("page");
+  expect(host.querySelector('button[aria-label="Expand sidebar"]')).not.toBeNull();
 });

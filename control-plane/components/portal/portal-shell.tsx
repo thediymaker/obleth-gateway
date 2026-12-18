@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useMemo, useState, useTransition } from "react";
+import { useMemo, useTransition } from "react";
 import {
   BarChart3,
   Boxes,
@@ -20,6 +20,7 @@ import type { LucideIcon } from "lucide-react";
 import { selectPortalTenant } from "@/app/actions/portal";
 import { authClient } from "@/lib/auth/client";
 import { LEVEL_LABEL, type Level } from "@/lib/people";
+import { useSidebarCollapsed } from "@/lib/browser-storage";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -173,26 +174,7 @@ export function PortalShell({
       router.refresh();
     });
   }
-  const [collapsed, setCollapsed] = useState(false);
-  const [hydrated, setHydrated] = useState(false);
-
-  useEffect(() => {
-    const stored = localStorage.getItem(SIDEBAR_STORAGE_KEY);
-    if (stored !== null) {
-      setCollapsed(stored === "true");
-    } else {
-      setCollapsed(window.matchMedia("(max-width: 767px)").matches);
-    }
-    setHydrated(true);
-  }, []);
-
-  function toggleSidebar() {
-    setCollapsed((prev) => {
-      const next = !prev;
-      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
-      return next;
-    });
-  }
+  const [sidebarCollapsed, toggleSidebar] = useSidebarCollapsed(SIDEBAR_STORAGE_KEY);
 
   async function logout() {
     await authClient.signOut();
@@ -206,7 +188,6 @@ export function PortalShell({
   }, [nav, pathname]);
 
   const initials = userInitials(username);
-  const sidebarCollapsed = hydrated && collapsed;
 
   return (
     <TooltipProvider delayDuration={300}>

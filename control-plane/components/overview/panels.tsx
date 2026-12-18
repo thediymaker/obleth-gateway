@@ -8,6 +8,7 @@ import type { OverviewTenantRow, OverviewWindow } from "@/lib/overview-data";
 import { describeAudit, RANGE_LABEL, type AttentionItem, type OverviewRange } from "@/lib/overview-model";
 import { ago, compact, fullDateTime, money } from "@/lib/format";
 import { logsHref } from "@/lib/log-links";
+import { readStored, writeStored } from "@/lib/browser-storage";
 import { cn } from "@/lib/utils";
 import { HealthGlyph, Meter, Panel, PanelLink } from "./ui";
 import { Pill } from "@/components/ui/pill";
@@ -21,14 +22,14 @@ function useHidden() {
   const [hidden, setHidden] = useState<Record<string, number>>({});
   useEffect(() => {
     try {
-      const raw = JSON.parse(localStorage.getItem(HIDE_KEY) ?? "{}") as Record<string, number>;
+      const raw = JSON.parse(readStored(HIDE_KEY) ?? "{}") as Record<string, number>;
       const now = Date.now();
       setHidden(Object.fromEntries(Object.entries(raw).filter(([, until]) => typeof until === "number" && until > now)));
     } catch { /* nothing hidden */ }
   }, []);
   const save = (next: Record<string, number>) => {
     setHidden(next);
-    try { localStorage.setItem(HIDE_KEY, JSON.stringify(next)); } catch { /* kept for this tab */ }
+    writeStored(HIDE_KEY, JSON.stringify(next));
   };
   return { hidden, save };
 }
