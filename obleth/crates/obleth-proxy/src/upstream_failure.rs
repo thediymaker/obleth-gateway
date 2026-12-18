@@ -1126,11 +1126,16 @@ mod pipeline {
         /// A key for a fresh tenant with a lifetime cost cap, so its spend is
         /// readable from the term counters.
         async fn tenant(&self) -> (String, ResolvedKey) {
+            self.tenant_with_budget(1000.0).await
+        }
+
+        /// [`Self::tenant`] with a lifetime cap of `budget_usd`.
+        async fn tenant_with_budget(&self, budget_usd: f64) -> (String, ResolvedKey) {
             let mut key = crate::boons::test_support::test_key();
             key.key_id = Uuid::new_v4();
             key.tenant_id = Uuid::new_v4();
             key.tenant_name = format!("t-{}", key.tenant_id);
-            key.budget_cost_usd = Some(1000.0);
+            key.budget_cost_usd = Some(budget_usd);
             key.budget_period = Some("lifetime".into());
             let secret = format!("sk-failure-{}", Uuid::new_v4());
             self.state
@@ -1228,6 +1233,14 @@ mod pipeline {
                 .filter(|l| l.starts_with("obleth_requests_total{") && l.contains(&label))
                 .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
                 .sum::<f64>() as u64
+        }
+
+        /// Settled requests of every status.
+        fn settled(&self) -> u64 {
+            ["2xx", "3xx", "4xx", "5xx"]
+                .iter()
+                .map(|class| self.requests_with_status(class))
+                .sum()
         }
 
         fn output_tokens(&self) -> u64 {
@@ -1788,7 +1801,7 @@ mod pipeline {
                 // reached the client ("Hello world": 11 characters, 2
                 // tokens), never for the 8192 `max_tokens` it allowed.
                 assert_eq!(gw.requests_with_status("5xx"), 1, "{case}");
-                assert_eq!(gw.requests_with_status("2xx"), 0, "{case}");
+                assert_eq!(gw.settled(), 1, "{case}");
                 assert_eq!(gw.output_tokens(), 2, "{case}");
                 assert!(
                     (gw.spent(&key).await - 2.0 * OUTPUT_RATE).abs() < 1e-9,
@@ -2041,16 +2054,6 @@ mod pipeline {
         (hits, format!("http://{addr}/v1"))
     }
 
-    impl Gateway {
-        /// Settled requests of every status.
-        fn settled(&self) -> u64 {
-            ["2xx", "3xx", "4xx", "5xx"]
-                .iter()
-                .map(|class| self.requests_with_status(class))
-                .sum()
-        }
-    }
-
     async fn retrying_model(gw: &Gateway, name: &str, base: &str) {
         let mut model = route(name, base);
         model.cache_enabled = false;
@@ -2089,5 +2092,164 @@ mod pipeline {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(gw.requests_with_status("4xx"), 1);
         assert_eq!(gw.settled(), 1);
+    }
+
+    /// A completion answer with one output token.
+    fn completion() -> String {
+        json!({
+            "id": "c1", "object": "chat.completion",
+            "choices": [{"index": 0, "finish_reason": "stop",
+                         "message": {"role": "assistant", "content": "ok"}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        })
+        .to_string()
+    }
+
+    /// A model on `base` that caches nothing, so each request reaches it.
+    async fn uncached(gw: &Gateway, name: &str, base: &str) {
+        let mut model = route(name, base);
+        model.cache_enabled = false;
+        gw.register(model).await;
+    }
+
+    /// Wait (briefly) until `settled` requests have settled.
+    async fn settled_reaches(gw: &Gateway, settled: u64) {
+        for _ in 0..100 {
+            if gw.settled() >= settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Nothing settles a second time after it.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    #[tokio::test]
+    async fn an_answer_settles_once_for_its_usage() {
+        let Some(gw) = gateway().await else { return };
+        let (_, base) = spawn_failing_upstream(0, Hangup::Close, completion()).await;
+        uncached(&gw, "settles-answer", &base).await;
+        let (secret, key) = gw.tenant().await;
+
+        let (status, _, text) = gw.chat(&secret, &request("settles-answer", false)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        settled_reaches(&gw, 1).await;
+        assert_eq!(gw.requests_with_status("2xx"), 1);
+        assert_eq!(gw.settled(), 1);
+        assert!((gw.spent(&key).await - OUTPUT_RATE).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_error_settles_once_for_nothing() {
+        let Some(gw) = gateway().await else { return };
+        let (_, base) = spawn_answering(
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": {"message": "no capacity", "code": 503}}),
+        )
+        .await;
+        uncached(&gw, "settles-error", &base).await;
+        let (secret, key) = gw.tenant().await;
+
+        let (status, _, text) = gw.chat(&secret, &request("settles-error", false)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+        settled_reaches(&gw, 1).await;
+        assert_eq!(gw.requests_with_status("5xx"), 1);
+        assert_eq!(gw.settled(), 1);
+        assert_eq!(gw.spent(&key).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_that_never_answers_settles_once_for_nothing() {
+        let http = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        let Some(gw) = gateway_with(http, Default::default()).await else {
+            return;
+        };
+        let (_, base) = spawn_failing_upstream(usize::MAX, Hangup::Silent, String::new()).await;
+        uncached(&gw, "settles-timeout", &base).await;
+        let (secret, key) = gw.tenant().await;
+
+        let (status, _, text) = gw.chat(&secret, &request("settles-timeout", false)).await;
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT, "{text}");
+        settled_reaches(&gw, 1).await;
+        assert_eq!(gw.requests_with_status("5xx"), 1);
+        assert_eq!(gw.settled(), 1);
+        assert_eq!(gw.spent(&key).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn a_client_that_leaves_mid_answer_settles_once_for_the_estimate() {
+        use futures_util::StreamExt;
+        let Some(gw) = gateway().await else { return };
+        let events = [delta("Hello"), delta(" world")].map(|v| sse_event(&v));
+        let (_, base) = spawn_sse_upstream(events.to_vec(), StreamEnd::Silent).await;
+        uncached(&gw, "settles-cancel", &base).await;
+        let (secret, key) = gw.tenant().await;
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request("settles-cancel", true).to_string()))
+            .unwrap();
+        let resp = crate::proxy::proxy_handler(State(gw.state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let first = body.next().await.expect("a chunk").expect("readable");
+        assert!(String::from_utf8_lossy(&first).contains("Hello"));
+        drop(body);
+
+        settled_reaches(&gw, 1).await;
+        assert_eq!(gw.requests_with_status("4xx"), 1, "a client cancel");
+        assert_eq!(gw.settled(), 1);
+        // Billed the estimate: the answer was under way, its length unknown.
+        assert!((gw.spent(&key).await - 8192.0 * OUTPUT_RATE).abs() < 1e-6);
+    }
+
+    /// A request waiting for a slot holds none of its tenant's budget: it is
+    /// only reserved once the request is admitted.
+    #[tokio::test]
+    async fn a_queued_request_holds_no_budget() {
+        let Some(gw) = gateway().await else { return };
+        // A model that takes one request at a time, answering slowly.
+        let slow = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                ([(header::CONTENT_TYPE, "application/json")], completion())
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_base = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, slow).await.unwrap() });
+        let mut one_at_a_time = route("one-at-a-time", &slow_base);
+        one_at_a_time.cache_enabled = false;
+        one_at_a_time.max_in_flight = Some(1);
+        gw.register(one_at_a_time).await;
+        let (_, quick_base) = spawn_failing_upstream(0, Hangup::Close, completion()).await;
+        uncached(&gw, "quick", &quick_base).await;
+        // Each request holds its whole `max_tokens` (8.192 USD) while it
+        // runs: one in flight leaves room under the cap, two do not.
+        let (secret, _) = gw.tenant_with_budget(10.0).await;
+
+        let body = request("one-at-a-time", false);
+        let running = gw.chat(&secret, &body);
+        let queued = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            gw.chat(&secret, &body).await
+        };
+        // Sent while the first runs and the second waits for its slot.
+        let other = async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            gw.chat(&secret, &request("quick", false)).await
+        };
+        let (running, queued, other) = tokio::join!(running, queued, other);
+        assert_eq!(other.0, StatusCode::OK, "{}", other.2);
+        assert_eq!(running.0, StatusCode::OK, "{}", running.2);
+        assert_eq!(queued.0, StatusCode::OK, "{}", queued.2);
+        assert_eq!(gw.settled(), 3);
     }
 }

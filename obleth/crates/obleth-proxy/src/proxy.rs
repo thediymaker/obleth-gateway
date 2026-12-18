@@ -7151,40 +7151,6 @@ mod lifecycle_tests {
     }
 
     #[test]
-    fn admission_precedes_the_budget_reservation() {
-        let h = handler();
-        let admit = h.find("match Box::pin(admit(").expect("admission");
-        let reserve = h.find("reserve_budget(&state").expect("reservation");
-        assert!(admit < reserve, "a queued request must hold no budget");
-        // The wait itself, bounded, lives in the shared admission.
-        assert!(shared_admission()
-            .contains("timeout(admit_wait, state.fairshare.admit_to(pool, admit_req))"));
-    }
-
-    #[test]
-    fn every_exit_after_the_reservation_settles_through_the_guard() {
-        let h = handler();
-        let guard = h
-            .find("let mut settle_guard = accounting.unbilled_guard();")
-            .expect("guard");
-        let dispatch = h.find("// ---- proxy upstream ----").expect("dispatch");
-        assert!(guard < dispatch, "the guard must exist before dispatch");
-        let after = &h[guard..];
-        for bypass in ["finalize(", "settle_request(", "cancellation_guard("] {
-            assert!(
-                !after.contains(bypass),
-                "`{bypass}` after the reservation skips the guarded settlement"
-            );
-        }
-        // The fallback switches to the estimate only once the upstream answered
-        // successfully, i.e. after the error branch returned.
-        let flat = squash(after);
-        let error_branch = flat.find("ifstatus_code>=400{").expect("error branch");
-        let armed = flat.find("accounting.arm_estimate(&mutsettle_guard);//Cacheonly");
-        assert!(armed.is_some_and(|a| a > error_branch));
-    }
-
-    #[test]
     fn a_rejection_between_the_two_scopes_releases_the_key_hold() {
         // The reservation lives in `reserve_budget`, shared with verdicts.
         let src = squash(include_str!("proxy.rs"));

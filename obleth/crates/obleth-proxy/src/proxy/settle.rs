@@ -1285,14 +1285,10 @@ mod tests {
         assert!(!drained_settlement(206, None, Some(reported), 0, est).cacheable);
     }
 
+    /// Settlement samples the completion-length average for 200s only (see
+    /// the pipeline tests), so a failure must never settle as one.
     #[test]
     fn every_reported_failure_is_an_error_status_so_it_never_trains_the_average() {
-        // Settlement samples the completion-length average for 200s only.
-        let full = include_str!("settle.rs");
-        let src = squash(&full[..full.find("\nmod tests {").expect("the test module")]);
-        assert!(src.contains(
-            "ifstatus_code==200&&output_tokens>0{state.output_stats.observe(model,output_tokens"
-        ));
         for payload in [
             serde_json::json!({"error": {"message": "x", "code": 500}}),
             serde_json::json!({"error": {"message": "x", "code": 400}}),
