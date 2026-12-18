@@ -506,6 +506,7 @@ pub struct FairShare {
     ctl: mpsc::UnboundedSender<Ctl>,
     stats: Arc<Stats>,
     model_load: Arc<RwLock<HashMap<String, usize>>>,
+    model_wait: Arc<RwLock<HashMap<String, Duration>>>,
     shared: Arc<OnceLock<Arc<dyn SharedSlots>>>,
 }
 
@@ -534,6 +535,7 @@ impl FairShare {
         let stats = Arc::new(Stats::default());
         stats.replicas.store(1, Ordering::Relaxed);
         let model_load = Arc::new(RwLock::new(HashMap::new()));
+        let model_wait = Arc::new(RwLock::new(HashMap::new()));
         let scheduler = Scheduler {
             algorithm,
             capacity,
@@ -556,12 +558,14 @@ impl FairShare {
             ctl_tx: ctl.clone(),
             stats: stats.clone(),
             model_load: model_load.clone(),
+            model_wait: model_wait.clone(),
         };
         tokio::spawn(scheduler.run(rx));
         FairShare {
             ctl,
             stats,
             model_load,
+            model_wait,
             shared: Arc::new(OnceLock::new()),
         }
     }
@@ -578,6 +582,14 @@ impl FairShare {
             .read()
             .map(|m| m.clone())
             .unwrap_or_default()
+    }
+
+    /// How long a request arriving now is expected to wait for `model`, when
+    /// requests already wait for it; `None` when it would be admitted at once
+    /// or too few have finished to say. An estimate from how long the model's
+    /// requests have been holding their places, not a promise.
+    pub fn model_wait(&self, model: &str) -> Option<Duration> {
+        self.model_wait.read().ok()?.get(model).copied()
     }
 
     /// Tell the scheduler how many gateway replicas are live (see the crate

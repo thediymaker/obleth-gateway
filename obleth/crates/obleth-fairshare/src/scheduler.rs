@@ -153,6 +153,25 @@ pub(crate) struct Scheduler {
     pub(crate) ctl_tx: mpsc::UnboundedSender<Ctl>,
     pub(crate) stats: Arc<Stats>,
     pub(crate) model_load: Arc<RwLock<HashMap<String, usize>>>,
+    /// Per model with requests waiting, how long one arriving now is expected
+    /// to wait for a place ([`expected_wait`]).
+    pub(crate) model_wait: Arc<RwLock<HashMap<String, Duration>>>,
+}
+
+/// How long a request arriving at a full pool is expected to wait. Requests
+/// here hold `occupancy` places for `hold` each on average, so one comes free
+/// every `hold / occupancy`; fair queueing serves the waiting keys in turn, so
+/// the arrival's turn comes after about one grant to each of the
+/// `waiting_keys` already there. `share` is how many gateways the freed places
+/// are spread over: each sees its own waiters and about one in `share` grants.
+pub(crate) fn expected_wait(
+    occupancy: usize,
+    share: usize,
+    waiting_keys: usize,
+    hold: Duration,
+) -> Duration {
+    let turns = (waiting_keys + 1) * share.max(1);
+    hold.mul_f64(turns as f64 / occupancy.max(1) as f64)
 }
 
 impl Scheduler {
@@ -1448,6 +1467,27 @@ impl Scheduler {
                 shared.remove(model);
             }
         }
+        // A wait only where requests already wait: elsewhere an arrival is
+        // admitted at once. With shared slots the places are the cluster's and
+        // their grants are spread over the gateways; otherwise both are local.
+        let wait = interactive.filter(|p| p.queued_total > 0).and_then(|p| {
+            let share = match self.mode {
+                SlotMode::Shared => self.replicas,
+                _ => 1,
+            };
+            Some(expected_wait(
+                occupancy(p),
+                share,
+                p.waiting_keys(),
+                p.mean_hold()?,
+            ))
+        });
+        if let Ok(mut shared) = self.model_wait.write() {
+            match wait {
+                Some(wait) => shared.insert(model.clone(), wait),
+                None => shared.remove(model),
+            };
+        }
     }
 
     fn publish_stats(&self) {
@@ -1627,5 +1667,23 @@ pub(crate) async fn bounded<T>(timeout: Duration, fut: SlotFuture<T>) -> Result<
         Err(_) => Err(SlotError(format!(
             "shared slot backend did not answer within {timeout:?}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::expected_wait;
+    use std::time::Duration;
+
+    #[test]
+    fn an_arrival_waits_a_turn_for_each_waiting_key_and_its_own() {
+        let hold = Duration::from_secs(100);
+        // 100 places held 100 s each: one comes free a second.
+        assert_eq!(expected_wait(100, 1, 0, hold), Duration::from_secs(1));
+        assert_eq!(expected_wait(100, 1, 9, hold), Duration::from_secs(10));
+        // Three gateways share the freed places.
+        assert_eq!(expected_wait(100, 3, 9, hold), Duration::from_secs(30));
+        // Nothing counted as held still gives a finite wait.
+        assert_eq!(expected_wait(0, 0, 0, hold), hold);
     }
 }

@@ -160,6 +160,9 @@ impl TenantQueue {
 /// [`Pool::settle`]): the rate follows roughly the last few hundred requests.
 const SETTLE_DECAY: f64 = 0.995;
 
+/// Finished requests before a pool's mean hold says anything ([`Pool::mean_hold`]).
+const MIN_HOLDS: f64 = 5.0;
+
 /// What a model's other pool holds, waits for and keeps (see
 /// [`Pool::effective_with`]).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +230,11 @@ pub(crate) struct Pool {
     /// which [`Pool::settle`] bills actual slot time at.
     settled_cost: f64,
     settled_ms: f64,
+    /// Decayed sums of how long finished requests held their place, in ms,
+    /// and of how many finished: the mean hold ([`Pool::mean_hold`]), which
+    /// says how often a place comes free while the pool is full.
+    held_ms: f64,
+    held_n: f64,
     key_weight: HashMap<Uuid, i64>,
     /// Configured per-key caps; enforced as this replica's share.
     key_cap: HashMap<Uuid, usize>,
@@ -339,6 +347,8 @@ impl Pool {
             key_served: HashMap::new(),
             settled_cost: 0.0,
             settled_ms: 0.0,
+            held_ms: 0.0,
+            held_n: 0.0,
             key_weight: HashMap::new(),
             key_cap: HashMap::new(),
             key_tenant: HashMap::new(),
@@ -1872,6 +1882,9 @@ impl Pool {
         held: Duration,
         slots: usize,
     ) {
+        // Every finished request says how long a place is held, pardoned or not.
+        self.held_ms = self.held_ms * SETTLE_DECAY + held.as_secs_f64() * 1000.0;
+        self.held_n = self.held_n * SETTLE_DECAY + 1.0;
         let ms = held.as_secs_f64() * 1000.0 * slots.max(1) as f64;
         if charged == 0 || ms <= 0.0 {
             return;
@@ -1885,6 +1898,19 @@ impl Pool {
         if let Some(served) = self.key_served.get_mut(&key) {
             *served += delta;
         }
+    }
+
+    /// How long a request holds its place here, on average over roughly the
+    /// last few hundred that finished. `None` until [`MIN_HOLDS`] have.
+    pub(crate) fn mean_hold(&self) -> Option<Duration> {
+        (self.held_n >= MIN_HOLDS)
+            .then(|| Duration::from_secs_f64(self.held_ms / self.held_n / 1000.0))
+    }
+
+    /// Keys with a request waiting here. A key's emptied queue is removed, so
+    /// the queues that remain are the keys that wait.
+    pub(crate) fn waiting_keys(&self) -> usize {
+        self.queues.values().map(|q| q.keys.len()).sum()
     }
 
     /// Give back one request's `slots`.
