@@ -37,6 +37,7 @@ pub(crate) use discovery::*;
 use multipart::*;
 pub(crate) use paths::*;
 pub(crate) use settle::*;
+pub(crate) use surfaces::looks_like_context_length_error;
 use surfaces::*;
 use usage_stream::*;
 
@@ -1929,6 +1930,9 @@ async fn run_pipeline(
     // Set when an upstream refused the request for its length: only one that
     // holds more is tried after it.
     let mut outgrown: Option<u64> = None;
+    // That first refusal, answered with when no upstream that holds more
+    // answers at all.
+    let mut length_refusal: Option<(usize, String, reqwest::Response)> = None;
     'targets: for (ti, target) in targets.iter().enumerate() {
         if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
             continue;
@@ -2022,16 +2026,23 @@ async fn run_pipeline(
                         state.metrics.record_upstream_attempt("failover");
                         continue 'targets;
                     }
-                    if more_targets
-                        && crate::upstream_load::refused_for_length(status)
+                    let resp = if more_targets
+                        && crate::upstream_load::may_refuse_for_length(status)
                         && crate::upstream_load::holds_more_after(&targets, ti)
                     {
-                        last_err = Some(format!("upstream status {status}"));
-                        last_reason = Some(format!("model server answered {status}"));
-                        outgrown = target.context_window;
-                        state.metrics.record_upstream_attempt("failover");
-                        continue 'targets;
-                    }
+                        let refusal = crate::upstream_load::Refusal::read(resp).await;
+                        if refusal.for_length() {
+                            last_err = Some(format!("upstream status {status}"));
+                            last_reason = Some(format!("model server answered {status}"));
+                            outgrown = target.context_window;
+                            length_refusal.get_or_insert((ti, url.clone(), refusal.into_read()));
+                            state.metrics.record_upstream_attempt("failover");
+                            continue 'targets;
+                        }
+                        refusal.into_response()
+                    } else {
+                        resp
+                    };
                     state.metrics.record_upstream_attempt("success");
                     upstream_resp = Some(resp);
                     served_target = ti;
@@ -2105,6 +2116,13 @@ async fn run_pipeline(
         break;
     }
 
+    if upstream_resp.is_none() {
+        if let Some((ti, url, refusal)) = length_refusal {
+            upstream_resp = Some(refusal);
+            served_target = ti;
+            last_url = url;
+        }
+    }
     let url = last_url;
     let dispatch_ms = (crate::tracer::now_ms() - dispatch_start) as u32;
     // Released together from here on: the model's slot and the upstream's.

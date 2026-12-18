@@ -188,9 +188,101 @@ fn holds(target: &UpstreamTarget, prompt_tokens: u32) -> bool {
     })
 }
 
-/// The statuses a model server refuses an over-long request with.
-pub fn refused_for_length(status: u16) -> bool {
+/// The statuses a model server refuses an over-long request with. A 413
+/// says so itself; a 400 only when its message does ([`refused_for_length`]).
+pub fn may_refuse_for_length(status: u16) -> bool {
     matches!(status, 400 | 413)
+}
+
+/// Bytes of a refusal's body read to tell why it was refused.
+const REFUSAL_PEEK: usize = 16 * 1024;
+
+/// Whether an answer of `status` with `body` refuses the request for its
+/// length, so that an upstream holding more may still take it. Any other
+/// 400 (a bad parameter, say) would be refused there too.
+pub fn refused_for_length(status: u16, body: &[u8]) -> bool {
+    match status {
+        413 => true,
+        400 => crate::proxy::looks_like_context_length_error(&String::from_utf8_lossy(body)),
+        _ => false,
+    }
+}
+
+type BodyRest = std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = Result<bytes::Bytes, reqwest::Error>> + Send>,
+>;
+
+/// A refusal read far enough to tell why it was refused: its status and
+/// headers, and up to [`REFUSAL_PEEK`] bytes of its body.
+pub struct Refusal {
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    head: bytes::Bytes,
+    /// What the body still had to send: the rest of the stream, or the read
+    /// error that ended it.
+    rest: Option<BodyRest>,
+}
+
+impl Refusal {
+    pub async fn read(resp: reqwest::Response) -> Self {
+        use futures_util::StreamExt;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let mut stream: BodyRest = Box::pin(resp.bytes_stream());
+        let mut head = bytes::BytesMut::new();
+        let rest = loop {
+            if head.len() >= REFUSAL_PEEK {
+                break Some(stream);
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => head.extend_from_slice(&chunk),
+                Some(Err(e)) => {
+                    break Some(Box::pin(futures_util::stream::iter([Err(e)])) as BodyRest)
+                }
+                None => break None,
+            }
+        };
+        Self {
+            status,
+            headers,
+            head: head.freeze(),
+            rest,
+        }
+    }
+
+    /// Whether it refuses the request for its length.
+    pub fn for_length(&self) -> bool {
+        refused_for_length(self.status.as_u16(), &self.head)
+    }
+
+    /// The answer whole, to relay as the upstream sent it.
+    pub fn into_response(self) -> reqwest::Response {
+        let body = match self.rest {
+            None => reqwest::Body::from(self.head),
+            Some(rest) => {
+                let head = futures_util::stream::iter([Ok(self.head)]);
+                reqwest::Body::wrap_stream(futures_util::StreamExt::chain(head, rest))
+            }
+        };
+        rebuilt(self.status, self.headers, body)
+    }
+
+    /// The answer as far as it was read, to keep while an upstream that holds
+    /// more is tried; the upstream's connection is let go.
+    pub fn into_read(self) -> reqwest::Response {
+        rebuilt(self.status, self.headers, self.head.into())
+    }
+}
+
+fn rebuilt(
+    status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
+    body: reqwest::Body,
+) -> reqwest::Response {
+    let mut answer = http::Response::new(body);
+    *answer.status_mut() = status;
+    *answer.headers_mut() = headers;
+    answer.into()
 }
 
 /// Whether a shared target after `at` holds more tokens than the one at
@@ -295,8 +387,8 @@ mod tests {
             sized("http://small-b", Some(65_536)),
             sized("http://own", None),
         ];
-        assert!(refused_for_length(400) && refused_for_length(413));
-        assert!(!refused_for_length(422) && !refused_for_length(429));
+        assert!(may_refuse_for_length(400) && may_refuse_for_length(413));
+        assert!(!may_refuse_for_length(422) && !may_refuse_for_length(429));
         assert!(holds_more_after(&targets, 0));
         assert!(holds_more_after(&targets, 1));
         // The model's own upstream is the last word on a request's length.
@@ -314,6 +406,28 @@ mod tests {
             sized("http://own", None),
         ];
         assert!(!holds_more_after(&apart, 0));
+    }
+
+    #[test]
+    fn only_a_refusal_that_says_so_is_a_length_refusal() {
+        for message in [
+            r#"{"error":{"message":"This model's maximum context length is 4096 tokens. However, you requested 9000 tokens.","code":400}}"#,
+            r#"{"error":{"message":"Too long","code":"context_length_exceeded"}}"#,
+            r#"{"error":{"message":"The input (9000 tokens) is longer than the model's context length (4096 tokens)."}}"#,
+            r#"{"error":{"message":"too many tokens: 9000 > 4096"}}"#,
+        ] {
+            assert!(refused_for_length(400, message.as_bytes()), "{message}");
+        }
+        for message in [
+            r#"{"error":{"message":"temperature must be at most 2","code":400}}"#,
+            r#"{"error":{"message":"The model `x` does not exist."}}"#,
+            "",
+        ] {
+            assert!(!refused_for_length(400, message.as_bytes()), "{message}");
+        }
+        // A 413 needs no words; another status is never one.
+        assert!(refused_for_length(413, b""));
+        assert!(!refused_for_length(422, b"maximum context length"));
     }
 
     fn bases(targets: &[UpstreamTarget]) -> Vec<&str> {

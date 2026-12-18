@@ -986,7 +986,7 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod pipeline {
     use std::collections::HashMap;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -1002,6 +1002,7 @@ mod pipeline {
 
     use super::test_support::{spawn_failing_upstream, spawn_sse_upstream, Hangup, StreamEnd};
     use crate::state::AppState;
+    use crate::upstream_load::Held;
 
     /// Price of one output token; input is free, so spend counts output only.
     const OUTPUT_RATE: f64 = 0.001;
@@ -1880,5 +1881,122 @@ mod pipeline {
             assert_eq!(gw.output_tokens(), 2, "{path:?}");
             assert!((gw.spent(&key).await - 2.0 * OUTPUT_RATE).abs() < 1e-9);
         }
+    }
+
+    /// An upstream that answers every request `status` with `body`; the
+    /// counter is the number of requests.
+    async fn spawn_answering(status: StatusCode, body: Value) -> (Arc<AtomicUsize>, String) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move || {
+                let body = body.clone();
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    (status, Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (hits, format!("http://{addr}/v1"))
+    }
+
+    /// A base URL nothing listens at.
+    async fn unreachable_base() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}/v1")
+    }
+
+    /// A model served by its own upstream at `own`, which holds the model's
+    /// whole context, and by a launched replica at `small` that holds less.
+    /// The own upstream is made busier, so the replica is tried first.
+    async fn sized_model(gw: &Gateway, name: &str, own: &str, small: &str) -> Held {
+        let mut model = route(name, own);
+        model.cache_enabled = false;
+        model.endpoints = vec![obleth_config::ResolvedEndpoint {
+            id: "small".into(),
+            api_base: small.into(),
+            api_key: None,
+            priority: 0,
+            weight: 1,
+            enabled: true,
+            healthy: true,
+            max_in_flight: None,
+            launched: true,
+            context_window: Some(4_096),
+        }];
+        gw.register(model).await;
+        gw.state.upstream_load.hold(name, own)
+    }
+
+    fn refusal(message: &str) -> Value {
+        json!({"error": {"message": message, "type": "BadRequestError",
+                         "param": null, "code": 400}})
+    }
+
+    const LENGTH_REFUSAL: &str = "This model's maximum context length is 4096 tokens. \
+                                  However, you requested 9000 tokens.";
+
+    #[tokio::test]
+    async fn a_bad_request_is_answered_as_it_is_without_trying_a_larger_upstream() {
+        let Some(gw) = gateway().await else { return };
+        let message = "temperature must be at most 2";
+        let (small_hits, small) = spawn_answering(StatusCode::BAD_REQUEST, refusal(message)).await;
+        let (own_hits, own) = spawn_failing_upstream(0, Hangup::Close, "{}".into()).await;
+        let _busy = sized_model(&gw, "sized-bad-request", &own, &small).await;
+        let (secret, _) = gw.tenant().await;
+
+        let (status, _, text) = gw.chat(&secret, &request("sized-bad-request", false)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains(message), "{text}");
+        assert_eq!(small_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(own_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(gw.requests_with_status("4xx"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_length_refusal_goes_on_to_the_upstream_that_holds_more() {
+        let Some(gw) = gateway().await else { return };
+        let (small_hits, small) =
+            spawn_answering(StatusCode::BAD_REQUEST, refusal(LENGTH_REFUSAL)).await;
+        let answer = json!({
+            "id": "c1", "object": "chat.completion", "model": "sized-length",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
+                         "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        });
+        let (own_hits, own) = spawn_failing_upstream(0, Hangup::Close, answer.to_string()).await;
+        let _busy = sized_model(&gw, "sized-length", &own, &small).await;
+        let (secret, _) = gw.tenant().await;
+
+        let (status, _, text) = gw.chat(&secret, &request("sized-length", false)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(small_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(own_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gw.requests_with_status("2xx"), 1);
+        assert_eq!(gw.requests_with_status("4xx"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_length_refusal_is_answered_when_the_larger_upstream_cannot_be_reached() {
+        let Some(gw) = gateway().await else { return };
+        let (small_hits, small) =
+            spawn_answering(StatusCode::BAD_REQUEST, refusal(LENGTH_REFUSAL)).await;
+        let own = unreachable_base().await;
+        let _busy = sized_model(&gw, "sized-unreachable", &own, &small).await;
+        let (secret, _) = gw.tenant().await;
+
+        let (status, _, text) = gw.chat(&secret, &request("sized-unreachable", false)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("maximum context length"), "{text}");
+        assert_eq!(small_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(gw.requests_with_status("4xx"), 1);
+        assert_eq!(gw.requests_with_status("5xx"), 0);
     }
 }

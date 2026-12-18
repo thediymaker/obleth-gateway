@@ -325,8 +325,10 @@ pub(super) fn anthropic_error(
 }
 
 /// Whether an upstream's 400 message is a context-length rejection in its
-/// own words. This surface's own admission clamp (`clamp_max_tokens`) is
-/// meant to catch this before it ever reaches an upstream, but it can only
+/// own words: a request refused this way by an upstream that holds less is
+/// tried on one that holds more (see `upstream_load`), and this surface words
+/// the refusal as Anthropic does. Its own admission clamp (`clamp_max_tokens`)
+/// is meant to catch this before it ever reaches an upstream, but it can only
 /// clamp against a window it actually knows (`context_window_for` returns
 /// `None` for an unregistered `context_window`, or a served model this
 /// gateway has never learned the window of), so the raw upstream 400 is
@@ -335,11 +337,16 @@ pub(super) fn anthropic_error(
 /// context-compaction — keyed on `prompt is too long` — never fires on the
 /// unmodified message. Matched case-insensitively against a short, specific
 /// list rather than any 400: this must not relabel an unrelated bad request.
-pub(super) fn looks_like_context_length_error(message: &str) -> bool {
+pub(crate) fn looks_like_context_length_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    ["context length", "maximum context", "too many tokens"]
-        .iter()
-        .any(|needle| lower.contains(needle))
+    [
+        "context length",
+        "maximum context",
+        "context_length_exceeded",
+        "too many tokens",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Re-dress a pipeline error response (OpenAI envelope) as an Anthropic one.
