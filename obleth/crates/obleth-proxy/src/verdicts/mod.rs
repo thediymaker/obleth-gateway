@@ -810,6 +810,7 @@ async fn handler_inner(
         streamed: false,
         failure: None,
         crash_fp: String::new(),
+        wait_estimate_ms: 0,
         client: client.clone(),
     };
     if let Some(t) = tracer.as_mut() {
@@ -1036,6 +1037,7 @@ async fn handler_inner(
     // chat/completions and responses paths use, so a saturated pool cannot
     // park a verdicts caller indefinitely.
     let effective_weight = effective_admission_weight(resolved.weight, Some(&route));
+    req_meta.wait_estimate_ms = proxy::wait_estimate_ms(&state, Some(&route));
     let admitted = match Box::pin(proxy::admit(
         &state,
         proxy::Admit {

@@ -907,6 +907,7 @@ pub(crate) fn finalize(
         cached_input_tokens,
         estimated_tokens: est.total(),
         queue_wait_ms,
+        wait_estimate_ms: meta.wait_estimate_ms,
         ttft_ms,
         total_ms,
         status_code,

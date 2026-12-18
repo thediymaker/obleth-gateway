@@ -720,6 +720,7 @@ async fn run_pipeline(
         // Set where a failure's status is chosen.
         failure: None,
         crash_fp: String::new(),
+        wait_estimate_ms: 0,
         client: client.clone(),
     };
     // Surface the conversation id on the OTLP/Jaeger root span for cross-request
@@ -1553,6 +1554,7 @@ async fn run_pipeline(
     // strings cannot each mint scheduler state.
     // Boxed: like the reservation below, the admission's state would otherwise
     // sit inline in this function's already large future.
+    req_meta.wait_estimate_ms = wait_estimate_ms(&state, route.as_deref());
     let admitted = match Box::pin(admit(
         &state,
         Admit {
@@ -4310,9 +4312,23 @@ pub(crate) struct RequestMeta {
     /// The crash guard's fingerprint of the request body, or empty when the
     /// guard does not watch it; see [`crate::crash_guard`].
     pub(crate) crash_fp: String,
+    /// How long the model's queue said an arrival would wait, read just
+    /// before admission; see `UsageRecord::wait_estimate_ms`.
+    pub(crate) wait_estimate_ms: u32,
     /// Where the request came from, for the ledger's client columns. Unknown
     /// (empty) for work the gateway runs itself.
     pub(crate) client: crate::client::ClientInfo,
+}
+
+/// What the model's queue expects an arriving request to wait, for the
+/// ledger: zero while the model has room, or before it has seen enough
+/// requests finish to say.
+pub(crate) fn wait_estimate_ms(state: &AppState, route: Option<&ResolvedModel>) -> u32 {
+    route
+        .and_then(|r| state.fairshare.model_wait(&r.model_name))
+        .map_or(0, |wait| {
+            u32::try_from(wait.as_millis()).unwrap_or(u32::MAX)
+        })
 }
 
 /// The name a response cache entry is keyed by.
@@ -6516,6 +6532,7 @@ mod tests {
             streamed: false,
             failure: None,
             crash_fp: String::new(),
+            wait_estimate_ms: 0,
             client: crate::client::ClientInfo::default(),
         };
         assert_eq!(meta.device_id, "dev-1");
@@ -6943,6 +6960,7 @@ mod lifecycle_tests {
             streamed: false,
             failure: None,
             crash_fp: String::new(),
+            wait_estimate_ms: 0,
             client: crate::client::ClientInfo::default(),
         };
         super::record_called_name(&mut meta, Some("acme"), Some("acme"));

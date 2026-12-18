@@ -1475,6 +1475,7 @@ fn build_probe_usage(
         cached_input_tokens: 0,
         estimated_tokens: input_tokens,
         queue_wait_ms: 0,
+        wait_estimate_ms: 0,
         ttft_ms: 0,
         total_ms,
         status_code: http_status.unwrap_or(0),

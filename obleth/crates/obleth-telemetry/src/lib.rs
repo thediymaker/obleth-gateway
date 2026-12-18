@@ -101,6 +101,7 @@ struct UsageRow<'a> {
     cached_input_tokens: u32,
     estimated_tokens: u32,
     queue_wait_ms: u32,
+    wait_estimate_ms: u32,
     ttft_ms: u32,
     total_ms: u32,
     status_code: u16,
@@ -146,6 +147,7 @@ impl<'a> From<&'a UsageRecord> for UsageRow<'a> {
             cached_input_tokens: r.cached_input_tokens,
             estimated_tokens: r.estimated_tokens,
             queue_wait_ms: r.queue_wait_ms,
+            wait_estimate_ms: r.wait_estimate_ms,
             ttft_ms: r.ttft_ms,
             total_ms: r.total_ms,
             status_code: r.status_code,
@@ -1298,6 +1300,7 @@ const USAGE_COLUMNS: &[(&str, &str, bool)] = &[
     ("cached_input_tokens", "UInt32 DEFAULT 0", true),
     ("estimated_tokens", "UInt32", false),
     ("queue_wait_ms", "UInt32", false),
+    ("wait_estimate_ms", "UInt32 DEFAULT 0", true),
     ("ttft_ms", "UInt32", false),
     ("total_ms", "UInt32", false),
     ("status_code", "UInt16", false),
@@ -1350,7 +1353,7 @@ const USAGE_COLUMNS: &[(&str, &str, bool)] = &[
 
 /// Raise with any change to [`USAGE_COLUMNS`] or [`USAGE_TS_INDEX`], so every
 /// database runs the new `ALTER` once.
-const USAGE_SCHEMA_VERSION: u32 = 1;
+const USAGE_SCHEMA_VERSION: u32 = 2;
 
 /// Raise with any change to the `spans` ALTERs in [`ensure_schema`].
 const SPANS_SCHEMA_VERSION: u32 = 1;
@@ -1995,6 +1998,7 @@ mod conv_tests {
             cached_input_tokens: 0,
             estimated_tokens: 2,
             queue_wait_ms: 0,
+            wait_estimate_ms: 0,
             ttft_ms: 0,
             total_ms: 1,
             status_code: 200,
@@ -2363,6 +2367,7 @@ mod conv_tests {
             cached_input_tokens: 0,
             estimated_tokens: 0,
             queue_wait_ms: 0,
+            wait_estimate_ms: 0,
             ttft_ms: 0,
             total_ms: 0,
             status_code: 200,
@@ -2411,6 +2416,7 @@ mod conv_tests {
             cached_input_tokens: 0,
             estimated_tokens: 0,
             queue_wait_ms: 0,
+            wait_estimate_ms: 0,
             ttft_ms: 0,
             total_ms: 0,
             status_code: 200,
@@ -2712,7 +2718,8 @@ mod schema_tests {
             request_id UUID, tenant_id UUID, key_id UUID, model String,
             admission LowCardinality(String), weight Int64, input_tokens UInt32,
             output_tokens UInt32, cached_input_tokens UInt32 DEFAULT 0,
-            estimated_tokens UInt32, queue_wait_ms UInt32, ttft_ms UInt32,
+            estimated_tokens UInt32, queue_wait_ms UInt32,
+            wait_estimate_ms UInt32 DEFAULT 0, ttft_ms UInt32,
             total_ms UInt32, status_code UInt16,
             cache_status LowCardinality(String) DEFAULT 'off',
             cost_usd Float64 DEFAULT 0, energy_wh Float64 DEFAULT 0,
@@ -2755,14 +2762,14 @@ mod schema_tests {
         let digest = text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
         });
-        assert_eq!((USAGE_SCHEMA_VERSION, digest), (1, 18303805652280320402));
+        assert_eq!((USAGE_SCHEMA_VERSION, digest), (2, 8049009289959515487));
     }
 
     #[test]
     fn older_tables_are_altered_in_one_statement() {
         let alter = usage_alter("db", "TTL x");
         assert!(alter.starts_with("ALTER TABLE db.usage ADD INDEX IF NOT EXISTS idx_ts_ms"));
-        assert_eq!(alter.matches("ADD COLUMN IF NOT EXISTS").count(), 25);
+        assert_eq!(alter.matches("ADD COLUMN IF NOT EXISTS").count(), 26);
         assert!(alter.contains("ADD COLUMN IF NOT EXISTS user_agent String DEFAULT '' TTL x"));
         assert!(
             !alter.contains(" request_id "),

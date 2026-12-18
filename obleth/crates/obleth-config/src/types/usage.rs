@@ -23,6 +23,13 @@ pub struct UsageRecord {
     pub cached_input_tokens: u32,
     pub estimated_tokens: u32,
     pub queue_wait_ms: u32,
+    /// How long the gateway expected this request to wait when it arrived
+    /// (the fair-share scheduler's estimate for its model); 0 when the model
+    /// had nothing waiting or too little had finished to say. Kept beside
+    /// `queue_wait_ms` so the estimate can be checked against what happened.
+    /// `#[serde(default)]` keeps older WAL records replayable.
+    #[serde(default)]
+    pub wait_estimate_ms: u32,
     pub ttft_ms: u32,
     pub total_ms: u32,
     pub status_code: u16,
