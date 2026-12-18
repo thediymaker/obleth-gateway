@@ -1079,6 +1079,7 @@ async fn metrics_handler(
         state.fs.queued.load(Ordering::Relaxed),
     );
     state.metrics.record_telemetry_losses(&state.tele);
+    state.metrics.set_telemetry_spill_age(&state.tele);
     state
         .metrics
         .set_fairshare_replicas(state.fs.replicas.load(Ordering::Relaxed) as i64);

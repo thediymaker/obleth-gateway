@@ -10,7 +10,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -195,6 +195,29 @@ impl Wal {
             }
         }
         Ok(None)
+    }
+
+    /// When the oldest spill still waiting for replay was written, if any: a
+    /// segment's creation time, which its name records, or the legacy WAL's
+    /// last write. A partly replayed file counts from its start.
+    pub async fn oldest(&self) -> io::Result<Option<SystemTime>> {
+        let Some(path) = self.files().await?.into_iter().next() else {
+            return Ok(None);
+        };
+        let created = (path != self.legacy)
+            .then(|| {
+                path.file_name()?
+                    .to_str()?
+                    .split('-')
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .flatten();
+        match created {
+            Some(nanos) => Ok(Some(SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos))),
+            None => tokio::fs::metadata(&path).await?.modified().map(Some),
+        }
     }
 
     /// Persist progress only after the insert succeeds. A crash in between can
@@ -501,6 +524,19 @@ mod tests {
         assert!(segment_count(&wal).await <= 4);
         let replayed: Vec<_> = drain(&wal).await.iter().map(|r| r.request_id).collect();
         assert_eq!(replayed, written);
+        tokio::fs::remove_dir_all(&directory).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oldest_is_the_first_segment_still_waiting() {
+        let (directory, wal) = fixture().await;
+        assert!(wal.oldest().await.unwrap().is_none());
+        let before = SystemTime::now();
+        wal.append(&[record()]).await.unwrap();
+        let oldest = wal.oldest().await.unwrap().unwrap();
+        assert!(oldest >= before - Duration::from_secs(1) && oldest <= SystemTime::now());
+        drain(&wal).await;
+        assert!(wal.oldest().await.unwrap().is_none());
         tokio::fs::remove_dir_all(&directory).await.unwrap();
     }
 

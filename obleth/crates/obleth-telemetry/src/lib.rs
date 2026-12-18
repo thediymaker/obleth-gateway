@@ -8,7 +8,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use clickhouse::{Client, Row};
 use obleth_config::{KeyRejection, KeyRejectionReason, UsageRecord};
@@ -35,7 +35,8 @@ const ROLLUP_RECONCILE_CLAIM: &str = "rollup_reconcile_claim_v1";
 const CLAIM_SETTLE: Duration = Duration::from_secs(2);
 /// A claim not renewed for this long belongs to a replica that stopped.
 const CLAIM_LEASE: Duration = Duration::from_secs(300);
-/// Upper bound on `TelemetrySink::shutdown` draining both flushers.
+/// Upper bound on `TelemetrySink::shutdown` draining both flushers and
+/// replaying what the WAL holds.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 /// A failing schema setup retries with backoff; cap how often that repeats
 /// as a `warn!` so a down/misconfigured ClickHouse doesn't spam the log,
@@ -293,6 +294,9 @@ pub struct TelemetryStats {
     usage_spilled: AtomicU64,
     spans_dropped: AtomicU64,
     rejections_dropped: AtomicU64,
+    /// Unix milliseconds at which the oldest spill still waiting for replay
+    /// was written; 0 when nothing waits.
+    oldest_spill_ms: AtomicU64,
 }
 
 impl TelemetryStats {
@@ -322,6 +326,26 @@ impl TelemetryStats {
 
     pub fn lost(&self, stream: Stream, outcome: Outcome) -> u64 {
         self.cell(stream, outcome).load(Ordering::Relaxed)
+    }
+
+    /// How long the oldest spill still waiting for replay has waited, as of
+    /// the flusher's last look (about once a second); zero when none waits.
+    pub fn oldest_spill_age(&self) -> Duration {
+        match self.oldest_spill_ms.load(Ordering::Relaxed) {
+            0 => Duration::ZERO,
+            ms => SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .saturating_sub(Duration::from_millis(ms)),
+        }
+    }
+
+    fn set_oldest_spill(&self, written: Option<SystemTime>) {
+        let ms = written.map_or(0, |at| {
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(1, |since| (since.as_millis() as u64).max(1))
+        });
+        self.oldest_spill_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Every ledger cell with its running total, for export as a counter.
@@ -506,27 +530,33 @@ impl TelemetrySink {
 
     /// Write everything recorded so far before the process exits, bounded so a
     /// wedged ledger can't hold exit. Each flusher drains its queue and runs a
-    /// final flush (ClickHouse, or the WAL if the insert fails) before acking.
-    /// `record` keeps working afterwards; the flushers keep running.
+    /// final flush (ClickHouse, or the WAL if the insert fails) before acking;
+    /// the usage flusher then replays the WAL while ClickHouse takes it, so
+    /// spill does not depend on this replica starting again with the same
+    /// disk. `record` keeps working afterwards; the flushers keep running.
     pub async fn shutdown(&self) {
-        let drained = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
-            let mut acks = Vec::new();
-            for drain in [&self.drain, &self.drain_spans] {
+        let drain = |drain: &mpsc::Sender<oneshot::Sender<()>>| {
+            let drain = drain.clone();
+            async move {
                 let (ack, done) = oneshot::channel();
                 if drain.send(ack).await.is_ok() {
-                    acks.push(done);
+                    let _ = done.await;
                 }
             }
-            for done in acks {
-                let _ = done.await;
-            }
-            self.rejections.flush().await;
+        };
+        let drained = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+            tokio::join!(
+                drain(&self.drain),
+                drain(&self.drain_spans),
+                self.rejections.flush()
+            );
         })
         .await;
         if drained.is_err() {
             tracing::warn!(
                 timeout = ?SHUTDOWN_TIMEOUT,
-                "telemetry did not finish flushing before shutdown; queued records may be lost"
+                "telemetry did not finish flushing before shutdown; queued records may be \
+                 lost, and spill not yet replayed stays in the WAL"
             );
         }
     }
@@ -648,6 +678,12 @@ impl BatchSink for Flusher {
     async fn side_work(&mut self) {
         // Spill left by a previous run goes back to ClickHouse.
         self.replay_wal().await;
+        self.note_oldest_spill().await;
+    }
+
+    async fn finish(&mut self) {
+        while self.replay_wal().await {}
+        self.note_oldest_spill().await;
     }
 }
 
@@ -708,24 +744,25 @@ impl Flusher {
         }
     }
 
-    async fn replay_wal(&mut self) {
+    /// Replay one WAL batch; true when one was replayed and checkpointed.
+    async fn replay_wal(&mut self) -> bool {
         if !self.replay_backoff.ready() || !self.clickhouse_ready() {
-            return;
+            return false;
         }
         let batch = match self.wal.next_batch().await {
             Ok(Some(batch)) => batch,
-            Ok(None) => return,
+            Ok(None) => return false,
             Err(e) => {
                 self.replay_backoff.fail();
                 tracing::error!(error = %e, "telemetry WAL read failed; retaining spill");
-                return;
+                return false;
             }
         };
         if !batch.records.is_empty() {
             if let Err(e) = self.insert(&batch.records).await {
                 self.backoff.fail();
                 tracing::warn!(error = %e, "telemetry WAL replay failed");
-                return;
+                return false;
             }
         }
         match self.wal.commit(&batch).await {
@@ -733,11 +770,21 @@ impl Flusher {
                 self.backoff.reset();
                 self.replay_backoff.reset();
                 tracing::info!(count = batch.records.len(), "replayed telemetry WAL batch");
+                true
             }
             Err(e) => {
                 self.replay_backoff.fail();
                 tracing::error!(error = %e, "telemetry WAL checkpoint failed; batch may replay again");
+                false
             }
+        }
+    }
+
+    /// Record in the stats when the oldest spill still waiting was written.
+    async fn note_oldest_spill(&self) {
+        match self.wal.oldest().await {
+            Ok(written) => self.stats.set_oldest_spill(written),
+            Err(e) => tracing::debug!(error = %e, "could not read the telemetry WAL's age"),
         }
     }
 }
@@ -1027,12 +1074,18 @@ trait BatchSink: Send {
     fn side_work(&mut self) -> impl std::future::Future<Output = ()> + Send {
         async {}
     }
+
+    /// Work done after the final flush of a drain, before it is answered;
+    /// none by default.
+    fn finish(&mut self) -> impl std::future::Future<Output = ()> + Send {
+        async {}
+    }
 }
 
 /// Collect rows from `rx` and flush them every `flush_every` (the first one
 /// interval after start), or as soon as [`BATCH_MAX`] are buffered. A
-/// message on `drain` flushes everything queued before it and is then
-/// answered; a closed `rx` flushes and ends. With `side_every`, the sink's
+/// message on `drain` flushes everything queued before it, runs the sink's
+/// finishing work, and is then answered; a closed `rx` flushes and ends. With `side_every`, the sink's
 /// side work runs on that timer from the start.
 async fn run_batches<S: BatchSink>(
     mut sink: S,
@@ -1069,6 +1122,7 @@ async fn run_batches<S: BatchSink>(
                     }
                 }
                 sink.flush(&mut buf).await;
+                sink.finish().await;
                 let _ = ack.send(());
             }
             maybe = rx.recv() => match maybe {
@@ -2237,6 +2291,26 @@ mod conv_tests {
         let _ = tokio::fs::remove_dir_all(&directory).await;
     }
 
+    /// The stats say how long the oldest spill has waited, and nothing once
+    /// it has replayed.
+    #[tokio::test]
+    async fn the_oldest_spill_is_noted_until_it_replays() {
+        let directory =
+            std::env::temp_dir().join(format!("obleth-sink-test-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let mut flusher = offline_flusher(directory.join("usage.jsonl").to_str().unwrap());
+        flusher.side_work().await;
+        assert_eq!(flusher.stats.oldest_spill_ms.load(Ordering::Relaxed), 0);
+        flusher.flush(&mut vec![record()]).await;
+        flusher.side_work().await;
+        assert!(flusher.stats.oldest_spill_ms.load(Ordering::Relaxed) > 0);
+        assert!(flusher.stats.oldest_spill_age() < Duration::from_secs(60));
+        replayed_batches(&flusher.wal).await;
+        flusher.side_work().await;
+        assert_eq!(flusher.stats.oldest_spill_age(), Duration::ZERO);
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
     /// Only a record too large to spill even alone is dropped; the records
     /// around it spill.
     #[tokio::test]
@@ -3302,6 +3376,43 @@ mod clickhouse_tests {
         let usage = format!("SELECT count() FROM {database}.usage");
         assert_eq!(scalar(&client, &usage).await, 30);
         assert_eq!(sink.stats().lost(Stream::Usage, Outcome::Spilled), 0);
+        drop_database(&client, &database).await;
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
+
+    /// Spill already in the WAL is in ClickHouse by the time shutdown returns,
+    /// without waiting for the once-a-second replay to get through it.
+    #[tokio::test]
+    async fn shutdown_replays_the_wal() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        let directory = std::env::temp_dir().join(format!("obleth-sink-test-{}", Uuid::new_v4()));
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let wal_path = directory.join("usage.jsonl");
+        let wal_path = wal_path.to_str().unwrap();
+        let spill = wal::Wal::new(wal_path);
+        for first in [0u128, 500, 1000, 1500] {
+            let batch: Vec<_> = (first + 1..=first + 500).map(record).collect();
+            spill.append(&batch).await.unwrap();
+        }
+        let url = test_clickhouse_url().unwrap();
+        let sink = TelemetrySink::start(
+            &url,
+            &database,
+            "default",
+            "",
+            wal_path,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(sink.wait_for_schema(Duration::from_secs(30)).await);
+        sink.shutdown().await;
+        let usage = format!("SELECT count() FROM {database}.usage");
+        assert_eq!(scalar(&client, &usage).await, 2000);
+        assert!(spill.next_batch().await.unwrap().is_none());
+        assert_eq!(sink.stats().oldest_spill_age(), Duration::ZERO);
         drop_database(&client, &database).await;
         let _ = tokio::fs::remove_dir_all(&directory).await;
     }

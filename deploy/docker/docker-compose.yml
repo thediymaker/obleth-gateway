@@ -213,10 +213,11 @@ services:
       OBLETH_FAIL_OPEN: ${OBLETH_FAIL_OPEN:-true}
       OBLETH_SCHEMA_VERIFY_ONLY: ${OBLETH_SCHEMA_VERIFY_ONLY:-false}
       # Fail-open telemetry WAL: usage batches spill here while ClickHouse is
-      # unreachable and replay on recovery. Must be writable by the non-root
-      # runtime user (uid 10001); the image's working directory
-      # (/var/lib/obleth) and /tmp both are.
-      OBLETH_WAL_PATH: ${OBLETH_WAL_PATH:-/tmp/obleth-telemetry.wal}
+      # unreachable and replay on recovery. Kept on the obleth-wal volume
+      # (with the `.segments` directory beside it) so spill outlives the
+      # container. Must be writable by the non-root runtime user (uid 10001),
+      # which owns /var/lib/obleth.
+      OBLETH_WAL_PATH: ${OBLETH_WAL_PATH:-/var/lib/obleth/telemetry.wal}
       OBLETH_MODEL_HEALTH_ENABLED: ${OBLETH_MODEL_HEALTH_ENABLED:-true}
       OBLETH_MODEL_HEALTH_INTERVAL_SECS: ${OBLETH_MODEL_HEALTH_INTERVAL_SECS:-900}
       OBLETH_MODEL_HEALTH_TIMEOUT_SECS: ${OBLETH_MODEL_HEALTH_TIMEOUT_SECS:-30}
@@ -254,6 +255,9 @@ services:
     # host 8088 -> container 8080 (8080 may be taken by other local stacks);
     # internal networking + HAProxy still use 8080.
     ports: ["8088:8080", "127.0.0.1:9180:9180", "127.0.0.1:9091:9091"]
+    # The telemetry WAL (OBLETH_WAL_PATH). One gateway per volume: a second
+    # gateway needs a volume of its own.
+    volumes: ["obleth-wal:/var/lib/obleth"]
     # No hard dependency on the benchmark fixture service: the upstream is configurable, so obleth
     # must not be coupled to the benchmark fixture. Real deps stay gated on health.
     depends_on:
@@ -483,3 +487,4 @@ volumes:
   pgdata:
   redisdata:
   chdata:
+  obleth-wal:
