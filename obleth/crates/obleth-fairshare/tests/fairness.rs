@@ -1517,10 +1517,13 @@ async fn a_model_load_drops_waiters_who_gave_up() {
     }
 }
 
-/// A full model with requests waiting publishes what an arrival should expect
-/// to wait, from how long its requests have been holding their places.
+/// A full model publishes what an arrival should expect to wait, from how
+/// long its requests have been holding their places, once five have finished.
+/// The checks are on what the estimate is made of, not on the clock: each hold
+/// lasts at least its sleep, and every waiting key adds one more hold.
 #[tokio::test]
 async fn a_full_model_says_how_long_an_arrival_is_expected_to_wait() {
+    const HOLD: Duration = Duration::from_millis(40);
     let fs = FairShare::start(
         Arc::new(StaticCapacity::new(8)),
         FairshareAlgorithm::Weighted,
@@ -1536,23 +1539,27 @@ async fn a_full_model_says_how_long_an_arrival_is_expected_to_wait() {
     };
     // Nothing waits, and nothing has finished: no estimate.
     assert_eq!(fs.model_wait("m"), None);
-    // Six requests each hold the one place for about 40 ms.
-    for _ in 0..6 {
+    // Four requests each hold the one place for at least `HOLD`.
+    for _ in 0..4 {
         let held = fs.admit(capped(a)).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        tokio::time::sleep(HOLD).await;
         drop(held.permit);
     }
     wait_for_snapshot(&fs, "the place is free", |s| s.global_in_flight == 0).await;
     assert_eq!(fs.model_wait("m"), None, "a model with room has no wait");
-    // Full with nobody waiting yet: an arrival waits about one hold.
+    // Full, but only four have finished: too few to say.
+    let fifth = fs.admit(capped(a)).await.unwrap();
+    wait_for_snapshot(&fs, "the place is taken", |s| s.global_in_flight == 1).await;
+    assert_eq!(fs.model_wait("m"), None, "four holds are too few");
+    tokio::time::sleep(HOLD).await;
+    drop(fifth.permit);
+    wait_for_snapshot(&fs, "the place is free", |s| s.global_in_flight == 0).await;
+    // Full with nobody waiting yet: an arrival waits one mean hold.
     let first = fs.admit(capped(a)).await.unwrap();
     wait_for_snapshot(&fs, "the place is taken", |s| s.global_in_flight == 1).await;
-    let wait = fs.model_wait("m").expect("a full model");
-    assert!(
-        (Duration::from_millis(30)..Duration::from_millis(130)).contains(&wait),
-        "{wait:?}"
-    );
-    // With two keys waiting: about three holds.
+    let alone = fs.model_wait("m").expect("a full model after five holds");
+    assert!(alone >= HOLD, "{alone:?}");
+    // With two keys waiting: a turn for each of them first, so three.
     let waiting: Vec<_> = [b, c]
         .into_iter()
         .map(|key| {
@@ -1562,10 +1569,11 @@ async fn a_full_model_says_how_long_an_arrival_is_expected_to_wait() {
         })
         .collect();
     wait_for_snapshot(&fs, "two requests queued", |s| s.global_queued == 2).await;
-    let wait = fs.model_wait("m").expect("a full model with a queue");
+    let behind_two = fs.model_wait("m").expect("a full model with a queue");
+    let apart = behind_two.abs_diff(alone * 3);
     assert!(
-        (Duration::from_millis(100)..Duration::from_millis(400)).contains(&wait),
-        "{wait:?}"
+        apart < Duration::from_micros(10),
+        "{behind_two:?} is not three of {alone:?}"
     );
     for w in waiting {
         w.abort();

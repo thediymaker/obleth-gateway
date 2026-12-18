@@ -161,7 +161,7 @@ impl TenantQueue {
 const SETTLE_DECAY: f64 = 0.995;
 
 /// Finished requests before a pool's mean hold says anything ([`Pool::mean_hold`]).
-const MIN_HOLDS: f64 = 5.0;
+const MIN_HOLDS: i32 = 5;
 
 /// What a model's other pool holds, waits for and keeps (see
 /// [`Pool::effective_with`]).
@@ -1903,7 +1903,10 @@ impl Pool {
     /// How long a request holds its place here, on average over roughly the
     /// last few hundred that finished. `None` until [`MIN_HOLDS`] have.
     pub(crate) fn mean_hold(&self) -> Option<Duration> {
-        (self.held_n >= MIN_HOLDS)
+        // `held_n` decays with each finish, so [`MIN_HOLDS`] of them count
+        // for a little less than that many.
+        let enough = (1.0 - SETTLE_DECAY.powi(MIN_HOLDS)) / (1.0 - SETTLE_DECAY);
+        (self.held_n >= enough - 1e-9)
             .then(|| Duration::from_secs_f64(self.held_ms / self.held_n / 1000.0))
     }
 
