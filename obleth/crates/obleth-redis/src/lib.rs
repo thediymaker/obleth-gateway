@@ -67,9 +67,11 @@ const MCP_PREFIX: &str = "obleth:mcp:";
 const BUDGET_PREFIX: &str = "obleth:budget:";
 const TERM_USAGE_PREFIX: &str = "obleth:term_usage:";
 /// In-flight term-budget reservations, kept apart from committed usage so a
-/// never-settled request can only leak for the key's short TTL (see
-/// `scripts::RESERVE_WITH_TERM`).
+/// never-settled request can only leak for its reservation's short lifetime
+/// (see `scripts::RESERVE_WITH_TERM`): running totals and each reservation's
+/// amounts in a hash, and the reservation ids by expiry in a sorted set.
 const TERM_RESERVED_PREFIX: &str = "obleth:term_reserved:";
+const TERM_RESERVED_EXPIRY_PREFIX: &str = "obleth:term_reserved_expiry:";
 /// Markers of term commits that were applied, kept five minutes, so a commit
 /// sent again after an answer that never came is not counted twice.
 const TERM_COMMIT_PREFIX: &str = "obleth:term_commit:";
@@ -138,6 +140,9 @@ pub struct TermGate<'a> {
     pub budget_tokens: Option<i64>,
     /// Cumulative USD cap, `None` = uncapped.
     pub budget_cost_usd: Option<f64>,
+    /// The id an admitted request's reservation is held under, which
+    /// [`RedisStore::term_reconcile`] releases. One per request.
+    pub reservation: Uuid,
 }
 
 /// Result of the combined term-gate + token-bucket admission check.
@@ -207,6 +212,9 @@ impl RedisStore {
 
     fn term_reserved_key(scope: &Uuid) -> String {
         format!("{TERM_RESERVED_PREFIX}{scope}")
+    }
+    fn term_reserved_expiry_key(scope: &Uuid) -> String {
+        format!("{TERM_RESERVED_EXPIRY_PREFIX}{scope}")
     }
 
     /// Record the provisioner heartbeat: the given epoch seconds, kept for
@@ -728,9 +736,9 @@ impl RedisStore {
     /// tokens it has no completion path to refund.
     ///
     /// When admitted with a term gate, `requested` tokens and `est_cost` USD are
-    /// reserved for the scope in `obleth:term_reserved:<scope>` (`tokens` /
-    /// `cost`, 10-minute TTL set on creation, never refreshed) and count toward the cap until released by
-    /// [`Self::term_reconcile`] with the same estimates. `scope` is the tenant
+    /// reserved for the scope under the gate's reservation id, expiring on
+    /// their own after 10 minutes, and count toward the cap until released by
+    /// [`Self::term_reconcile`] with the same id. `scope` is the tenant
     /// or API-key id; the gate rejects when `committed + reserved >= cap`:
     /// as exhausted when the committed usage alone is at the cap, and as held
     /// when only the reservations of requests in flight take it there.
@@ -740,7 +748,7 @@ impl RedisStore {
     /// until the period rolls. In particular, after a successful key-scope
     /// reservation, if the tenant step then rejects or errors, or the request
     /// exits early for any reason before settling, release the key
-    /// reservation with `term_reconcile(key, period, est, est_cost, 0, 0.0)`.
+    /// reservation with `term_reconcile(key, period, &reservation, 0, 0.0)`.
     pub async fn reserve_with_term(
         &self,
         scope: &Uuid,
@@ -780,7 +788,7 @@ impl RedisStore {
         let est_cost = hold_cost;
         let mut conn = self.conn.clone();
         let refill_per_ms = tokens_per_minute as f64 / 60_000.0;
-        let (check_term, period_key, cap_tokens, cap_cost) = match &term {
+        let (check_term, period_key, cap_tokens, cap_cost, reservation) = match &term {
             Some(gate) => (
                 1u8,
                 gate.period_key,
@@ -790,14 +798,16 @@ impl RedisStore {
                 gate.budget_cost_usd
                     .map(|c| c.to_string())
                     .unwrap_or_default(),
+                gate.reservation.simple().to_string(),
             ),
-            None => (0u8, "", String::new(), String::new()),
+            None => (0u8, "", String::new(), String::new(), String::new()),
         };
         let (status, remaining, term_tokens, term_cost): (i64, i64, i64, String) =
             reserve_with_term_script()
                 .key(Self::budget_key(scope))
                 .key(Self::term_usage_key(scope))
                 .key(Self::term_reserved_key(scope))
+                .key(Self::term_reserved_expiry_key(scope))
                 .arg(capacity)
                 .arg(refill_per_ms)
                 .arg(requested)
@@ -807,6 +817,7 @@ impl RedisStore {
                 .arg(cap_cost)
                 .arg(est_cost)
                 .arg(hold_tokens)
+                .arg(reservation)
                 .invoke_async(&mut conn)
                 .await?;
         Ok(match status {
@@ -843,10 +854,10 @@ impl RedisStore {
     }
 
     /// Settle a request admitted by [`Self::reserve_with_term`]: release the
-    /// `est_*` reservation (floored at 0) and commit the `actual_*` usage to
-    /// the scope's term counters, atomically. `scope` is the tenant or API-key
-    /// id that was passed to `reserve_with_term`, and `period` is the period
-    /// key used at admission.
+    /// reservation made under `reservation` (nothing, if it has expired) and
+    /// commit the `actual_*` usage to the scope's term counters, atomically.
+    /// `scope` is the tenant or API-key id that was passed to
+    /// `reserve_with_term`, and `period` is the period key used at admission.
     ///
     /// Returns the committed `(tokens, cost_usd)` after the reconcile (same
     /// shape as [`Self::term_usage_add`]), for budget alerting.
@@ -854,21 +865,12 @@ impl RedisStore {
         &self,
         scope: &Uuid,
         period: &str,
-        est_tokens: i64,
-        est_cost: f64,
+        reservation: &Uuid,
         actual_tokens: i64,
         actual_cost: f64,
     ) -> Result<(i64, f64)> {
-        self.term_reconcile_once(
-            scope,
-            period,
-            est_tokens,
-            est_cost,
-            actual_tokens,
-            actual_cost,
-            None,
-        )
-        .await
+        self.term_reconcile_once(scope, period, reservation, actual_tokens, actual_cost, None)
+            .await
     }
 
     /// [`Self::term_reconcile`], applied once however often it is sent with
@@ -876,13 +878,11 @@ impl RedisStore {
     /// does not say whether Redis ran the command, so a caller that sends a
     /// failed commit again names it: a second arrival releases and adds
     /// nothing, and returns the totals as they are.
-    #[allow(clippy::too_many_arguments)]
     pub async fn term_reconcile_once(
         &self,
         scope: &Uuid,
         period: &str,
-        est_tokens: i64,
-        est_cost: f64,
+        reservation: &Uuid,
         actual_tokens: i64,
         actual_cost: f64,
         commit: Option<&Uuid>,
@@ -891,14 +891,14 @@ impl RedisStore {
         let mut script = term_reconcile_script().prepare_invoke();
         script
             .key(Self::term_usage_key(scope))
-            .key(Self::term_reserved_key(scope));
+            .key(Self::term_reserved_key(scope))
+            .key(Self::term_reserved_expiry_key(scope));
         if let Some(commit) = commit {
             script.key(Self::term_commit_key(scope, commit));
         }
         let (tokens, cost): (i64, String) = script
             .arg(period)
-            .arg(est_tokens)
-            .arg(est_cost)
+            .arg(reservation.simple().to_string())
             .arg(actual_tokens)
             .arg(actual_cost)
             .invoke_async(&mut conn)

@@ -3128,6 +3128,8 @@ pub(crate) async fn reserve_budget(
 ) -> Result<Reserved, BudgetRefusal> {
     let capacity = resolved.tokens_per_minute.max(0);
     let now = chrono::Utc::now();
+    // The request's reservations in both scopes are held under this id.
+    let reservation = Uuid::new_v4();
     let term_period = term_period_key(resolved, now);
     let term_gate = term_period
         .as_deref()
@@ -3135,6 +3137,7 @@ pub(crate) async fn reserve_budget(
             period_key,
             budget_tokens: resolved.budget_tokens,
             budget_cost_usd: resolved.budget_cost_usd,
+            reservation,
         });
     let key_term_period = key_term_period_key(resolved, now);
     let key_term_gate = key_term_period
@@ -3143,6 +3146,7 @@ pub(crate) async fn reserve_budget(
             period_key,
             budget_tokens: resolved.key_budget_tokens,
             budget_cost_usd: resolved.key_budget_cost_usd,
+            reservation,
         });
     // Whether each scope holds a term reservation that settlement must
     // reconcile. False on the fail-open path: nothing was reserved, so the
@@ -3161,9 +3165,9 @@ pub(crate) async fn reserve_budget(
         {
             Ok(obleth_redis::ReserveOutcome::Reserved { .. }) => {
                 key_term_held = true;
-                key_hold = key_term_period
-                    .clone()
-                    .map(|period| PendingTermHold::new(state, resolved.key_id, period, hold));
+                key_hold = key_term_period.clone().map(|period| {
+                    PendingTermHold::new(state, resolved.key_id, period, reservation)
+                });
             }
             // Capacity 0 has no per-minute bucket; nothing was reserved.
             Ok(obleth_redis::ReserveOutcome::RateLimited { .. }) => {}
@@ -3330,20 +3334,18 @@ pub(crate) async fn reserve_budget(
         holds: TermHolds {
             tenant: tenant_term_held,
             key: key_term_held,
-            est_tokens: i64::from(hold.tokens),
-            est_cost: hold.cost,
+            reservation,
         },
     })
 }
 
-/// Which term reservations a request holds, and the tokens and cost they
-/// were made with (its `TermHold`); settlement must release exactly these.
+/// Which term reservations a request holds, and the id they were made under;
+/// settlement must release exactly these.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TermHolds {
     pub(crate) tenant: bool,
     pub(crate) key: bool,
-    pub(crate) est_tokens: i64,
-    pub(crate) est_cost: f64,
+    pub(crate) reservation: Uuid,
 }
 
 /// What a request holds against a term budget while it runs, in tokens and
@@ -7093,7 +7095,7 @@ mod lifecycle_tests {
     }
 
     /// The per-minute bucket takes the estimate and the term caps the hold,
-    /// in both scopes, and settlement releases the hold it was told of.
+    /// in both scopes, and settlement releases the reservation made then.
     #[test]
     fn the_bucket_takes_the_estimate_and_the_term_caps_take_the_hold() {
         let src = squash(include_str!("proxy.rs"));
@@ -7107,11 +7109,11 @@ mod lifecycle_tests {
         assert!(flat.contains(
             ".reserve_holding(&resolved.tenant_id,capacity,resolved.tokens_per_minute,est.total(),term_gate,hold.tokens,hold.cost,)"
         ));
-        assert!(flat.contains("est_tokens:i64::from(hold.tokens),est_cost:hold.cost,"));
+        assert!(flat.contains("key:key_term_held,reservation,"));
         let settle = squash(include_str!("proxy/settle.rs"));
         for scope in ["tenant", "key"] {
             assert!(settle.contains(&format!(
-                "holds.{scope}.then_some((holds.est_tokens,holds.est_cost)),(added,cost_usd),"
+                "holds.{scope}.then_some(holds.reservation),(added,cost_usd),"
             )));
         }
         // A held budget is a refusal to retry, not an exhausted one.

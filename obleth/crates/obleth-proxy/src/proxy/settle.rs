@@ -30,17 +30,17 @@ pub(crate) struct PendingTermHold {
     state: AppState,
     scope: Uuid,
     period: String,
-    hold: TermHold,
+    reservation: Uuid,
     armed: bool,
 }
 
 impl PendingTermHold {
-    pub(crate) fn new(state: &AppState, scope: Uuid, period: String, hold: TermHold) -> Self {
+    pub(crate) fn new(state: &AppState, scope: Uuid, period: String, reservation: Uuid) -> Self {
         Self {
             state: state.clone(),
             scope,
             period,
-            hold,
+            reservation,
             armed: true,
         }
     }
@@ -58,13 +58,13 @@ impl PendingTermHold {
     }
 
     fn release_task(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let (state, scope, period, hold) = (
+        let (state, scope, period, reservation) = (
             self.state.clone(),
             self.scope,
             self.period.clone(),
-            self.hold,
+            self.reservation,
         );
-        async move { release_term_hold(&state, &scope, Some(&period), hold).await }
+        async move { release_term_hold(&state, &scope, Some(&period), &reservation).await }
     }
 }
 
@@ -76,8 +76,8 @@ impl Drop for PendingTermHold {
     }
 }
 
-/// One request's usage for one budget scope: the hold to release, if it has
-/// one, and the tokens and cost to add. It carries an id of its own, so it
+/// One request's usage for one budget scope: the reservation to release, if
+/// it holds one, and the tokens and cost to add. It carries an id of its own, so it
 /// can be sent again after an answer that never came: Redis applies it once
 /// (`RedisStore::term_reconcile_once`), whether or not the first try ran.
 #[derive(Clone, Debug)]
@@ -86,7 +86,7 @@ pub(crate) struct TermCommit {
     what: &'static str,
     scope: Uuid,
     period: String,
-    hold: Option<(i64, f64)>,
+    reservation: Option<Uuid>,
     used: (i64, f64),
     id: Uuid,
 }
@@ -107,14 +107,14 @@ impl TermCommit {
         what: &'static str,
         scope: Uuid,
         period: &str,
-        hold: Option<(i64, f64)>,
+        reservation: Option<Uuid>,
         used: (i64, f64),
     ) -> Self {
         Self {
             what,
             scope,
             period: period.to_owned(),
-            hold,
+            reservation,
             used,
             id: Uuid::new_v4(),
         }
@@ -126,14 +126,13 @@ impl TermCommit {
         redis: &obleth_redis::RedisStore,
     ) -> Result<(i64, f64), obleth_redis::RedisError> {
         let (tokens, cost) = self.used;
-        match self.hold {
-            Some((held_tokens, held_cost)) => {
+        match &self.reservation {
+            Some(reservation) => {
                 redis
                     .term_reconcile_once(
                         &self.scope,
                         &self.period,
-                        held_tokens,
-                        held_cost,
+                        reservation,
                         tokens,
                         cost,
                         Some(&self.id),
@@ -196,14 +195,19 @@ impl TermCommit {
 
 /// Release a term reservation for a request that will never settle (it was
 /// rejected by a later admission step). Best effort: a failure only leaves
-/// the reservation to lapse with its key's TTL.
-async fn release_term_hold(state: &AppState, scope: &Uuid, period: Option<&str>, hold: TermHold) {
+/// the reservation to lapse on its own.
+async fn release_term_hold(
+    state: &AppState,
+    scope: &Uuid,
+    period: Option<&str>,
+    reservation: &Uuid,
+) {
     let Some(period) = period else {
         return;
     };
     if let Err(e) = state
         .redis
-        .term_reconcile(scope, period, i64::from(hold.tokens), hold.cost, 0, 0.0)
+        .term_reconcile(scope, period, reservation, 0, 0.0)
         .await
     {
         tracing::warn!(error = %e, "term reservation release failed");
@@ -687,7 +691,7 @@ impl StreamAccounting {
                     "tenant",
                     resolved.tenant_id,
                     period,
-                    holds.tenant.then_some((holds.est_tokens, holds.est_cost)),
+                    holds.tenant.then_some(holds.reservation),
                     (added, cost_usd),
                 );
                 match commit.apply(&state.redis).await {
@@ -712,7 +716,7 @@ impl StreamAccounting {
                     "key",
                     resolved.key_id,
                     period,
-                    holds.key.then_some((holds.est_tokens, holds.est_cost)),
+                    holds.key.then_some(holds.reservation),
                     (added, cost_usd),
                 );
                 match commit.apply(&state.redis).await {
@@ -991,32 +995,35 @@ mod tests {
             .await
             .expect("connect");
         let scope = Uuid::new_v4();
-        let gate = || obleth_redis::TermGate {
+        let gate = |reservation| obleth_redis::TermGate {
             period_key: "l:0",
             budget_tokens: Some(100_000),
             budget_cost_usd: None,
+            reservation,
         };
         // A request that named no output cap holds 8,292 and uses 450.
+        let held = Uuid::new_v4();
         redis
-            .reserve_holding(&scope, 0, 0, 612, Some(gate()), 8_292, 0.0)
+            .reserve_holding(&scope, 0, 0, 612, Some(gate(held)), 8_292, 0.0)
             .await
             .unwrap();
-        let commit = TermCommit::new("key", scope, "l:0", Some((8_292, 0.0)), (450, 0.0));
+        let commit = TermCommit::new("key", scope, "l:0", Some(held), (450, 0.0));
         // The first try ran; its answer is taken to be lost.
         assert_eq!(commit.apply(&redis).await.unwrap().0, 450);
         let waits = [Duration::from_millis(1), Duration::from_millis(1)];
         assert_eq!(commit.retry_with(&redis, &waits).await, "retried");
         // Used once, and the hold given back once: the next request sees
         // 450 used and nothing held.
-        let next = redis
-            .reserve_holding(&scope, 0, 0, 612, Some(gate()), 8_292, 0.0)
+        let next = Uuid::new_v4();
+        let outcome = redis
+            .reserve_holding(&scope, 0, 0, 612, Some(gate(next)), 8_292, 0.0)
             .await
             .unwrap();
         assert!(matches!(
-            next,
+            outcome,
             obleth_redis::ReserveOutcome::Reserved { .. }
         ));
-        let after = TermCommit::new("key", scope, "l:0", Some((8_292, 0.0)), (0, 0.0));
+        let after = TermCommit::new("key", scope, "l:0", Some(next), (0, 0.0));
         assert_eq!(after.apply(&redis).await.unwrap().0, 450);
         // Each settlement has an id of its own, so two requests with the
         // same usage are two commits.

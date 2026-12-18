@@ -21,6 +21,42 @@ end
     };
 }
 
+/// Lua helpers for the in-flight term reservations of one budget scope: a
+/// hash (`period`, running totals `tokens` and `cost`, and each reservation's
+/// own `t|<id>` and `c|<id>`) and a sorted set of the reservation ids scored
+/// by when each expires, on the Redis clock.
+///
+/// `release` takes one reservation out of the totals; an id that is not held
+/// (settled already, expired, or from a rolled period) releases nothing.
+/// `purge_reservations` releases a bounded number of the expired ones, so a
+/// touch costs the same however many leaked; any left over are released by
+/// the next touch and meanwhile only hold budget, never free it. With nothing
+/// left in flight the totals are reset to exactly zero, clearing float
+/// residue and anything an older version recorded without an id.
+macro_rules! term_reservations {
+    () => {
+        r#"
+local function release(rkey, ids, id)
+  redis.call('ZREM', ids, id)
+  local h = redis.call('HMGET', rkey, 't|' .. id, 'c|' .. id)
+  if not h[1] then return end
+  local rt = redis.call('HINCRBY', rkey, 'tokens', -tonumber(h[1]))
+  if rt < 0 then redis.call('HSET', rkey, 'tokens', 0) end
+  redis.call('HINCRBYFLOAT', rkey, 'cost', -(tonumber(h[2]) or 0))
+  redis.call('HDEL', rkey, 't|' .. id, 'c|' .. id)
+end
+local function purge_reservations(rkey, ids, now)
+  for _, id in ipairs(redis.call('ZRANGEBYSCORE', ids, '-inf', now, 'LIMIT', 0, 64)) do
+    release(rkey, ids, id)
+  end
+  if redis.call('ZCARD', ids) == 0 and redis.call('EXISTS', rkey) == 1 then
+    redis.call('HSET', rkey, 'tokens', 0, 'cost', '0')
+  end
+end
+"#
+    };
+}
+
 /// Combined admission check: cumulative term budget gate + token-bucket
 /// reserve, in one round trip.
 ///
@@ -29,26 +65,25 @@ end
 /// reconciliation happens — never runs for rejected requests).
 ///
 /// The gate counts both committed usage (term-usage hash `tokens`/`cost`) and
-/// in-flight reservations (term-reserved hash `tokens`/`cost`), rejecting when
-/// `committed + reserved >= cap`. An admitted request adds its estimate to the
-/// reserved hash in the same script, so N concurrent requests at cap-1 cannot
-/// all pass. The reservation is only made when the
-/// bucket also admits, since rejected requests are never settled.
+/// in-flight reservations (the term-reserved totals, see
+/// `term_reservations!`), rejecting when `committed + reserved >= cap`. An
+/// admitted request adds its estimate as a reservation of its own in the same
+/// script, so N concurrent requests at cap-1 cannot all pass. The
+/// reservation is only made when the bucket also admits, since rejected
+/// requests are never settled.
 ///
-/// Why reservations live in their own short-lived key: a request that is
+/// Why reservations live in their own short-lived keys: a request that is
 /// admitted but never settled (crash, SIGKILL, missed release) would otherwise
 /// hold its reservation for the life of a lifetime/term period and eventually
-/// block the scope. The reserved hash gets a 10-minute TTL when it is created
-/// and is never re-armed (refreshing on every reserve would keep a leak alive
-/// forever in a scope that is never idle), so every leak is bounded to ~10
-/// minutes in all scopes. The cost: when the key expires, all in-flight
-/// reservations vanish at once and the next reserve starts a fresh key, so
-/// over-admission is briefly possible (bounded by concurrency x estimate).
+/// block the scope. Each reservation instead expires 10 minutes after it was
+/// made, on its own: the others in flight keep holding. Both keys' TTL is set
+/// to the newest reservation's expiry, so they go away once all have.
 /// Commits at settle time are always exact.
 ///
 /// KEYS[1] = bucket key
 /// KEYS[2] = term-usage key (committed usage; `period`, `tokens`, `cost`)
-/// KEYS[3] = term-reserved key (in-flight; `period`, `tokens`, `cost`)
+/// KEYS[3] = term-reserved key (in-flight totals and amounts)
+/// KEYS[4] = term-reserved expiries (sorted set of reservation ids)
 /// ARGV[1] = capacity (burst ceiling, tokens)
 /// ARGV[2] = refill_per_ms
 /// ARGV[3] = requested tokens, taken from the per-minute bucket
@@ -58,6 +93,7 @@ end
 /// ARGV[7] = term cost cap in USD ('' = uncapped)
 /// ARGV[8] = estimated cost in USD to reserve
 /// ARGV[9] = tokens to reserve against the term cap (absent: ARGV[3])
+/// ARGV[10] = reservation id, released by `TERM_RECONCILE`
 ///
 /// An estimate larger than the whole bucket can never fit, so it is admitted
 /// when the bucket is full and runs into the bounded debt (floor `-capacity`)
@@ -70,10 +106,12 @@ end
 /// committed usage observed by the gate.
 pub const RESERVE_WITH_TERM: &str = concat!(
     redis_clock!(),
+    term_reservations!(),
     r#"
 local bucket = KEYS[1]
 local term   = KEYS[2]
 local rkey   = KEYS[3]
+local ids    = KEYS[4]
 local cap    = tonumber(ARGV[1])
 local rate   = tonumber(ARGV[2])
 local req    = tonumber(ARGV[3])
@@ -82,6 +120,7 @@ local period = ARGV[5]
 -- what the request holds against the term cap while it runs: its estimate, or
 -- more for one that named no output cap (see `RedisStore::reserve_holding`)
 local hold = tonumber(ARGV[9]) or req
+local now = now_ms()
 
 local term_tokens = 0
 local term_cost   = '0'
@@ -97,16 +136,15 @@ if check_term then
   term_tokens = tonumber(t[1]) or 0
   term_cost   = t[2] or '0'
 
-  -- missing/expired reserved key reads as 0; a stale period is discarded
-  local r = redis.call('HMGET', rkey, 'period', 'tokens', 'cost')
-  local reserved_tokens = 0
-  local reserved_cost   = 0
-  if r[1] == period then
-    reserved_tokens = tonumber(r[2]) or 0
-    reserved_cost   = tonumber(r[3]) or 0
-  elseif r[1] then
-    redis.call('DEL', rkey)
+  -- reservations of a stale period are discarded, expired ones released
+  local rp = redis.call('HGET', rkey, 'period')
+  if rp and rp ~= period then
+    redis.call('DEL', rkey, ids)
   end
+  purge_reservations(rkey, ids, now)
+  local r = redis.call('HMGET', rkey, 'tokens', 'cost')
+  local reserved_tokens = tonumber(r[1]) or 0
+  local reserved_cost   = tonumber(r[2]) or 0
   local cap_tokens = ARGV[6]
   local cap_cost   = ARGV[7]
   -- spent: the budget is used up, and stays so until the period rolls
@@ -125,7 +163,6 @@ end
 local allowed   = 1
 local remaining = 0
 if cap > 0 then
-  local now     = now_ms()
   local data    = redis.call('HMGET', bucket, 'tokens', 'ts')
   local tokens  = tonumber(data[1])
   local ts      = tonumber(data[2])
@@ -152,12 +189,14 @@ if cap > 0 then
 end
 
 if allowed == 1 and check_term then
-  redis.call('HSET', rkey, 'period', period)
+  local id = ARGV[10]
+  redis.call('HSET', rkey, 'period', period, 't|' .. id, hold, 'c|' .. id, ARGV[8])
   redis.call('HINCRBY', rkey, 'tokens', hold)
   redis.call('HINCRBYFLOAT', rkey, 'cost', ARGV[8])
-  -- arm the TTL only on creation (PTTL -1); never refresh, see above.
-  -- Emulates PEXPIRE ... NX so Redis 6.x deployments keep working.
-  if redis.call('PTTL', rkey) < 0 then redis.call('PEXPIRE', rkey, 600000) end
+  redis.call('ZADD', ids, now + 600000, id)
+  -- every reservation expires on its own; the keys outlive the newest one
+  redis.call('PEXPIRE', rkey, 600000)
+  redis.call('PEXPIRE', ids, 600000)
 end
 
 return { allowed, remaining, term_tokens, term_cost }
@@ -242,51 +281,51 @@ return { tokens, cost }
 /// release its reservation and commit its actual usage, atomically.
 ///
 /// KEYS[1] = term-usage key (committed)
-/// KEYS[2] = term-reserved key (in-flight, see `RESERVE_WITH_TERM`)
+/// KEYS[2] = term-reserved key, KEYS[3] = term-reserved expiries (see
+///           `RESERVE_WITH_TERM`)
+/// KEYS[4] = once key (optional), as for `TERM_USAGE_ADD`
 /// ARGV[1] = period_key the reservation was made under
-/// KEYS[3] = once key (optional), as for `TERM_USAGE_ADD`
-/// ARGV[2] = estimated tokens (reservation to release)
-/// ARGV[3] = estimated cost USD (reservation to release)
-/// ARGV[4] = actual tokens
-/// ARGV[5] = actual cost USD
+/// ARGV[2] = reservation id
+/// ARGV[3] = actual tokens
+/// ARGV[4] = actual cost USD
 ///
-/// Reservations are floored at 0 so an over-release can never create
-/// headroom. The release is skipped when the reserved key has expired or
-/// belongs to another period (the reservation is already gone); the commit
-/// always happens. If the committed counters have since rolled to another
-/// period, the actual usage is counted against the current period (rolling
-/// back here would wipe the newer period's usage). The reserved key's TTL is
-/// never refreshed here (or anywhere after creation).
+/// Only the reservation made under ARGV[2] is released, so a settle that
+/// arrives after its reservation expired, or after the period rolled,
+/// releases nothing and leaves every other request's reservation as it is.
+/// The commit always happens, once per once key. If the committed counters
+/// have since rolled to another period, the actual usage is counted against
+/// the current period (rolling back here would wipe the newer period's
+/// usage).
 ///
 /// Returns `{tokens_after, cost_after_string}`.
-pub const TERM_RECONCILE: &str = r#"
+pub const TERM_RECONCILE: &str = concat!(
+    redis_clock!(),
+    term_reservations!(),
+    r#"
 local key    = KEYS[1]
 local rkey   = KEYS[2]
+local ids    = KEYS[3]
 local period = ARGV[1]
 
 -- a commit sent again after an answer that never came is applied once
-if KEYS[3] and not redis.call('SET', KEYS[3], '1', 'NX', 'PX', 300000) then
+if KEYS[4] and not redis.call('SET', KEYS[4], '1', 'NX', 'PX', 300000) then
   local t = redis.call('HMGET', key, 'tokens', 'cost')
   return { tonumber(t[1]) or 0, t[2] or '0' }
 end
 
-if redis.call('HGET', rkey, 'period') == period then
-  local rt = redis.call('HINCRBY', rkey, 'tokens', -tonumber(ARGV[2]))
-  if rt < 0 then redis.call('HSET', rkey, 'tokens', 0) end
-  local rc = tonumber(redis.call('HINCRBYFLOAT', rkey, 'cost', -tonumber(ARGV[3])))
-  -- snap float residue (e.g. 1e-17 after 0.1 + 0.2 - 0.3) to exactly zero
-  if rc < 1e-12 then redis.call('HSET', rkey, 'cost', '0') end
-end
+release(rkey, ids, ARGV[2])
+purge_reservations(rkey, ids, now_ms())
 
 if not redis.call('HGET', key, 'period') then
   redis.call('HSET', key, 'period', period)
 end
 
-local tokens = redis.call('HINCRBY', key, 'tokens', tonumber(ARGV[4]))
-local cost   = redis.call('HINCRBYFLOAT', key, 'cost', tonumber(ARGV[5]))
+local tokens = redis.call('HINCRBY', key, 'tokens', tonumber(ARGV[3]))
+local cost   = redis.call('HINCRBYFLOAT', key, 'cost', tonumber(ARGV[4]))
 redis.call('PERSIST', key)
 return { tokens, cost }
-"#;
+"#
+);
 
 // ---------------------------------------------------------------------------
 // Shared fairshare slots

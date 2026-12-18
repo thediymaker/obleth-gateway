@@ -86,6 +86,7 @@ async fn combined_reserve_gates_on_term_budget_first() {
         period_key: "l:0",
         budget_tokens: Some(500),
         budget_cost_usd: None,
+        reservation: Uuid::new_v4(),
     };
     let out = store
         .reserve_with_term(&tenant, capacity, tpm, 10, Some(gate), 0.0)
@@ -110,6 +111,7 @@ async fn combined_reserve_gates_on_term_budget_first() {
         period_key: "l:0",
         budget_tokens: Some(1_000_000),
         budget_cost_usd: Some(100.0),
+        reservation: Uuid::new_v4(),
     };
     let out = store
         .reserve_with_term(&tenant, capacity, tpm, 10, Some(gate), 0.0)
@@ -122,6 +124,7 @@ async fn combined_reserve_gates_on_term_budget_first() {
         period_key: "m:2026-06",
         budget_tokens: Some(500),
         budget_cost_usd: None,
+        reservation: Uuid::new_v4(),
     };
     let out = store
         .reserve_with_term(&Uuid::new_v4(), capacity, tpm, 10, Some(gate), 0.0)
@@ -154,6 +157,7 @@ async fn zero_capacity_means_no_per_minute_token_cap() {
         period_key: "l:0",
         budget_tokens: Some(500),
         budget_cost_usd: None,
+        reservation: Uuid::new_v4(),
     };
     let out = store
         .reserve_with_term(&tenant, 0, 0, 10, Some(gate), 0.0)
@@ -176,53 +180,89 @@ async fn reserved_field(store: &RedisStore, scope: &Uuid, field: &str) -> Option
         .unwrap()
 }
 
-/// Stand-in for the 10-minute TTL running out on a never-settled request.
+/// Stand-in for the 10-minute lifetime of every reservation in the scope
+/// running out on never-settled requests.
 async fn expire_reservations_now(store: &RedisStore, scope: &Uuid) {
     let mut conn = store.conn.clone();
-    let _: i64 = redis::cmd("PEXPIRE")
-        .arg(RedisStore::term_reserved_key(scope))
-        .arg(1)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let key = RedisStore::term_reserved_expiry_key(scope);
+    let ids: Vec<String> = conn.zrange(&key, 0, -1).await.unwrap();
+    for id in ids {
+        let _: i64 = conn.zadd(&key, id, 0).await.unwrap();
+    }
 }
 
 /// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
 #[tokio::test]
-async fn reservation_ttl_is_set_on_creation_and_never_refreshed() {
+async fn each_reservation_expires_on_its_own() {
     let Some(store) = test_store().await else {
         return;
     };
     let scope = Uuid::new_v4();
+    let (older, newer, third) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
     let rkey = RedisStore::term_reserved_key(&scope);
-    store
-        .reserve_with_term(&scope, 0, 0, 10, Some(token_gate("l:0", 100)), 0.0)
-        .await
-        .unwrap();
+    let expiry = RedisStore::term_reserved_expiry_key(&scope);
+    let reserve = |tokens, id| {
+        store.reserve_with_term(&scope, 0, 0, tokens, Some(held_gate("l:0", 100, id)), 0.0)
+    };
+    reserve(60, older).await.unwrap();
+    reserve(40, newer).await.unwrap();
     let mut conn = store.conn.clone();
-    let ttl: i64 = conn.pttl(&rkey).await.unwrap();
-    assert!(ttl > 590_000 && ttl <= 600_000, "PTTL={ttl}");
+    for key in [&rkey, &expiry] {
+        let ttl: i64 = conn.pttl(key).await.unwrap();
+        assert!(ttl > 590_000 && ttl <= 600_000, "PTTL={ttl}");
+    }
+    assert!(matches!(
+        reserve(1, third).await.unwrap(),
+        ReserveOutcome::TermHeld { .. }
+    ));
 
-    // Stand-in for ~5 minutes passing (t0 + delta) without sleeping.
-    let _: i64 = redis::cmd("PEXPIRE")
-        .arg(&rkey)
-        .arg(300_000)
-        .query_async(&mut conn)
+    // Only the older reservation's lifetime runs out: its 60 come free and
+    // the newer 40 still hold.
+    let _: i64 = conn
+        .zadd(&expiry, older.simple().to_string(), 0)
         .await
         .unwrap();
-    // A later reserve in the same (busy) scope must not re-arm the TTL,
-    // or a leaked reservation would never expire.
-    store
-        .reserve_with_term(&scope, 0, 0, 10, Some(token_gate("l:0", 100)), 0.0)
-        .await
-        .unwrap();
-    let ttl: i64 = conn.pttl(&rkey).await.unwrap();
-    assert!(ttl > 0 && ttl <= 300_000, "PTTL={ttl}");
+    assert!(matches!(
+        reserve(1, third).await.unwrap(),
+        ReserveOutcome::Reserved { .. }
+    ));
     assert_eq!(
         reserved_field(&store, &scope, "tokens").await.as_deref(),
-        Some("20")
+        Some("41")
     );
+
+    // Its late settle, sent twice, releases nothing and is counted once.
+    let commit = Uuid::new_v4();
+    for _ in 0..2 {
+        let committed = store
+            .term_reconcile_once(&scope, "l:0", &older, 25, 0.0, Some(&commit))
+            .await
+            .unwrap();
+        assert_eq!(committed, (25, 0.0));
+    }
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("41")
+    );
+    let mut held: Vec<String> = conn.zrange(&expiry, 0, -1).await.unwrap();
+    held.sort();
+    let mut expect = vec![newer.simple().to_string(), third.simple().to_string()];
+    expect.sort();
+    assert_eq!(held, expect);
+
+    // The others settle and nothing is held.
+    for (id, used) in [(newer, 40), (third, 1)] {
+        store
+            .term_reconcile(&scope, "l:0", &id, used, 0.0)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("0")
+    );
+    assert_eq!(store.term_usage_peek(&scope, "l:0").await.unwrap().0, 66);
+
     // Committed usage has no TTL at all, independent of reservations: it
     // is budget state, and a TTL would make it evictable under
     // volatile-lru.
@@ -382,19 +422,22 @@ async fn reconcile_after_reservation_expiry_still_commits_actual() {
         return;
     };
     let scope = Uuid::new_v4();
+    let id = Uuid::new_v4();
     store
-        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("l:0", 100)), 0.4)
+        .reserve_with_term(&scope, 0, 0, 40, Some(held_gate("l:0", 100, id)), 0.4)
         .await
         .unwrap();
     expire_reservations_now(&store, &scope).await;
 
     let committed = store
-        .term_reconcile(&scope, "l:0", 40, 0.4, 25, 0.3)
+        .term_reconcile(&scope, "l:0", &id, 25, 0.3)
         .await
         .unwrap();
     assert_eq!(committed, (25, 0.3));
-    // The release did not resurrect the expired key.
-    assert_eq!(reserved_field(&store, &scope, "tokens").await, None);
+    assert_eq!(
+        reserved_field(&store, &scope, "tokens").await.as_deref(),
+        Some("0")
+    );
 }
 
 /// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
@@ -420,10 +463,16 @@ async fn reservation_from_a_previous_period_is_discarded() {
 }
 
 fn token_gate(period_key: &str, cap: i64) -> TermGate<'_> {
+    held_gate(period_key, cap, Uuid::new_v4())
+}
+
+/// A token gate whose reservation the test settles by its id.
+fn held_gate(period_key: &str, cap: i64, reservation: Uuid) -> TermGate<'_> {
     TermGate {
         period_key,
         budget_tokens: Some(cap),
         budget_cost_usd: None,
+        reservation,
     }
 }
 
@@ -478,6 +527,7 @@ async fn term_reservation_counts_toward_the_cap() {
         period_key: "l:0",
         budget_tokens: None,
         budget_cost_usd: Some(1.0),
+        reservation: Uuid::new_v4(),
     };
     for expect_ok in [true, true, false] {
         let out = store
@@ -523,12 +573,13 @@ async fn term_reconcile_moves_reservation_to_committed() {
         return;
     };
     let scope = Uuid::new_v4();
+    let id = Uuid::new_v4();
     store
-        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("l:0", 100)), 0.4)
+        .reserve_with_term(&scope, 0, 0, 40, Some(held_gate("l:0", 100, id)), 0.4)
         .await
         .unwrap();
     let committed = store
-        .term_reconcile(&scope, "l:0", 40, 0.4, 25, 0.3)
+        .term_reconcile(&scope, "l:0", &id, 25, 0.3)
         .await
         .unwrap();
     assert_eq!(committed, (25, 0.3));
@@ -547,10 +598,10 @@ async fn term_reconcile_moves_reservation_to_committed() {
         .unwrap();
     assert_eq!(reserved_cost, 0.0);
 
-    // Releasing more than is reserved floors at zero instead of going
-    // negative (a negative reservation would inflate headroom).
+    // Settling a reservation that is no longer held releases nothing
+    // (releasing more would inflate headroom); the usage still counts.
     let (tokens, cost) = store
-        .term_reconcile(&scope, "l:0", 1_000, 5.0, 5, 0.05)
+        .term_reconcile(&scope, "l:0", &id, 5, 0.05)
         .await
         .unwrap();
     assert_eq!(tokens, 30);
@@ -577,8 +628,9 @@ async fn term_reconcile_after_period_roll_keeps_the_new_period() {
         return;
     };
     let scope = Uuid::new_v4();
+    let id = Uuid::new_v4();
     store
-        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("m:2026-08", 100)), 0.0)
+        .reserve_with_term(&scope, 0, 0, 40, Some(held_gate("m:2026-08", 100, id)), 0.0)
         .await
         .unwrap();
     // Another request rolls the counters to the next period and reserves.
@@ -590,7 +642,7 @@ async fn term_reconcile_after_period_roll_keeps_the_new_period() {
     // but it must neither wipe the new period nor release the new
     // period's reservation.
     let committed = store
-        .term_reconcile(&scope, "m:2026-08", 40, 0.0, 30, 0.0)
+        .term_reconcile(&scope, "m:2026-08", &id, 30, 0.0)
         .await
         .unwrap();
     assert_eq!(committed, (30, 0.0));
@@ -641,32 +693,34 @@ async fn a_held_budget_is_told_apart_from_a_spent_one() {
         return;
     };
     let scope = Uuid::new_v4();
-    let reserve =
-        |tokens| store.reserve_with_term(&scope, 0, 0, tokens, Some(token_gate("l:0", 100)), 0.0);
+    let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
+    let reserve = |tokens, id| {
+        store.reserve_with_term(&scope, 0, 0, tokens, Some(held_gate("l:0", 100, id)), 0.0)
+    };
     assert!(matches!(
-        reserve(100).await.unwrap(),
+        reserve(100, first).await.unwrap(),
         ReserveOutcome::Reserved { .. }
     ));
     assert!(matches!(
-        reserve(1).await.unwrap(),
+        reserve(1, Uuid::new_v4()).await.unwrap(),
         ReserveOutcome::TermHeld { .. }
     ));
     // The request in flight ends having used 30: 70 are free again.
     store
-        .term_reconcile(&scope, "l:0", 100, 0.0, 30, 0.0)
+        .term_reconcile(&scope, "l:0", &first, 30, 0.0)
         .await
         .unwrap();
     assert!(matches!(
-        reserve(70).await.unwrap(),
+        reserve(70, second).await.unwrap(),
         ReserveOutcome::Reserved { .. }
     ));
     // That one uses all 70: the budget is spent, whatever is in flight.
     store
-        .term_reconcile(&scope, "l:0", 70, 0.0, 70, 0.0)
+        .term_reconcile(&scope, "l:0", &second, 70, 0.0)
         .await
         .unwrap();
     assert_eq!(
-        reserve(1).await.unwrap(),
+        reserve(1, Uuid::new_v4()).await.unwrap(),
         ReserveOutcome::TermExhausted {
             used_tokens: 100,
             used_cost: 0.0
@@ -684,13 +738,14 @@ async fn a_hold_above_the_estimate_leaves_the_per_minute_bucket_alone() {
         return;
     };
     let scope = Uuid::new_v4();
+    let id = Uuid::new_v4();
     let reserve = || {
         store.reserve_holding(
             &scope,
             1_000,
             0,
             600,
-            Some(token_gate("l:0", 20_000)),
+            Some(held_gate("l:0", 20_000, id)),
             8_300,
             0.0,
         )
@@ -704,7 +759,7 @@ async fn a_hold_above_the_estimate_leaves_the_per_minute_bucket_alone() {
         Some("8300")
     );
     store
-        .term_reconcile(&scope, "l:0", 8_300, 0.0, 450, 0.0)
+        .term_reconcile(&scope, "l:0", &id, 450, 0.0)
         .await
         .unwrap();
     assert_eq!(
@@ -830,12 +885,13 @@ async fn a_commit_sent_again_is_applied_once() {
         return;
     };
     let scope = Uuid::new_v4();
+    let id = Uuid::new_v4();
     store
-        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("l:0", 100)), 0.4)
+        .reserve_with_term(&scope, 0, 0, 40, Some(held_gate("l:0", 100, id)), 0.4)
         .await
         .unwrap();
     let commit = Uuid::new_v4();
-    let send = || store.term_reconcile_once(&scope, "l:0", 40, 0.4, 30, 0.3, Some(&commit));
+    let send = || store.term_reconcile_once(&scope, "l:0", &id, 30, 0.3, Some(&commit));
     assert_eq!(send().await.unwrap(), (30, 0.3));
     // The same commit again: nothing is released or added a second time.
     assert_eq!(send().await.unwrap(), (30, 0.3));
@@ -910,12 +966,13 @@ async fn a_commit_that_failed_during_an_outage_lands_once_redis_is_back() {
         client,
     };
     let scope = Uuid::new_v4();
+    let id = Uuid::new_v4();
     store
-        .reserve_with_term(&scope, 0, 0, 40, Some(token_gate("l:0", 100)), 0.0)
+        .reserve_with_term(&scope, 0, 0, 40, Some(held_gate("l:0", 100, id)), 0.0)
         .await
         .unwrap();
     let commit = Uuid::new_v4();
-    let send = || store.term_reconcile_once(&scope, "l:0", 40, 0.0, 30, 0.0, Some(&commit));
+    let send = || store.term_reconcile_once(&scope, "l:0", &id, 30, 0.0, Some(&commit));
 
     relay.down();
     assert!(
