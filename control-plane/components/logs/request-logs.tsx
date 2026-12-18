@@ -21,6 +21,20 @@ import { useMounted } from "@/lib/use-mounted";
 const PAGE = 50;
 const LIVE_MS = 5_000;
 
+type Range = { since: number; until: number };
+
+/**
+ * Paging back: the list as it was shown when paging began, with the window it
+ * was read in, then each older page after it. Every page continues from the
+ * last row held here, so rows that arrive meanwhile can't push any out.
+ */
+interface History {
+  range: Range;
+  rows: UsageLogEntry[];
+  done: boolean;
+  failed: boolean;
+}
+
 function Chip({ active, children, onClear }: { active: boolean; children: React.ReactNode; onClear?: () => void }) {
   return (
     <span className={cn("inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px]", active ? "border-foreground text-foreground" : "border-border text-secondary-foreground")}>
@@ -174,7 +188,7 @@ export function RequestLogs({
   const [filters, setFilters] = useState<LogFilters>({ ...DEFAULT_LOG_FILTERS, ...initial, ...(initialRequestId ? { requestId: initialRequestId, includeInternal: true, window: "30d" as const } : {}) });
   const [live, setLive] = useState(!initialRequestId && initial?.window !== "custom");
   const [pinnedAt, setPinnedAt] = useState(() => Date.now());
-  const [older, setOlder] = useState<UsageLogEntry[]>([]);
+  const [history, setHistory] = useState<History | null>(null);
   const [loadingOlder, setLoadingOlder] = useState(false);
   // The open request is the row itself, not a place in the list: the list
   // moves on, and the panel stays open on a request that has left it.
@@ -195,7 +209,7 @@ export function RequestLogs({
 
   const patch = useCallback((p: Partial<LogFilters>) => {
     setFilters((f) => ({ ...f, ...p }));
-    setOlder([]);
+    setHistory(null);
     setPinnedAt(Date.now());
   }, []);
 
@@ -206,13 +220,16 @@ export function RequestLogs({
   // the page, and on a busy gateway off it. Closing the panel resumes.
   const head = useQuery({
     queryKey: ["request-logs", filters, rangeAt],
-    queryFn: () => getJson<UsageLogEntry[]>(`/api/live/usage/logs?${logParams(filters, windowRange(filters, rangeAt ?? Date.now()), { limit: PAGE })}`),
+    queryFn: async () => {
+      const range: Range = windowRange(filters, rangeAt ?? Date.now());
+      return { range, rows: await getJson<UsageLogEntry[]>(`/api/live/usage/logs?${logParams(filters, range, { limit: PAGE })}`) };
+    },
     refetchInterval: live && !open ? LIVE_MS : false,
     placeholderData: keepPreviousData,
   });
   // A link's request opens when its row arrives.
   useEffect(() => {
-    const row = linked.current && head.data?.find((r) => r.request_id === linked.current);
+    const row = linked.current && head.data?.rows.find((r) => r.request_id === linked.current);
     if (row) {
       linked.current = undefined;
       setOpen(row);
@@ -238,7 +255,8 @@ export function RequestLogs({
     const types = facets.data?.request_types.map((t) => t.value).filter(Boolean) ?? [];
     setSeenTypes((seen) => (types.every((t) => seen.includes(t)) ? seen : [...new Set([...seen, ...types])]));
   }, [facets.data]);
-  const top = head.data?.[0];
+  const rows = useMemo(() => history?.rows ?? head.data?.rows ?? [], [history, head.data]);
+  const top = rows[0];
   // Paused: count what has arrived since, without moving the list.
   const newer = useQuery({
     queryKey: ["request-logs-newer", filters, top?.ts_ms],
@@ -247,10 +265,6 @@ export function RequestLogs({
     refetchInterval: 15_000,
   });
 
-  const rows = useMemo(() => {
-    const seen = new Set<string>();
-    return [...(head.data ?? []), ...older].filter((r) => (seen.has(r.request_id) ? false : (seen.add(r.request_id), true)));
-  }, [head.data, older]);
   const range = windowRange(filters, rangeAt ?? now);
   const buckets = useMemo(
     () => fillHistogram(histogram.data?.buckets ?? [], { since: range.since, until: range.until }, histogram.data?.bucket_ms ?? bucketMs),
@@ -261,21 +275,32 @@ export function RequestLogs({
   // Every bucket from the gateway splits its failures by side, or none does.
   const split = histogram.data?.buckets.every((b) => b.platform_errors !== undefined) ?? true;
   const platformCount = split ? buckets.reduce((n, b) => n + (b.platform_errors ?? 0), 0) : 0;
-  const lastPage = older.length ? older.length % PAGE !== 0 : (head.data?.length ?? 0) < PAGE;
+  const lastPage = history ? history.done : (head.data?.rows.length ?? 0) < PAGE;
+
+  // Live resumes from the newest rows, leaving history behind.
+  function resume() {
+    setLive(true);
+    setHistory(null);
+  }
 
   async function loadOlder() {
-    const last = rows[rows.length - 1];
-    if (!last) return;
-    // Paging back pauses the list and pins the window where it is now.
-    const at = live ? Date.now() : pinnedAt;
+    // The first page back pauses the list as shown and pins the window it was read in.
+    const from = history ?? (head.data && { ...head.data, done: false, failed: false });
+    const last = from?.rows[from.rows.length - 1];
+    if (!from || !last) return;
     if (live) {
       setLive(false);
-      setPinnedAt(at);
+      setPinnedAt(from.range.until);
     }
+    setHistory({ ...from, failed: false });
     setLoadingOlder(true);
+    // A reply that lands after the list has moved on is dropped.
+    const same = (h: History | null): h is History => h?.range === from.range;
     try {
-      const page = await getJson<UsageLogEntry[]>(`/api/live/usage/logs?${logParams(filters, windowRange(filters, at), { limit: PAGE, before_ms: last.ts_ms, before_request_id: last.request_id })}`);
-      setOlder((o) => [...o, ...page]);
+      const page = await getJson<UsageLogEntry[]>(`/api/live/usage/logs?${logParams(filters, from.range, { limit: PAGE, before_ms: last.ts_ms, before_request_id: last.request_id })}`);
+      setHistory((h) => (same(h) ? { ...h, rows: [...h.rows, ...page], done: page.length < PAGE } : h));
+    } catch {
+      setHistory((h) => (same(h) ? { ...h, failed: true } : h));
     } finally {
       setLoadingOlder(false);
     }
@@ -344,7 +369,7 @@ export function RequestLogs({
             variant="outline"
             size="sm"
             aria-pressed={live}
-            onClick={() => { setLive((l) => !l); setPinnedAt(Date.now()); if (!live) setOlder([]); }}
+            onClick={() => { if (live) { setLive(false); setPinnedAt(Date.now()); } else resume(); }}
             disabled={filters.window === "custom"}
             className={cn("h-9 gap-2", live && "border-foreground")}
           >
@@ -431,7 +456,7 @@ export function RequestLogs({
       <section aria-label="Requests" className="overflow-hidden rounded-xl border border-border bg-card">
         {!live && (newer.data?.length ?? 0) > 0 && (
           <div className="flex justify-center border-b border-border py-2">
-            <button type="button" onClick={() => { setLive(true); setOlder([]); }} className="inline-flex h-7 items-center rounded-full border border-border px-3 text-xs hover:border-muted-foreground">
+            <button type="button" onClick={resume} className="inline-flex h-7 items-center rounded-full border border-border px-3 text-xs hover:border-muted-foreground">
               ↑ {newer.data!.length >= 100 ? "100+" : newer.data!.length} newer · show
             </button>
           </div>
@@ -463,7 +488,10 @@ export function RequestLogs({
         {rows.length > 0 && (
           <div className="flex items-center justify-between border-t border-border px-[18px] py-3 text-[12.5px] text-muted-foreground">
             <span>{formatNumber(rows.length)} shown of {formatNumber(total)} {winLabel} · ◇ traced</span>
-            <Button type="button" variant="outline" size="sm" disabled={lastPage || loadingOlder} onClick={loadOlder}>{loadingOlder ? "Loading…" : lastPage ? "That's all" : "Load older"}</Button>
+            <span className="flex items-center gap-3">
+              {history?.failed && !loadingOlder && <span role="alert" className="text-foreground">Couldn&apos;t load older requests.</span>}
+              <Button type="button" variant="outline" size="sm" disabled={lastPage || loadingOlder} onClick={loadOlder}>{loadingOlder ? "Loading…" : lastPage ? "That's all" : history?.failed ? "Try again" : "Load older"}</Button>
+            </span>
           </div>
         )}
       </section>
