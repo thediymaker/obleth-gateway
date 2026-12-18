@@ -6,6 +6,8 @@ use async_trait::async_trait;
 use obleth_config::slurm as slurm_values;
 use obleth_config::ManagedModelSpec;
 use std::collections::HashMap;
+use std::num::NonZeroU16;
+use std::ops::RangeInclusive;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -589,8 +591,7 @@ pub const PORT_COMMENT_KEY: &str = "obleth-port=";
 /// Where a plain shell has no `scontrol` on its PATH (a site that adds Slurm's
 /// tools in the login profile), the update is tried again from a login shell.
 /// Inserted after the shebang line if one is present, otherwise prepended.
-fn inject_port_preamble(script: &str, port_base: i64, span: i64) -> String {
-    let span = span.max(1);
+fn inject_port_preamble(script: &str, ports: RangeInclusive<u16>) -> String {
     // Pure bash: a C-style range loop (no `seq`) and a /dev/tcp probe in a
     // subshell (no `timeout`) so the block survives minimal images that ship
     // neither coreutils tool. A successful connect means the port is already
@@ -604,8 +605,8 @@ fn inject_port_preamble(script: &str, port_base: i64, span: i64) -> String {
          export OBLETH_SERVING_PORT=${{OBLETH_SERVING_PORT:-{base}}}\n\
          __c=\"scontrol update JobId=${{SLURM_JOB_ID:-}} Comment={key}$OBLETH_SERVING_PORT\"\n\
          $__c >/dev/null 2>&1 || bash -lc \"$__c\" >/dev/null 2>&1 || true\n",
-        base = port_base,
-        last = port_base + span - 1,
+        base = ports.start(),
+        last = ports.end(),
         key = PORT_COMMENT_KEY,
     );
     if script.starts_with("#!") {
@@ -631,7 +632,7 @@ pub fn job_submit_from_spec(
     model_name: &str,
     name_prefix: &str,
     port_base: i64,
-    span: i64,
+    span: NonZeroU16,
 ) -> JobSubmit {
     let preamble = unix_line_endings(&spec.preamble);
     let launch_command = unix_line_endings(&spec.launch_command);
@@ -677,7 +678,7 @@ pub fn job_submit_from_spec(
     } else {
         format!("{DEFAULT_SHEBANG}\nset -euo pipefail\n{body}\n")
     };
-    let script = inject_port_preamble(&assembled, port_base, span);
+    let script = inject_port_preamble(&assembled, crate::domain::window_ports(port_base, span));
     JobSubmit {
         name: slurm_values::slurm_job_name(name_prefix, model_name),
         partition: spec.partition.trim().to_string(),
@@ -2008,6 +2009,10 @@ pub fn parse_associations(v: &serde_json::Value) -> (Vec<String>, Vec<String>) {
 mod tests {
     use super::*;
 
+    fn span(n: u16) -> NonZeroU16 {
+        NonZeroU16::new(n).unwrap()
+    }
+
     /// A slurmrestd that answers every request with `{}` after `delay`.
     async fn slow_slurmrestd(delay: Duration) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2080,7 +2085,7 @@ mod tests {
 
     #[test]
     fn submit_body_carries_hf_token_in_environment_only_when_set() {
-        let job = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, 8);
+        let job = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, span(8));
         let with = submit_body(&job, " hf_secret ");
         let env: Vec<&str> = with["job"]["environment"]
             .as_array()
@@ -2125,7 +2130,7 @@ mod tests {
                 .map(|v| v.as_str().unwrap().to_string())
                 .collect()
         };
-        let mut job = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, 8);
+        let mut job = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, span(8));
         // No key unless the job was given one.
         assert!(!environment(&job).iter().any(|e| e.contains("API_KEY")));
 
@@ -2155,7 +2160,7 @@ mod tests {
 
     #[test]
     fn submit_body_asks_for_one_task_per_node_on_multi_node_jobs() {
-        let single = job_submit_from_spec(&spec(), "m", "obleth-", 8000, 8);
+        let single = job_submit_from_spec(&spec(), "m", "obleth-", 8000, span(8));
         let body = submit_body(&single, "");
         assert_eq!(body["job"]["nodes"], "1");
         assert_eq!(body["job"]["tasks"], 1);
@@ -2163,7 +2168,7 @@ mod tests {
 
         let mut s = spec();
         s.nodes = 4;
-        let multi = job_submit_from_spec(&s, "m", "obleth-", 8000, 8);
+        let multi = job_submit_from_spec(&s, "m", "obleth-", 8000, span(8));
         let body = submit_body(&multi, "");
         assert_eq!(body["job"]["nodes"], "4");
         assert_eq!(body["job"]["tasks"], 4);
@@ -2172,7 +2177,7 @@ mod tests {
 
     #[test]
     fn builder_is_generic_and_tags_name() {
-        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, span(8));
         assert_eq!(j.name, "obleth-nemotron");
         assert_eq!(j.partition, "gpu-preempt");
         assert!(j.script.contains(
@@ -2211,7 +2216,7 @@ mod tests {
     fn preamble_injected_before_apptainer_when_set() {
         let mut s = spec();
         s.preamble = "module load apptainer/1.3.4".into();
-        let j = job_submit_from_spec(&s, "nemotron", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "nemotron", "obleth-", 8000, span(8));
         let lines: Vec<&str> = j.script.lines().collect();
         let apptainer_idx = lines
             .iter()
@@ -2229,7 +2234,7 @@ mod tests {
 
     #[test]
     fn empty_preamble_produces_no_extra_line() {
-        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8000, span(8));
         assert!(
             !j.script.contains("module load"),
             "no preamble lines when preamble is empty"
@@ -2243,7 +2248,7 @@ mod tests {
     fn image_with_shell_metacharacters_is_quoted() {
         let mut s = spec();
         s.image = "weird'$(rm -rf /); image.sif".into();
-        let j = job_submit_from_spec(&s, "nemotron", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "nemotron", "obleth-", 8000, span(8));
         assert!(j.script.contains(
             "${OBLETH_CONTAINER_RUN:-apptainer exec --nv} 'weird'\\''$(rm -rf /); image.sif'"
         ));
@@ -2255,7 +2260,7 @@ mod tests {
         s.image = "  ".into();
         s.preamble = "module load cuda".into();
         s.launch_command = "llama-server -m model.gguf --port 8000".into();
-        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, span(8));
         assert!(
             !j.script.contains("apptainer"),
             "no container wrap when image is blank"
@@ -2269,7 +2274,7 @@ mod tests {
         let mut s = spec();
         s.cpus_per_task = Some(72);
         s.mem = Some("560G".into());
-        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, span(8));
         assert_eq!(j.cpus_per_task, Some(72));
         assert_eq!(j.mem_mb, Some(560 * 1024));
     }
@@ -2278,7 +2283,7 @@ mod tests {
     fn zero_cpus_is_treated_as_unset() {
         let mut s = spec();
         s.cpus_per_task = Some(0);
-        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, span(8));
         assert_eq!(j.cpus_per_task, None);
     }
 
@@ -2302,10 +2307,10 @@ mod tests {
     fn mem_zero_asks_slurm_for_the_whole_node() {
         let mut s = spec();
         s.mem = Some("0".into());
-        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, 1);
+        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, span(1));
         assert_eq!(submit_body(&j, "")["job"]["memory_per_node"]["number"], 0);
         s.mem = None;
-        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, 1);
+        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, span(1));
         assert!(submit_body(&j, "")["job"].get("memory_per_node").is_none());
     }
 
@@ -2354,7 +2359,7 @@ mod tests {
     fn windows_line_endings_are_submitted_as_unix_ones() {
         let mut s = spec();
         s.script_body = "#!/bin/bash -l\r\nset -euo pipefail\r\nvllm serve m --port \"$OBLETH_SERVING_PORT\"\r\n".into();
-        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, 1);
+        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, span(1));
         assert!(!j.script.contains('\r'), "no carriage returns reach bash");
         assert!(j.script.starts_with("#!/bin/bash -l\n# obleth: bind"));
         assert!(j.script.contains("\nset -euo pipefail\n"));
@@ -2362,7 +2367,7 @@ mod tests {
         let mut s = spec();
         s.preamble = "module load cuda\r\nmodule load apptainer".into();
         s.launch_command = "llama-server --port 8000\r\n".into();
-        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, 1);
+        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, span(1));
         assert!(!j.script.contains('\r'));
     }
 
@@ -2370,7 +2375,7 @@ mod tests {
     fn script_body_with_shebang_gets_preamble_injected() {
         let mut s = spec();
         s.script_body = "#!/bin/bash\nset -e\nllama-server --port 8000\n".into();
-        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, span(8));
         // Port preamble is injected after the shebang; script_body wins over legacy assembly.
         assert!(
             j.script.starts_with("#!/bin/bash\n"),
@@ -2391,7 +2396,7 @@ mod tests {
     fn script_body_without_shebang_gets_wrapped_and_preamble_injected() {
         let mut s = spec();
         s.script_body = "llama-server --port 8000".into();
-        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, 8);
+        let j = job_submit_from_spec(&s, "glm", "obleth-", 8000, span(8));
         assert!(j.script.starts_with("#!/bin/bash -l\n"), "shebang added");
         assert!(
             j.script.contains("OBLETH_SERVING_PORT"),
@@ -2402,7 +2407,7 @@ mod tests {
 
     #[test]
     fn port_preamble_uses_correct_window() {
-        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8016, 8);
+        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8016, span(8));
         assert!(
             j.script.contains("__p=8016; __p<=8023"),
             "window base and last computed correctly"
@@ -2411,6 +2416,12 @@ mod tests {
             j.script.contains("OBLETH_SERVING_PORT:-8016"),
             "fallback to window base"
         );
+        // A one-port window binds that port; one at the top of the range
+        // stops at the last port, as the health probe does.
+        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 8016, span(1));
+        assert!(j.script.contains("__p=8016; __p<=8016"));
+        let j = job_submit_from_spec(&spec(), "nemotron", "obleth-", 65_532, span(8));
+        assert!(j.script.contains("__p=65532; __p<=65535"));
     }
 
     #[test]
@@ -2906,7 +2917,7 @@ mod tests {
         s.partition = String::new();
         s.gres = "gpu:a100:1, shard:2".into();
         s.time_limit = Some("UNLIMITED".into());
-        let j = job_submit_from_spec(&s, "org/Model 7B", "obleth-", 8000, 4);
+        let j = job_submit_from_spec(&s, "org/Model 7B", "obleth-", 8000, span(4));
         assert_eq!(j.name, "obleth-org-Model-7B");
         let b = submit_body(&j, "");
         assert!(b.get("script").is_none(), "script goes in job.script");
@@ -2926,7 +2937,7 @@ mod tests {
 
         s.log_output_dir = "/shared/logs/".into();
         s.time_limit = Some("1-00:00:00".into());
-        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, 4);
+        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, span(4));
         let job = &submit_body(&j, "")["job"];
         assert_eq!(job["current_working_directory"], "/shared/logs");
         assert_eq!(job["standard_output"], "/shared/logs/obleth-m-%j.out");
@@ -2937,7 +2948,7 @@ mod tests {
 
     #[test]
     fn port_block_reports_the_port_in_the_job_comment() {
-        let j = job_submit_from_spec(&spec(), "m", "obleth-", 8000, 4);
+        let j = job_submit_from_spec(&spec(), "m", "obleth-", 8000, span(4));
         assert!(j.script.contains(
             "__c=\"scontrol update JobId=${SLURM_JOB_ID:-} Comment=obleth-port=$OBLETH_SERVING_PORT\"\n"
         ));
@@ -2951,7 +2962,7 @@ mod tests {
     fn shebang_after_blank_lines_or_a_bom_is_kept() {
         let mut s = spec();
         s.script_body = "\u{feff}\n\n#!/bin/zsh\necho hi\n".into();
-        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, 1);
+        let j = job_submit_from_spec(&s, "m", "obleth-", 8000, span(1));
         assert!(j.script.starts_with("#!/bin/zsh\n"), "{}", j.script);
         assert!(!j.script.contains("#!/bin/bash"));
     }

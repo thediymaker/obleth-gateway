@@ -113,7 +113,7 @@ The dashboard shows them on the Slurm connection, and the gateway raises
 | `OBLETH_PROVISIONER_WARMUP_TIMEOUT_SECS` | optional | `600` | budget for the post-promotion warm-up request; `0` turns warm-up off |
 | `OBLETH_PROVISIONER_LOST_RETENTION_SECS` | optional | `900` | how long `lost` replica rows are kept after they end |
 | `OBLETH_PROVISIONER_RESTART_AFTER_FAILURES` | optional | `20` | net failing probes before a serving replica is replaced (about 5 minutes at the default interval); `0` turns self-heal off |
-| `OBLETH_PORT_SPAN` | optional | `8` | width of each replica's port window |
+| `OBLETH_PORT_SPAN` | optional | `8` | width of each replica's port window, 1 to 65535 ports |
 | `OBLETH_PROVISIONER_LOOKUP_CONCURRENCY` | optional | `8` | Slurm job lookups a tick runs at once; lower it to spare a busy slurmrestd |
 | `OBLETH_PROVISIONER_JOB_PREFIX` | optional | `obleth-` | job-name prefix of this gateway's jobs |
 
