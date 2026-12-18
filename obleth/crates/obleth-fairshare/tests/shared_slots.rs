@@ -514,3 +514,38 @@ async fn scaling_out_resyncs_before_sharing() {
         .unwrap()
         .expect("admitted");
 }
+
+/// A gateway that has stopped using a model still learns how full the others
+/// have made it, and that they have emptied it again: the load it publishes
+/// follows the cluster's count without a request of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_with_nothing_in_a_pool_still_follows_its_cluster_count() {
+    let cluster = InMemoryCluster::new();
+    let gws = gateways(&cluster, 2, 4096, config());
+    for fs in &gws {
+        wait_for_mode(fs, SlotMode::Shared).await;
+    }
+    // The first gateway uses the model once, and is left knowing it empty.
+    drop(admit_now(&gws[0], req(4)).await);
+    wait_until("the first gateway's request is released", || {
+        cluster.pool_in_flight(&pool_id()) == 0 && !gws[0].model_load().contains_key(MODEL)
+    })
+    .await;
+
+    // The second fills it.
+    let mut permits = Vec::new();
+    for _ in 0..4 {
+        permits.push(admit_now(&gws[1], req(4)).await);
+    }
+    wait_until("the first gateway sees the model full", || {
+        gws[0].model_load().get(MODEL) == Some(&4)
+    })
+    .await;
+
+    // And empties it.
+    permits.clear();
+    wait_until("the first gateway sees the model empty", || {
+        !gws[0].model_load().contains_key(MODEL)
+    })
+    .await;
+}

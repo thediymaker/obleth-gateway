@@ -66,6 +66,10 @@ pub(crate) enum Ctl {
     ViewPublished {
         result: Result<(), SlotError>,
     },
+    CountsRead {
+        pools: Vec<PoolKey>,
+        result: Result<(usize, Vec<usize>), SlotError>,
+    },
 }
 
 /// This replica's view, with what a merge needs to know about it.
@@ -112,6 +116,8 @@ pub(crate) struct SharedCtl {
     publishing_view: bool,
     /// The last view publish failed; logged once until one works.
     view_failing: bool,
+    /// A read of quiet pools' cluster counts is outstanding.
+    reading_counts: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -569,6 +575,7 @@ impl Scheduler {
                     next_view: Instant::now(),
                     publishing_view: false,
                     view_failing: false,
+                    reading_counts: false,
                 });
                 self.apply_mode();
                 self.maybe_start_reconcile();
@@ -616,6 +623,7 @@ impl Scheduler {
                 self.publish_stats();
             }
             Ctl::ViewPublished { result } => self.view_published(result),
+            Ctl::CountsRead { pools, result } => self.counts_read(pools, result),
         }
     }
 
@@ -812,8 +820,62 @@ impl Scheduler {
         self.dispatch_all();
         if view_due {
             self.publish_view();
+            self.read_quiet_counts();
         }
         self.publish_stats();
+    }
+
+    /// Read the cluster's count again for the pools this replica has nothing
+    /// in. A pool's count comes back with each of this replica's own claims
+    /// and releases there; once it stops using a pool, the last count it saw
+    /// would stand however the other gateways' requests came and went, and
+    /// the load and wait published from it with it. Off the request path,
+    /// with the view; a read that fails is made again at the next one.
+    fn read_quiet_counts(&mut self) {
+        if self.mode != SlotMode::Shared {
+            return;
+        }
+        let pools: Vec<PoolKey> = self
+            .pools
+            .iter()
+            .filter(|(_, p)| p.cluster_in_flight.is_some() && p.quiet())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let Some(s) = self.shared.as_mut() else {
+            return;
+        };
+        if pools.is_empty() || s.reading_counts {
+            return;
+        }
+        s.reading_counts = true;
+        let fut = s
+            .backend
+            .totals(pools.iter().map(PoolKey::slot_id).collect());
+        spawn_op(&self.ctl_tx, s.config.op_timeout, fut, move |result| {
+            Ctl::CountsRead { pools, result }
+        });
+    }
+
+    fn counts_read(&mut self, pools: Vec<PoolKey>, result: Result<(usize, Vec<usize>), SlotError>) {
+        if let Some(s) = self.shared.as_mut() {
+            s.reading_counts = false;
+        }
+        let Ok((_, counts)) = result else {
+            return;
+        };
+        if self.mode != SlotMode::Shared {
+            return;
+        }
+        for (key, count) in pools.into_iter().zip(counts) {
+            // A pool this replica has used since has a count of its own.
+            let Some(pool) = self.pools.get_mut(&key).filter(|p| p.quiet()) else {
+                continue;
+            };
+            if pool.cluster_in_flight.is_some_and(|seen| seen != count) {
+                pool.cluster_in_flight = Some(count);
+                self.publish_model_load(&key);
+            }
+        }
     }
 
     /// Publish this replica's view for the cluster-wide dashboard. Off the

@@ -2270,6 +2270,13 @@ impl Pool {
         self.in_flight == 0 && self.slots == 0 && self.queued_total == 0
     }
 
+    /// Whether this replica has nothing here and nothing on its way: no
+    /// request, no waiter and no claim out. Its claims and releases are what
+    /// bring a pool's cluster count, so a quiet pool hears of none.
+    pub(crate) fn quiet(&self) -> bool {
+        self.is_idle() && self.pending.is_empty()
+    }
+
     /// Record whether the pool is in use, resetting its share history the
     /// first time it is found idle.
     pub(crate) fn settle_idle(&mut self) {
