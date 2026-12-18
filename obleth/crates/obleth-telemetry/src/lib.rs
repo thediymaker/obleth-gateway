@@ -26,17 +26,15 @@ const REPLAY_INTERVAL: Duration = Duration::from_secs(1);
 /// client has no connect timeout, and a blackholed host would otherwise hang
 /// boot (or the flusher) for the OS TCP timeout.
 const SCHEMA_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// `usage_meta` key recording that `usage_daily` has been seeded from history.
-const BACKFILL_MARKER: &str = "backfilled_v1";
-/// `usage_meta` key under which booting replicas elect one backfiller.
-const BACKFILL_CLAIM: &str = "backfill_claim_v1";
-/// `usage_meta` key recording that `usage_daily` rows written before it
-/// counted platform failures have been given their count.
-const PLATFORM_ERRORS_MARKER: &str = "platform_errors_v1";
-/// `usage_meta` key under which booting replicas elect who adds that count.
-const PLATFORM_ERRORS_CLAIM: &str = "platform_errors_claim_v1";
+/// `usage_meta` key recording that `usage_daily` has been reconciled with the
+/// raw ledger; `{ROLLUP_RECONCILED}_{YYYYMM}` records each month done.
+const ROLLUP_RECONCILED: &str = "rollup_reconciled_v1";
+/// `usage_meta` key under which replicas elect the one that reconciles.
+const ROLLUP_RECONCILE_CLAIM: &str = "rollup_reconcile_claim_v1";
 /// How long a claimant waits for concurrent claims to become visible.
-const BACKFILL_CLAIM_SETTLE: Duration = Duration::from_secs(2);
+const CLAIM_SETTLE: Duration = Duration::from_secs(2);
+/// A claim not renewed for this long belongs to a replica that stopped.
+const CLAIM_LEASE: Duration = Duration::from_secs(300);
 /// Upper bound on `TelemetrySink::shutdown` draining both flushers.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(20);
 /// A failing schema setup retries with backoff; cap how often that repeats
@@ -535,8 +533,9 @@ impl TelemetrySink {
 }
 
 /// Applies the schema in the background, retrying with backoff until it
-/// succeeds, then sets `ready`. Setup is never cut short: it may run a long
-/// backfill, and nothing waits on it.
+/// succeeds, then sets `ready` and reconciles the daily rollup. Setup is
+/// never cut short: its one-time seeds can take a while, and nothing waits
+/// on it.
 struct SchemaSetup {
     client: Client,
     database: String,
@@ -561,11 +560,27 @@ impl SchemaSetup {
         }
     }
 
+    /// Apply the schema, then reconcile the daily rollup with the raw
+    /// ledger. Rows are inserted directly as soon as the schema is applied;
+    /// the reconcile only fills in history.
     async fn run(mut self) {
         let mut backoff = Backoff::default();
         while !self.attempt().await {
             backoff.fail();
             tokio::time::sleep_until(backoff.next).await;
+        }
+        let mut backoff = Backoff::default();
+        loop {
+            match reconcile_rollup(&self.client, &self.database).await {
+                Ok(true) => return,
+                // Another replica is reconciling; see whether it finished.
+                Ok(false) => tokio::time::sleep(CLAIM_LEASE).await,
+                Err(e) => {
+                    tracing::warn!(error = %e, "usage_daily reconcile failed; retrying");
+                    backoff.fail();
+                    tokio::time::sleep_until(backoff.next).await;
+                }
+            }
         }
     }
 
@@ -1087,9 +1102,9 @@ fn is_valid_identifier(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Probe reachability under a timeout, then run the (untimed) schema setup:
-/// cancelling it midway could interrupt the one-time rollup backfill, and it
-/// runs in the background (see [`SchemaSetup`]), so nothing waits on it.
+/// Probe reachability under a timeout, then run the schema setup, untimed:
+/// its one-time seeds can take a while, and it runs in the background (see
+/// [`SchemaSetup`]), so nothing waits on it.
 async fn apply_schema(client: &Client, database: &str) -> Result<(), TelemetryError> {
     tokio::time::timeout(SCHEMA_PROBE_TIMEOUT, client.query("SELECT 1").execute())
         .await
@@ -1304,9 +1319,9 @@ fn usage_alter(database: &str, ip_ttl: &str) -> String {
 /// `usage` rows are pruned on a retention window (default 180 days) to bound
 /// storage, but the aggregates here are kept forever: one row per
 /// `day x tenant x key x model`. A ClickHouse materialized view keeps the
-/// rollup current as new requests land, and a one-time guarded backfill seeds
-/// it from any history that predates the view. `SummingMergeTree` collapses
-/// rows sharing the sort key on merge, so summed columns stay correct.
+/// rollup current as new requests land, and [`reconcile_rollup`] fills in the
+/// history the view did not see. `SummingMergeTree` collapses rows sharing
+/// the sort key on merge, so summed columns stay correct.
 async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), TelemetryError> {
     let table_ddl = format!(
         "CREATE TABLE IF NOT EXISTS {database}.usage_daily (
@@ -1347,8 +1362,6 @@ async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), Tele
         "energy_wh_sum Float64 DEFAULT 0",
         "energy_cost_usd_sum Float64 DEFAULT 0",
         "co2_g_sum Float64 DEFAULT 0",
-        // Added after the others, in this order, so the columns stay in
-        // step with the positional backfill below.
         "platform_error_requests UInt64 DEFAULT 0",
         "ttft_requests UInt64 DEFAULT 0",
     ] {
@@ -1369,101 +1382,13 @@ async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), Tele
         .execute()
         .await?;
 
-    // The aggregation projection shared by the materialized view and the
-    // backfill, so both compute identical columns from the raw ledger.
-    // `total_ms_sum` is accumulated over successful (2xx/3xx) requests only,
-    // so timeouts and upstream errors don't distort the average total time
-    // reported per day; the read side divides it by `success_requests`.
-    // `ttft_ms_sum` and `ttft_requests` cover the requests every first-token
-    // figure averages over (`TTFT_OK_SQL`), and the read divides one by the
-    // other, so the daily average matches the raw reads. `platform_error_requests`
-    // counts the failures that were the platform's, not the caller's (see
-    // `obleth_config::failure`).
-    let rollup_select = format!(
-        "
-        toDate(ts) AS day,
-        tenant_id,
-        key_id,
-        model,
-        count() AS requests,
-        countIf(status_code >= 200 AND status_code < 400) AS success_requests,
-        countIf(status_code >= 400) AS error_requests,
-        sum(input_tokens) AS input_tokens,
-        sum(output_tokens) AS output_tokens,
-        sum(estimated_tokens) AS estimated_tokens,
-        countIf(cache_status = 'hit') AS cache_hits,
-        countIf(cache_status = 'miss') AS cache_misses,
-        sumIf(ttft_ms, {ttft_ok}) AS ttft_ms_sum,
-        sumIf(total_ms, status_code >= 200 AND status_code < 400) AS total_ms_sum,
-        sum(cost_usd) AS cost_usd_sum,
-        sum(energy_wh) AS energy_wh_sum,
-        sum(energy_cost_usd) AS energy_cost_usd_sum,
-        sum(co2_g) AS co2_g_sum,
-        countIf({class} IN {platform}) AS platform_error_requests,
-        countIf({ttft_ok}) AS ttft_requests",
-        class = obleth_config::EFFECTIVE_CLASS_SQL,
-        platform = obleth_config::PLATFORM_CLASSES_SQL,
-        ttft_ok = obleth_config::TTFT_OK_SQL,
-    );
-
-    // Benchmark traffic (synthetic tenants) never enters the permanent rollup:
-    // usage_daily has no request_type dimension and an immutable sort key, so
-    // it cannot be filtered at read time. Health probes DO roll up — their
-    // tokens are deliberately accounted under the nil tenant (model_health.rs).
-    let bench = obleth_config::BENCHMARK_REQUEST_TYPE;
-
-    // One-time backfill BEFORE the view exists, and only when the rollup is
-    // empty, so restarts never double-count (SummingMergeTree would otherwise
-    // re-add existing history) and the view below cannot also capture the same
-    // historical rows. A failed count is an error, never "empty".
-    if meta_count(client, database, BACKFILL_MARKER).await? == 0 {
-        let rolled_up = client
-            .query(&format!("SELECT count() FROM {database}.usage_daily"))
-            .fetch_one::<u64>()
-            .await?;
-        let history = client
-            .query(&format!(
-                "SELECT count() FROM {database}.usage WHERE request_type != ?"
-            ))
-            .bind(bench)
-            .fetch_one::<u64>()
-            .await?;
-        if rolled_up > 0 || history == 0 {
-            meta_put(client, database, BACKFILL_MARKER, "1").await?;
-        } else if won_backfill_claim(client, database).await? {
-            let backfill = format!(
-                "INSERT INTO {database}.usage_daily
-                 SELECT {rollup_select}
-                 FROM {database}.usage
-                 WHERE request_type != '{bench}'
-                 GROUP BY day, tenant_id, key_id, model"
-            );
-            // Content-hash dedup must not drop backfill blocks: the marker and
-            // claim above are what prevent a double backfill.
-            match client
-                .query(&backfill)
-                .with_option("insert_deduplicate", "0")
-                .execute()
-                .await
-            {
-                Ok(()) => {
-                    meta_put(client, database, BACKFILL_MARKER, "1").await?;
-                    // The backfill already counted them.
-                    meta_put(client, database, PLATFORM_ERRORS_MARKER, "1").await?;
-                }
-                Err(e) => tracing::warn!(
-                    error = %e,
-                    "usage_daily backfill failed; rollup will fill going forward"
-                ),
-            }
-        }
-    }
-
     let mv_select = format!(
-        "SELECT {rollup_select}
+        "SELECT {}
          FROM {database}.usage
-         WHERE request_type != '{bench}'
-         GROUP BY day, tenant_id, key_id, model"
+         WHERE request_type != '{}'
+         GROUP BY day, tenant_id, key_id, model",
+        rollup_select(),
+        obleth_config::BENCHMARK_REQUEST_TYPE,
     );
     // Recreate only when the stored definition differs (e.g. the success-only
     // latency sums). Every drop opens a window in which rows written by other
@@ -1488,61 +1413,178 @@ async fn ensure_daily_rollup(client: &Client, database: &str) -> Result<(), Tele
             .execute()
             .await?;
     }
-    count_earlier_platform_errors(client, database).await?;
     Ok(())
 }
 
-/// Give rollup rows written before `platform_error_requests` existed their
-/// count, once per deployment.
-///
-/// The view counts every row inserted since it was created with the column,
-/// so the history is the raw ledger before that moment. `SummingMergeTree`
-/// adds rows that share a key, so the count goes in as rows of its own with
-/// every other column 0. Rows already pruned from the raw ledger stay at 0.
-/// A request finished just before the view was created but flushed just
-/// after is counted twice; a flush lasts seconds, and that is accepted.
-async fn count_earlier_platform_errors(
-    client: &Client,
-    database: &str,
-) -> Result<(), TelemetryError> {
-    if meta_count(client, database, PLATFORM_ERRORS_MARKER).await? > 0 {
-        return Ok(());
-    }
-    if !won_claim(client, database, PLATFORM_ERRORS_CLAIM).await? {
-        return Ok(());
-    }
-    let view_created_ms = client
-        .query(
-            "SELECT toUnixTimestamp(metadata_modification_time) * 1000 FROM system.tables
-             WHERE database = ? AND name = 'usage_daily_mv'",
-        )
-        .bind(database)
-        .fetch_one::<i64>()
-        .await?;
-    let insert = format!(
-        "INSERT INTO {database}.usage_daily (day, tenant_id, key_id, model, platform_error_requests)
-         SELECT toDate(ts) AS day, tenant_id, key_id, model,
-                countIf({class} IN {platform}) AS platform_error_requests
-         FROM {database}.usage
-         WHERE request_type != '{bench}' AND ts_ms < {view_created_ms}
-         GROUP BY day, tenant_id, key_id, model
-         HAVING platform_error_requests > 0",
+/// The `usage_daily` columns summed per (day, tenant, key, model), as counts.
+const ROLLUP_COUNTS: [&str; 12] = [
+    "requests",
+    "success_requests",
+    "error_requests",
+    "input_tokens",
+    "output_tokens",
+    "estimated_tokens",
+    "cache_hits",
+    "cache_misses",
+    "ttft_ms_sum",
+    "total_ms_sum",
+    "platform_error_requests",
+    "ttft_requests",
+];
+
+/// The `usage_daily` columns summed per (day, tenant, key, model), as floats.
+const ROLLUP_FLOATS: [&str; 4] = [
+    "cost_usd_sum",
+    "energy_wh_sum",
+    "energy_cost_usd_sum",
+    "co2_g_sum",
+];
+
+/// The aggregation projection shared by the materialized view and the
+/// reconcile, so both compute identical columns from the raw ledger.
+/// `total_ms_sum` is accumulated over successful (2xx/3xx) requests only, so
+/// timeouts and upstream errors don't distort the average total time reported
+/// per day; the read side divides it by `success_requests`. `ttft_ms_sum` and
+/// `ttft_requests` cover the requests every first-token figure averages over
+/// (`TTFT_OK_SQL`), and the read divides one by the other, so the daily
+/// average matches the raw reads. `platform_error_requests` counts the
+/// failures that were the platform's, not the caller's (see
+/// `obleth_config::failure`).
+fn rollup_select() -> String {
+    format!(
+        "
+        toDate(ts) AS day,
+        tenant_id,
+        key_id,
+        model,
+        count() AS requests,
+        countIf(status_code >= 200 AND status_code < 400) AS success_requests,
+        countIf(status_code >= 400) AS error_requests,
+        sum(input_tokens) AS input_tokens,
+        sum(output_tokens) AS output_tokens,
+        sum(estimated_tokens) AS estimated_tokens,
+        countIf(cache_status = 'hit') AS cache_hits,
+        countIf(cache_status = 'miss') AS cache_misses,
+        sumIf(ttft_ms, {ttft_ok}) AS ttft_ms_sum,
+        sumIf(total_ms, status_code >= 200 AND status_code < 400) AS total_ms_sum,
+        sum(cost_usd) AS cost_usd_sum,
+        sum(energy_wh) AS energy_wh_sum,
+        sum(energy_cost_usd) AS energy_cost_usd_sum,
+        sum(co2_g) AS co2_g_sum,
+        countIf({class} IN {platform}) AS platform_error_requests,
+        countIf({ttft_ok}) AS ttft_requests",
         class = obleth_config::EFFECTIVE_CLASS_SQL,
         platform = obleth_config::PLATFORM_CLASSES_SQL,
-        bench = obleth_config::BENCHMARK_REQUEST_TYPE,
-    );
-    match client
-        .query(&insert)
-        .with_option("insert_deduplicate", "0")
-        .execute()
-        .await
-    {
-        Ok(()) => meta_put(client, database, PLATFORM_ERRORS_MARKER, "1").await?,
-        Err(e) => tracing::warn!(
-            error = %e,
-            "usage_daily platform failure count for earlier days failed; it counts going forward"
-        ),
+        ttft_ok = obleth_config::TTFT_OK_SQL,
+    )
+}
+
+/// Bring `usage_daily` up to the raw ledger, once per deployment: true when
+/// done (now or before), false when another replica holds the claim.
+///
+/// The view only sees rows inserted after it was created, so history from
+/// before it (or from a window in which it was being recreated) is missing
+/// from the rollup. Each month is reconciled on its own and recorded done,
+/// so an interrupted run resumes where it stopped. A month is reconciled by
+/// adding, per (day, tenant, key, model), what the raw ledger counts beyond
+/// what the rollup already holds; running it again adds nothing, so neither
+/// a retry nor the view's own rows are ever counted twice. Groups the rollup
+/// holds more of than the raw ledger (days already pruned from it) are left
+/// alone. Benchmark traffic never enters the rollup (see the view).
+async fn reconcile_rollup(client: &Client, database: &str) -> Result<bool, TelemetryError> {
+    if meta_count(client, database, ROLLUP_RECONCILED).await? > 0 {
+        return Ok(true);
     }
+    let Some(claim) = won_claim(client, database, ROLLUP_RECONCILE_CLAIM).await? else {
+        return Ok(false);
+    };
+    let months = client
+        .query(&format!(
+            "SELECT DISTINCT toYYYYMM(ts) AS month FROM {database}.usage
+             WHERE request_type != ? ORDER BY month"
+        ))
+        .bind(obleth_config::BENCHMARK_REQUEST_TYPE)
+        .fetch_all::<u32>()
+        .await?;
+    for month in months {
+        let done = format!("{ROLLUP_RECONCILED}_{month}");
+        if meta_count(client, database, &done).await? > 0 {
+            continue;
+        }
+        reconcile_month(client, database, month).await?;
+        meta_put(client, database, &done, "1").await?;
+        // Renew the claim, so a long run keeps it.
+        meta_put(client, database, ROLLUP_RECONCILE_CLAIM, &claim).await?;
+        tracing::info!(month, "usage_daily reconciled with the raw ledger");
+    }
+    meta_put(client, database, ROLLUP_RECONCILED, "1").await?;
+    Ok(true)
+}
+
+/// Add to `usage_daily` what the raw ledger counts for `month` (YYYYMM)
+/// beyond what the rollup already holds. Counts are topped up column by
+/// column; the float sums move only with the request count, so rounding
+/// differences between two sums of the same rows add nothing. The insert
+/// carries a token per month, so a replica that computed the same difference
+/// at the same time (its claim lapsed) has its copy discarded. A row written
+/// in the instant between the two reads can still be counted twice.
+async fn reconcile_month(
+    client: &Client,
+    database: &str,
+    month: u32,
+) -> Result<(), TelemetryError> {
+    let columns = ROLLUP_COUNTS
+        .iter()
+        .chain(ROLLUP_FLOATS.iter())
+        .copied()
+        .collect::<Vec<_>>();
+    let added = ROLLUP_COUNTS
+        .iter()
+        .map(|c| format!("greatest(raw.{c}, rolled.{c}) - rolled.{c}"))
+        .chain(
+            ROLLUP_FLOATS
+                .iter()
+                .map(|c| format!("if(raw.requests > rolled.requests, raw.{c} - rolled.{c}, 0)")),
+        )
+        .collect::<Vec<_>>();
+    let missing = ROLLUP_COUNTS
+        .iter()
+        .map(|c| format!("raw.{c} > rolled.{c}"))
+        .collect::<Vec<_>>();
+    let rolled_sums = columns
+        .iter()
+        .map(|c| format!("sum({c}) AS {c}"))
+        .collect::<Vec<_>>();
+    let sql = format!(
+        "INSERT INTO {database}.usage_daily (day, tenant_id, key_id, model, {columns})
+         SELECT day, tenant_id, key_id, model, {added}
+         FROM (
+             SELECT {select} FROM {database}.usage
+             WHERE request_type != '{bench}' AND toYYYYMM(ts) = {month}
+             GROUP BY day, tenant_id, key_id, model
+         ) AS raw
+         LEFT JOIN (
+             SELECT day, tenant_id, key_id, model, {rolled_sums}
+             FROM {database}.usage_daily
+             WHERE toYYYYMM(day) = {month}
+             GROUP BY day, tenant_id, key_id, model
+         ) AS rolled USING (day, tenant_id, key_id, model)
+         WHERE {missing}",
+        columns = columns.join(", "),
+        added = added.join(", "),
+        select = rollup_select(),
+        bench = obleth_config::BENCHMARK_REQUEST_TYPE,
+        rolled_sums = rolled_sums.join(", "),
+        missing = missing.join(" OR "),
+    );
+    client
+        .query(&sql)
+        .with_option(
+            "insert_deduplication_token",
+            format!("{ROLLUP_RECONCILED}-{month}"),
+        )
+        .execute()
+        .await?;
     Ok(())
 }
 
@@ -1806,37 +1848,37 @@ async fn meta_put(
     Ok(())
 }
 
-/// ClickHouse has no compare-and-set, so replicas booting together elect the
-/// backfiller: each records a random claim, waits for concurrent claims to
-/// land, and only the smallest recent claim proceeds. Claims older than a few
-/// minutes belong to a replica that died before finishing and are ignored.
-///
-/// Trade-offs, accepted because the backfill runs once per deployment:
-/// - A claim from a replica that crashed less than 5 minutes ago can still
-///   win, so nobody backfills on this boot. The rollup then fills going
-///   forward only, which is the same loss as the old "backfill failed" path.
-/// - A replica whose claim becomes visible only after the settle window (a
-///   very slow insert) can also see itself as the smallest claim, so both
-///   backfill and history is counted twice. The window makes this unlikely,
-///   not impossible.
-async fn won_backfill_claim(client: &Client, database: &str) -> Result<bool, TelemetryError> {
-    won_claim(client, database, BACKFILL_CLAIM).await
-}
-
-/// The election [`won_backfill_claim`] describes, under any claim key.
-async fn won_claim(client: &Client, database: &str, key: &str) -> Result<bool, TelemetryError> {
-    let claim = Uuid::new_v4().to_string();
+/// ClickHouse has no compare-and-set, so replicas elect one to do a job:
+/// each records a claim stamped with the server's clock, waits for
+/// concurrent claims to land, and only the earliest live claim proceeds,
+/// returned so its holder can renew it. A claim made after another was
+/// already visible is later, so it loses even if the first claimant has long
+/// since decided it won. A claim not renewed within [`CLAIM_LEASE`] belongs
+/// to a replica that stopped, and is ignored.
+async fn won_claim(
+    client: &Client,
+    database: &str,
+    key: &str,
+) -> Result<Option<String>, TelemetryError> {
+    let now_ms = client
+        .query("SELECT toUnixTimestamp64Milli(now64(3))")
+        .fetch_one::<i64>()
+        .await?;
+    let claim = format!("{now_ms:020}-{}", Uuid::new_v4());
     meta_put(client, database, key, &claim).await?;
-    tokio::time::sleep(BACKFILL_CLAIM_SETTLE).await;
+    tokio::time::sleep(CLAIM_SETTLE).await;
     let winner = client
         .query(&format!(
-            "SELECT min(value) FROM {database}.usage_meta
-             WHERE key = ? AND updated_at > now64(3) - INTERVAL 5 MINUTE"
+            "SELECT min(value) FROM (
+                 SELECT value FROM {database}.usage_meta WHERE key = ?
+                 GROUP BY value HAVING max(updated_at) > now64(3) - toIntervalSecond(?)
+             )"
         ))
         .bind(key)
+        .bind(CLAIM_LEASE.as_secs())
         .fetch_one::<String>()
         .await?;
-    Ok(winner == claim)
+    Ok((winner == claim).then_some(claim))
 }
 
 #[cfg(test)]
@@ -3030,8 +3072,119 @@ mod clickhouse_tests {
         drop_database(&client, &database).await;
     }
 
+    /// (day, tenant, key, model) groups whose rollup differs from what the
+    /// raw ledger sums to.
+    async fn mismatched_groups(client: &Client, database: &str) -> u64 {
+        let sums = ROLLUP_COUNTS
+            .iter()
+            .chain(ROLLUP_FLOATS.iter())
+            .map(|c| format!("sum({c}) AS {c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let differs = ROLLUP_COUNTS
+            .iter()
+            .map(|c| format!("raw.{c} != rolled.{c}"))
+            .chain(
+                ROLLUP_FLOATS
+                    .iter()
+                    .map(|c| format!("abs(raw.{c} - rolled.{c}) > 1e-9")),
+            )
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let sql = format!(
+            "SELECT count() FROM (
+                 SELECT {select} FROM {database}.usage WHERE request_type != '{bench}'
+                 GROUP BY day, tenant_id, key_id, model
+             ) AS raw
+             FULL OUTER JOIN (
+                 SELECT day, tenant_id, key_id, model, {sums} FROM {database}.usage_daily
+                 GROUP BY day, tenant_id, key_id, model
+             ) AS rolled USING (day, tenant_id, key_id, model)
+             WHERE {differs}",
+            select = rollup_select(),
+            bench = obleth_config::BENCHMARK_REQUEST_TYPE,
+        );
+        scalar(client, &sql).await
+    }
+
+    /// History the rollup lacks is filled in from the raw ledger month by
+    /// month: after a run that stopped partway (one month done, another
+    /// half inserted), new traffic, and two more starts, every daily sum
+    /// matches the raw ledger.
     #[tokio::test]
-    async fn concurrent_boots_backfill_history_once() {
+    async fn the_rollup_is_reconciled_with_the_raw_ledger() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        ensure_schema(&client, &database).await.unwrap();
+        let flusher = flusher(&client, &database);
+        // The 10th of January, February and March 2025.
+        let months = [1_736_467_200_000i64, 1_739_145_600_000, 1_741_564_800_000];
+        let row = |id: u128, ts_ms: i64| {
+            let mut rec = record(id);
+            rec.ts_ms = ts_ms;
+            rec.key_id = Uuid::from_u128(id % 2);
+            rec.input_tokens = id as u32;
+            rec.cost_usd = 0.1 * id as f64;
+            if id.is_multiple_of(5) {
+                rec.status_code = 502;
+                rec.error_class = "upstream_error".into();
+            }
+            rec
+        };
+        // History written before the view existed.
+        client
+            .query(&format!("DROP VIEW {database}.usage_daily_mv"))
+            .execute()
+            .await
+            .unwrap();
+        let history: Vec<_> = (1..=30u128)
+            .map(|id| row(id, months[id as usize % 3] + id as i64 * 3_600_000))
+            .collect();
+        flusher.insert(&history).await.unwrap();
+        ensure_schema(&client, &database).await.unwrap();
+
+        // A run that stopped partway: January done, and February's insert
+        // cut short after one key's rows.
+        reconcile_month(&client, &database, 202501).await.unwrap();
+        meta_put(
+            &client,
+            &database,
+            &format!("{ROLLUP_RECONCILED}_202501"),
+            "1",
+        )
+        .await
+        .unwrap();
+        client
+            .query(&format!(
+                "INSERT INTO {database}.usage_daily
+                 SELECT {} FROM {database}.usage
+                 WHERE toYYYYMM(ts) = 202502 AND key_id = toUUID('{}')
+                 GROUP BY day, tenant_id, key_id, model",
+                rollup_select(),
+                Uuid::from_u128(1)
+            ))
+            .execute()
+            .await
+            .unwrap();
+        assert!(mismatched_groups(&client, &database).await > 0);
+
+        // New traffic reaches the rollup through the view.
+        flusher
+            .insert(&[row(101, months[1]), row(102, rec_now_ms())])
+            .await
+            .unwrap();
+        // Two starts.
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert_eq!(mismatched_groups(&client, &database).await, 0);
+        let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
+        assert_eq!(scalar(&client, &sum).await, 32);
+        drop_database(&client, &database).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_reconciles_count_history_once() {
         let Some((client, database)) = fixture() else {
             return;
         };
@@ -3041,30 +3194,59 @@ mod clickhouse_tests {
             .insert(&(1..=10).map(record).collect::<Vec<_>>())
             .await
             .unwrap();
-        // Recreate the pre-rollup state: history in `usage`, nothing rolled up.
-        for sql in [
-            format!("DROP VIEW {database}.usage_daily_mv"),
-            format!("TRUNCATE TABLE {database}.usage_daily"),
-            format!("TRUNCATE TABLE {database}.usage_meta"),
-        ] {
-            client.query(&sql).execute().await.unwrap();
-        }
-        let (a, b) = tokio::join!(
-            ensure_schema(&client, &database),
-            ensure_schema(&client, &database)
-        );
-        a.unwrap();
-        b.unwrap();
-        let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
-        assert_eq!(scalar(&client, &sum).await, 10);
-        // Later boots see the marker and never re-aggregate.
+        // History in `usage`, nothing rolled up.
         client
-            .query(&format!("DROP VIEW {database}.usage_daily_mv"))
+            .query(&format!("TRUNCATE TABLE {database}.usage_daily"))
             .execute()
             .await
             .unwrap();
-        ensure_schema(&client, &database).await.unwrap();
+        let (a, b) = tokio::join!(
+            reconcile_rollup(&client, &database),
+            reconcile_rollup(&client, &database)
+        );
+        // One reconciles; the other finds the claim taken.
+        assert_eq!(
+            [a.unwrap(), b.unwrap()]
+                .iter()
+                .filter(|done| **done)
+                .count(),
+            1
+        );
+        let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
         assert_eq!(scalar(&client, &sum).await, 10);
+        // Later starts see the marker; a reconcile run again anyway finds
+        // nothing missing.
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        client
+            .query(&format!(
+                "ALTER TABLE {database}.usage_meta DELETE WHERE startsWith(key, 'rollup_reconcile') \
+                 SETTINGS mutations_sync = 2"
+            ))
+            .execute()
+            .await
+            .unwrap();
+        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert_eq!(scalar(&client, &sum).await, 10);
+        drop_database(&client, &database).await;
+    }
+
+    /// Of claims made together exactly one wins, and a claim made after it
+    /// loses, even though the winner decided before the claim existed.
+    #[tokio::test]
+    async fn only_the_earliest_live_claim_wins() {
+        let Some((client, database)) = fixture() else {
+            return;
+        };
+        ensure_schema(&client, &database).await.unwrap();
+        let (a, b) = tokio::join!(
+            won_claim(&client, &database, "test_claim"),
+            won_claim(&client, &database, "test_claim")
+        );
+        assert_eq!([a.unwrap(), b.unwrap()].iter().flatten().count(), 1);
+        assert_eq!(
+            won_claim(&client, &database, "test_claim").await.unwrap(),
+            None
+        );
         drop_database(&client, &database).await;
     }
 
