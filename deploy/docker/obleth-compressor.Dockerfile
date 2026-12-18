@@ -6,9 +6,14 @@
 #                           ships one). Only needs huggingface_hub. Fast-ish.
 #   COMPRESSOR_SOURCE=export  export a token-classification model (e.g. LLMLingua-2)
 #                           to ONNX with torch. Heavier build.
+# MODEL_REVISION pins the model repo's commit, so every build of one obleth
+# commit (each architecture, an edge build and the release that reuses it)
+# bakes the same model. Set it with MODEL_ID: a commit, or a branch such as
+# main, which the build resolves to one commit.
 # e.g. LLMLingua-2:
 #   --build-arg COMPRESSOR_SOURCE=export \
-#   --build-arg MODEL_ID=microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank
+#   --build-arg MODEL_ID=microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank \
+#   --build-arg MODEL_REVISION=main
 FROM python:3.12-slim AS fetch
 WORKDIR /build
 # Refresh pip before installing: the base image ships an older pip with
@@ -16,6 +21,7 @@ WORKDIR /build
 RUN pip install --no-cache-dir --upgrade pip
 ARG COMPRESSOR_SOURCE=onnx
 ARG MODEL_ID=chopratejas/kompress-v2-base
+ARG MODEL_REVISION=e00cc5e60ff73b01674ef8fa6da6c5acf6d54181
 # For source=onnx: onnx/kompress-int8-wo.onnx halves memory (474 vs 934 MiB peak)
 # but scored 30% slower on 4 cores, so fp32 stays the default (compressor/README.md).
 ARG ONNX_FILE=onnx/kompress-fp32.onnx
@@ -30,7 +36,7 @@ RUN if [ "$COMPRESSOR_SOURCE" = "export" ]; then \
 RUN if [ "$COMPRESSOR_SOURCE" = "export" ]; then pip install --no-cache-dir onnxscript; fi
 COPY compressor/fetch_model.py ./
 RUN python fetch_model.py --source "$COMPRESSOR_SOURCE" --model-id "$MODEL_ID" \
-        --onnx-file "$ONNX_FILE" --out-dir /models
+        --revision "$MODEL_REVISION" --onnx-file "$ONNX_FILE" --out-dir /models
 
 FROM python:3.12-slim AS runtime
 LABEL org.opencontainers.image.source="https://github.com/thediymaker/obleth-gateway"

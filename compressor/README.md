@@ -87,8 +87,8 @@ Without a model, `status` is `"error"` and `error` says why. `/health` (the
 liveness probe) answers `200` either way; `/ready` (the readiness probe)
 answers `503` until the model is loaded, so a pod without one gets no traffic.
 
-`revision` is the Hub commit written to `revision.txt` at build time, or
-`"unknown"`.
+`revision` is the Hub commit the build fetched the model from, written to
+`revision.txt`; `"unknown"` only when there is no model.
 
 ## Environment variables
 
@@ -114,6 +114,7 @@ only that directory.
 |-----------|---------|-------------|
 | `COMPRESSOR_SOURCE` | `onnx` | `onnx` downloads a pre-built file; `export` exports a token-classification model with torch (for example LLMLingua-2) |
 | `MODEL_ID` | `chopratejas/kompress-v2-base` | Hub repo |
+| `MODEL_REVISION` | a pinned commit of the default repo | Commit, branch or tag of `MODEL_ID`; set it whenever you change `MODEL_ID`. The build resolves it to one commit, fetches every file from it and fails if it cannot |
 | `ONNX_FILE` | `onnx/kompress-fp32.onnx` | File to download when the source is `onnx` |
 
 ```sh

@@ -15,9 +15,14 @@ Either way the runtime reads model.onnx + tokenizer.json + revision.txt from the
 output dir via onnxruntime + tokenizers; the runtime scorer is model-agnostic (it
 consumes per-token scores/logits). Run ONCE at image build time.
 
+--revision (a commit, branch or tag; empty for the default branch) is resolved
+to one commit before anything is downloaded. Every file comes from that commit
+and revision.txt records it, so two builds given the same commit bake the same
+model. A revision that cannot be resolved fails the build.
+
 Usage:
-    python fetch_model.py --source onnx   --model-id ID --onnx-file PATH --out-dir DIR
-    python fetch_model.py --source export --model-id ID                  --out-dir DIR
+    python fetch_model.py --source onnx   --model-id ID --revision REV --onnx-file PATH --out-dir DIR
+    python fetch_model.py --source export --model-id ID --revision REV                  --out-dir DIR
 """
 from __future__ import annotations
 
@@ -26,20 +31,27 @@ import os
 import shutil
 
 
-def _write_revision(model_id: str, out_dir: str) -> str:
-    revision = "unknown"
+def resolve_revision(model_id: str, revision: str) -> str:
+    """The commit `revision` names in `model_id` (its default branch when
+    empty). Exits when the Hub cannot say."""
     try:
         from huggingface_hub import model_info  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise SystemExit(
+            f"Build-time dep missing: {exc}\nRun:  pip install huggingface_hub"
+        ) from exc
 
-        revision = model_info(model_id).sha or "unknown"
-    except Exception:  # noqa: BLE001
-        pass
-    with open(os.path.join(out_dir, "revision.txt"), "w", encoding="utf-8") as fh:
-        fh.write(revision)
-    return revision
+    named = revision or "its default branch"
+    try:
+        sha = model_info(model_id, revision=revision or None).sha
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"Cannot resolve {model_id!r} at {named}: {exc}") from exc
+    if not sha:
+        raise SystemExit(f"The Hub gave no commit for {model_id!r} at {named}")
+    return sha
 
 
-def fetch_onnx(model_id: str, out_dir: str, onnx_file: str) -> None:
+def fetch_onnx(model_id: str, out_dir: str, onnx_file: str, revision: str) -> None:
     """Download a pre-built ONNX artefact + tokenizer from the model repo."""
     try:
         from huggingface_hub import hf_hub_download  # type: ignore[import-untyped]
@@ -49,13 +61,12 @@ def fetch_onnx(model_id: str, out_dir: str, onnx_file: str) -> None:
         ) from exc
 
     print(f"Fetching pre-built ONNX {model_id!r} ({onnx_file}) -> {out_dir!r} ...")
-    shutil.copyfile(hf_hub_download(repo_id=model_id, filename=onnx_file),
-                    os.path.join(out_dir, "model.onnx"))
-    shutil.copyfile(hf_hub_download(repo_id=model_id, filename="tokenizer.json"),
-                    os.path.join(out_dir, "tokenizer.json"))
+    for filename, name in ((onnx_file, "model.onnx"), ("tokenizer.json", "tokenizer.json")):
+        path = hf_hub_download(repo_id=model_id, filename=filename, revision=revision)
+        shutil.copyfile(path, os.path.join(out_dir, name))
 
 
-def fetch_export(model_id: str, out_dir: str) -> None:
+def fetch_export(model_id: str, out_dir: str, revision: str) -> None:
     """Export a token-classification model (e.g. LLMLingua-2) to ONNX via torch."""
     try:
         import torch
@@ -67,9 +78,9 @@ def fetch_export(model_id: str, out_dir: str) -> None:
         ) from exc
 
     print(f"Exporting token-classification model {model_id!r} -> {out_dir!r} ...")
-    model = AutoModelForTokenClassification.from_pretrained(model_id)
+    model = AutoModelForTokenClassification.from_pretrained(model_id, revision=revision)
     model.eval()
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision)
 
     class LogitsOnly(torch.nn.Module):
         def __init__(self, inner: torch.nn.Module) -> None:
@@ -104,18 +115,22 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Provision the compressor model.")
     parser.add_argument("--source", choices=["onnx", "export"], default="onnx")
     parser.add_argument("--model-id", default="chopratejas/kompress-v2-base")
+    parser.add_argument("--revision", default="",
+                        help="commit, branch or tag of the model repo (empty: default branch)")
     parser.add_argument("--out-dir", default="/models")
     parser.add_argument("--onnx-file", default="onnx/kompress-fp32.onnx",
                         help="repo path of the pre-built ONNX (source=onnx only)")
     args = parser.parse_args()
 
+    revision = resolve_revision(args.model_id, args.revision)
     os.makedirs(args.out_dir, exist_ok=True)
     if args.source == "onnx":
-        fetch_onnx(args.model_id, args.out_dir, args.onnx_file)
+        fetch_onnx(args.model_id, args.out_dir, args.onnx_file, revision)
     else:
-        fetch_export(args.model_id, args.out_dir)
+        fetch_export(args.model_id, args.out_dir, revision)
 
-    revision = _write_revision(args.model_id, args.out_dir)
+    with open(os.path.join(args.out_dir, "revision.txt"), "w", encoding="utf-8") as fh:
+        fh.write(revision)
     print(f"Done.  Revision: {revision}")
     print(f"Files in {args.out_dir}: {sorted(os.listdir(args.out_dir))}")
 

@@ -276,12 +276,14 @@ services:
       context: ../..
       dockerfile: deploy/docker/obleth-compressor.Dockerfile
       # Swap the neural model at build time. Defaults bake kompress-v2-base
-      # (pre-built ONNX). For LLMLingua-2 set in .env:
+      # (pre-built ONNX) at a pinned commit. For LLMLingua-2 set in .env:
       #   COMPRESSOR_SOURCE=export
       #   COMPRESSOR_MODEL_ID=microsoft/llmlingua-2-bert-base-multilingual-cased-meetingbank
+      #   COMPRESSOR_MODEL_REVISION=main
       args:
         COMPRESSOR_SOURCE: ${COMPRESSOR_SOURCE:-onnx}
         MODEL_ID: ${COMPRESSOR_MODEL_ID:-chopratejas/kompress-v2-base}
+        MODEL_REVISION: ${COMPRESSOR_MODEL_REVISION:-e00cc5e60ff73b01674ef8fa6da6c5acf6d54181}
         ONNX_FILE: ${COMPRESSOR_ONNX_FILE:-onnx/kompress-fp32.onnx}
     restart: unless-stopped
     # The scorer is CPU-hungry: onnxruntime saturates every core it is allowed on
