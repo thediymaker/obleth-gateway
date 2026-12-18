@@ -794,6 +794,11 @@ pub fn is_valid_tag(tag: &str) -> bool {
 /// Highest strength level in the tier ladder.
 pub const MAX_TIER_LEVEL: u8 = 3;
 
+/// Most retries a model may make against one upstream: each one holds the
+/// request's admission slot while it waits. The admin API refuses more, and
+/// the data plane makes no more whatever a stored row says.
+pub const MAX_RETRIES: i64 = 10;
+
 /// Split an optional `:1|2|3` strength suffix off a tag and validate the base
 /// against [`MODEL_TAGS`]. A bare tag is level 1, so every configuration
 /// written before tiering existed keeps its meaning. An unparseable or

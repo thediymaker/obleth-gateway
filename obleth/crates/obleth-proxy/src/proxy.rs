@@ -1686,7 +1686,9 @@ async fn run_pipeline(
     if response_plan.is_some() {
         req_timeout = req_timeout.max(BOON_MIN_TIMEOUT);
     }
-    let max_retries = route.as_ref().map(|r| r.max_retries.max(0)).unwrap_or(0);
+    let max_retries = route
+        .as_ref()
+        .map_or(0, |r| r.max_retries.clamp(0, obleth_config::MAX_RETRIES));
     let backoff = Duration::from_millis(
         route
             .as_ref()

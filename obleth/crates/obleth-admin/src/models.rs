@@ -280,10 +280,6 @@ pub struct SetModelCache {
     pub cache_ttl_secs: Option<i64>,
 }
 
-/// Most retries a model may set: each one holds the request's admission
-/// slot while it waits.
-const MAX_RETRIES: i64 = 10;
-
 /// Body of `PUT /api/v1/models/{id}/reliability`. An omitted field keeps
 /// its stored value.
 #[derive(Debug, Default, Deserialize, ToSchema)]
@@ -1860,7 +1856,7 @@ pub(crate) async fn set_model_reliability(
             in_range(
                 "max_retries",
                 body.max_retries,
-                0..=MAX_RETRIES,
+                0..=obleth_config::MAX_RETRIES,
                 existing.max_retries,
             )?,
             at_least(
