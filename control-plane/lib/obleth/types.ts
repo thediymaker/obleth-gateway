@@ -419,6 +419,15 @@ export interface ModelCapacityStatus {
   last_refresh: string | null;
   last_success: string | null;
   reason: string | null;
+  /** Kubernetes source with server load on: servers whose vLLM metrics the
+   *  last pass read for background work; null when they are not read. Absent
+   *  from gateways older than the field. */
+  servers_read?: number | null;
+  /** Servers whose metrics could not be read: each counts as having all its
+   *  sequences free, so background work is not held back on its account. */
+  servers_unread?: number | null;
+  /** Why, for the first server that could not be read. */
+  servers_unread_reason?: string | null;
 }
 
 export interface CapacityDiscoveryModelView {

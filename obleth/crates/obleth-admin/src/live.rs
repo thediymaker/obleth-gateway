@@ -869,6 +869,9 @@ pub(crate) async fn get_capacity_discovery(
                     last_refresh: None,
                     last_success: None,
                     reason: Some(format!("{reason}; using the static max_in_flight")),
+                    servers_read: None,
+                    servers_unread: None,
+                    servers_unread_reason: None,
                 }
             });
             CapacityDiscoveryModelView {

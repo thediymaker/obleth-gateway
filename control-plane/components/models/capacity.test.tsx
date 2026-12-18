@@ -12,7 +12,7 @@ import {
   CapacityModeToggle,
   type CapacityMode,
 } from "./capacity";
-import type { CapacityDiscoveryView, CapacityServicesView, ModelRoute } from "@/lib/obleth";
+import type { CapacityDiscoveryView, CapacityServicesView, ModelCapacityStatus, ModelRoute } from "@/lib/obleth";
 
 // The components import server actions; stub the module so importing them
 // doesn't pull in "@/app/actions" (a "use server" file with its own heavy
@@ -313,6 +313,41 @@ describe("the discovered capacity mode", () => {
     expect(data.get("capacity_source")).toBe("endpoints");
     expect(data.get("per_replica_max_in_flight")).toBe("4");
     expect(data.get("capacity_headroom")).toBe("1");
+  });
+
+  it("says when the servers' metrics could not be read, and why", async () => {
+    const render = async (over: Partial<ModelCapacityStatus>) =>
+      act(async () => {
+        root.render(
+          <CapacityDiscoveryStatus
+            status={{ ...view().models[0].status, ...over }}
+            entry={{ enforced_max_in_flight: 16, cluster_in_flight: null, in_flight: 0 }}
+            mode="local"
+            replicas={1}
+          />,
+        );
+      });
+    const metrics = () => host.querySelector('[data-testid="capacity-server-metrics"]')?.textContent;
+    const unread = () => host.querySelector('[data-testid="capacity-servers-unread"]')?.textContent;
+
+    await render({ servers_read: 2, servers_unread: 0, servers_unread_reason: null });
+    expect(metrics()).toBe("2 of 2 read");
+    expect(unread()).toBeUndefined();
+
+    await render({ servers_read: 1, servers_unread: 1, servers_unread_reason: "10.0.0.2:8000: could not connect" });
+    expect(metrics()).toBe("1 of 2 read");
+    expect(unread()).toBe(
+      "1 of 2 servers' metrics could not be read; they count as having all their sequences free. 10.0.0.2:8000: could not connect",
+    );
+
+    await render({ servers_read: 0, servers_unread: 2, servers_unread_reason: "10.0.0.1:8000: no vLLM metrics in its answer" });
+    expect(unread()).toContain("background work is not limited by server load");
+
+    // Not read for this model, or a gateway older than the field: no row.
+    await render({ servers_read: null, servers_unread: null });
+    expect(metrics()).toBeUndefined();
+    await render({});
+    expect(metrics()).toBeUndefined();
   });
 
   it("says why a model is not discovered", async () => {

@@ -300,6 +300,10 @@ export function CapacityDiscoveryStatus({
     return <p className="text-xs text-muted-foreground">Waiting for the gateway&apos;s discovery state…</p>;
   }
   const inFlight = capacityInFlight(entry, status.effective_max_in_flight, mode, replicas, background);
+  // Server metrics, read for background work (null: not read for this model).
+  const read = status.servers_read ?? 0;
+  const unread = status.servers_unread ?? 0;
+  const servers = status.servers_read == null ? null : `${read} of ${read + unread} read`;
   const perReplica =
     status.per_replica_max_in_flight == null
       ? status.replica_capacity != null
@@ -339,8 +343,22 @@ export function CapacityDiscoveryStatus({
         </div>
         <div><dt className="text-muted-foreground">Last refresh</dt><dd>{status.last_refresh ? formatTime(status.last_refresh) : "—"}</dd></div>
         <div><dt className="text-muted-foreground">Last discovered</dt><dd>{status.last_success ? formatTime(status.last_success) : "—"}</dd></div>
+        {servers && (
+          <div>
+            <dt className="text-muted-foreground">Server metrics</dt>
+            <dd className="tabular-nums" data-testid="capacity-server-metrics">{servers}</dd>
+          </div>
+        )}
       </dl>
       {status.reason && <p className="mt-2 text-foreground">{status.reason}</p>}
+      {unread > 0 && (
+        <p className="mt-2 text-foreground" data-testid="capacity-servers-unread">
+          {read === 0
+            ? "None of the servers' metrics could be read, so background work is not limited by server load."
+            : `${unread} of ${read + unread} servers' metrics could not be read; they count as having all their sequences free.`}
+          {status.servers_unread_reason ? ` ${status.servers_unread_reason}` : ""}
+        </p>
+      )}
     </div>
   );
 }

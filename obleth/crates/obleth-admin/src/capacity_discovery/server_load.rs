@@ -10,6 +10,12 @@
 //! and background work starts only in the room the servers really have (see
 //! [`obleth_fairshare::FairShare::set_server_room`]). Interactive requests
 //! are not held back by it.
+//!
+//! It never holds back more than the gateway did without it: a server whose
+//! metrics cannot be read (a network policy, a timeout, not vLLM) counts as
+//! having every sequence free, and a model none of whose servers answer is
+//! not limited at all. Servers that cannot be read are reported (see
+//! [`ModelServers`]), so a reading that quietly does nothing is seen.
 
 use std::time::Duration;
 
@@ -127,16 +133,20 @@ pub(crate) fn parse_reading(text: &str) -> Option<ServerReading> {
     })
 }
 
+/// Why a server port could not be chosen: shown as the reason its servers
+/// were not read.
+pub(crate) const NO_METRICS_PORT: &str =
+    "no port to read: the Service has none, or several and none named serve or http";
+
 /// The metrics address of every serving endpoint of a Service, from its
 /// slices: each pod once, at the slice's port named `serve` or `http`, else
-/// its only port.
-pub(crate) fn metrics_urls(slices: &[EndpointSlice]) -> Vec<String> {
+/// its only port. Also the serving pods whose port could not be chosen.
+pub(crate) fn metrics_urls(slices: &[EndpointSlice]) -> (Vec<String>, usize) {
     let mut seen = std::collections::HashSet::new();
     let mut urls = Vec::new();
+    let mut no_port = 0;
     for slice in slices {
-        let Some(port) = slice.metrics_port() else {
-            continue;
-        };
+        let port = slice.metrics_port();
         for e in slice.endpoints.iter().filter(|e| e.is_serving()) {
             let Some(addr) = e.addresses.first() else {
                 continue;
@@ -144,6 +154,10 @@ pub(crate) fn metrics_urls(slices: &[EndpointSlice]) -> Vec<String> {
             if !seen.insert(e.key().unwrap_or_else(|| addr.clone())) {
                 continue;
             }
+            let Some(port) = port else {
+                no_port += 1;
+                continue;
+            };
             let host = if addr.contains(':') {
                 format!("[{addr}]")
             } else {
@@ -152,13 +166,15 @@ pub(crate) fn metrics_urls(slices: &[EndpointSlice]) -> Vec<String> {
             urls.push(format!("http://{host}:{port}/metrics"));
         }
     }
-    urls
+    (urls, no_port)
 }
 
 /// A model's room from its servers' readings, at `per_replica` requests a
 /// server: what every server read can still start, and whether at least
-/// half of them have a queue. A server that could not be read adds none.
-/// `None` when no server could be read, which holds nothing back.
+/// half of them have a queue. A server that could not be read counts as
+/// having all `per_replica` free, as it would without server load, and
+/// takes no part in whether the model is queueing. `None` when no server
+/// could be read, which holds nothing back.
 pub(crate) fn model_load(
     readings: &[Option<ServerReading>],
     per_replica: usize,
@@ -167,6 +183,7 @@ pub(crate) fn model_load(
     if read.is_empty() {
         return None;
     }
+    let unread = readings.len() - read.len();
     // Queueing as a whole when at least half its servers are: a request
     // that ends then most likely gives its place to a server's own queue.
     // One busy server among many does not make the model so; that server
@@ -174,50 +191,123 @@ pub(crate) fn model_load(
     let queued = read.iter().filter(|r| r.waiting > 0).count();
     let each = model_kv_each(&read);
     Some(ServerLoad {
-        room: read.iter().map(|r| r.room(per_replica, each)).sum(),
+        room: read
+            .iter()
+            .map(|r| r.room(per_replica, each))
+            .sum::<usize>()
+            + unread * per_replica,
         queueing: queued * 2 >= read.len(),
     })
 }
 
-/// Read one server's metrics.
-async fn read(http: &reqwest::Client, url: &str) -> Option<ServerReading> {
+/// Read one server's metrics, or say why they could not be read.
+async fn read(http: &reqwest::Client, url: &str) -> Result<ServerReading, String> {
     let response = http
         .get(url)
         .timeout(READ_TIMEOUT)
         .send()
         .await
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    parse_reading(&response.text().await.ok()?)
+        .map_err(|e| {
+            if e.is_timeout() {
+                format!("no answer within {}s", READ_TIMEOUT.as_secs())
+            } else if e.is_connect() {
+                "could not connect".to_string()
+            } else {
+                "the request failed".to_string()
+            }
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("answered HTTP {}", status.as_u16()));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|_| "the answer was cut off".to_string())?;
+    parse_reading(&text).ok_or_else(|| "no vLLM metrics in its answer".to_string())
 }
 
-/// Read every model's servers, `(model, per_replica, metrics urls)`, a few at
-/// a time, and work out each model's room. A model none of whose servers
-/// answered is left out.
+/// What reading one model's servers gave.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ModelServers {
+    /// What the servers can still start; `None` when none could be read,
+    /// which holds nothing back (see [`model_load`]).
+    pub(crate) load: Option<ServerLoad>,
+    /// Servers whose metrics were read.
+    pub(crate) read: usize,
+    /// Serving servers whose metrics could not be read.
+    pub(crate) unread: usize,
+    /// Why, for the first of them: the same for all of them in practice.
+    pub(crate) reason: Option<String>,
+}
+
+/// One model to read: its name, requests a server takes, its servers'
+/// metrics addresses, and serving servers with no address to read.
+pub(crate) struct ModelToRead {
+    pub(crate) model: String,
+    pub(crate) per_replica: usize,
+    pub(crate) urls: Vec<String>,
+    pub(crate) no_port: usize,
+}
+
+/// Read every model's servers, a few at a time, and work out each model's
+/// room. Every model is in the answer, with what could and could not be read.
 pub(crate) async fn read_models(
     http: &reqwest::Client,
-    models: Vec<(String, usize, Vec<String>)>,
-) -> std::collections::HashMap<String, ServerLoad> {
+    models: Vec<ModelToRead>,
+) -> std::collections::HashMap<String, ModelServers> {
     let jobs: Vec<(usize, String)> = models
         .iter()
         .enumerate()
-        .flat_map(|(i, (_, _, urls))| urls.iter().map(move |u| (i, u.clone())))
+        .flat_map(|(i, m)| m.urls.iter().map(move |u| (i, u.clone())))
         .collect();
-    let results: Vec<(usize, Option<ServerReading>)> = stream::iter(jobs)
-        .map(|(i, url)| async move { (i, read(http, &url).await) })
+    let results: Vec<(usize, String, Result<ServerReading, String>)> = stream::iter(jobs)
+        .map(|(i, url)| async move {
+            let reading = read(http, &url).await;
+            (i, url, reading)
+        })
         .buffer_unordered(READS_AT_ONCE)
         .collect()
         .await;
-    let mut per_model: Vec<Vec<Option<ServerReading>>> = vec![Vec::new(); models.len()];
-    for (i, reading) in results {
-        per_model[i].push(reading);
+    let mut per_model: Vec<Vec<(String, Result<ServerReading, String>)>> =
+        vec![Vec::new(); models.len()];
+    for (i, url, reading) in results {
+        per_model[i].push((url, reading));
     }
     models
         .into_iter()
         .zip(per_model)
-        .filter_map(|((name, per_replica, _), readings)| {
-            model_load(&readings, per_replica).map(|load| (name, load))
+        .map(|(m, mut results)| {
+            // In address order, so the reason given is the same pass to pass.
+            results.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut readings: Vec<Option<ServerReading>> = Vec::new();
+            let mut reason = None;
+            for (url, r) in results {
+                match r {
+                    Ok(reading) => readings.push(Some(reading)),
+                    Err(why) => {
+                        let host = url
+                            .strip_prefix("http://")
+                            .and_then(|u| u.strip_suffix("/metrics"))
+                            .unwrap_or(&url)
+                            .to_string();
+                        reason.get_or_insert(format!("{host}: {why}"));
+                        readings.push(None);
+                    }
+                }
+            }
+            if m.no_port > 0 {
+                reason.get_or_insert(NO_METRICS_PORT.to_string());
+                readings.extend(std::iter::repeat_n(None, m.no_port));
+            }
+            let read = readings.iter().flatten().count();
+            let servers = ModelServers {
+                load: model_load(&readings, m.per_replica),
+                read,
+                unread: readings.len() - read,
+                reason,
+            };
+            (m.model, servers)
         })
         .collect()
 }
@@ -318,11 +408,24 @@ mod tests {
 
     #[test]
     fn a_models_room_adds_up_the_servers_that_answered() {
+        // The third server could not be read: it counts as all 32 free, as
+        // without server load, and is not counted as queueing.
         let readings = [Some(reading(20, 0, 0.05)), Some(reading(22, 9, 0.98)), None];
         assert_eq!(
             model_load(&readings, 32),
             Some(ServerLoad {
-                room: 12,
+                room: 44,
+                queueing: true
+            })
+        );
+        // One server read out of ten, and that one full: the other nine are
+        // not held back.
+        let mut one_of_ten = vec![None; 9];
+        one_of_ten.push(Some(reading(32, 4, 0.99)));
+        assert_eq!(
+            model_load(&one_of_ten, 32),
+            Some(ServerLoad {
+                room: 9 * 32,
                 queueing: true
             })
         );
@@ -383,10 +486,13 @@ mod tests {
         ]));
         assert_eq!(
             metrics_urls(&s),
-            vec![
-                "http://10.0.0.1:8000/metrics".to_string(),
-                "http://[fd00::4]:8000/metrics".to_string(),
-            ]
+            (
+                vec![
+                    "http://10.0.0.1:8000/metrics".to_string(),
+                    "http://[fd00::4]:8000/metrics".to_string(),
+                ],
+                1
+            )
         );
     }
 
@@ -402,28 +508,92 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let url = |path: &str| format!("http://{addr}/{path}/metrics");
 
+        let to_read = |model: &str, per_replica, urls: Vec<String>, no_port| ModelToRead {
+            model: model.into(),
+            per_replica,
+            urls,
+            no_port,
+        };
+        // A port nothing listens on: refused at once.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap()
+        };
         let rooms = read_models(
             &reqwest::Client::new(),
             vec![
-                (
-                    "busy".into(),
+                to_read("busy", 32, vec![url("idle"), url("full")], 0),
+                to_read(
+                    "one-down",
                     32,
-                    vec![url("idle"), url("full"), url("gone")],
+                    vec![url("idle"), format!("http://{closed}/metrics")],
+                    0,
                 ),
-                ("not-vllm".into(), 8, vec![url("other")]),
-                ("no-servers".into(), 8, vec![]),
+                to_read("not-vllm", 8, vec![url("other")], 0),
+                to_read("missing", 8, vec![url("gone")], 0),
+                to_read("no-port", 8, vec![], 3),
+                to_read("no-servers", 8, vec![], 0),
             ],
         )
         .await;
+        let get = |m: &str| rooms[m].clone();
         assert_eq!(
-            rooms,
-            std::collections::HashMap::from([(
-                "busy".to_string(),
-                ServerLoad {
+            get("busy"),
+            ModelServers {
+                load: Some(ServerLoad {
                     room: 28,
                     queueing: true
-                }
-            )])
+                }),
+                read: 2,
+                unread: 0,
+                reason: None,
+            }
+        );
+        // The server that refuses counts as all 32 free.
+        let one_down = get("one-down");
+        assert_eq!(
+            one_down.load,
+            Some(ServerLoad {
+                room: 28 + 32,
+                queueing: false
+            })
+        );
+        assert_eq!((one_down.read, one_down.unread), (1, 1));
+        assert_eq!(
+            one_down.reason,
+            Some(format!("{closed}: could not connect"))
+        );
+        // None read: nothing held back, and why is said.
+        let not_vllm = get("not-vllm");
+        assert_eq!(
+            (not_vllm.load, not_vllm.read, not_vllm.unread),
+            (None, 0, 1)
+        );
+        assert!(not_vllm
+            .reason
+            .unwrap()
+            .ends_with(": no vLLM metrics in its answer"));
+        assert!(get("missing")
+            .reason
+            .unwrap()
+            .ends_with(": answered HTTP 404"));
+        assert_eq!(
+            get("no-port"),
+            ModelServers {
+                load: None,
+                read: 0,
+                unread: 3,
+                reason: Some(NO_METRICS_PORT.to_string()),
+            }
+        );
+        assert_eq!(
+            get("no-servers"),
+            ModelServers {
+                load: None,
+                read: 0,
+                unread: 0,
+                reason: None,
+            }
         );
     }
 }

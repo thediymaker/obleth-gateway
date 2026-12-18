@@ -1090,6 +1090,10 @@ async fn metrics_handler(
             .metrics
             .set_capacity_discovery_models(discovery_state, count as i64);
     }
+    let (servers_read, servers_unread) = state.capacity_discovery.server_counts();
+    state
+        .metrics
+        .set_capacity_discovery_servers(servers_read as i64, servers_unread as i64);
     (
         [(
             axum::http::header::CONTENT_TYPE,

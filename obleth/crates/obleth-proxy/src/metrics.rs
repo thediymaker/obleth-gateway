@@ -24,6 +24,7 @@ pub struct Metrics {
     fairshare_held: IntGauge,
     fairshare_affinity: IntCounterVec,
     capacity_discovery_models: IntGaugeVec,
+    capacity_discovery_servers: IntGaugeVec,
     background_backlog: IntGaugeVec,
     telemetry_rows_lost: IntCounterVec,
     cache_lookups: IntCounterVec,
@@ -133,6 +134,18 @@ impl Metrics {
                 "obleth_capacity_discovery_models",
                 "Models in the discovered capacity mode, by state: discovered, stale (last value \
                  kept) or fallback (static max_in_flight)",
+            ),
+            &["state"],
+        )
+        .unwrap();
+        // By state only, like the gauge above; which model's servers could not
+        // be read, and why, is in the capacity discovery view.
+        let capacity_discovery_servers = IntGaugeVec::new(
+            Opts::new(
+                "obleth_capacity_discovery_servers",
+                "Model servers whose vLLM metrics the last discovery pass read for background \
+                 work (read), or could not read (unread: each counts as having all its \
+                 sequences free)",
             ),
             &["state"],
         )
@@ -257,6 +270,9 @@ impl Metrics {
             .register(Box::new(capacity_discovery_models.clone()))
             .unwrap();
         registry
+            .register(Box::new(capacity_discovery_servers.clone()))
+            .unwrap();
+        registry
             .register(Box::new(background_backlog.clone()))
             .unwrap();
         registry
@@ -316,6 +332,7 @@ impl Metrics {
             fairshare_held,
             fairshare_affinity,
             capacity_discovery_models,
+            capacity_discovery_servers,
             background_backlog,
             telemetry_rows_lost,
             cache_lookups,
@@ -470,6 +487,15 @@ impl Metrics {
         self.capacity_discovery_models
             .with_label_values(&[state])
             .set(count);
+    }
+
+    pub fn set_capacity_discovery_servers(&self, read: i64, unread: i64) {
+        self.capacity_discovery_servers
+            .with_label_values(&["read"])
+            .set(read);
+        self.capacity_discovery_servers
+            .with_label_values(&["unread"])
+            .set(unread);
     }
 
     pub fn record_jwt_verify(&self, result: &str) {
@@ -639,6 +665,10 @@ mod tests {
         let text = m.encode();
         assert!(text.contains("obleth_capacity_discovery_models{state=\"discovered\"} 4"));
         assert!(text.contains("obleth_capacity_discovery_models{state=\"fallback\"} 1"));
+        m.set_capacity_discovery_servers(41, 2);
+        let text = m.encode();
+        assert!(text.contains("obleth_capacity_discovery_servers{state=\"read\"} 41"));
+        assert!(text.contains("obleth_capacity_discovery_servers{state=\"unread\"} 2"));
     }
 
     #[test]

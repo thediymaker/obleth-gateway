@@ -325,10 +325,12 @@ obleth:
     # within what their KV cache can take, and nothing on a server that is
     # queueing requests itself. The rest waits at the gateway, where it can
     # still go to a server that frees up and its time limit has not started.
-    # Interactive requests are not held back. A model whose servers do not
-    # answer, or are not vLLM, is not held back either. The gateway's pods
-    # must be allowed to reach the model pods on that port. false: background
-    # work fills a model's slots whatever its servers hold.
+    # Interactive requests are not held back. A server whose metrics cannot
+    # be read (no answer, refused, not vLLM) counts as having all its
+    # sequences free, so this never holds back more than with it off; such
+    # servers are reported (log warning, the model's Capacity card, the
+    # obleth_capacity_discovery_servers{state="unread"} gauge). false:
+    # background work fills a model's slots whatever its servers hold.
     serverLoad: true
     # Namespaces the `kubernetes` capacity source may read in (models on the
     # `endpoints` source need none). A kubernetes-source model counts the
