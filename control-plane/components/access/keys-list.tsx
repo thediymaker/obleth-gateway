@@ -1,8 +1,8 @@
 "use client";
 
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
-import { usePathname, useRouter } from "next/navigation";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePathname } from "next/navigation";
+import { useInfiniteQuery, useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
 import { fairshareLiveQuery } from "@/lib/live-queries";
 import { Plus } from "lucide-react";
 import { deleteKeysAction, setKeysDisabledAction, type KeyTarget } from "@/app/actions";
@@ -16,6 +16,7 @@ import { ListFooter } from "@/components/ui/list-footer";
 import { Select } from "@/components/ui/select";
 import {
   buildKeyRows,
+  keepsListPlace,
   keyFiltersWords,
   keyListParams,
   keyListQuery,
@@ -24,6 +25,7 @@ import {
   type KeyRow,
   type KeySort,
   type KeyWindow,
+  withKeyRead,
 } from "@/lib/access-model";
 import type { KeyPageData } from "@/lib/key-page-data";
 import { logsHref } from "@/lib/log-links";
@@ -129,7 +131,11 @@ export function KeysList({
   /** Settings › Networks, offered by name in a key's allowed networks. */
   named?: NamedNetwork[];
   first: KeysFirstPage;
-  /** The use window every page reads, fixed for this visit so pages hold still. */
+  /**
+   * The use window every page reads. The first one given holds for the visit:
+   * a save renders the page again with a later one, which would otherwise
+   * start the list over.
+   */
   usageWindow: KeyWindow;
   /** Every key's counts for the tiles; `null` when they could not be read. */
   stats: KeyStats | null;
@@ -137,7 +143,6 @@ export function KeysList({
   opened?: KeyPageData | null;
   initial: { tenant?: string; key?: string; newFor?: string };
 }) {
-  const router = useRouter();
   const pathname = usePathname();
   const { confirm, confirmElement } = useConfirm();
   const [pending, start] = useTransition();
@@ -153,7 +158,8 @@ export function KeysList({
   const [budgeting, setBudgeting] = useState(false);
   const [secret, setSecret] = useState<{ secret: string; name: string; detail: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [now] = useState(() => usageWindow.untilMs);
+  const [visitWindow] = useState(usageWindow);
+  const now = visitWindow.untilMs;
 
   // Filters apply at once; the search waits for typing to pause.
   useEffect(() => {
@@ -167,9 +173,9 @@ export function KeysList({
 
   // The gateway filters and sorts every key; a new search, filter or sort
   // starts again from the first page.
-  const query = useMemo(() => keyListQuery(applied, sort, usageWindow), [applied, sort, usageWindow]);
+  const query = useMemo(() => keyListQuery(applied, sort, visitWindow), [applied, sort, visitWindow]);
   const params = useMemo(() => keyListParams(query).toString(), [query]);
-  const firstParams = useMemo(() => keyListParams(keyListQuery(first.filters, first.sort, usageWindow)).toString(), [first, usageWindow]);
+  const firstParams = useMemo(() => keyListParams(keyListQuery(first.filters, first.sort, visitWindow)).toString(), [first, visitWindow]);
   const live = useInfiniteQuery({
     queryKey: ["keys", params],
     queryFn: ({ pageParam }) => getJson<KeyPageData>(`/api/live/keys?${params}${pageParam ? `&cursor=${encodeURIComponent(pageParam)}` : ""}`),
@@ -214,14 +220,24 @@ export function KeysList({
     window.history.replaceState(null, "", q ? `${pathname}?${q}` : pathname);
   }, [filters.tenantId, open, pathname]);
 
+  // Every key action revalidates the page, which brings the counts and an
+  // opened key up to date; the list reads its pages again itself.
   const queryClient = useQueryClient();
   const refresh = useCallback(() => {
     void live.refetch();
     // A key's weight, cap or per-user fairshare changes the rows the
     // scheduler's live view lists for it.
     void queryClient.invalidateQueries({ queryKey: fairshareLiveQuery.queryKey });
-    router.refresh();
-  }, [live, router, queryClient]);
+  }, [live, queryClient]);
+  // One key edited: read it alone and put it back in its row, unless the edit
+  // can move it in or out of the list or along it.
+  const refreshKey = useCallback(async (before: ApiKey) => {
+    void queryClient.invalidateQueries({ queryKey: fairshareLiveQuery.queryKey });
+    const read = await getJson<KeyPageData>(`/api/live/keys?${keyListParams({ ids: [before.id], sinceMs: visitWindow.sinceMs, untilMs: visitWindow.untilMs })}`).catch(() => null);
+    const after = read?.keys[0];
+    if (!read || !after || !keepsListPlace(before, after, query)) return void live.refetch();
+    queryClient.setQueryData<InfiniteData<KeyPageData>>(["keys", params], (d) => d && { ...d, pages: d.pages.map((p) => withKeyRead(p, read)) });
+  }, [live, queryClient, query, params, visitWindow]);
 
   const total = stats?.keys ?? null;
   const busiest = stats?.busiest;
@@ -432,6 +448,7 @@ export function KeysList({
         onMove={(k) => setMoving({ keys: [k] })}
         onReplaced={(created) => { setSecret(created); setOpen(null); }}
         onNotice={setNotice}
+        onEdited={() => openRow && refreshKey(openRow.key)}
         onChanged={refresh}
         named={named}
       />

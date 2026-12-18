@@ -45,7 +45,7 @@ async function show(k: ApiKey) {
   await act(async () =>
     root.render(
       <QueryClientProvider client={client}>
-        <KeyPanel row={row} tenants={[]} siblings={[]} onClose={() => {}} onMove={() => {}} onReplaced={() => {}} onNotice={() => {}} onChanged={() => {}} />
+        <KeyPanel row={row} tenants={[]} siblings={[]} onClose={() => {}} onMove={() => {}} onReplaced={() => {}} onNotice={() => {}} onEdited={() => {}} onChanged={() => {}} />
       </QueryClientProvider>,
     ),
   );

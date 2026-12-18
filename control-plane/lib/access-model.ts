@@ -1,5 +1,6 @@
 import type { AdminUser } from "@/lib/auth/users";
 import { compact, dateLabel, money, plural } from "@/lib/format";
+import type { KeyPageData } from "@/lib/key-page-data";
 import { keyQueryParams, type KeyListQuery } from "@/lib/key-query";
 import { networksSummary } from "@/lib/key-networks";
 import type { ApiKey, BudgetUsage, FairshareLiveView, KeyUsageSummary, NamedNetwork, Tenant, UsageAgg, WeeklyWindow } from "@/lib/obleth";
@@ -412,6 +413,30 @@ export function keyListParams(q: KeyListQuery): URLSearchParams {
   const p = new URLSearchParams();
   for (const [k, v] of Object.entries(keyQueryParams(q))) if (v !== undefined) p.set(k, String(v));
   return p;
+}
+
+/**
+ * Whether an edit leaves a key where a list for `query` has it: matched by the
+ * same filters and in the same order. Use in the list's window is fixed, so
+ * only the key's own fields can move it, and keys with no use follow by name.
+ */
+export function keepsListPlace(before: ApiKey, after: ApiKey, query: KeyListQuery): boolean {
+  const same = (...fields: (keyof ApiKey)[]) => fields.every((f) => before[f] === after[f]);
+  return same("name", "tenant_id", "kind")
+    && (query.disabled === undefined || same("disabled"))
+    && ((!query.budget && query.sort !== "budget") || same("budget_tokens", "budget_cost_usd", "budget_period", "budget_started_at"));
+}
+
+/** `page` with one key, and its use and budget, as `read` has them now. */
+export function withKeyRead(page: KeyPageData, read: KeyPageData): KeyPageData {
+  const key = read.keys[0];
+  if (!key || !page.keys.some((k) => k.id === key.id)) return page;
+  return {
+    ...page,
+    keys: page.keys.map((k) => (k.id === key.id ? key : k)),
+    usage: [...page.usage.filter((u) => u.key_id !== key.id), ...read.usage],
+    budgets: [...page.budgets.filter((b) => !(b.scope === "key" && b.id === key.id)), ...read.budgets],
+  };
 }
 
 /** A {@link KeyListQuery} from `/api/live/keys` parameters. */
