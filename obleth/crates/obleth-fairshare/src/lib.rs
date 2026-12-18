@@ -585,8 +585,8 @@ impl FairShare {
     }
 
     /// How long a request arriving now is expected to wait for `model`, when
-    /// requests already wait for it; `None` when it would be admitted at once
-    /// or too few have finished to say. An estimate from how long the model's
+    /// it is full or requests already wait for it; `None` when it would be
+    /// admitted at once or too few have finished to say. An estimate from how long the model's
     /// requests have been holding their places, not a promise.
     pub fn model_wait(&self, model: &str) -> Option<Duration> {
         self.model_wait.read().ok()?.get(model).copied()

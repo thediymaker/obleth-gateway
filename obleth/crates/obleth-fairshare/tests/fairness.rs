@@ -1544,8 +1544,15 @@ async fn a_full_model_says_how_long_an_arrival_is_expected_to_wait() {
     }
     wait_for_snapshot(&fs, "the place is free", |s| s.global_in_flight == 0).await;
     assert_eq!(fs.model_wait("m"), None, "a model with room has no wait");
-    // Full, with two keys waiting: an arrival waits about three holds.
+    // Full with nobody waiting yet: an arrival waits about one hold.
     let first = fs.admit(capped(a)).await.unwrap();
+    wait_for_snapshot(&fs, "the place is taken", |s| s.global_in_flight == 1).await;
+    let wait = fs.model_wait("m").expect("a full model");
+    assert!(
+        (Duration::from_millis(30)..Duration::from_millis(130)).contains(&wait),
+        "{wait:?}"
+    );
+    // With two keys waiting: about three holds.
     let waiting: Vec<_> = [b, c]
         .into_iter()
         .map(|key| {

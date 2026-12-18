@@ -1467,14 +1467,14 @@ impl Scheduler {
                 shared.remove(model);
             }
         }
-        // A wait only where requests already wait: elsewhere an arrival is
-        // admitted at once. With shared slots the places are the cluster's and
-        // their grants are spread over the gateways; otherwise both are local.
-        let wait = interactive.filter(|p| p.queued_total > 0).and_then(|p| {
-            let share = match self.mode {
-                SlotMode::Shared => self.replicas,
-                _ => 1,
-            };
+        // A wait only where an arrival would wait: requests already do, or
+        // every place is taken. Elsewhere it is admitted at once. With shared
+        // slots the places are the cluster's and their grants are spread over
+        // the gateways; otherwise both are local.
+        let shared_slots = self.mode == SlotMode::Shared;
+        let waits = |p: &&Pool| p.queued_total > 0 || p.full(shared_slots);
+        let wait = interactive.filter(waits).and_then(|p| {
+            let share = if shared_slots { self.replicas } else { 1 };
             Some(expected_wait(
                 occupancy(p),
                 share,

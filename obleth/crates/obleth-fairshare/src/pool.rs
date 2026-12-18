@@ -1907,6 +1907,16 @@ impl Pool {
             .then(|| Duration::from_secs_f64(self.held_ms / self.held_n / 1000.0))
     }
 
+    /// Whether every place is taken, so the next arrival waits: the model's
+    /// whole pool against the cluster's count with shared slots (`shared`),
+    /// this replica's share against its own count otherwise.
+    pub(crate) fn full(&self, shared: bool) -> bool {
+        match self.cluster_in_flight {
+            Some(n) if shared => n >= self.configured_cap,
+            _ => self.in_flight >= self.cap,
+        }
+    }
+
     /// Keys with a request waiting here. A key's emptied queue is removed, so
     /// the queues that remain are the keys that wait.
     pub(crate) fn waiting_keys(&self) -> usize {
