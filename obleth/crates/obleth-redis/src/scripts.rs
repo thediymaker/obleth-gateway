@@ -982,16 +982,23 @@ return written
 /// Delete resolver entries a snapshot of Postgres taken at revision
 /// `ARGV[1]` no longer lists, except one fenced by a later admin change.
 ///
-/// KEYS: per entry, its fence, then its value key
-/// ARGV[1] = snapshot revision
+/// KEYS: per entry, its fence, then its `ARGV[2]` keys (the value key first)
+/// ARGV[1] = snapshot revision, ARGV[2] = keys per entry
 /// Returns the 1-based positions of the entries deleted.
 pub const RESOLVED_REFRESH_DELETE: &str = r#"
 local since = tonumber(ARGV[1])
+local per = tonumber(ARGV[2]) + 1
 local deleted = {}
-for i = 1, #KEYS, 2 do
+for i = 1, #KEYS, per do
   local fence = redis.call('GET', KEYS[i])
-  if (not fence or tonumber(fence) <= since) and redis.call('DEL', KEYS[i + 1]) == 1 then
-    deleted[#deleted + 1] = (i + 1) / 2
+  if not fence or tonumber(fence) <= since then
+    local gone = 0
+    for j = i + 1, i + per - 1 do
+      gone = gone + redis.call('DEL', KEYS[j])
+    end
+    if gone > 0 then
+      deleted[#deleted + 1] = (i - 1) / per + 1
+    end
   end
 end
 return deleted

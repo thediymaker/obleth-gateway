@@ -290,8 +290,9 @@ impl RedisStore {
         Ok(written)
     }
 
-    /// Delete entries of one namespace that `snapshot` no longer lists,
-    /// except those an admin change fenced after it. Returns the ids deleted.
+    /// Delete entries of one namespace that `snapshot` no longer lists, under
+    /// every key each may live at, except those an admin change fenced after
+    /// it. Returns the ids deleted.
     pub async fn refresh_delete_resolved(
         &self,
         resolver: Resolver,
@@ -300,12 +301,15 @@ impl RedisStore {
     ) -> Result<Vec<String>> {
         let mut conn = self.conn.clone();
         let mut deleted = Vec::new();
+        let per_entry = resolver.redis_keys("").len();
         for chunk in ids.chunks(PIPELINE_CHUNK) {
             let mut invocation = resolved_refresh_delete_script().prepare_invoke();
-            invocation.arg(snapshot.current()?);
+            invocation.arg(snapshot.current()?).arg(per_entry);
             for id in chunk {
-                let key = resolver.redis_key(id);
-                invocation.key(fence(&key)).key(key);
+                invocation.key(fence(&resolver.redis_key(id)));
+                for key in resolver.redis_keys(id) {
+                    invocation.key(key);
+                }
             }
             let at: Vec<usize> = invocation.invoke_async(&mut conn).await?;
             deleted.extend(at.into_iter().map(|n| chunk[n - 1].clone()));
@@ -453,6 +457,43 @@ mod tests {
             .collect();
         keys.extend(ids.iter().map(|id| fence(&Resolver::Models.redis_key(id))));
         let _: () = conn.del(keys).await.unwrap();
+    }
+
+    /// A key the snapshot no longer lists is deleted under the namespaces of
+    /// older releases too, as a revoke deletes it. Integration test; runs
+    /// only when `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn a_refresh_deletes_a_stale_key_under_every_namespace() {
+        use redis::AsyncCommands;
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let _serial = crate::test_util::RESOLVER_TEST_LOCK.lock().await;
+        let store = RedisStore::connect(&url).await.expect("connect");
+        let mut conn = store.conn.clone();
+        let [current, legacy_only] =
+            ["current", "legacy"].map(|n| format!("stale-{n}-{}", uuid::Uuid::new_v4()));
+        let keys: Vec<String> = Resolver::Keys
+            .redis_keys(&current)
+            .into_iter()
+            .chain(Resolver::Keys.redis_keys(&legacy_only).into_iter().skip(1))
+            .collect();
+        for key in &keys {
+            let _: () = conn.set(key, "{}").await.unwrap();
+        }
+        let snapshot = store.resolver_snapshot().await.unwrap();
+        let deleted = store
+            .refresh_delete_resolved(
+                Resolver::Keys,
+                &[current.clone(), legacy_only.clone()],
+                &snapshot,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted, [current, legacy_only]);
+        let left: usize = conn.exists(&keys).await.unwrap();
+        assert_eq!(left, 0);
     }
 
     /// 10,000 keys go in and out in chunks of [`PIPELINE_CHUNK`] commands,
