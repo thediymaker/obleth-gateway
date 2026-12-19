@@ -2,7 +2,7 @@
 
 import { memo, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { modelTypeLabel, RANGE_LABEL, typeCapacity, type FleetTile, type OverviewRange } from "@/lib/overview-model";
+import { fleetFilterLabel, modelTypeLabel, RANGE_LABEL, tilesCapacity, type FleetTile, type OverviewRange } from "@/lib/overview-model";
 import type { FairshareLiveView } from "@/lib/obleth";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -10,7 +10,6 @@ import { BACKGROUND_TONE, HealthGlyph, Meter, Panel, PanelLink } from "./ui";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 import { Segmented } from "@/components/ui/segmented";
-import { Select } from "@/components/ui/select";
 
 const FIRST_PAGE = 24;
 
@@ -30,11 +29,18 @@ function tileNote(t: FleetTile): string {
 }
 
 /**
- * Every enabled model at a glance: health as a shape, load as a bar
- * (in flight ÷ pool size), and its traffic in the selected range.
+ * Every model in service at a glance: health as a shape, load as a bar
+ * (in flight ÷ pool size), and its traffic in the selected range. `shown` is
+ * `fleet` under `filter`; the filter also sets what Right now adds up.
  */
-export const Fleet = memo(function Fleet({ fleet, range, onOpen }: { fleet: FleetTile[]; range: OverviewRange; onOpen: (name: string) => void }) {
-  const [filter, setFilter] = useState("all");
+export const Fleet = memo(function Fleet({ fleet, shown, filter, onFilter, range, onOpen }: {
+  fleet: FleetTile[];
+  shown: FleetTile[];
+  filter: string;
+  onFilter: (filter: string) => void;
+  range: OverviewRange;
+  onOpen: (name: string) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
   const types = useMemo(() => {
     const counts = new Map<string, number>();
@@ -42,7 +48,6 @@ export const Fleet = memo(function Fleet({ fleet, range, onOpen }: { fleet: Flee
     return [...counts.entries()].sort((a, b) => b[1] - a[1]);
   }, [fleet]);
   const attention = fleet.filter((t) => t.attention).length;
-  const shown = fleet.filter((t) => filter === "all" || (filter === "attention" ? !!t.attention : modelTypeLabel(t.type) === filter));
   const visible = expanded ? shown : shown.slice(0, FIRST_PAGE);
 
   return (
@@ -53,7 +58,7 @@ export const Fleet = memo(function Fleet({ fleet, range, onOpen }: { fleet: Flee
         <Segmented
           label="Model type"
           value={filter}
-          onChange={(v) => { setFilter(v); setExpanded(false); }}
+          onChange={(v) => { onFilter(v); setExpanded(false); }}
           options={[
             { value: "all", label: `All ${fleet.length}` },
             ...(attention ? [{ value: "attention", label: `Needs attention ${attention}` }] : []),
@@ -131,38 +136,26 @@ export function rightNowScope(capacity: LiveCapacity): string {
     : `Cluster-wide across ${capacity.replicas} gateways`;
 }
 
-/** Chat models first: slots of other kinds (audio, embeddings) are not
- *  interchangeable with them, and add up to a total that reads as idle. */
-const DEFAULT_KIND = "Chat";
-
-export function RightNow({ capacity, fleet, fairshare, onOpen }: { capacity: LiveCapacity; fleet: FleetTile[]; fairshare?: FairshareLiveView; onOpen: (name: string) => void }) {
-  const kinds = useMemo(() => [...new Set(fleet.map((t) => modelTypeLabel(t.type)))].sort((a, b) => Number(b === DEFAULT_KIND) - Number(a === DEFAULT_KIND) || a.localeCompare(b)), [fleet]);
-  const [picked, setKind] = useState<string | null>(null);
-  const kind = picked ?? (kinds.includes(DEFAULT_KIND) ? DEFAULT_KIND : "all");
+/**
+ * Live load for the models the fleet filter shows (`shown`), so the panel and
+ * the tiles below always cover the same models.
+ */
+export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capacity: LiveCapacity; shown: FleetTile[]; filter: string; fairshare?: FairshareLiveView; onOpen: (name: string) => void }) {
   // Without the live view the tiles carry no load, so the gateway's own totals stand.
-  const live = useMemo(() => (fairshare ? { ...capacity, ...typeCapacity(fleet, fairshare, kind) } : capacity), [capacity, fleet, fairshare, kind]);
+  const live = useMemo(() => (fairshare ? { ...capacity, ...tilesCapacity(shown, fairshare) } : capacity), [capacity, shown, fairshare]);
   const used = (t: FleetTile) => t.inFlight + t.background;
-  const busiest = fleet
-    .filter((t) => used(t) > 0 && t.cap > 0 && (kind === "all" || modelTypeLabel(t.type) === kind))
+  const busiest = shown
+    .filter((t) => used(t) > 0 && t.cap > 0)
     .sort((a, b) => used(b) / b.cap - used(a) / a.cap || used(b) - used(a))
     .slice(0, 6);
   const pct = live.slots > 0 ? Math.round((live.inFlight / live.slots) * 100) : 0;
   return (
     <Panel
       title="Right now"
-      subtitle={rightNowScope(capacity)}
+      subtitle={fairshare ? `${fleetFilterLabel(filter)} · ${rightNowScope(capacity)}` : rightNowScope(capacity)}
       action={<Pill><HealthGlyph state="healthy" className="h-1.5 w-1.5" />Live</Pill>}
     >
       <div className="flex flex-col gap-2.5 px-[18px] pt-4">
-        {fairshare && kinds.length > 1 && (
-          <Select
-            aria-label="Model type"
-            className="h-[30px] w-40 text-[12.5px]"
-            value={kind}
-            onValueChange={setKind}
-            options={[...kinds.map((k) => ({ value: k, label: `${k} models` })), { value: "all", label: "All models" }]}
-          />
-        )}
         <div className="flex items-baseline gap-2.5">
           <span className="text-[40px] font-semibold leading-none tabular-nums">{formatNumber(live.inFlight)}</span>
           <span className="text-[13px] text-muted-foreground">in flight of {plural(live.slots, "slot")}</span>

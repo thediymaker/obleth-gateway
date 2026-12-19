@@ -162,8 +162,33 @@ export function buildFleet(
   );
 }
 
-/** Live load for one kind of model, or for every kind with `"all"`. */
-export interface TypeCapacity {
+/** The fleet filter the Overview opens on. Slots of other kinds (audio,
+ *  embeddings) are not interchangeable with chat slots, and mixed in they
+ *  read as idle capacity. */
+export const DEFAULT_FLEET_FILTER = "Chat";
+
+/** The filter to show: the one picked, else Chat when the fleet has chat models, else all. */
+export function fleetFilterOrDefault(fleet: FleetTile[], picked: string | null): string {
+  if (picked) return picked;
+  return fleet.some((t) => modelTypeLabel(t.type) === DEFAULT_FLEET_FILTER) ? DEFAULT_FLEET_FILTER : "all";
+}
+
+/** The tiles a fleet filter keeps: `"all"`, `"attention"`, or a {@link modelTypeLabel}. */
+export function filterFleet(fleet: FleetTile[], filter: string): FleetTile[] {
+  if (filter === "all") return fleet;
+  if (filter === "attention") return fleet.filter((t) => !!t.attention);
+  return fleet.filter((t) => modelTypeLabel(t.type) === filter);
+}
+
+/** What a fleet filter covers, for the Right now panel's subtitle. */
+export function fleetFilterLabel(filter: string): string {
+  if (filter === "all") return "All models";
+  if (filter === "attention") return "Models needing attention";
+  return `${filter} models`;
+}
+
+/** Live load for some of the fleet's tiles. */
+export interface TilesCapacity {
   /** Requests running, background work included. */
   inFlight: number;
   /** Pool sizes of the models that have servers. */
@@ -175,12 +200,11 @@ export interface TypeCapacity {
 }
 
 /**
- * {@link TypeCapacity} added up from the fleet's tiles, so the totals agree
- * with them: a retired model has no tile and adds no slots, nor does one with
- * nowhere to send a request. `type` is a {@link modelTypeLabel}.
+ * {@link TilesCapacity} added up from tiles (see {@link filterFleet}), so the
+ * totals agree with them: a retired model has no tile and adds no slots, nor
+ * does one with nowhere to send a request.
  */
-export function typeCapacity(fleet: FleetTile[], view: FairshareLiveView | undefined, type: string): TypeCapacity {
-  const tiles = fleet.filter((t) => type === "all" || modelTypeLabel(t.type) === type);
+export function tilesCapacity(tiles: FleetTile[], view: FairshareLiveView | undefined): TilesCapacity {
   const names = new Set(tiles.map((t) => t.name));
   const ofType = (pool: string) => names.has(isBackgroundPool(pool) ? pool.slice(0, -BACKGROUND_POOL_SUFFIX.length) : pool);
   const pools = view?.pools?.filter((p) => ofType(p.model));

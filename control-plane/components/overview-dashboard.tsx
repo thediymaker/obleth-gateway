@@ -5,7 +5,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw } from "lucide-react";
 import type { FairshareLiveView, LiveStats, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
 import type { OverviewContext, OverviewWindow } from "@/lib/overview-data";
-import { PREVIOUS_LABEL, buildAttention, buildFleet, buildSeries, changeLabel, type AttentionItem, type OverviewRange } from "@/lib/overview-model";
+import { PREVIOUS_LABEL, buildAttention, buildFleet, buildSeries, changeLabel, filterFleet, fleetFilterOrDefault, type AttentionItem, type OverviewRange } from "@/lib/overview-model";
 import { nextExpiry, steadyItems, type Sighting } from "@/lib/steady";
 import { clockSeconds, compact, formatMs, formatNumber, money, plural } from "@/lib/format";
 import { countsScope, tenantsBelowShare } from "@/lib/fairshare";
@@ -113,6 +113,9 @@ export function OverviewDashboard({
   const series = useMemo(() => buildSeries(win.series, win.range, win.now), [win]);
   const discovery = discoveryQuery.data;
   const fleet = useMemo(() => buildFleet(models, health, fairshare, win.models, Date.now(), discovery), [models, health, fairshare, win.models, discovery]);
+  const [pickedFilter, setFleetFilter] = useState<string | null>(null);
+  const fleetFilter = fleetFilterOrDefault(fleet, pickedFilter);
+  const shown = useMemo(() => filterFleet(fleet, fleetFilter), [fleet, fleetFilter]);
   const attention = useMemo(() => buildAttention(fleet, fairshare), [fleet, fairshare]);
   const items = useSteadyAttention(attention.items);
   const { watching } = attention;
@@ -203,10 +206,10 @@ export function OverviewDashboard({
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_400px]">
         <TrafficPanel series={series} range={win.range} hasErrors={hasErrors} split={split} />
-        <RightNow capacity={capacity} fleet={fleet} fairshare={fairshare} onOpen={setPeek} />
+        <RightNow capacity={capacity} shown={shown} filter={fleetFilter} fairshare={fairshare} onOpen={setPeek} />
       </div>
 
-      <Fleet fleet={fleet} range={win.range} onOpen={setPeek} />
+      <Fleet fleet={fleet} shown={shown} filter={fleetFilter} onFilter={setFleetFilter} range={win.range} onOpen={setPeek} />
 
       <div className="grid gap-4 lg:grid-cols-2">
         <TopTenants window={win} live={liveTenants} />
