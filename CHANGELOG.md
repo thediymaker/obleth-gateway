@@ -4,6 +4,63 @@ The release workflow uses the matching `## vX.Y.Z` section below as the GitHub
 Release notes. Add a section here when cutting a release; if none exists, the
 workflow falls back to auto-generated notes.
 
+## v2.17.0
+
+Auto routing counts the requests waiting for a model: among full models the shortest queue wins, a higher route bias still favours a model once it queues, and a conversation whose model is full moves to one at its level or above that has room, never to a lower level. Each request's ledger row records the wait its model's queue expected (`wait_estimate_ms`). Retries wait as long as an upstream's `Retry-After` asks, within 60 seconds, and a model makes at most 10. The gateway serves without waiting for ClickHouse schema setup, replays its telemetry spill when it stops, and can keep the spill on a volume of your choice. One gateway at a time refreshes the shared Redis caches, and a refresh never undoes an admin change. A compressor without its model is alive but not ready. Nothing changes in Postgres; ClickHouse gets one column, added by the gateway at start, and its daily rollup is reconciled with the raw ledger once. Read [Upgrades](https://obleth.com/docs/operate/upgrades) before upgrading: a model's retries are capped, the compressor's readiness probe changed, and Compose moves the telemetry WAL to a volume.
+
+> **Upgrade notes.**
+>
+> - **A model makes at most 10 retries.** `max_retries` is now 0 to 10: the Management API answers `400` for more, and a stored value above 10 is treated as 10.
+> - **`compressor.concurrency` and `compressor.maxWaiting` must be whole numbers,** and the chart fails to render otherwise. `compressor.maxWaiting: 0` is now kept, where earlier charts replaced it with 8.
+> - **Upgrade the compressor image with the chart.** The readiness probe now asks `GET /ready`, which older sidecar images do not answer.
+> - **On Docker Compose the WAL moves** from `/tmp` in the gateway container to the `obleth-wal` volume. Upgrade while ClickHouse is reachable and the old spill is empty, or set `OBLETH_WAL_PATH` to keep the old path.
+> - **ClickHouse gains `usage.wait_estimate_ms`,** added once by the gateway at start and recorded in `usage_meta` as `usage_schema_v2`. Rolling back to v2.16 leaves the column, filled with 0.
+
+**Routing**
+
+- **Auto counts the requests waiting for a model.** A model was scored on the requests it ran, so a full model with a long queue looked the same as one just full, and Auto kept sending work to the model everyone already waited for. A model is now scored on its running and waiting requests over its cap, a model with a queue scores below zero, and among full models the shortest queue wins.
+- **A route bias still favours a model once it queues.** A queued model's score is below zero, and multiplying it by a bias above 1 pushed it further down; the bias now divides a negative score, so a higher bias still raises the model.
+- **A conversation on a full model moves to one at its level or above that has room.** With **Stay with a model while it answers well** on, a turn whose model is full goes to another model at the conversation's level or above with room, answered with `x-obleth-auto-reason: busy`. It never moves to a lower level.
+- **A model's load stops counting waiters who gave up** as soon as they are dropped, and a gateway with nothing in a model's pool still follows the cluster's count of it, so Auto on every replica reads the same load.
+
+**Gateway**
+
+- **A full model says how long an arriving request is expected to wait.** The estimate comes from how long the model's recent requests held their slots and how many keys wait ahead, and starts once five requests have finished. Each interactive request's ledger row records it as `wait_estimate_ms`, next to the wait it actually had (`queue_wait_ms`); background work records 0. A model with no queue costs the estimate one read, not a write. Auto does not use it yet.
+- **Retries follow `Retry-After`.** A retry waits as long as the upstream asks, otherwise a backoff drawn from the upper half of its delay, and a retry whose wait would end more than 60 seconds after the first attempt is not made. A waiting retry no longer counts against the upstream's load.
+- **Only a refusal that says the request is too long moves it to a larger upstream** (`413`, or a `400` whose message says so). When none of those answers, the client gets the first refusal.
+- **Reported usage is read from one whole usage object,** and when its counts do not hold together the admission estimate stands in, as for a request that reported none.
+- **Each request's term budget reservation expires and is released on its own,** 10 minutes after it was made, and freeing one pool's held slots reads only that pool's.
+- **One gateway at a time refreshes the shared resolver caches,** under the lease `obleth:rewarm_lease` that another takes over when it stops. A refresh never undoes an admin change saved after it read Postgres, announces the entries it changes, and deletes a key that is gone under the older Redis namespaces too.
+- **A restore is audited in its own transaction,** and a cache rebuild that fails after it is reported in the answer (`cache_sync_error`) instead of as a 502.
+
+**Telemetry**
+
+- **The gateway starts serving without waiting for ClickHouse schema setup.** Usage spills to the WAL until the schema is ready, then replays.
+- **A stopping gateway replays its telemetry spill** within its flush window, and `obleth_telemetry_spill_oldest_age_seconds` says how long the oldest spilled row has waited. The chart's `obleth.walVolume` sets the WAL's volume (an `emptyDir` by default; a `persistentVolumeClaim` is refused with more than one replica), and Compose keeps it on the `obleth-wal` volume.
+- **Usage rows are flushed in batches small enough to spill whole,** so a failed insert of wide rows spills instead of dropping them.
+- **The daily rollup is reconciled with the raw ledger month by month until done,** so an interrupted backfill is finished rather than left short. Daily figures for older months can rise to match the raw rows.
+
+**Compressor**
+
+- **A compressor without its model is alive but not ready.** It answers `GET /ready` only once its model is loaded, the chart's readiness probe asks it, and the gateway and settings report such a sidecar as a fault rather than a busy queue.
+- **Compressor images bake the model from one pinned commit** (`MODEL_REVISION`; `COMPRESSOR_MODEL_REVISION` in Compose), and a build fails when the commit cannot be resolved.
+- **The chart keeps a compressor wait queue of 0** and rejects counts that are not whole numbers.
+
+**Dashboard**
+
+- **Overview and Models share one model health read,** and a check by hand refreshes it with the model's own checks.
+- **Both shells keep working when the browser refuses or fills its storage,** with one shared sidebar preference.
+- **The Audit page** marks a thing deleted only when its type's list was read and no longer has it, says when the log can't be read, and keeps its place when an older page fails. **Tenants** shows unreadable spend as unknown.
+- **Saving a key keeps the Keys list's pages, selection and window,** and updates the key's row in place when it can't move.
+- **Paging back through the request log continues from the rows on screen,** and a failed page can be retried.
+- **Benchmark percentiles use the true nearest rank,** as obench does.
+
+**Provisioner and tools**
+
+- **A port span of no ports is refused at startup** (`OBLETH_PORT_SPAN` outside 1 to 65535), and every replica window is probed on the ports its job can bind.
+- **obench counts an answer that breaks off or carries an error as a failure,** not a success, and its percentiles sample the whole run and use the true nearest rank.
+- **CI runs the ClickHouse tests against a ClickHouse service** and fails them if it is missing, and runs the benchmark backend's tests.
+
 ## v2.16.0
 
 Batches fill a model that has room and wait for capacity at the gateway instead of failing: the batch runner has no concurrency limit of its own, a background request holds one slot, background work may fill all of a model's slots, a `429` or `5xx` is tried again until the batch's window ends, and a running batch's failed requests can be retried. On the `kubernetes` capacity source, background work starts only what the model's vLLM servers have room for, never less than before when their metrics can't be read, and servers that can't be read are reported. A model can price cached input tokens on their own, every dashboard page counts background work in a model's pool, and identity tokens from an issuer whose RSA keys start with a zero byte, as CILogon's do, verify. Postgres migration `0054_model_cached_input_cost`; nothing changes in ClickHouse. Read [Upgrades](https://obleth.com/docs/operate/upgrades) before upgrading: three batch defaults changed and one setting is gone.
