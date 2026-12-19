@@ -20,10 +20,10 @@ use crate::usage::{
     UsageSeriesQuery, UsageSpeedQuery, UsageTimePoint,
 };
 use crate::{
-    AlertSettingsView, ApplyAutotuneCapacity, AuditQuery, AutoRouterSettingsView, BoonSettingsView,
-    CapacityDiscoveryModelView, CapacityDiscoveryView, CapacityView, CharoSettingsView,
-    CompactUsageResult, CompressorStatusView, CreateFairshareGroup, CreateKey, CreateMcpServer,
-    CreateModel, CreateModelEndpoint, CreateTenant, CreatedKey, EmailSettingsView,
+    AcceleratorsTest, AlertSettingsView, ApplyAutotuneCapacity, AuditQuery, AutoRouterSettingsView,
+    BoonSettingsView, CapacityDiscoveryModelView, CapacityDiscoveryView, CapacityView,
+    CharoSettingsView, CompactUsageResult, CompressorStatusView, CreateFairshareGroup, CreateKey,
+    CreateMcpServer, CreateModel, CreateModelEndpoint, CreateTenant, CreatedKey, EmailSettingsView,
     EnergySettingsView, EnergyTestResult, FairshareHistoryPointView, FairshareHistoryQuery,
     FairshareHistoryView, FairshareLiveView, GroupFairshareView, KeyFairshareView, KeyPrefixView,
     ListKeysQuery, LiveStats, McpServerView, ModelEndpointView, ModelPoolView, ModelPowerMatch,
@@ -447,6 +447,7 @@ use obleth_config::{
         EnergyTestResult,
         ModelPowerTest,
         ModelPowerMatch,
+        AcceleratorsTest,
         CompressorStatusView,
         CharoSettingsView,
         obleth_config::SlurmSettings,

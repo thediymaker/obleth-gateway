@@ -24,14 +24,15 @@ export function EnergySection({ settings }: { settings: EnergySettingsView }) {
   const [modelQuery, setModelQuery] = useState(settings.model_power_query);
   const [label, setLabel] = useState(settings.model_power_label);
   const [requestsQuery, setRequestsQuery] = useState(settings.model_requests_query);
+  const [acceleratorsQuery, setAcceleratorsQuery] = useState(settings.model_accelerators_query);
   const [query, setQuery] = useState(settings.power_query);
   const [testing, start] = useTransition();
   const [result, setResult] = useState<{ ok: boolean; lines: string[] } | null>(null);
-  const hasQuery = !!(modelQuery.trim() || query.trim());
+  const hasQuery = !!(modelQuery.trim() || query.trim() || acceleratorsQuery.trim());
   function test() {
     setResult(null);
     start(async () => {
-      const res = await testEnergyQueryAction({ prometheus_url: url.trim(), power_query: query.trim(), model_power_query: modelQuery.trim(), model_power_label: label.trim(), model_requests_query: requestsQuery.trim() });
+      const res = await testEnergyQueryAction({ prometheus_url: url.trim(), power_query: query.trim(), model_power_query: modelQuery.trim(), model_power_label: label.trim(), model_requests_query: requestsQuery.trim(), model_accelerators_query: acceleratorsQuery.trim() });
       if (!res.ok) return setResult({ ok: false, lines: [res.error] });
       setResult(res.data ? describeEnergyTest(res.data) : { ok: false, lines: ["The query ran but returned no data."] });
     });
@@ -75,6 +76,22 @@ export function EnergySection({ settings }: { settings: EnergySettingsView }) {
           value={requestsQuery}
           onChange={(e) => setRequestsQuery(e.target.value)}
           placeholder="sum by (model) (requests_running)"
+          spellCheck={false}
+          className={queryClass}
+        />
+      </Setting>
+      <Setting
+        label="Accelerators per model"
+        hint="Optional. A query that returns how many accelerators each model's servers hold, with the same label. The Overview then shows how busy those accelerators are, not only how many slots are taken. Read even when Energy is off."
+        fields={["energy.model_accelerators_query"]}
+      >
+        <textarea
+          name="energy.model_accelerators_query"
+          aria-label="Accelerators per model query"
+          rows={2}
+          value={acceleratorsQuery}
+          onChange={(e) => setAcceleratorsQuery(e.target.value)}
+          placeholder="sum by (model) (accelerators_requested)"
           spellCheck={false}
           className={queryClass}
         />

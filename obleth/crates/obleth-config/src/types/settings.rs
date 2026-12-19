@@ -193,6 +193,12 @@ pub struct EnergySettings {
     /// other than this gateway share the servers: a model's power is then
     /// split across the larger of the gateway's count and this one.
     pub model_requests_query: String,
+    /// Optional PromQL returning how many accelerators each model's servers
+    /// hold, labelled like `model_power_query`. The Overview weighs each
+    /// model's busy share by it, so the headline reads how busy the hardware
+    /// is rather than how many slots are taken. Read whenever it and
+    /// `prometheus_url` are set, whatever `enabled` says.
+    pub model_accelerators_query: String,
     /// Poll cadence in seconds.
     pub poll_interval_secs: u64,
     /// Electricity rate in USD per kWh.
@@ -212,6 +218,7 @@ impl Default for EnergySettings {
             model_power_query: String::new(),
             model_power_label: "model".to_string(),
             model_requests_query: String::new(),
+            model_accelerators_query: String::new(),
             poll_interval_secs: 60,
             energy_cost_per_kwh: 0.0,
             carbon_g_per_kwh: 0.0,
