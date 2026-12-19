@@ -465,7 +465,8 @@ pub fn models_without_ready_replicas(
 
 /// Names of the enabled models that have somewhere to send a request right
 /// now: a fixed `api_base` or at least one enabled endpoint, and not a model
-/// whose discovered backend currently has no ready replica. The scheduler
+/// whose discovered backend currently has no ready replica. A retired model
+/// has none of its own: it is refused, or its replacement answers. The scheduler
 /// keeps a pool for the others, at its last or configured size so a brief
 /// outage doesn't shrink it, but adding those slots to a capacity total
 /// shows capacity that isn't there.
@@ -477,9 +478,10 @@ pub fn models_with_servers(
     with_endpoint: &std::collections::HashSet<Uuid>,
     none_ready: &std::collections::HashSet<String>,
 ) -> std::collections::HashSet<String> {
+    let now = chrono::Utc::now();
     models
         .iter()
-        .filter(|m| m.enabled)
+        .filter(|m| m.enabled && m.lifecycle.status_at(now) != obleth_config::ModelStatus::Retired)
         .filter(|m| {
             has_servers(
                 &m.api_base,
@@ -1238,6 +1240,13 @@ pub(crate) async fn get_fairshare_live(
         .filter(|m| m.enabled)
         .map(|m| m.model_name.as_str())
         .collect();
+    // A retired model stays enabled only to redirect; it is not missing servers.
+    let now = chrono::Utc::now();
+    let retired: std::collections::HashSet<&str> = models
+        .iter()
+        .filter(|m| m.lifecycle.status_at(now) == obleth_config::ModelStatus::Retired)
+        .map(|m| m.model_name.as_str())
+        .collect();
     let pool_keys: Vec<PoolKey> = source
         .iter()
         .map(|p| PoolKey::from_display_name(&p.model))
@@ -1334,7 +1343,7 @@ pub(crate) async fn get_fairshare_live(
         models_without_servers: {
             let mut names: Vec<String> = enabled_names
                 .iter()
-                .filter(|n| !serving.contains(**n))
+                .filter(|n| !serving.contains(**n) && !retired.contains(**n))
                 .map(|n| n.to_string())
                 .collect();
             names.sort_unstable();
@@ -1788,7 +1797,9 @@ mod tests {
         let scaled_down = fixture_model_route("scaled-down"); // discovered, 0 ready
         let mut off = fixture_model_route("off");
         off.enabled = false;
-        let models = vec![fixed, managed.clone(), unplaced, scaled_down, off];
+        let mut retired = fixture_model_route("retired"); // enabled so it can redirect
+        retired.lifecycle.status = obleth_config::ModelStatus::Retired;
+        let models = vec![fixed, managed.clone(), unplaced, scaled_down, off, retired];
         let with_endpoint: HashSet<Uuid> = [managed.id].into_iter().collect();
         let none_ready: HashSet<String> = ["scaled-down".to_string()].into_iter().collect();
 

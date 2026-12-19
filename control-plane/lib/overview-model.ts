@@ -7,7 +7,7 @@ import type {
   UsageModelAgg,
   UsageTimePoint,
 } from "@/lib/obleth";
-import { belowShareInPools, countsScope } from "@/lib/fairshare";
+import { BACKGROUND_POOL_SUFFIX, belowShareInPools, countsScope, isBackgroundPool } from "@/lib/fairshare";
 import { modelHref } from "@/lib/model-links";
 import { poolOccupancy, slotsInUse } from "@/lib/occupancy";
 import { ago, clock, formatNumber, plural } from "@/lib/format";
@@ -103,6 +103,8 @@ export interface FleetTile {
   background: number;
   cap: number;
   queued: number;
+  /** It has somewhere to send a request: its slots count toward capacity. */
+  serving: boolean;
   requests: number;
   p50TtftMs: number;
   /** A condition that belongs in Needs attention. */
@@ -112,8 +114,10 @@ export interface FleetTile {
 const TILE_ORDER: Record<HealthState, number> = { unhealthy: 0, healthy: 1, unknown: 2, maintenance: 3 };
 
 /**
- * Every enabled model as a fleet tile, problems first (down, then full),
- * then by how busy it is right now, then by traffic in the window.
+ * Every enabled model still in service as a fleet tile, problems first
+ * (down, then full), then by how busy it is right now, then by traffic in the
+ * window. A retired model stays enabled only so its name can redirect; it
+ * serves nothing of its own, so it gets no tile.
  */
 export function buildFleet(
   models: ModelRoute[],
@@ -125,8 +129,9 @@ export function buildFleet(
 ): FleetTile[] {
   const healthById = new Map(health.map((h) => [h.model_id, h]));
   const usageByName = new Map(usage.map((u) => [u.model, u]));
+  const noServers = new Set(fairshare?.models_without_servers ?? []);
   const tiles = models
-    .filter((m) => m.enabled)
+    .filter((m) => m.enabled && (m.effective_status ?? m.lifecycle?.status) !== "retired")
     .map<FleetTile>((m) => {
       const row = healthById.get(m.id);
       const state = healthState(row, now);
@@ -140,6 +145,7 @@ export function buildFleet(
         health: state,
         healthRow: row,
         ...pool,
+        serving: !noServers.has(m.model_name),
         requests: Number(u?.requests ?? 0),
         p50TtftMs: Number(u?.p50_ttft_ms ?? 0),
         attention: state === "unhealthy" ? "down" : full ? "full" : null,
@@ -154,6 +160,39 @@ export function buildFleet(
     b.requests - a.requests ||
     a.name.localeCompare(b.name),
   );
+}
+
+/** Live load for one kind of model, or for every kind with `"all"`. */
+export interface TypeCapacity {
+  /** Requests running, background work included. */
+  inFlight: number;
+  /** Pool sizes of the models that have servers. */
+  slots: number;
+  /** Requests waiting, background work included. */
+  queued: number;
+  activeTenants: number;
+  belowShare: number;
+}
+
+/**
+ * {@link TypeCapacity} added up from the fleet's tiles, so the totals agree
+ * with them: a retired model has no tile and adds no slots, nor does one with
+ * nowhere to send a request. `type` is a {@link modelTypeLabel}.
+ */
+export function typeCapacity(fleet: FleetTile[], view: FairshareLiveView | undefined, type: string): TypeCapacity {
+  const tiles = fleet.filter((t) => type === "all" || modelTypeLabel(t.type) === type);
+  const names = new Set(tiles.map((t) => t.name));
+  const ofType = (pool: string) => names.has(isBackgroundPool(pool) ? pool.slice(0, -BACKGROUND_POOL_SUFFIX.length) : pool);
+  const pools = view?.pools?.filter((p) => ofType(p.model));
+  const tenants = pools ? pools.flatMap((p) => p.tenants) : view?.tenants ?? [];
+  const sum = (values: number[]) => values.reduce((a, b) => a + b, 0);
+  return {
+    inFlight: sum(tiles.map(slotsInUse)),
+    slots: sum(tiles.filter((t) => t.serving).map((t) => t.cap)),
+    queued: sum(tiles.map((t) => t.queued)) + sum((pools ?? []).filter((p) => isBackgroundPool(p.model)).map((p) => p.queued)),
+    activeTenants: new Set(tenants.filter((t) => t.in_flight > 0 || t.queued > 0).map((t) => t.tenant_id)).size,
+    belowShare: new Set(belowShareInPools(view, { background: false }).filter((b) => b.model === null || ofType(b.model)).map((b) => b.tenant.tenant_id)).size,
+  };
 }
 
 /** Friendly names for the model types a registry uses, for the fleet's filter chips. */

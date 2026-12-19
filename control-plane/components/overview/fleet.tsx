@@ -2,13 +2,15 @@
 
 import { memo, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { modelTypeLabel, RANGE_LABEL, type FleetTile, type OverviewRange } from "@/lib/overview-model";
+import { modelTypeLabel, RANGE_LABEL, typeCapacity, type FleetTile, type OverviewRange } from "@/lib/overview-model";
+import type { FairshareLiveView } from "@/lib/obleth";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { BACKGROUND_TONE, HealthGlyph, Meter, Panel, PanelLink } from "./ui";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 import { Segmented } from "@/components/ui/segmented";
+import { Select } from "@/components/ui/select";
 
 const FIRST_PAGE = 24;
 
@@ -46,7 +48,7 @@ export const Fleet = memo(function Fleet({ fleet, range, onOpen }: { fleet: Flee
   return (
     <Panel
       title="Model fleet"
-      subtitle={`Every enabled model: health, load now, and traffic over the ${RANGE_LABEL[range].toLowerCase()}`}
+      subtitle={`Every model in service: health, load now, and traffic over the ${RANGE_LABEL[range].toLowerCase()}`}
       action={
         <Segmented
           label="Model type"
@@ -129,10 +131,22 @@ export function rightNowScope(capacity: LiveCapacity): string {
     : `Cluster-wide across ${capacity.replicas} gateways`;
 }
 
-export function RightNow({ capacity, fleet, onOpen }: { capacity: LiveCapacity; fleet: FleetTile[]; onOpen: (name: string) => void }) {
+/** Chat models first: slots of other kinds (audio, embeddings) are not
+ *  interchangeable with them, and add up to a total that reads as idle. */
+const DEFAULT_KIND = "Chat";
+
+export function RightNow({ capacity, fleet, fairshare, onOpen }: { capacity: LiveCapacity; fleet: FleetTile[]; fairshare?: FairshareLiveView; onOpen: (name: string) => void }) {
+  const kinds = useMemo(() => [...new Set(fleet.map((t) => modelTypeLabel(t.type)))].sort((a, b) => Number(b === DEFAULT_KIND) - Number(a === DEFAULT_KIND) || a.localeCompare(b)), [fleet]);
+  const [picked, setKind] = useState<string | null>(null);
+  const kind = picked ?? (kinds.includes(DEFAULT_KIND) ? DEFAULT_KIND : "all");
+  // Without the live view the tiles carry no load, so the gateway's own totals stand.
+  const live = useMemo(() => (fairshare ? { ...capacity, ...typeCapacity(fleet, fairshare, kind) } : capacity), [capacity, fleet, fairshare, kind]);
   const used = (t: FleetTile) => t.inFlight + t.background;
-  const busiest = fleet.filter((t) => used(t) > 0 && t.cap > 0).sort((a, b) => used(b) / b.cap - used(a) / a.cap || used(b) - used(a)).slice(0, 6);
-  const pct = capacity.slots > 0 ? Math.round((capacity.inFlight / capacity.slots) * 100) : 0;
+  const busiest = fleet
+    .filter((t) => used(t) > 0 && t.cap > 0 && (kind === "all" || modelTypeLabel(t.type) === kind))
+    .sort((a, b) => used(b) / b.cap - used(a) / a.cap || used(b) - used(a))
+    .slice(0, 6);
+  const pct = live.slots > 0 ? Math.round((live.inFlight / live.slots) * 100) : 0;
   return (
     <Panel
       title="Right now"
@@ -140,16 +154,25 @@ export function RightNow({ capacity, fleet, onOpen }: { capacity: LiveCapacity; 
       action={<Pill><HealthGlyph state="healthy" className="h-1.5 w-1.5" />Live</Pill>}
     >
       <div className="flex flex-col gap-2.5 px-[18px] pt-4">
+        {fairshare && kinds.length > 1 && (
+          <Select
+            aria-label="Model type"
+            className="h-[30px] w-40 text-[12.5px]"
+            value={kind}
+            onValueChange={setKind}
+            options={[...kinds.map((k) => ({ value: k, label: `${k} models` })), { value: "all", label: "All models" }]}
+          />
+        )}
         <div className="flex items-baseline gap-2.5">
-          <span className="text-[40px] font-semibold leading-none tabular-nums">{formatNumber(capacity.inFlight)}</span>
-          <span className="text-[13px] text-muted-foreground">in flight of {plural(capacity.slots, "slot")}</span>
+          <span className="text-[40px] font-semibold leading-none tabular-nums">{formatNumber(live.inFlight)}</span>
+          <span className="text-[13px] text-muted-foreground">in flight of {plural(live.slots, "slot")}</span>
           <span className="ml-auto font-mono text-[13px]">{pct}%</span>
         </div>
-        <Meter value={capacity.inFlight} max={capacity.slots} className="h-2" />
+        <Meter value={live.inFlight} max={live.slots} className="h-2" />
         <div className="grid grid-cols-3 gap-2 pt-1">
-          <div><div className="text-lg font-semibold tabular-nums">{formatNumber(capacity.queued)}</div><div className="text-[11.5px] text-muted-foreground">queued</div></div>
-          <div><div className="text-lg font-semibold tabular-nums">{formatNumber(capacity.activeTenants)}</div><div className="text-[11.5px] text-muted-foreground">tenants active</div></div>
-          <div><div className="text-lg font-semibold tabular-nums">{formatNumber(capacity.belowShare)}</div><div className="text-[11.5px] text-muted-foreground">below fair share</div></div>
+          <div><div className="text-lg font-semibold tabular-nums">{formatNumber(live.queued)}</div><div className="text-[11.5px] text-muted-foreground">queued</div></div>
+          <div><div className="text-lg font-semibold tabular-nums">{formatNumber(live.activeTenants)}</div><div className="text-[11.5px] text-muted-foreground">tenants active</div></div>
+          <div><div className="text-lg font-semibold tabular-nums">{formatNumber(live.belowShare)}</div><div className="text-[11.5px] text-muted-foreground">below fair share</div></div>
         </div>
       </div>
       <SectionLabel className="px-[18px] pb-2 pt-[18px]">Busiest models</SectionLabel>
