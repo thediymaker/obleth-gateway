@@ -1456,6 +1456,10 @@ export interface FairshareLiveView {
   model_in_flight?: Record<string, number>;
   /** Live queued request count keyed by model name. */
   model_queued?: Record<string, number>;
+  /** Accelerators each model with servers holds, from the energy settings'
+   *  accelerators query. A model with no matching series is absent; `null`
+   *  when the query is not set or its last read failed. */
+  model_accelerators?: Record<string, number> | null;
   /** Hard ceiling on global in-flight admission, independent of pool sums,
    *  as the answering gateway enforces it. */
   hard_ceiling?: number;
@@ -2184,6 +2188,7 @@ export interface EnergySettingsView {
   model_power_query: string;
   model_power_label: string;
   model_requests_query: string;
+  model_accelerators_query: string;
   poll_interval_secs: number;
   energy_cost_per_kwh: number;
   carbon_g_per_kwh: number;
@@ -2197,6 +2202,7 @@ export interface UpdateEnergySettings {
   model_power_query?: string;
   model_power_label?: string;
   model_requests_query?: string;
+  model_accelerators_query?: string;
   poll_interval_secs?: number;
   energy_cost_per_kwh?: number;
   carbon_g_per_kwh?: number;
@@ -2209,6 +2215,7 @@ export interface EnergyTestQuery {
   model_power_query: string;
   model_power_label: string;
   model_requests_query: string;
+  model_accelerators_query: string;
 }
 
 export interface ModelPowerMatch {
@@ -2226,6 +2233,11 @@ export interface EnergyTestResult {
     matched: ModelPowerMatch[];
     unmatched_series: string[];
     requests_in_progress?: number;
+  };
+  accelerators?: {
+    total: number;
+    matched_models: number;
+    unmatched_series: string[];
   };
 }
 

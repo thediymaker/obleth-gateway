@@ -257,6 +257,12 @@ pub struct FairshareLiveView {
     /// Queued request count per model name, in the view's `scope`.
     #[serde(default)]
     pub model_queued: std::collections::HashMap<String, usize>,
+    /// Accelerators each model with servers holds, read from the energy
+    /// settings' `model_accelerators_query` and matched like measured power
+    /// (name, then capacity Service, then upstream model). A model with no
+    /// matching series is absent. `null` when the query is not set or its
+    /// last read failed.
+    pub model_accelerators: Option<std::collections::BTreeMap<String, f64>>,
 }
 
 #[utoipa::path(
@@ -1227,6 +1233,11 @@ pub(crate) async fn get_fairshare_live(
     let (models, endpoints) = (&catalog.models, &catalog.endpoints);
     let discovered = state.capacity_discovery.effective_caps();
     let (counted, serving) = served_models(&state, models.clone(), endpoints);
+    let model_accelerators = state
+        .live_catalog
+        .accelerators(&state.store)
+        .await
+        .map(|series| accelerators_by_model(&series, &counted));
     let configured_capacity =
         enabled_pool_share_with(&counted, state.default_model_max_in_flight, 1, &discovered);
     let capacity = enabled_pool_share_with(
@@ -1373,7 +1384,28 @@ pub(crate) async fn get_fairshare_live(
         pools,
         model_in_flight,
         model_queued,
+        model_accelerators,
     }))
+}
+
+/// Each model's accelerators, from the series its name, capacity Service or
+/// upstream model names.
+fn accelerators_by_model(
+    series: &std::collections::BTreeMap<String, f64>,
+    models: &[ModelRoute],
+) -> std::collections::BTreeMap<String, f64> {
+    models
+        .iter()
+        .filter_map(|m| {
+            let (_, n) = crate::energy_probe::match_power_series(
+                series,
+                &m.model_name,
+                m.capacity_service.as_deref(),
+                &m.upstream_model,
+            )?;
+            Some((m.model_name.clone(), *n))
+        })
+        .collect()
 }
 
 #[derive(Debug, Deserialize, utoipa::IntoParams, ToSchema)]
@@ -1815,6 +1847,32 @@ mod tests {
             serving.contains("scaled-down"),
             "no discovery verdict: counted by its api_base"
         );
+    }
+
+    #[test]
+    fn accelerators_match_by_name_then_service_then_upstream() {
+        let series: std::collections::BTreeMap<String, f64> = [
+            ("a".to_string(), 8.0),
+            ("svc-b".to_string(), 16.0),
+            ("up-c".to_string(), 2.0),
+        ]
+        .into_iter()
+        .collect();
+        let a = fixture_model_route("a");
+        let mut b = fixture_model_route("b");
+        b.capacity_service = Some("svc-b".into());
+        let mut c = fixture_model_route("c");
+        c.upstream_model = "up-c".into();
+        let d = fixture_model_route("d");
+        let got = accelerators_by_model(&series, &[a, b, c, d]);
+        let want: std::collections::BTreeMap<String, f64> = [
+            ("a".to_string(), 8.0),
+            ("b".to_string(), 16.0),
+            ("c".to_string(), 2.0),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(got, want, "a model with no series is left out");
     }
 
     #[test]

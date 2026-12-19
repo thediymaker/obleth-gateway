@@ -2,7 +2,7 @@
 
 import { memo, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { fleetFilterLabel, modelTypeLabel, RANGE_LABEL, tilesCapacity, type FleetTile, type OverviewRange } from "@/lib/overview-model";
+import { fleetFilterLabel, modelTypeLabel, RANGE_LABEL, tilesCapacity, type FleetTile, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
 import type { FairshareLiveView } from "@/lib/obleth";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -142,13 +142,14 @@ export function rightNowScope(capacity: LiveCapacity): string {
  */
 export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capacity: LiveCapacity; shown: FleetTile[]; filter: string; fairshare?: FairshareLiveView; onOpen: (name: string) => void }) {
   // Without the live view the tiles carry no load, so the gateway's own totals stand.
-  const live = useMemo(() => (fairshare ? { ...capacity, ...tilesCapacity(shown, fairshare) } : capacity), [capacity, shown, fairshare]);
+  const live = useMemo<LiveCapacity & Partial<TilesCapacity>>(() => (fairshare ? { ...capacity, ...tilesCapacity(shown, fairshare) } : capacity), [capacity, shown, fairshare]);
   const used = (t: FleetTile) => t.inFlight + t.background;
   const busiest = shown
     .filter((t) => used(t) > 0 && t.cap > 0)
     .sort((a, b) => used(b) / b.cap - used(a) / a.cap || used(b) - used(a))
     .slice(0, 6);
   const pct = live.slots > 0 ? Math.round((live.inFlight / live.slots) * 100) : 0;
+  const cards = live.accelerators?.total ? live.accelerators : undefined;
   return (
     <Panel
       title="Right now"
@@ -156,12 +157,28 @@ export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capac
       action={<Pill><HealthGlyph state="healthy" className="h-1.5 w-1.5" />Live</Pill>}
     >
       <div className="flex flex-col gap-2.5 px-[18px] pt-4">
-        <div className="flex items-baseline gap-2.5">
-          <span className="text-[40px] font-semibold leading-none tabular-nums">{formatNumber(live.inFlight)}</span>
-          <span className="text-[13px] text-muted-foreground">in flight of {plural(live.slots, "slot")}</span>
-          <span className="ml-auto font-mono text-[13px]">{pct}%</span>
-        </div>
-        <Meter value={live.inFlight} max={live.slots} className="h-2" />
+        {cards ? (
+          <>
+            <div className="flex items-baseline gap-2.5">
+              <span className="text-[40px] font-semibold leading-none tabular-nums">{Math.round((cards.busy / cards.total) * 100)}%</span>
+              <span className="text-[13px] text-muted-foreground">of {plural(cards.total, "accelerator")} busy</span>
+            </div>
+            <Meter value={cards.busy} max={cards.total} className="h-2" />
+            <p className="text-[12px] text-muted-foreground">
+              {formatNumber(live.inFlight)} in flight of {plural(live.slots, "slot")} · {pct}%
+              {cards.uncounted > 0 && <> · {plural(cards.uncounted, "model")} not counted</>}
+            </p>
+          </>
+        ) : (
+          <>
+            <div className="flex items-baseline gap-2.5">
+              <span className="text-[40px] font-semibold leading-none tabular-nums">{formatNumber(live.inFlight)}</span>
+              <span className="text-[13px] text-muted-foreground">in flight of {plural(live.slots, "slot")}</span>
+              <span className="ml-auto font-mono text-[13px]">{pct}%</span>
+            </div>
+            <Meter value={live.inFlight} max={live.slots} className="h-2" />
+          </>
+        )}
         <div className="grid grid-cols-3 gap-2 pt-1">
           <div><div className="text-lg font-semibold tabular-nums">{formatNumber(live.queued)}</div><div className="text-[11.5px] text-muted-foreground">queued</div></div>
           <div><div className="text-lg font-semibold tabular-nums">{formatNumber(live.activeTenants)}</div><div className="text-[11.5px] text-muted-foreground">tenants active</div></div>

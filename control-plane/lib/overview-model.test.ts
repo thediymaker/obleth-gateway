@@ -218,6 +218,24 @@ describe("tilesCapacity", () => {
     expect(tilesCapacity(filterFleet(fleet, "Audio"), view)).toMatchObject({ inFlight: 1, slots: 16, queued: 0 });
   });
 
+  it("weighs each model's accelerators by the share of its slots in use", () => {
+    const withCards = fairshare({
+      models_without_servers: ["cold"],
+      model_accelerators: { big: 8, small: 1 },
+      pools: [pool("big", 16), pool("small", 4), pool("unknown", 8)],
+    });
+    const tiles = buildFleet([
+      model("big", { max_in_flight: 16 }),
+      model("small", { max_in_flight: 16 }),
+      model("unknown", { max_in_flight: 16 }),
+      model("cold", { max_in_flight: 16 }),
+    ], [], withCards, []);
+    // big is full (8 of 8 busy), small a quarter (0.25 of 1); unknown has no count and cold no servers.
+    expect(tilesCapacity(tiles, withCards).accelerators).toEqual({ busy: 8.25, total: 9, uncounted: 1 });
+    expect(tilesCapacity(tiles, withCards)).toMatchObject({ inFlight: 28, slots: 48 });
+    expect(tilesCapacity(tiles, view).accelerators).toBeUndefined();
+  });
+
   it("opens on chat models when there are any, else on all", () => {
     expect(fleetFilterOrDefault(fleet, null)).toBe("Chat");
     expect(fleetFilterOrDefault(fleet, "Audio")).toBe("Audio");

@@ -11,7 +11,7 @@ import type {
   SpeculationCategoryGate,
 } from "@/lib/obleth";
 import { boonsWaitingOnFunctionCalling } from "@/lib/boon-availability";
-import { plural } from "./format";
+import { formatNumber, plural } from "./format";
 
 /**
  * The Settings page's pure logic: its sections, the presets they offer, and
@@ -302,6 +302,18 @@ export function describeEnergyTest(result: EnergyTestResult): { ok: boolean; lin
   if (result.node_count) {
     ok = true;
     lines.push(`Per node: ${kw(result.cluster_watts)} across ${plural(result.node_count, "node")} right now.`);
+  }
+  const a = result.accelerators;
+  if (a) {
+    ok = ok || a.matched_models > 0;
+    lines.push(a.matched_models
+      ? `Accelerators: ${formatNumber(a.total)} across ${plural(a.matched_models, "model")} of yours right now.`
+      : "Accelerators: none of your models match a series. The label has to carry a model's name, its Service, or its upstream model.");
+    if (a.unmatched_series.length) {
+      const shown = a.unmatched_series.slice(0, 5).join(", ");
+      const more = a.unmatched_series.length > 5 ? ` and ${a.unmatched_series.length - 5} more` : "";
+      lines.push(`No model matches ${shown}${more}; their accelerators are not counted.`);
+    }
   }
   if (!lines.length) lines.push("The query ran but returned no data.");
   return { ok, lines };
