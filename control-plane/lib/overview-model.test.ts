@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEntry, FairshareLiveView, ModelHealthSummary, ModelRoute, TenantFairshareView, UsageModelAgg } from "@/lib/obleth";
-import { buildAttention, buildFleet, buildSeries, changeLabel, describeAudit } from "./overview-model";
+import { buildAttention, buildFleet, buildSeries, changeLabel, describeAudit, typeCapacity } from "./overview-model";
 
 const HOUR = 3_600_000;
 const model = (name: string, extra: Partial<ModelRoute> = {}) =>
@@ -52,6 +52,16 @@ describe("buildFleet", () => {
     expect(fleet[0].attention).toBe("down");
     expect(fleet[1]).toMatchObject({ attention: "full", inFlight: 8, cap: 8, queued: 3 });
     expect(fleet.find((t) => t.name === "new")?.health).toBe("unknown");
+  });
+
+  it("leaves out retired models, kept enabled only to redirect, but keeps deprecated ones", () => {
+    const fleet = buildFleet([
+      model("live"),
+      model("gone", { lifecycle: { status: "retired", replacement: "live", redirect: true } }),
+      model("overdue", { lifecycle: { status: "deprecated" }, effective_status: "retired" }),
+      model("retiring", { lifecycle: { status: "deprecated" }, effective_status: "deprecated" }),
+    ], [], fairshare(), []);
+    expect(fleet.map((t) => t.name).sort()).toEqual(["live", "retiring"]);
   });
 
   it("carries a model's background work and counts it toward full", () => {
@@ -179,5 +189,32 @@ describe("describeAudit", () => {
     expect(describeAudit(entry({ action: "set_tenant_budget", entity_type: "tenant", entity_id: "t1" }), names).target).toBe("cs-teaching");
     expect(describeAudit(entry({ entity_type: "key", entity_id: "k", detail: { name: "ci key" } }), names).target).toBe("ci key");
     expect(describeAudit(entry({ entity_type: "settings", entity_id: "0123456789abcdef", actor: "" }), names)).toMatchObject({ actor: "system", target: "settings 01234567" });
+  });
+});
+
+describe("typeCapacity", () => {
+  const pool = (name: string, in_flight: number, queued = 0, tenants: TenantFairshareView[] = []) => ({ model: name, cap: 16, in_flight, queued, borrowed: 0, groups: [], tenants, keys: [] });
+  const tenant = (id: string, in_flight: number, queued = 0) => ({ tenant_id: id, name: id, in_flight, queued, expected_slots: 4 }) as unknown as TenantFairshareView;
+  const view = fairshare({
+    models_without_servers: ["cold"],
+    pools: [
+      pool("chat-a", 10, 2, [tenant("t1", 10, 2)]),
+      pool("chat-a (background)", 6, 3, [tenant("t2", 6, 3)]),
+      pool("voice", 1, 0, [tenant("t3", 1)]),
+    ],
+  });
+  const fleet = buildFleet([
+    model("chat-a", { max_in_flight: 32 }),
+    model("cold", { max_in_flight: 64 }),
+    model("voice", { model_type: "audio_speech", max_in_flight: 4 }),
+  ], [], view, []);
+
+  it("adds up one kind's tiles, background work included, and skips pools with no servers", () => {
+    expect(typeCapacity(fleet, view, "Chat")).toEqual({ inFlight: 16, slots: 16, queued: 5, activeTenants: 2, belowShare: 0 });
+  });
+
+  it("adds up every kind for all", () => {
+    expect(typeCapacity(fleet, view, "all")).toMatchObject({ inFlight: 17, slots: 32, activeTenants: 3 });
+    expect(typeCapacity(fleet, view, "Audio")).toMatchObject({ inFlight: 1, slots: 16, queued: 0 });
   });
 });
