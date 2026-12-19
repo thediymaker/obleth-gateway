@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEntry, FairshareLiveView, ModelHealthSummary, ModelRoute, TenantFairshareView, UsageModelAgg } from "@/lib/obleth";
-import { buildAttention, buildFleet, buildSeries, changeLabel, describeAudit, typeCapacity } from "./overview-model";
+import { buildAttention, buildFleet, buildSeries, changeLabel, describeAudit, filterFleet, fleetFilterOrDefault, tilesCapacity } from "./overview-model";
 
 const HOUR = 3_600_000;
 const model = (name: string, extra: Partial<ModelRoute> = {}) =>
@@ -192,7 +192,7 @@ describe("describeAudit", () => {
   });
 });
 
-describe("typeCapacity", () => {
+describe("tilesCapacity", () => {
   const pool = (name: string, in_flight: number, queued = 0, tenants: TenantFairshareView[] = []) => ({ model: name, cap: 16, in_flight, queued, borrowed: 0, groups: [], tenants, keys: [] });
   const tenant = (id: string, in_flight: number, queued = 0) => ({ tenant_id: id, name: id, in_flight, queued, expected_slots: 4 }) as unknown as TenantFairshareView;
   const view = fairshare({
@@ -210,11 +210,17 @@ describe("typeCapacity", () => {
   ], [], view, []);
 
   it("adds up one kind's tiles, background work included, and skips pools with no servers", () => {
-    expect(typeCapacity(fleet, view, "Chat")).toEqual({ inFlight: 16, slots: 16, queued: 5, activeTenants: 2, belowShare: 0 });
+    expect(tilesCapacity(filterFleet(fleet, "Chat"), view)).toEqual({ inFlight: 16, slots: 16, queued: 5, activeTenants: 2, belowShare: 0 });
   });
 
   it("adds up every kind for all", () => {
-    expect(typeCapacity(fleet, view, "all")).toMatchObject({ inFlight: 17, slots: 32, activeTenants: 3 });
-    expect(typeCapacity(fleet, view, "Audio")).toMatchObject({ inFlight: 1, slots: 16, queued: 0 });
+    expect(tilesCapacity(filterFleet(fleet, "all"), view)).toMatchObject({ inFlight: 17, slots: 32, activeTenants: 3 });
+    expect(tilesCapacity(filterFleet(fleet, "Audio"), view)).toMatchObject({ inFlight: 1, slots: 16, queued: 0 });
+  });
+
+  it("opens on chat models when there are any, else on all", () => {
+    expect(fleetFilterOrDefault(fleet, null)).toBe("Chat");
+    expect(fleetFilterOrDefault(fleet, "Audio")).toBe("Audio");
+    expect(fleetFilterOrDefault(filterFleet(fleet, "Audio"), null)).toBe("all");
   });
 });
