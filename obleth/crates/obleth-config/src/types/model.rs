@@ -131,6 +131,11 @@ pub struct ModelRoute {
     /// endpoint sets its own `max_in_flight`.
     #[serde(default)]
     pub per_replica_max_in_flight: Option<i64>,
+    /// Accelerators (GPUs, Gaudi cards, ...) one serving replica holds. Only
+    /// read to weigh the model in the Overview's busy figure, times the
+    /// replicas serving it; `None` leaves the model out of that figure.
+    #[serde(default)]
+    pub accelerators_per_replica: Option<i64>,
     /// `discovered` mode: multiplier on the derived pool size. `1.0` admits
     /// exactly the ready capacity; above it lets requests queue at the
     /// backend, which an autoscaler scaling on queue depth needs to see.

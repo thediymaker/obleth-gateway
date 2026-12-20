@@ -168,6 +168,10 @@ pub struct ManifestModel {
     /// bills cache reads at `input_cost_per_token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_cost_per_token: Option<f64>,
+    /// Accelerators one serving replica holds, for the Overview's busy
+    /// figure; unset leaves the model out of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accelerators_per_replica: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +350,7 @@ pub struct ModelConfig {
     pub quantization: String,
     pub input_cost_per_token: f64,
     pub cached_input_cost_per_token: Option<f64>,
+    pub accelerators_per_replica: Option<i64>,
     pub output_cost_per_token: f64,
     pub cost_per_image: f64,
     pub cost_per_audio_second: f64,
@@ -405,6 +410,7 @@ impl Default for ModelConfig {
             quantization: DEFAULT_QUANTIZATION.to_string(),
             input_cost_per_token: 0.0,
             cached_input_cost_per_token: None,
+            accelerators_per_replica: None,
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -472,6 +478,7 @@ impl From<&ModelRoute> for ModelConfig {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
+            accelerators_per_replica,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -526,6 +533,7 @@ impl From<&ModelRoute> for ModelConfig {
             quantization: quantization.clone(),
             input_cost_per_token: *input_cost_per_token,
             cached_input_cost_per_token: *cached_input_cost_per_token,
+            accelerators_per_replica: *accelerators_per_replica,
             output_cost_per_token: *output_cost_per_token,
             cost_per_image: *cost_per_image,
             cost_per_audio_second: *cost_per_audio_second,
@@ -594,6 +602,7 @@ impl ModelConfig {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
+            accelerators_per_replica,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -658,6 +667,7 @@ impl ModelConfig {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
+            accelerators_per_replica,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -878,6 +888,14 @@ pub fn resolve_model(
     if let Some(v) = entry.cached_input_cost_per_token {
         next.cached_input_cost_per_token =
             Some(reject_negative(v, "cached_input_cost_per_token").map_err(reject)?);
+    }
+    if let Some(v) = entry.accelerators_per_replica {
+        if v < 1 {
+            return Err(reject(
+                "accelerators_per_replica must be 1 or more".to_string(),
+            ));
+        }
+        next.accelerators_per_replica = Some(v);
     }
     if let Some(v) = entry.output_cost_per_token {
         next.output_cost_per_token = reject_negative(v, "output_cost_per_token").map_err(reject)?;
@@ -1311,6 +1329,7 @@ pub fn model_to_manifest_entry(m: &ModelRoute) -> ManifestModel {
         quantization,
         input_cost_per_token,
         cached_input_cost_per_token,
+        accelerators_per_replica,
         output_cost_per_token,
         cost_per_image,
         cost_per_audio_second,
@@ -1379,6 +1398,7 @@ pub fn model_to_manifest_entry(m: &ModelRoute) -> ManifestModel {
         quantization: Some(quantization.clone()),
         input_cost_per_token: Some(*input_cost_per_token),
         cached_input_cost_per_token: *cached_input_cost_per_token,
+        accelerators_per_replica: *accelerators_per_replica,
         output_cost_per_token: Some(*output_cost_per_token),
         cost_per_image: Some(*cost_per_image),
         cost_per_audio_second: Some(*cost_per_audio_second),
@@ -1444,6 +1464,7 @@ mod tests {
             quantization: "unknown".into(),
             input_cost_per_token: 1.0,
             cached_input_cost_per_token: None,
+            accelerators_per_replica: None,
             output_cost_per_token: 2.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,

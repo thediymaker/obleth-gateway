@@ -67,6 +67,9 @@ pub struct ModelRouteView {
     /// Price of an input token the upstream read from its prompt cache.
     /// `null` bills cache reads at `input_cost_per_token`.
     pub cached_input_cost_per_token: Option<f64>,
+    /// Accelerators one serving replica holds; `null` leaves the model out
+    /// of the Overview's busy figure.
+    pub accelerators_per_replica: Option<i64>,
     pub output_cost_per_token: f64,
     /// Per-generated-image cost in USD (`image` models).
     pub cost_per_image: f64,
@@ -208,6 +211,7 @@ impl From<ModelRoute> for ModelRouteView {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
+            accelerators_per_replica,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -268,6 +272,7 @@ impl From<ModelRoute> for ModelRouteView {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
+            accelerators_per_replica,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,

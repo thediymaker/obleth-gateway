@@ -325,6 +325,15 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
         >
           <TextField name="max_in_flight" label={mode === "discovered" ? "Fallback slots" : "Max slots"} type="number" min={1} className="max-w-[10rem]" defaultValue={model.max_in_flight == null ? "" : String(model.max_in_flight)} placeholder="No cap" />
         </Setting>
+        <Setting
+          id="set-accelerators"
+          label="Accelerators per replica"
+          hint="GPUs or accelerator cards one replica of this model holds. The Overview weighs the model by them, times the replicas serving it, to show how busy the hardware is. Blank leaves the model out of that figure."
+          fields={["accelerators_per_replica"]}
+          was={{ field: "accelerators_per_replica" }}
+        >
+          <TextField name="accelerators_per_replica" label="Accelerators per replica" type="number" min={1} className="max-w-[10rem]" defaultValue={model.accelerators_per_replica == null ? "" : String(model.accelerators_per_replica)} placeholder="Not counted" />
+        </Setting>
         <Setting id="set-weight" label="Admission weight" hint="This model's share of the gateway when demand is higher than supply." fields={["admission_weight"]} was={{ field: "admission_weight" }}>
           <TextField name="admission_weight" label="Admission weight" type="number" min={1} className="max-w-[10rem]" defaultValue={String(model.admission_weight)} />
         </Setting>

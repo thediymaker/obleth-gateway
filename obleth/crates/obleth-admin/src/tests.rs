@@ -5733,6 +5733,7 @@ pub(crate) fn fixture_model_route(name: &str) -> ModelRoute {
         capacity_namespace: None,
         capacity_service: None,
         per_replica_max_in_flight: None,
+        accelerators_per_replica: None,
         capacity_headroom: 1.0,
         supports_function_calling: false,
         supports_system_messages: false,

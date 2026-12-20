@@ -257,12 +257,11 @@ pub struct FairshareLiveView {
     /// Queued request count per model name, in the view's `scope`.
     #[serde(default)]
     pub model_queued: std::collections::HashMap<String, usize>,
-    /// Accelerators each model with servers holds, read from the energy
-    /// settings' `model_accelerators_query` and matched like measured power
-    /// (name, then capacity Service, then upstream model). A model with no
-    /// matching series is absent. `null` when the query is not set or its
-    /// last read failed.
-    pub model_accelerators: Option<std::collections::BTreeMap<String, f64>>,
+    /// Accelerators each model with servers holds: its
+    /// `accelerators_per_replica` times the replicas serving it (the ready
+    /// replicas discovery counts, else its enabled endpoints, else one). A
+    /// model with no `accelerators_per_replica` is absent.
+    pub model_accelerators: std::collections::BTreeMap<String, usize>,
 }
 
 #[utoipa::path(
@@ -1233,11 +1232,9 @@ pub(crate) async fn get_fairshare_live(
     let (models, endpoints) = (&catalog.models, &catalog.endpoints);
     let discovered = state.capacity_discovery.effective_caps();
     let (counted, serving) = served_models(&state, models.clone(), endpoints);
-    let model_accelerators = state
-        .live_catalog
-        .accelerators(&state.store)
-        .await
-        .map(|series| accelerators_by_model(&series, &counted));
+    let model_accelerators = accelerators_by_model(&counted, endpoints, |name| {
+        state.capacity_discovery.ready_replicas(name)
+    });
     let configured_capacity =
         enabled_pool_share_with(&counted, state.default_model_max_in_flight, 1, &discovered);
     let capacity = enabled_pool_share_with(
@@ -1388,22 +1385,27 @@ pub(crate) async fn get_fairshare_live(
     }))
 }
 
-/// Each model's accelerators, from the series its name, capacity Service or
-/// upstream model names.
+/// Each model's accelerators: its `accelerators_per_replica` times the
+/// replicas serving it. Those are the ready replicas discovery counted
+/// (`ready_replicas`), else the model's enabled endpoints, else its one
+/// `api_base`. A model with no `accelerators_per_replica` is left out.
 fn accelerators_by_model(
-    series: &std::collections::BTreeMap<String, f64>,
     models: &[ModelRoute],
-) -> std::collections::BTreeMap<String, f64> {
+    endpoints: &[obleth_config::ModelEndpoint],
+    ready_replicas: impl Fn(&str) -> Option<usize>,
+) -> std::collections::BTreeMap<String, usize> {
     models
         .iter()
         .filter_map(|m| {
-            let (_, n) = crate::energy_probe::match_power_series(
-                series,
-                &m.model_name,
-                m.capacity_service.as_deref(),
-                &m.upstream_model,
-            )?;
-            Some((m.model_name.clone(), *n))
+            let per = usize::try_from(m.accelerators_per_replica?).ok()?.max(1);
+            let replicas = ready_replicas(&m.model_name).unwrap_or_else(|| {
+                endpoints
+                    .iter()
+                    .filter(|e| e.model_id == m.id && e.enabled)
+                    .count()
+                    .max(1)
+            });
+            Some((m.model_name.clone(), per * replicas))
         })
         .collect()
 }
@@ -1850,29 +1852,55 @@ mod tests {
     }
 
     #[test]
-    fn accelerators_match_by_name_then_service_then_upstream() {
-        let series: std::collections::BTreeMap<String, f64> = [
-            ("a".to_string(), 8.0),
-            ("svc-b".to_string(), 16.0),
-            ("up-c".to_string(), 2.0),
+    fn accelerators_are_per_replica_times_the_replicas_serving() {
+        let mut discovered = fixture_model_route("discovered");
+        discovered.accelerators_per_replica = Some(8);
+        let mut by_endpoints = fixture_model_route("by-endpoints");
+        by_endpoints.accelerators_per_replica = Some(2);
+        let mut single = fixture_model_route("single");
+        single.accelerators_per_replica = Some(1);
+        let unset = fixture_model_route("unset");
+        let now = chrono::Utc::now();
+        let endpoint = |model: &ModelRoute, enabled: bool| obleth_config::ModelEndpoint {
+            id: Uuid::new_v4(),
+            model_id: model.id,
+            name: "replica".into(),
+            api_base: "http://upstream.invalid/v1".into(),
+            api_key: None,
+            priority: 0,
+            weight: 100,
+            enabled,
+            max_in_flight: None,
+            launched: false,
+            context_window: None,
+            health_status: "unknown".into(),
+            consecutive_failures: 0,
+            alert_state: "ok".into(),
+            last_checked_at: None,
+            last_latency_ms: None,
+            last_http_status: None,
+            last_message: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let endpoints = vec![
+            endpoint(&by_endpoints, true),
+            endpoint(&by_endpoints, true),
+            endpoint(&by_endpoints, false),
+        ];
+        let got = accelerators_by_model(
+            &[discovered, by_endpoints, single, unset],
+            &endpoints,
+            |name| (name == "discovered").then_some(3),
+        );
+        let want: std::collections::BTreeMap<String, usize> = [
+            ("by-endpoints".to_string(), 4),
+            ("discovered".to_string(), 24),
+            ("single".to_string(), 1),
         ]
         .into_iter()
         .collect();
-        let a = fixture_model_route("a");
-        let mut b = fixture_model_route("b");
-        b.capacity_service = Some("svc-b".into());
-        let mut c = fixture_model_route("c");
-        c.upstream_model = "up-c".into();
-        let d = fixture_model_route("d");
-        let got = accelerators_by_model(&series, &[a, b, c, d]);
-        let want: std::collections::BTreeMap<String, f64> = [
-            ("a".to_string(), 8.0),
-            ("b".to_string(), 16.0),
-            ("c".to_string(), 2.0),
-        ]
-        .into_iter()
-        .collect();
-        assert_eq!(got, want, "a model with no series is left out");
+        assert_eq!(got, want, "a model with no count is left out");
     }
 
     #[test]

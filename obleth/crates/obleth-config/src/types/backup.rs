@@ -396,6 +396,8 @@ pub struct ModelBackup {
     pub capacity_service: Option<String>,
     #[serde(default)]
     pub per_replica_max_in_flight: Option<i64>,
+    #[serde(default)]
+    pub accelerators_per_replica: Option<i64>,
     #[serde(default = "default_capacity_headroom")]
     pub capacity_headroom: f64,
     pub supports_function_calling: bool,

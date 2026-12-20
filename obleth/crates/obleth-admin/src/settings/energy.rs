@@ -11,7 +11,6 @@ pub struct EnergySettingsView {
     pub model_power_query: String,
     pub model_power_label: String,
     pub model_requests_query: String,
-    pub model_accelerators_query: String,
     pub poll_interval_secs: u64,
     pub energy_cost_per_kwh: f64,
     pub carbon_g_per_kwh: f64,
@@ -27,7 +26,6 @@ impl EnergySettingsView {
             model_power_query: s.model_power_query.clone(),
             model_power_label: s.model_label().to_string(),
             model_requests_query: s.model_requests_query.clone(),
-            model_accelerators_query: s.model_accelerators_query.clone(),
             poll_interval_secs: s.poll_interval_secs,
             energy_cost_per_kwh: s.energy_cost_per_kwh,
             carbon_g_per_kwh: s.carbon_g_per_kwh,
@@ -58,10 +56,6 @@ pub struct UpdateEnergySettings {
     /// Omit to leave unchanged; empty counts only the gateway's requests.
     #[serde(default)]
     pub model_requests_query: Option<String>,
-    /// PromQL returning accelerators per model on its servers, for the
-    /// Overview's busy figure. Omit to leave unchanged; empty turns it off.
-    #[serde(default)]
-    pub model_accelerators_query: Option<String>,
     /// Poll cadence in seconds. Omit/zero leaves unchanged.
     #[serde(default)]
     pub poll_interval_secs: Option<u64>,
@@ -107,11 +101,6 @@ fn merge_energy_settings(
             .as_deref()
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| existing.model_requests_query.clone()),
-        model_accelerators_query: body
-            .model_accelerators_query
-            .as_deref()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| existing.model_accelerators_query.clone()),
         poll_interval_secs: at_least(
             "poll_interval_secs",
             body.poll_interval_secs,
@@ -166,7 +155,6 @@ pub(crate) async fn put_energy_settings(
     }
     let settings = merge_energy_settings(&existing, &body)?;
     state.store.put_energy_settings(&settings).await?;
-    state.live_catalog.invalidate().await;
     state
         .audit(
             &headers,
@@ -180,7 +168,6 @@ pub(crate) async fn put_energy_settings(
                 "model_power_query": settings.model_power_query,
                 "model_power_label": settings.model_label(),
                 "model_requests_query": settings.model_requests_query,
-                "model_accelerators_query": settings.model_accelerators_query,
                 "poll_interval_secs": settings.poll_interval_secs,
                 "energy_cost_per_kwh": settings.energy_cost_per_kwh,
                 "carbon_g_per_kwh": settings.carbon_g_per_kwh,
@@ -206,9 +193,6 @@ pub struct TestEnergyQuery {
     /// Requests in progress per model on its servers, labelled the same way.
     #[serde(default)]
     pub model_requests_query: String,
-    /// Accelerators per model on its servers, labelled the same way.
-    #[serde(default)]
-    pub model_accelerators_query: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -220,20 +204,6 @@ pub struct EnergyTestResult {
     /// What the per-model query returned, when it was given.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<ModelPowerTest>,
-    /// What the accelerators query returned, when it was given.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub accelerators: Option<AcceleratorsTest>,
-}
-
-/// The accelerators query's result, matched against the registered models.
-#[derive(Debug, Serialize, ToSchema)]
-pub struct AcceleratorsTest {
-    /// Accelerators across every series.
-    pub total: f64,
-    /// Registered models that match a series.
-    pub matched_models: usize,
-    /// Series no registered model matches.
-    pub unmatched_series: Vec<String>,
 }
 
 /// The per-model query's result, matched against the registered models.
@@ -306,16 +276,11 @@ pub(crate) async fn test_energy_query(
     state.ssrf.validate(&body.prometheus_url).await?;
     let q = body.power_query.trim();
     let mq = body.model_power_query.trim();
-    let aq = body.model_accelerators_query.trim();
-    if q.is_empty() && mq.is_empty() && aq.is_empty() {
+    if q.is_empty() && mq.is_empty() {
         return Err(AdminError::BadRequest(
-            "give a per-node power, per-model power or accelerators query".into(),
+            "give a per-node or a per-model power query".into(),
         ));
     }
-    let label = match body.model_power_label.trim() {
-        "" => "model",
-        label => label,
-    };
     let base = body.prometheus_url.trim();
     let http = ssrf::upstream_client_builder()
         .build()
@@ -324,7 +289,6 @@ pub(crate) async fn test_energy_query(
         cluster_watts: 0.0,
         node_count: 0,
         models: None,
-        accelerators: None,
     };
     if !q.is_empty() {
         result.cluster_watts =
@@ -336,15 +300,15 @@ pub(crate) async fn test_energy_query(
             .map_err(AdminError::BadRequest)?;
         result.node_count = nodes.max(0.0) as u64;
     }
-    let models = if mq.is_empty() && aq.is_empty() {
-        Vec::new()
-    } else {
-        state.store.list_models().await?
-    };
     if !mq.is_empty() {
+        let label = match body.model_power_label.trim() {
+            "" => "model",
+            label => label,
+        };
         let series = crate::energy_probe::instant_vector(&http, base, mq, label)
             .await
             .map_err(AdminError::BadRequest)?;
+        let models = state.store.list_models().await?;
         let mut test = model_power_test(&series, &models);
         let rq = body.model_requests_query.trim();
         if !rq.is_empty() {
@@ -354,17 +318,6 @@ pub(crate) async fn test_energy_query(
             test.requests_in_progress = Some(requests.values().sum());
         }
         result.models = Some(test);
-    }
-    if !aq.is_empty() {
-        let series = crate::energy_probe::instant_vector(&http, base, aq, label)
-            .await
-            .map_err(|e| AdminError::BadRequest(format!("accelerators query: {e}")))?;
-        let test = model_power_test(&series, &models);
-        result.accelerators = Some(AcceleratorsTest {
-            total: test.total_watts,
-            matched_models: test.matched.len(),
-            unmatched_series: test.unmatched_series,
-        });
     }
     Ok(Json(result))
 }
@@ -383,7 +336,6 @@ mod tests {
             model_power_query: String::new(),
             model_power_label: String::new(),
             model_requests_query: String::new(),
-            model_accelerators_query: String::new(),
             poll_interval_secs: 30,
             energy_cost_per_kwh: 0.12,
             carbon_g_per_kwh: 400.0,
@@ -435,7 +387,6 @@ mod tests {
             model_power_query: Some(" sum by (model) (w) ".into()),
             model_power_label: None,
             model_requests_query: None,
-            model_accelerators_query: None,
             poll_interval_secs: None,
             energy_cost_per_kwh: Some(0.15),
             carbon_g_per_kwh: None,

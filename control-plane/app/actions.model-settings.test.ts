@@ -107,6 +107,21 @@ describe("saving a model's settings", () => {
     expect(sent()).toBe(0.0000001);
   });
 
+  it("sets and clears the accelerators per replica", async () => {
+    mockAdmin();
+    const obleth = gateway(model({ accelerators_per_replica: 8 }));
+    const { saveModelSettingsAction } = await import("./actions");
+    const sent = () => obleth.updateModel.mock.lastCall![1].accelerators_per_replica;
+    await saveModelSettingsAction(form({ sections: "model", accelerators_per_replica: "4" }));
+    expect(sent()).toBe(4);
+    // Blank leaves the model out of the busy figure.
+    await saveModelSettingsAction(form({ sections: "model", accelerators_per_replica: "" }));
+    expect(sent()).toBeNull();
+    // A form without the field leaves the stored count alone.
+    await saveModelSettingsAction(form({ sections: "model", description: "new" }));
+    expect(sent()).toBe(8);
+  });
+
   it("sends the session affinity setting only when the form has it", async () => {
     mockAdmin();
     const obleth = gateway();
