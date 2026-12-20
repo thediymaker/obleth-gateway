@@ -181,14 +181,23 @@ pub const EFFECTIVE_CLASS_SQL: &str = "multiIf(\
 pub const PLATFORM_CLASSES_SQL: &str =
     "('capacity', 'upstream_timeout', 'upstream_error', 'network', 'gateway')";
 
-/// The message an error body carries, cut to [`ERROR_REASON_MAX_CHARS`].
+/// The message an error body carries, cut to [`ERROR_REASON_MAX_CHARS`]:
+/// [`upstream_message`], cleaned for the ledger.
+pub fn reason_from_body(body: &[u8]) -> Option<String> {
+    let reason = clean_reason(&upstream_message(body)?);
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// The message an error body carries, whole.
 ///
 /// Reads the OpenAI shape (`error.message`, or `error` as a string), the
 /// FastAPI shape (`detail` as a string, or a list whose first entry has a
 /// `msg`), and a bare `message`. Only those fields are kept: a validation
 /// error's `input` echoes the request and is never read. A body that is not
-/// JSON gives its first line, unless it looks like HTML.
-pub fn reason_from_body(body: &[u8]) -> Option<String> {
+/// JSON gives its first line, unless it looks like HTML. A router in front
+/// of the model server can wrap the server's whole error body, as a string,
+/// in its own error's message: the server's own message is the one given.
+pub fn upstream_message(body: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(body);
     let text = text.trim();
     if text.is_empty() {
@@ -199,8 +208,6 @@ pub fn reason_from_body(body: &[u8]) -> Option<String> {
         Err(_) if text.starts_with('<') => return None,
         Err(_) => text.lines().next().unwrap_or_default().to_string(),
     };
-    // A router in front of the model server can wrap the server's whole
-    // error body, as a string, in its own error's message.
     for _ in 0..2 {
         match serde_json::from_str::<serde_json::Value>(message.trim()) {
             Ok(inner) => match json_message(&inner) {
@@ -210,8 +217,8 @@ pub fn reason_from_body(body: &[u8]) -> Option<String> {
             Err(_) => break,
         }
     }
-    let reason = clean_reason(&message);
-    (!reason.is_empty()).then_some(reason)
+    let message = message.trim();
+    (!message.is_empty()).then(|| message.to_string())
 }
 
 fn json_message(v: &serde_json::Value) -> Option<String> {
