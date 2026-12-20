@@ -11,7 +11,7 @@ import { SettingsCard } from "@/components/ui/settings-card";
 import { type SaveResult, SettingsForm } from "@/components/ui/settings-form";
 import type { BoonBlockers } from "@/lib/boon-availability";
 import { checkStatusLabel, fieldLabel, fieldSection, type FormSnapshot, type SettingsSectionId } from "@/lib/models-model";
-import type { FairshareLiveView, McpServer, ModelHealthCheck, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
+import type { FairshareLiveView, HardwareKind, McpServer, ModelHealthCheck, ModelHealthSummary, ModelRoute } from "@/lib/obleth";
 import { upstreamHeadersText } from "@/lib/upstream-headers";
 import { cn } from "@/lib/utils";
 import { dateTime, plural } from "@/lib/format";
@@ -102,6 +102,12 @@ function adoptKnowledge(base: FormSnapshot, now: FormSnapshot): FormSnapshot {
 /** The upstream key is write-only: once the model saves, its field goes back to blank. */
 const clearKey = (saved: string[]) => (saved.includes("model") ? ["api_key"] : []);
 
+const HARDWARE_KIND_OPTIONS: readonly { value: HardwareKind; label: string }[] = [
+  { value: "gpu", label: "GPUs" },
+  { value: "accelerator", label: "Accelerator cards" },
+  { value: "cpu", label: "CPU cores" },
+];
+
 export interface SettingsState {
   dirty: SettingsSectionId[];
   count: number;
@@ -162,6 +168,7 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
   const [quantization, setQuantization] = useState(model.quantization || "unknown");
   const [selection, setSelection] = useState(model.endpoint_selection_mode);
   const [affinity, setAffinity] = useState(sessionAffinityMode(model.session_affinity));
+  const [hardwareKind, setHardwareKind] = useState<HardwareKind>(model.hardware_kind ?? "accelerator");
   const [bias, setBias] = useState(String(model.route_bias));
   const [mode, setMode] = useState<CapacityMode>(capacityMode(model.capacity_mode));
   const chat = editType === "chat";
@@ -326,13 +333,16 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
           <TextField name="max_in_flight" label={mode === "discovered" ? "Fallback slots" : "Max slots"} type="number" min={1} className="max-w-[10rem]" defaultValue={model.max_in_flight == null ? "" : String(model.max_in_flight)} placeholder="No cap" />
         </Setting>
         <Setting
-          id="set-accelerators"
-          label="Accelerators per replica"
-          hint="GPUs or accelerator cards one replica of this model holds. The Overview weighs the model by them, times the replicas serving it, to show how busy the hardware is. Blank leaves the model out of that figure."
-          fields={["accelerators_per_replica"]}
-          was={{ field: "accelerators_per_replica" }}
+          id="set-hardware"
+          label="Hardware per replica"
+          hint="GPUs, accelerator cards or CPU cores one replica of this model holds. The Overview weighs the model by them, times the replicas serving it, to show how busy each kind of hardware is. Blank leaves the model out of that figure."
+          fields={["hardware_per_replica", "hardware_kind"]}
+          was={{ field: "hardware_per_replica" }}
         >
-          <TextField name="accelerators_per_replica" label="Accelerators per replica" type="number" min={1} className="max-w-[10rem]" defaultValue={model.accelerators_per_replica == null ? "" : String(model.accelerators_per_replica)} placeholder="Not counted" />
+          <div className="flex flex-wrap items-center gap-2">
+            <TextField name="hardware_per_replica" label="Hardware per replica" type="number" min={1} className="max-w-[10rem]" defaultValue={model.hardware_per_replica == null ? "" : String(model.hardware_per_replica)} placeholder="Not counted" />
+            <div className="w-44"><SelectField name="hardware_kind" label="Hardware kind" value={hardwareKind} onChange={(v) => setHardwareKind(v as HardwareKind)} options={HARDWARE_KIND_OPTIONS} /></div>
+          </div>
         </Setting>
         <Setting id="set-weight" label="Admission weight" hint="This model's share of the gateway when demand is higher than supply." fields={["admission_weight"]} was={{ field: "admission_weight" }}>
           <TextField name="admission_weight" label="Admission weight" type="number" min={1} className="max-w-[10rem]" defaultValue={String(model.admission_weight)} />

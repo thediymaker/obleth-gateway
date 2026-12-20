@@ -131,11 +131,16 @@ pub struct ModelRoute {
     /// endpoint sets its own `max_in_flight`.
     #[serde(default)]
     pub per_replica_max_in_flight: Option<i64>,
-    /// Accelerators (GPUs, Gaudi cards, ...) one serving replica holds. Only
+    /// Units of hardware one serving replica holds, counted in
+    /// [`Self::hardware_kind`]: GPUs, accelerator cards or CPU cores. Only
     /// read to weigh the model in the Overview's busy figure, times the
     /// replicas serving it; `None` leaves the model out of that figure.
+    #[serde(default, alias = "accelerators_per_replica")]
+    pub hardware_per_replica: Option<i64>,
+    /// What [`Self::hardware_per_replica`] counts. Models of different kinds
+    /// are never added together.
     #[serde(default)]
-    pub accelerators_per_replica: Option<i64>,
+    pub hardware_kind: HardwareKind,
     /// `discovered` mode: multiplier on the derived pool size. `1.0` admits
     /// exactly the ready capacity; above it lets requests queue at the
     /// backend, which an autoscaler scaling on queue depth needs to see.
@@ -1232,6 +1237,54 @@ where
         });
     }
     out
+}
+
+/// What a model's `hardware_per_replica` counts. The Overview's busy figure
+/// totals each kind on its own, since a GPU and a CPU core are not the same
+/// amount of hardware.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    Hash,
+    PartialOrd,
+    Ord,
+    ToSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum HardwareKind {
+    /// GPUs.
+    Gpu,
+    /// Accelerator cards other than GPUs: Gaudi, TPU, Trainium, ...
+    #[default]
+    Accelerator,
+    /// CPU cores, for a model served on CPUs alone.
+    Cpu,
+}
+
+impl HardwareKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HardwareKind::Gpu => "gpu",
+            HardwareKind::Accelerator => "accelerator",
+            HardwareKind::Cpu => "cpu",
+        }
+    }
+
+    /// The kind a stored value names; anything else is an accelerator, the
+    /// kind every model had before kinds existed.
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gpu" => HardwareKind::Gpu,
+            "cpu" => HardwareKind::Cpu,
+            _ => HardwareKind::Accelerator,
+        }
+    }
 }
 
 /// Where a model is in its life. See [`ModelLifecycle`].

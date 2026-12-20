@@ -1,6 +1,7 @@
 //! The overview, stats, capacity discovery and live fair-share views.
 
 use super::*;
+use obleth_config::HardwareKind;
 
 /// Live counters of the answering gateway replica.
 #[derive(Debug, Serialize, ToSchema)]
@@ -257,11 +258,18 @@ pub struct FairshareLiveView {
     /// Queued request count per model name, in the view's `scope`.
     #[serde(default)]
     pub model_queued: std::collections::HashMap<String, usize>,
-    /// Accelerators each model with servers holds: its
-    /// `accelerators_per_replica` times the replicas serving it (the ready
-    /// replicas discovery counts, else its enabled endpoints, else one). A
-    /// model with no `accelerators_per_replica` is absent.
-    pub model_accelerators: std::collections::BTreeMap<String, usize>,
+    /// Hardware each model with servers holds: its `hardware_per_replica`
+    /// times the replicas serving it (the ready replicas discovery counts,
+    /// else its enabled endpoints, else one), in its `hardware_kind`. A
+    /// model with no `hardware_per_replica` is absent.
+    pub model_hardware: std::collections::BTreeMap<String, ModelHardware>,
+}
+
+/// The hardware one model holds: `units` of `kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+pub struct ModelHardware {
+    pub kind: HardwareKind,
+    pub units: usize,
 }
 
 #[utoipa::path(
@@ -1232,7 +1240,7 @@ pub(crate) async fn get_fairshare_live(
     let (models, endpoints) = (&catalog.models, &catalog.endpoints);
     let discovered = state.capacity_discovery.effective_caps();
     let (counted, serving) = served_models(&state, models.clone(), endpoints);
-    let model_accelerators = accelerators_by_model(&counted, endpoints, |name| {
+    let model_hardware = hardware_by_model(&counted, endpoints, |name| {
         state.capacity_discovery.ready_replicas(name)
     });
     let configured_capacity =
@@ -1381,23 +1389,23 @@ pub(crate) async fn get_fairshare_live(
         pools,
         model_in_flight,
         model_queued,
-        model_accelerators,
+        model_hardware,
     }))
 }
 
-/// Each model's accelerators: its `accelerators_per_replica` times the
+/// Each model's hardware: its `hardware_per_replica` times the
 /// replicas serving it. Those are the ready replicas discovery counted
 /// (`ready_replicas`), else the model's enabled endpoints, else its one
-/// `api_base`. A model with no `accelerators_per_replica` is left out.
-fn accelerators_by_model(
+/// `api_base`. A model with no `hardware_per_replica` is left out.
+fn hardware_by_model(
     models: &[ModelRoute],
     endpoints: &[obleth_config::ModelEndpoint],
     ready_replicas: impl Fn(&str) -> Option<usize>,
-) -> std::collections::BTreeMap<String, usize> {
+) -> std::collections::BTreeMap<String, ModelHardware> {
     models
         .iter()
         .filter_map(|m| {
-            let per = usize::try_from(m.accelerators_per_replica?).ok()?.max(1);
+            let per = usize::try_from(m.hardware_per_replica?).ok()?.max(1);
             let replicas = ready_replicas(&m.model_name).unwrap_or_else(|| {
                 endpoints
                     .iter()
@@ -1405,7 +1413,13 @@ fn accelerators_by_model(
                     .count()
                     .max(1)
             });
-            Some((m.model_name.clone(), per * replicas))
+            Some((
+                m.model_name.clone(),
+                ModelHardware {
+                    kind: m.hardware_kind,
+                    units: per * replicas,
+                },
+            ))
         })
         .collect()
 }
@@ -1852,13 +1866,14 @@ mod tests {
     }
 
     #[test]
-    fn accelerators_are_per_replica_times_the_replicas_serving() {
+    fn hardware_is_per_replica_times_the_replicas_serving() {
         let mut discovered = fixture_model_route("discovered");
-        discovered.accelerators_per_replica = Some(8);
+        discovered.hardware_per_replica = Some(8);
         let mut by_endpoints = fixture_model_route("by-endpoints");
-        by_endpoints.accelerators_per_replica = Some(2);
+        by_endpoints.hardware_per_replica = Some(2);
         let mut single = fixture_model_route("single");
-        single.accelerators_per_replica = Some(1);
+        single.hardware_per_replica = Some(1);
+        single.hardware_kind = obleth_config::HardwareKind::Cpu;
         let unset = fixture_model_route("unset");
         let now = chrono::Utc::now();
         let endpoint = |model: &ModelRoute, enabled: bool| obleth_config::ModelEndpoint {
@@ -1888,15 +1903,20 @@ mod tests {
             endpoint(&by_endpoints, true),
             endpoint(&by_endpoints, false),
         ];
-        let got = accelerators_by_model(
+        let got = hardware_by_model(
             &[discovered, by_endpoints, single, unset],
             &endpoints,
             |name| (name == "discovered").then_some(3),
         );
-        let want: std::collections::BTreeMap<String, usize> = [
-            ("by-endpoints".to_string(), 4),
-            ("discovered".to_string(), 24),
-            ("single".to_string(), 1),
+        let held = |kind, units| ModelHardware { kind, units };
+        let accelerator = obleth_config::HardwareKind::Accelerator;
+        let want: std::collections::BTreeMap<String, ModelHardware> = [
+            ("by-endpoints".to_string(), held(accelerator, 4)),
+            ("discovered".to_string(), held(accelerator, 24)),
+            (
+                "single".to_string(),
+                held(obleth_config::HardwareKind::Cpu, 1),
+            ),
         ]
         .into_iter()
         .collect();

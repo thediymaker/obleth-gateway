@@ -197,6 +197,16 @@ export interface ModelSessionAffinity {
   max_bypass_secs?: number;
 }
 
+/** What a model's `hardware_per_replica` counts: GPUs, other accelerator
+ *  cards (Gaudi, TPU, ...) or CPU cores. Kinds are never added together. */
+export type HardwareKind = "gpu" | "accelerator" | "cpu";
+
+/** The hardware one model holds: `units` of `kind`. */
+export interface ModelHardware {
+  kind: HardwareKind;
+  units: number;
+}
+
 export interface ModelRoute {
   id: string;
   model_name: string;
@@ -303,9 +313,12 @@ export interface ModelRoute {
    * kubernetes source, and on endpoints unless every endpoint sets its own.
    */
   per_replica_max_in_flight?: number | null;
-  /** Accelerators (GPUs, Gaudi cards, ...) one serving replica holds; the
-   *  Overview weighs the model by it. null leaves the model out of that. */
-  accelerators_per_replica?: number | null;
+  /** Units of hardware one serving replica holds, counted in
+   *  `hardware_kind`; the Overview weighs the model by it. null leaves the
+   *  model out of that. */
+  hardware_per_replica?: number | null;
+  /** What `hardware_per_replica` counts. */
+  hardware_kind?: HardwareKind;
   /** Multiplier on the derived pool size; 1 is exactly the ready capacity. */
   capacity_headroom?: number;
   supports_function_calling: boolean;
@@ -1459,10 +1472,10 @@ export interface FairshareLiveView {
   model_in_flight?: Record<string, number>;
   /** Live queued request count keyed by model name. */
   model_queued?: Record<string, number>;
-  /** Accelerators each model with servers holds: its accelerators per
-   *  replica times the replicas serving it. A model with no count set is
-   *  absent. */
-  model_accelerators?: Record<string, number>;
+  /** Hardware each model with servers holds: its hardware per replica
+   *  times the replicas serving it, in its kind. A model with no count set
+   *  is absent. */
+  model_hardware?: Record<string, ModelHardware>;
   /** Hard ceiling on global in-flight admission, independent of pool sums,
    *  as the answering gateway enforces it. */
   hard_ceiling?: number;

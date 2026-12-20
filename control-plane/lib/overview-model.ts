@@ -2,6 +2,8 @@ import type {
   AuditEntry,
   CapacityDiscoveryView,
   FairshareLiveView,
+  HardwareKind,
+  ModelHardware,
   ModelHealthSummary,
   ModelRoute,
   UsageModelAgg,
@@ -105,9 +107,9 @@ export interface FleetTile {
   queued: number;
   /** It has somewhere to send a request: its slots count toward capacity. */
   serving: boolean;
-  /** Accelerators its servers hold, when the gateway's accelerators query
-   *  names it; `null` otherwise. */
-  accelerators: number | null;
+  /** Hardware its servers hold, when the model has a hardware count;
+   *  `null` otherwise. */
+  hardware: ModelHardware | null;
   requests: number;
   p50TtftMs: number;
   /** A condition that belongs in Needs attention. */
@@ -149,7 +151,7 @@ export function buildFleet(
         healthRow: row,
         ...pool,
         serving: !noServers.has(m.model_name),
-        accelerators: fairshare?.model_accelerators?.[m.model_name] ?? null,
+        hardware: fairshare?.model_hardware?.[m.model_name] ?? null,
         requests: Number(u?.requests ?? 0),
         p50TtftMs: Number(u?.p50_ttft_ms ?? 0),
         attention: state === "unhealthy" ? "down" : full ? "full" : null,
@@ -201,34 +203,50 @@ export interface TilesCapacity {
   queued: number;
   activeTenants: number;
   belowShare: number;
-  /** Accelerators weighted by how busy their model is, when the gateway
-   *  reports accelerators per model. */
-  accelerators?: AcceleratorsBusy;
+  /** Hardware weighted by how busy its model is, per kind, when the
+   *  gateway reports hardware per model. */
+  hardware?: HardwareBusy;
 }
 
-export interface AcceleratorsBusy {
-  /** Each model's accelerators times the share of its slots in use (at most all of them). */
-  busy: number;
-  /** Accelerators held by the models counted. */
-  total: number;
-  /** Models with servers whose accelerators are unknown, left out of both. */
+export interface HardwareBusy {
+  /** One entry per kind of hardware the counted models hold: GPUs, then
+   *  accelerator cards, then CPU cores. */
+  kinds: HardwareKindBusy[];
+  /** Models with servers whose hardware is unknown, left out of every kind. */
   uncounted: number;
 }
 
-/** How busy the hardware is: each serving model's accelerators, weighted by
- *  the share of its slots in use. Slots alone let a small model with many idle
+export interface HardwareKindBusy {
+  kind: HardwareKind;
+  /** Each model's units times the share of its slots in use (at most all of them). */
+  busy: number;
+  /** Units held by the models of this kind. */
+  total: number;
+}
+
+/** How busy the hardware is: each serving model's units, weighted by the
+ *  share of its slots in use, totalled per kind (a GPU and a CPU core are not
+ *  the same amount of hardware). Slots alone let a small model with many idle
  *  slots outweigh a large one that is full. */
-export function acceleratorsBusy(tiles: FleetTile[]): AcceleratorsBusy {
+export function hardwareBusy(tiles: FleetTile[]): HardwareBusy {
   const serving = tiles.filter((t) => t.serving && t.cap > 0);
-  const counted = serving.filter((t) => t.accelerators !== null && t.accelerators > 0);
-  let busy = 0;
-  let total = 0;
-  for (const t of counted) {
-    const n = t.accelerators ?? 0;
-    busy += n * Math.min(1, slotsInUse(t) / t.cap);
-    total += n;
+  const kinds = new Map<HardwareKind, HardwareKindBusy>();
+  let counted = 0;
+  for (const t of serving) {
+    if (!t.hardware || t.hardware.units <= 0) continue;
+    counted += 1;
+    const k = kinds.get(t.hardware.kind) ?? { kind: t.hardware.kind, busy: 0, total: 0 };
+    k.busy += t.hardware.units * Math.min(1, slotsInUse(t) / t.cap);
+    k.total += t.hardware.units;
+    kinds.set(t.hardware.kind, k);
   }
-  return { busy, total, uncounted: serving.length - counted.length };
+  const order: HardwareKind[] = ["gpu", "accelerator", "cpu"];
+  return { kinds: order.flatMap((k) => kinds.get(k) ?? []), uncounted: serving.length - counted };
+}
+
+/** "accelerator", "GPU" or "CPU core": one unit of a kind, for {@link plural}. */
+export function hardwareUnit(kind: HardwareKind): string {
+  return kind === "gpu" ? "GPU" : kind === "cpu" ? "CPU core" : "accelerator";
 }
 
 /**
@@ -248,7 +266,7 @@ export function tilesCapacity(tiles: FleetTile[], view: FairshareLiveView | unde
     queued: sum(tiles.map((t) => t.queued)) + sum((pools ?? []).filter((p) => isBackgroundPool(p.model)).map((p) => p.queued)),
     activeTenants: new Set(tenants.filter((t) => t.in_flight > 0 || t.queued > 0).map((t) => t.tenant_id)).size,
     belowShare: new Set(belowShareInPools(view, { background: false }).filter((b) => b.model === null || ofType(b.model)).map((b) => b.tenant.tenant_id)).size,
-    accelerators: view?.model_accelerators ? acceleratorsBusy(tiles) : undefined,
+    hardware: view?.model_hardware ? hardwareBusy(tiles) : undefined,
   };
 }
 

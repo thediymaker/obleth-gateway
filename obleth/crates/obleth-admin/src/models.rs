@@ -1,6 +1,7 @@
 //! Models: request bodies, validation, handlers, families and status.
 
 use super::*;
+use obleth_config::HardwareKind;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateModel {
@@ -41,11 +42,15 @@ pub struct CreateModel {
     /// makes them free.
     #[serde(default)]
     pub cached_input_cost_per_token: Option<f64>,
-    /// Accelerators (GPUs, Gaudi cards, ...) one serving replica holds,
-    /// for the Overview's busy figure. Omitted or `null` leaves the model
-    /// out of it.
+    /// Units of hardware one serving replica holds, counted in
+    /// `hardware_kind`, for the Overview's busy figure. Omitted or `null`
+    /// leaves the model out of it.
+    #[serde(default, alias = "accelerators_per_replica")]
+    pub hardware_per_replica: Option<i64>,
+    /// What `hardware_per_replica` counts: `gpu`, `accelerator` (the
+    /// default) or `cpu` (cores).
     #[serde(default)]
-    pub accelerators_per_replica: Option<i64>,
+    pub hardware_kind: Option<HardwareKind>,
     pub output_cost_per_token: Option<f64>,
     #[serde(default)]
     pub cost_per_image: Option<f64>,
@@ -192,11 +197,18 @@ pub struct UpdateModel {
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<f64>)]
     pub cached_input_cost_per_token: Option<Option<f64>>,
-    /// Accelerators one serving replica holds. Omitted leaves it unchanged;
-    /// `null` clears it.
-    #[serde(default, deserialize_with = "nullable")]
+    /// Units of hardware one serving replica holds. Omitted leaves it
+    /// unchanged; `null` clears it.
+    #[serde(
+        default,
+        alias = "accelerators_per_replica",
+        deserialize_with = "nullable"
+    )]
     #[schema(value_type = Option<i64>)]
-    pub accelerators_per_replica: Option<Option<i64>>,
+    pub hardware_per_replica: Option<Option<i64>>,
+    /// What `hardware_per_replica` counts. Omitted leaves it unchanged.
+    #[serde(default)]
+    pub hardware_kind: Option<HardwareKind>,
     pub output_cost_per_token: Option<f64>,
     #[serde(default)]
     pub cost_per_image: Option<f64>,
@@ -419,11 +431,11 @@ async fn validate_verify_api_base(state: &AdminState, raw: Option<&str>) -> Resu
     }
 }
 
-/// An accelerator count is 1 or more.
-fn validate_accelerators(count: Option<i64>) -> Result<Option<i64>> {
+/// A hardware count is 1 or more.
+fn validate_hardware(count: Option<i64>) -> Result<Option<i64>> {
     match count {
         Some(n) if n < 1 => Err(AdminError::BadRequest(
-            "accelerators_per_replica must be 1 or more".into(),
+            "hardware_per_replica must be 1 or more".into(),
         )),
         other => Ok(other),
     }
@@ -886,7 +898,8 @@ pub(crate) async fn create_model(
                 cached_input_cost_per_token: validate_cached_input_cost(
                     body.cached_input_cost_per_token,
                 )?,
-                accelerators_per_replica: validate_accelerators(body.accelerators_per_replica)?,
+                hardware_per_replica: validate_hardware(body.hardware_per_replica)?,
+                hardware_kind: body.hardware_kind.unwrap_or_default(),
                 output_cost_per_token: body.output_cost_per_token.unwrap_or(0.0),
                 cost_per_image: body.cost_per_image.unwrap_or(0.0),
                 cost_per_audio_second: body.cost_per_audio_second.unwrap_or(0.0),
@@ -1057,10 +1070,11 @@ pub(crate) async fn update_model(
                         Some(price) => validate_cached_input_cost(price)?,
                         None => existing.cached_input_cost_per_token,
                     },
-                    accelerators_per_replica: match body.accelerators_per_replica {
-                        Some(count) => validate_accelerators(count)?,
-                        None => existing.accelerators_per_replica,
+                    hardware_per_replica: match body.hardware_per_replica {
+                        Some(count) => validate_hardware(count)?,
+                        None => existing.hardware_per_replica,
                     },
+                    hardware_kind: body.hardware_kind.unwrap_or(existing.hardware_kind),
                     output_cost_per_token: body
                         .output_cost_per_token
                         .unwrap_or(existing.output_cost_per_token),

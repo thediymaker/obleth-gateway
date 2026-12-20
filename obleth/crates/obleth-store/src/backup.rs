@@ -161,7 +161,7 @@ impl Store {
                     cost_per_audio_second, cost_per_character, cost_per_video, context_window,
                     admission_weight, max_in_flight, capacity_mode, capacity_tuned_at,
                     capacity_source, capacity_namespace, capacity_service,
-                    per_replica_max_in_flight, accelerators_per_replica, capacity_headroom,
+                    per_replica_max_in_flight, hardware_per_replica, hardware_kind, capacity_headroom,
                     supports_function_calling,
                     supports_system_messages, supports_response_schema, supports_tool_choice,
                     supports_vision, enabled, cache_enabled, cache_ttl_secs, tags, boons, tool_servers,
@@ -534,12 +534,12 @@ impl Store {
                         upstream_headers, cost_per_video, capacity_namespace, capacity_service,
                         per_replica_max_in_flight, capacity_source, capacity_headroom, variants,
                         lifecycle, reasoning, listed, rejected_request_fields, session_affinity,
-                        cached_input_cost_per_token, accelerators_per_replica)
+                        cached_input_cost_per_token, hardware_per_replica, hardware_kind)
                  values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16,
                         $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31,
                         $32, $33, $34, $35, $36, $37, $38, $39, $40, $41, $42, $43, $44, $45, $46,
                         $47, $48, $49, $50, $51, $52, $53, $54, $55, $56, $57, $58, $59, $60, $61, $62,
-                        $63)
+                        $63, $64)
                  on conflict (id) do update set
                         model_name = excluded.model_name,
                         description = excluded.description,
@@ -593,7 +593,8 @@ impl Store {
                         capacity_namespace = excluded.capacity_namespace,
                         capacity_service = excluded.capacity_service,
                         per_replica_max_in_flight = excluded.per_replica_max_in_flight,
-                        accelerators_per_replica = excluded.accelerators_per_replica,
+                        hardware_per_replica = excluded.hardware_per_replica,
+                        hardware_kind = excluded.hardware_kind,
                         capacity_source = excluded.capacity_source,
                         capacity_headroom = excluded.capacity_headroom,
                         variants = excluded.variants,
@@ -700,7 +701,8 @@ impl Store {
             ))
             .bind(sqlx::types::Json(&m.session_affinity))
             .bind(m.cached_input_cost_per_token.filter(|v| v.is_finite() && *v >= 0.0))
-            .bind(m.accelerators_per_replica.filter(|n| *n >= 1))
+            .bind(m.hardware_per_replica.filter(|n| *n >= 1))
+            .bind(m.hardware_kind.as_str())
             .fetch_one(&mut *tx)
             .await
             .map_err(restore_db_error)?;
@@ -1069,7 +1071,11 @@ fn model_backup_from_row(row: &PgRow) -> Result<ModelBackup> {
         capacity_namespace: row.try_get("capacity_namespace").unwrap_or(None),
         capacity_service: row.try_get("capacity_service").unwrap_or(None),
         per_replica_max_in_flight: row.try_get("per_replica_max_in_flight").unwrap_or(None),
-        accelerators_per_replica: row.try_get("accelerators_per_replica").unwrap_or(None),
+        hardware_per_replica: row.try_get("hardware_per_replica").unwrap_or(None),
+        hardware_kind: row
+            .try_get::<String, _>("hardware_kind")
+            .map(|k| obleth_config::HardwareKind::parse(&k))
+            .unwrap_or_default(),
         capacity_headroom: row.try_get("capacity_headroom").unwrap_or(1.0),
         supports_function_calling: row.try_get("supports_function_calling")?,
         supports_system_messages: row.try_get("supports_system_messages")?,
@@ -1361,7 +1367,8 @@ mod tests {
                     // below distinguish a carried value from the eligible
                     // default.
                     auto_eligible: false,
-                    accelerators_per_replica: Some(4),
+                    hardware_per_replica: Some(4),
+                    hardware_kind: obleth_config::HardwareKind::Gpu,
                     capacity_mode: "discovered".into(),
                     discovery: obleth_config::capacity::DiscoveryFields {
                         source: "kubernetes".into(),
@@ -1608,7 +1615,7 @@ mod tests {
         sqlx::query(
             "update models set capacity_mode = 'static', capacity_source = 'endpoints',
                     capacity_namespace = null, capacity_service = null,
-                    per_replica_max_in_flight = null, accelerators_per_replica = null,
+                    per_replica_max_in_flight = null, hardware_per_replica = null, hardware_kind = 'cpu',
                     capacity_headroom = 1,
                     cached_input_cost_per_token = null
              where id = $1",
@@ -1691,7 +1698,11 @@ mod tests {
             Some("upstream-model")
         );
         assert_eq!(restored_model.per_replica_max_in_flight, Some(8));
-        assert_eq!(restored_model.accelerators_per_replica, Some(4));
+        assert_eq!(restored_model.hardware_per_replica, Some(4));
+        assert_eq!(
+            restored_model.hardware_kind,
+            obleth_config::HardwareKind::Gpu
+        );
         assert_eq!(restored_model.cached_input_cost_per_token, Some(0.25));
         assert_eq!(restored_model.capacity_headroom, 1.5);
         let restored_endpoint = store
