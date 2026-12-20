@@ -226,13 +226,36 @@ fn sure_overflow(context_window: i64, prompt_estimate: u32) -> Option<u64> {
 /// `400` for a prompt over the model's context window, in the OpenAI error
 /// shape and with OpenAI's code for it, which SDKs and agents key on.
 fn context_overflow_response(message: &str) -> Response<Body> {
-    let body = serde_json::json!({ "error": {
+    (
+        StatusCode::BAD_REQUEST,
+        axum::Json(context_overflow_body(message)),
+    )
+        .into_response()
+}
+
+/// The OpenAI error body for a prompt over the context window.
+fn context_overflow_body(message: &str) -> serde_json::Value {
+    serde_json::json!({ "error": {
         "message": message,
         "type": "invalid_request_error",
         "param": "messages",
         "code": "context_length_exceeded",
-    }});
-    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+    }})
+}
+
+/// An upstream's refusal of a prompt over its context window, worded as
+/// OpenAI words it; `None` for any other answer. Model servers say it each
+/// in their own words and codes (vLLM's is `400`), and a router in front of
+/// one can wrap the server's whole error in its own: clients that shorten a
+/// conversation and go on (the OpenAI SDKs, coding agents, eval harnesses)
+/// only know it by OpenAI's `context_length_exceeded`, and otherwise give up
+/// or retry the same prompt. The server's own message is kept.
+fn length_refusal_body(status: u16, body: &[u8]) -> Option<Vec<u8>> {
+    if status != 400 || !crate::upstream_load::refused_for_length(status, body) {
+        return None;
+    }
+    let message = obleth_config::upstream_message(body)?;
+    serde_json::to_vec(&context_overflow_body(&message)).ok()
 }
 
 /// Response header naming the variant a request was served through (see
@@ -2370,6 +2393,12 @@ async fn run_pipeline(
             .complete(accounting.settle_with(tokens, ttft_ms, total_ms, status_code, None, billed))
             .await;
 
+        // The trace and the ledger keep the upstream's own words; the client
+        // is told of an over-long prompt the way OpenAI tells it.
+        if let Some(body) = length_refusal_body(status_code, &buf) {
+            buf = body;
+            content_type = header::HeaderValue::from_static("application/json");
+        }
         return answer.respond(status_code, content_type, Body::from(buf));
     }
 
@@ -5092,10 +5121,10 @@ mod tests {
         build_upstream_url, canonical_path, compute_modality_cost, context_overflow_response,
         conversation_seed, end_user_for, forward_headers, has_input_guardrails, has_path_traversal,
         input_guardrails_unscannable, is_multipart_endpoint, is_retryable_status,
-        looks_like_context_length_error, output_guardrails_unenforceable, prepare_upstream_body,
-        request_type_for_path, requires_registered_model, resolve_conversation,
-        response_cache_name, route_keeps_sessions, strip_tool_strict, sure_overflow,
-        tenant_active_now, RequestMeta, END_USER_HEADER, SEED_CAP,
+        length_refusal_body, looks_like_context_length_error, output_guardrails_unenforceable,
+        prepare_upstream_body, request_type_for_path, requires_registered_model,
+        resolve_conversation, response_cache_name, route_keeps_sessions, strip_tool_strict,
+        sure_overflow, tenant_active_now, RequestMeta, END_USER_HEADER, SEED_CAP,
     };
     use super::{gate_refusal, model_permitted, variant_called};
     use super::{retry_after, wait_off_upstream, RetryPacing, RETRY_WINDOW};
@@ -6160,6 +6189,43 @@ mod tests {
         assert!(looks_like_context_length_error(
             "This model's maximum context length is 8 tokens, and the prompt is about 9 tokens."
         ));
+    }
+
+    /// vLLM's refusal of an over-long prompt, as the AIBrix gateway relays
+    /// it: vLLM's whole error body as the message of its own, with no code.
+    const WRAPPED_LENGTH_REFUSAL: &str = r#"{"error":{"code":null,"param":null,"message":"{\"error\":{\"message\":\"This model's maximum context length is 131072 tokens. However, your request has 131073 input tokens.\",\"type\":\"BadRequestError\",\"param\":null,\"code\":400}}","type":"invalid_request_error"}}"#;
+
+    #[test]
+    fn an_upstream_length_refusal_is_worded_as_openai_words_it() {
+        let body = length_refusal_body(400, WRAPPED_LENGTH_REFUSAL.as_bytes()).expect("reworded");
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["error"]["code"], "context_length_exceeded");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert_eq!(v["error"]["param"], "messages");
+        assert_eq!(
+            v["error"]["message"],
+            "This model's maximum context length is 131072 tokens. \
+             However, your request has 131073 input tokens."
+        );
+        // Already in OpenAI's words: the same again.
+        assert_eq!(length_refusal_body(400, &body), Some(body.clone()));
+        // A server's plain-text refusal is reworded too.
+        assert!(length_refusal_body(400, b"prompt exceeds the maximum context length").is_some());
+    }
+
+    #[test]
+    fn any_other_upstream_error_is_left_as_it_is() {
+        let bad = br#"{"error":{"message":"temperature must be at most 2","type":"BadRequestError","code":400}}"#;
+        assert_eq!(length_refusal_body(400, bad), None);
+        assert_eq!(
+            length_refusal_body(413, WRAPPED_LENGTH_REFUSAL.as_bytes()),
+            None
+        );
+        assert_eq!(
+            length_refusal_body(500, WRAPPED_LENGTH_REFUSAL.as_bytes()),
+            None
+        );
+        assert_eq!(length_refusal_body(400, b""), None);
     }
 
     /// A conversation with tools and an image reserves the same whether it

@@ -24,7 +24,8 @@ pub use config::{
 };
 pub use failure::{
     class_for_status, clean_reason, ledger_failure, reason_for_status, reason_from_body,
-    ErrorClass, Failure, EFFECTIVE_CLASS_SQL, ERROR_REASON_MAX_CHARS, PLATFORM_CLASSES_SQL,
+    upstream_message, ErrorClass, Failure, EFFECTIVE_CLASS_SQL, ERROR_REASON_MAX_CHARS,
+    PLATFORM_CLASSES_SQL,
 };
 pub use jwt::{
     identity_key_hash, is_personal_template, parse_jwt_issuers, render_identity_tenant,

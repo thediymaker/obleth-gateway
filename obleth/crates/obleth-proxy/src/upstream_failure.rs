@@ -2014,6 +2014,32 @@ mod pipeline {
         assert_eq!(gw.requests_with_status("5xx"), 0);
     }
 
+    /// A model server's length refusal that a router in front of it wrapped
+    /// in its own error reaches the client in OpenAI's words, with the
+    /// server's own message, on a model with nowhere larger to go.
+    #[tokio::test]
+    async fn a_wrapped_length_refusal_reaches_the_client_as_context_length_exceeded() {
+        let Some(gw) = gateway().await else { return };
+        let wrapped = json!({"error": {"code": null, "param": null,
+            "message": refusal(LENGTH_REFUSAL).to_string(),
+            "type": "invalid_request_error"}});
+        let (hits, base) = spawn_answering(StatusCode::BAD_REQUEST, wrapped).await;
+        let mut model = route("wrapped-length", &base);
+        model.cache_enabled = false;
+        gw.register(model).await;
+        let (secret, _) = gw.tenant().await;
+
+        for stream in [false, true] {
+            let (status, _, text) = gw.chat(&secret, &request("wrapped-length", stream)).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+            let v: Value = serde_json::from_str(&text).expect("json");
+            assert_eq!(v["error"]["code"], "context_length_exceeded", "{text}");
+            assert_eq!(v["error"]["message"], LENGTH_REFUSAL, "{text}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(gw.requests_with_status("4xx"), 2);
+    }
+
     /// An upstream whose first `busy` requests are answered `429` with
     /// `Retry-After: retry_after`, and every later one `200` with a
     /// completion. The counter is the number of requests.
