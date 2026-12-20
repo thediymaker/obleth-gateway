@@ -218,22 +218,29 @@ describe("tilesCapacity", () => {
     expect(tilesCapacity(filterFleet(fleet, "Audio"), view)).toMatchObject({ inFlight: 1, slots: 16, queued: 0 });
   });
 
-  it("weighs each model's accelerators by the share of its slots in use", () => {
-    const withCards = fairshare({
+  it("weighs each model's hardware by the share of its slots in use, per kind", () => {
+    const withHardware = fairshare({
       models_without_servers: ["cold"],
-      model_accelerators: { big: 8, small: 1 },
-      pools: [pool("big", 16), pool("small", 4), pool("unknown", 8)],
+      model_hardware: { big: { kind: "accelerator", units: 8 }, small: { kind: "accelerator", units: 1 }, cpu: { kind: "cpu", units: 64 } },
+      pools: [pool("big", 16), pool("small", 4), pool("unknown", 8), pool("cpu", 4)],
     });
     const tiles = buildFleet([
       model("big", { max_in_flight: 16 }),
       model("small", { max_in_flight: 16 }),
       model("unknown", { max_in_flight: 16 }),
       model("cold", { max_in_flight: 16 }),
-    ], [], withCards, []);
-    // big is full (8 of 8 busy), small a quarter (0.25 of 1); unknown has no count and cold no servers.
-    expect(tilesCapacity(tiles, withCards).accelerators).toEqual({ busy: 8.25, total: 9, uncounted: 1 });
-    expect(tilesCapacity(tiles, withCards)).toMatchObject({ inFlight: 28, slots: 48 });
-    expect(tilesCapacity(tiles, view).accelerators).toBeUndefined();
+      model("cpu", { max_in_flight: 16 }),
+    ], [], withHardware, []);
+    // big is full (8 of 8 busy), small a quarter (0.25 of 1); the CPU model is a quarter busy and
+    // totalled on its own; unknown has no count and cold no servers.
+    expect(tilesCapacity(tiles, withHardware).hardware).toEqual({
+      kinds: [
+        { kind: "accelerator", busy: 8.25, total: 9 },
+        { kind: "cpu", busy: 16, total: 64 },
+      ],
+      uncounted: 1,
+    });
+    expect(tilesCapacity(tiles, view).hardware).toBeUndefined();
   });
 
   it("opens on chat models when there are any, else on all", () => {

@@ -33,7 +33,7 @@ pub(crate) const MODEL_COLUMNS: &str = "id, model_name, description, upstream_mo
      max_in_flight, supports_function_calling, supports_system_messages, supports_response_schema, supports_tool_choice, supports_vision,
      enabled, cache_enabled, cache_ttl_secs, tags, boons, tool_servers,
      capacity_mode, capacity_tuned_at, capacity_source, capacity_namespace, capacity_service, per_replica_max_in_flight,
-     accelerators_per_replica, capacity_headroom, request_timeout_secs, max_retries, retry_backoff_ms, endpoint_selection_mode, debug_diagnostics,
+     hardware_per_replica, hardware_kind, capacity_headroom, request_timeout_secs, max_retries, retry_backoff_ms, endpoint_selection_mode, debug_diagnostics,
      energy_slots_per_node, route_bias, auto_eligible, draft_model, verify_api_base, verify_upstream_model,
      created_at, updated_at";
 
@@ -73,7 +73,11 @@ pub(crate) fn model_from_row(row: &PgRow) -> Result<ModelRoute> {
         capacity_namespace: row.try_get("capacity_namespace").unwrap_or(None),
         capacity_service: row.try_get("capacity_service").unwrap_or(None),
         per_replica_max_in_flight: row.try_get("per_replica_max_in_flight").unwrap_or(None),
-        accelerators_per_replica: row.try_get("accelerators_per_replica").unwrap_or(None),
+        hardware_per_replica: row.try_get("hardware_per_replica").unwrap_or(None),
+        hardware_kind: row
+            .try_get::<String, _>("hardware_kind")
+            .map(|k| obleth_config::HardwareKind::parse(&k))
+            .unwrap_or_default(),
         capacity_headroom: row.try_get("capacity_headroom").unwrap_or(1.0),
         supports_function_calling: row.try_get("supports_function_calling")?,
         supports_system_messages: row.try_get("supports_system_messages")?,
@@ -232,8 +236,10 @@ pub struct ModelFields {
     pub model_type: String,
     pub input_cost_per_token: f64,
     pub cached_input_cost_per_token: Option<f64>,
-    /// See [`ModelRoute::accelerators_per_replica`].
-    pub accelerators_per_replica: Option<i64>,
+    /// See [`ModelRoute::hardware_per_replica`].
+    pub hardware_per_replica: Option<i64>,
+    /// See [`ModelRoute::hardware_kind`].
+    pub hardware_kind: obleth_config::HardwareKind,
     pub output_cost_per_token: f64,
     pub cost_per_image: f64,
     pub cost_per_audio_second: f64,
@@ -311,7 +317,7 @@ pub struct ModelUpdate {
 
 /// The columns [`ModelFields`] writes, in the order [`bind_model_fields`]
 /// binds them. The `discovery` fields take the last five.
-const MODEL_FIELD_COLUMNS: [&str; 40] = [
+const MODEL_FIELD_COLUMNS: [&str; 41] = [
     "description",
     "upstream_model",
     "api_base",
@@ -351,7 +357,8 @@ const MODEL_FIELD_COLUMNS: [&str; 40] = [
     "capacity_source",
     "capacity_headroom",
     "variants",
-    "accelerators_per_replica",
+    "hardware_per_replica",
+    "hardware_kind",
 ];
 
 /// `$from, $from+1, ...` for the [`MODEL_FIELD_COLUMNS`].
@@ -424,7 +431,8 @@ fn bind_model_fields<'q>(
         .bind(sqlx::types::Json(obleth_config::normalize_variants(
             &f.variants,
         )))
-        .bind(f.accelerators_per_replica.map(|n| n.max(1)))
+        .bind(f.hardware_per_replica.map(|n| n.max(1)))
+        .bind(f.hardware_kind.as_str())
 }
 
 pub(crate) fn encrypt_upstream_headers(

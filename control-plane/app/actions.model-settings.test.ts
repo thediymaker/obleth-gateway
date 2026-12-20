@@ -107,19 +107,19 @@ describe("saving a model's settings", () => {
     expect(sent()).toBe(0.0000001);
   });
 
-  it("sets and clears the accelerators per replica", async () => {
+  it("sets and clears the hardware per replica, and keeps its kind unless the form names one", async () => {
     mockAdmin();
-    const obleth = gateway(model({ accelerators_per_replica: 8 }));
+    const obleth = gateway(model({ hardware_per_replica: 8, hardware_kind: "gpu" }));
     const { saveModelSettingsAction } = await import("./actions");
-    const sent = () => obleth.updateModel.mock.lastCall![1].accelerators_per_replica;
-    await saveModelSettingsAction(form({ sections: "model", accelerators_per_replica: "4" }));
-    expect(sent()).toBe(4);
+    const sent = () => obleth.updateModel.mock.lastCall![1];
+    await saveModelSettingsAction(form({ sections: "model", hardware_per_replica: "32", hardware_kind: "cpu" }));
+    expect(sent()).toMatchObject({ hardware_per_replica: 32, hardware_kind: "cpu" });
     // Blank leaves the model out of the busy figure.
-    await saveModelSettingsAction(form({ sections: "model", accelerators_per_replica: "" }));
-    expect(sent()).toBeNull();
-    // A form without the field leaves the stored count alone.
-    await saveModelSettingsAction(form({ sections: "model", description: "new" }));
-    expect(sent()).toBe(8);
+    await saveModelSettingsAction(form({ sections: "model", hardware_per_replica: "" }));
+    expect(sent().hardware_per_replica).toBeNull();
+    // A form without the fields leaves the stored count and kind alone, and an unknown kind is ignored.
+    await saveModelSettingsAction(form({ sections: "model", description: "new", hardware_kind: "tpu" }));
+    expect(sent()).toMatchObject({ hardware_per_replica: 8, hardware_kind: "gpu" });
   });
 
   it("sends the session affinity setting only when the form has it", async () => {

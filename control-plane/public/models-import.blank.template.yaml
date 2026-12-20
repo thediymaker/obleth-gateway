@@ -80,9 +80,13 @@
 #                                        every endpoint sets max_in_flight.
 #   capacity_headroom         (optional) Multiplier on the derived size.
 #                                        Default 1.
-#   accelerators_per_replica  (optional) GPUs or accelerator cards one
-#                                        replica holds, for the Overview's
-#                                        busy figure. Unset = not counted.
+#   hardware_per_replica      (optional) GPUs, accelerator cards or CPU
+#                                        cores one replica holds, for the
+#                                        Overview's busy figure. Unset = not
+#                                        counted.
+#   hardware_kind             (optional) gpu, accelerator or cpu: what
+#                                        hardware_per_replica counts.
+#                                        Default accelerator.
 #   supports_function_calling (optional) true/false. Default false.
 #   supports_system_messages  (optional) true/false. Default true.
 #   supports_response_schema  (optional) true/false. Default false.

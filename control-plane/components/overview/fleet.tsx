@@ -2,7 +2,7 @@
 
 import { memo, useMemo, useState } from "react";
 import { ChevronDown } from "lucide-react";
-import { fleetFilterLabel, modelTypeLabel, RANGE_LABEL, tilesCapacity, type FleetTile, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
+import { fleetFilterLabel, modelTypeLabel, RANGE_LABEL, hardwareUnit, tilesCapacity, type FleetTile, type HardwareKindBusy, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
 import type { FairshareLiveView } from "@/lib/obleth";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -149,7 +149,8 @@ export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capac
     .sort((a, b) => used(b) / b.cap - used(a) / a.cap || used(b) - used(a))
     .slice(0, 6);
   const pct = live.slots > 0 ? Math.round((live.inFlight / live.slots) * 100) : 0;
-  const cards = live.accelerators?.total ? live.accelerators : undefined;
+  const [main, ...others] = live.hardware?.kinds ?? [];
+  const share = (k: HardwareKindBusy) => Math.round((k.busy / k.total) * 100);
   return (
     <Panel
       title="Right now"
@@ -157,16 +158,22 @@ export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capac
       action={<Pill><HealthGlyph state="healthy" className="h-1.5 w-1.5" />Live</Pill>}
     >
       <div className="flex flex-col gap-2.5 px-[18px] pt-4">
-        {cards ? (
+        {main ? (
           <>
             <div className="flex items-baseline gap-2.5">
-              <span className="text-[40px] font-semibold leading-none tabular-nums">{Math.round((cards.busy / cards.total) * 100)}%</span>
-              <span className="text-[13px] text-muted-foreground">of {plural(cards.total, "accelerator")} busy</span>
+              <span className="text-[40px] font-semibold leading-none tabular-nums">{share(main)}%</span>
+              <span className="text-[13px] text-muted-foreground">of {plural(main.total, hardwareUnit(main.kind))} busy</span>
             </div>
-            <Meter value={cards.busy} max={cards.total} className="h-2" />
+            <Meter value={main.busy} max={main.total} className="h-2" />
+            {others.map((k) => (
+              <div key={k.kind} className="grid grid-cols-[minmax(0,1fr)_minmax(0,7rem)] items-center gap-3">
+                <span className="text-[12.5px] text-muted-foreground"><span className="font-medium tabular-nums text-foreground">{share(k)}%</span> of {plural(k.total, hardwareUnit(k.kind))} busy</span>
+                <Meter value={k.busy} max={k.total} />
+              </div>
+            ))}
             <p className="text-[12px] text-muted-foreground">
               {formatNumber(live.inFlight)} in flight of {plural(live.slots, "slot")} · {pct}%
-              {cards.uncounted > 0 && <> · {plural(cards.uncounted, "model")} not counted</>}
+              {live.hardware!.uncounted > 0 && <> · {plural(live.hardware!.uncounted, "model")} not counted</>}
             </p>
           </>
         ) : (

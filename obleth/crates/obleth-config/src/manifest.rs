@@ -40,8 +40,8 @@ use crate::types::{
     is_valid_capacity_mode, is_valid_endpoint_selection_mode, is_valid_model_type,
     is_valid_quantization, merge_upstream_headers, normalize_aliases, normalize_boons,
     normalize_tool_servers, normalize_variants, parse_tag_level, upstream_header_names,
-    ModelEndpoint, ModelLifecycle, ModelRoute, ModelSessionAffinity, ModelStatus, ModelVariant,
-    UpstreamHeaders, UpstreamHeadersWrite, CAPACITY_MODES, DEFAULT_CAPACITY_MODE,
+    HardwareKind, ModelEndpoint, ModelLifecycle, ModelRoute, ModelSessionAffinity, ModelStatus,
+    ModelVariant, UpstreamHeaders, UpstreamHeadersWrite, CAPACITY_MODES, DEFAULT_CAPACITY_MODE,
     DEFAULT_CAPACITY_SOURCE, DEFAULT_ENDPOINT_SELECTION_MODE, DEFAULT_MODEL_TYPE,
     DEFAULT_QUANTIZATION, DEFAULT_RETRY_BACKOFF_MS, ENDPOINT_SELECTION_MODES, MAX_MODEL_ALIASES,
     MAX_MODEL_VARIANTS, MODEL_TYPES, QUANTIZATIONS,
@@ -168,10 +168,18 @@ pub struct ManifestModel {
     /// bills cache reads at `input_cost_per_token`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_input_cost_per_token: Option<f64>,
-    /// Accelerators one serving replica holds, for the Overview's busy
+    /// Units of hardware one serving replica holds, for the Overview's busy
     /// figure; unset leaves the model out of it.
+    #[serde(
+        default,
+        alias = "accelerators_per_replica",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hardware_per_replica: Option<i64>,
+    /// What `hardware_per_replica` counts: `gpu`, `accelerator` or `cpu`
+    /// (cores). Unset keeps the model's kind, `accelerator` on a new model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accelerators_per_replica: Option<i64>,
+    pub hardware_kind: Option<HardwareKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_cost_per_token: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,7 +358,8 @@ pub struct ModelConfig {
     pub quantization: String,
     pub input_cost_per_token: f64,
     pub cached_input_cost_per_token: Option<f64>,
-    pub accelerators_per_replica: Option<i64>,
+    pub hardware_per_replica: Option<i64>,
+    pub hardware_kind: HardwareKind,
     pub output_cost_per_token: f64,
     pub cost_per_image: f64,
     pub cost_per_audio_second: f64,
@@ -410,7 +419,8 @@ impl Default for ModelConfig {
             quantization: DEFAULT_QUANTIZATION.to_string(),
             input_cost_per_token: 0.0,
             cached_input_cost_per_token: None,
-            accelerators_per_replica: None,
+            hardware_per_replica: None,
+            hardware_kind: Default::default(),
             output_cost_per_token: 0.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,
@@ -478,7 +488,8 @@ impl From<&ModelRoute> for ModelConfig {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
-            accelerators_per_replica,
+            hardware_per_replica,
+            hardware_kind,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -533,7 +544,8 @@ impl From<&ModelRoute> for ModelConfig {
             quantization: quantization.clone(),
             input_cost_per_token: *input_cost_per_token,
             cached_input_cost_per_token: *cached_input_cost_per_token,
-            accelerators_per_replica: *accelerators_per_replica,
+            hardware_per_replica: *hardware_per_replica,
+            hardware_kind: *hardware_kind,
             output_cost_per_token: *output_cost_per_token,
             cost_per_image: *cost_per_image,
             cost_per_audio_second: *cost_per_audio_second,
@@ -602,7 +614,8 @@ impl ModelConfig {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
-            accelerators_per_replica,
+            hardware_per_replica,
+            hardware_kind,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -667,7 +680,8 @@ impl ModelConfig {
             quantization,
             input_cost_per_token,
             cached_input_cost_per_token,
-            accelerators_per_replica,
+            hardware_per_replica,
+            hardware_kind,
             output_cost_per_token,
             cost_per_image,
             cost_per_audio_second,
@@ -889,13 +903,14 @@ pub fn resolve_model(
         next.cached_input_cost_per_token =
             Some(reject_negative(v, "cached_input_cost_per_token").map_err(reject)?);
     }
-    if let Some(v) = entry.accelerators_per_replica {
+    if let Some(v) = entry.hardware_per_replica {
         if v < 1 {
-            return Err(reject(
-                "accelerators_per_replica must be 1 or more".to_string(),
-            ));
+            return Err(reject("hardware_per_replica must be 1 or more".to_string()));
         }
-        next.accelerators_per_replica = Some(v);
+        next.hardware_per_replica = Some(v);
+    }
+    if let Some(kind) = entry.hardware_kind {
+        next.hardware_kind = kind;
     }
     if let Some(v) = entry.output_cost_per_token {
         next.output_cost_per_token = reject_negative(v, "output_cost_per_token").map_err(reject)?;
@@ -1329,7 +1344,8 @@ pub fn model_to_manifest_entry(m: &ModelRoute) -> ManifestModel {
         quantization,
         input_cost_per_token,
         cached_input_cost_per_token,
-        accelerators_per_replica,
+        hardware_per_replica,
+        hardware_kind,
         output_cost_per_token,
         cost_per_image,
         cost_per_audio_second,
@@ -1398,7 +1414,8 @@ pub fn model_to_manifest_entry(m: &ModelRoute) -> ManifestModel {
         quantization: Some(quantization.clone()),
         input_cost_per_token: Some(*input_cost_per_token),
         cached_input_cost_per_token: *cached_input_cost_per_token,
-        accelerators_per_replica: *accelerators_per_replica,
+        hardware_per_replica: *hardware_per_replica,
+        hardware_kind: Some(*hardware_kind),
         output_cost_per_token: Some(*output_cost_per_token),
         cost_per_image: Some(*cost_per_image),
         cost_per_audio_second: Some(*cost_per_audio_second),
@@ -1464,7 +1481,8 @@ mod tests {
             quantization: "unknown".into(),
             input_cost_per_token: 1.0,
             cached_input_cost_per_token: None,
-            accelerators_per_replica: None,
+            hardware_per_replica: None,
+            hardware_kind: Default::default(),
             output_cost_per_token: 2.0,
             cost_per_image: 0.0,
             cost_per_audio_second: 0.0,

@@ -5,13 +5,20 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { obleth } from "@/lib/obleth";
-import type { AutotuneReport, AutotuneWorkload, ModelFamilyWrite, ModelReasoning, ModelRoute, SetModelStatus } from "@/lib/obleth";
+import type { AutotuneReport, AutotuneWorkload, HardwareKind, ModelFamilyWrite, ModelReasoning, ModelRoute, SetModelStatus } from "@/lib/obleth";
 import { requireAdmin } from "@/lib/auth/roles";
 import { unixLineEndings } from "@/lib/sbatch-directives";
 import { parseUpstreamModelList, normalizeBase, type UpstreamModel } from "@/lib/provider-import";
 import { blockedHostReason } from "@/lib/ssrf";
 import { familyWrite, MAX_FAMILY_DESCRIPTION_CHARS, reasoningProblem } from "@/lib/models-model";
 import { tagsInclude } from "@/lib/utils";
+
+const HARDWARE_KINDS: readonly HardwareKind[] = ["gpu", "accelerator", "cpu"];
+
+/** The form's hardware kind when it names one, else `fallback`. */
+function hardwareKindOr(v: FormDataEntryValue | null, fallback: HardwareKind): HardwareKind {
+  return HARDWARE_KINDS.find((k) => k === v) ?? fallback;
+}
 import { actionError, type ActionResult } from "@/lib/action-result";
 import { blankToUndef, numOr, numOrNull, optionalText, trimmed } from "@/lib/form-helpers";
 import { aliasesFromForm, boonsFromForm, datetimeOrNull, deleteAndRevalidate, firstIssue, loadModel, modelCreateSchema, modelUpdateKeys, namesFromForm, sessionAffinityFromForm, strOrNull, tagsFromForm, toolServersFromForm, upstreamHeadersFromForm, variantsFromForm } from "./shared";
@@ -371,7 +378,8 @@ function modelSettingsBody(formData: FormData, current: ModelRoute) {
     // Blank clears the price, so cache reads are billed as plain input again.
     cached_input_cost_per_token: has("cached_input_cost_per_token") ? numOrNull(formData.get("cached_input_cost_per_token")) : current.cached_input_cost_per_token,
     // Blank clears it, leaving the model out of the Overview's busy figure.
-    accelerators_per_replica: has("accelerators_per_replica") ? numOrNull(formData.get("accelerators_per_replica")) : current.accelerators_per_replica ?? null,
+    hardware_per_replica: has("hardware_per_replica") ? numOrNull(formData.get("hardware_per_replica")) : current.hardware_per_replica ?? null,
+    hardware_kind: hardwareKindOr(formData.get("hardware_kind"), current.hardware_kind ?? "accelerator"),
     cost_per_image: numOr(formData.get("cost_per_image"), current.cost_per_image),
     cost_per_character: numOr(formData.get("cost_per_character"), current.cost_per_character),
     cost_per_video: numOr(formData.get("cost_per_video"), current.cost_per_video),
