@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { alerts, boons, model, readiness, router } from "@/components/settings/fixtures";
-import { ROUTER_PROFILES, SPEC_PROFILES, boonSummary, describeEnergyTest, describeResync, modelsAsking, needsYou, routerProfileOf, routerValues, sectionOfField, specProfileOf, specValues } from "./settings-model";
+import { ROUTER_PROFILES, SPEC_PROFILES, boonSummary, describeEnergyTest, describeInventoryTest, describeResync, inventorySettingsFromForm, modelsAsking, needsYou, routerProfileOf, routerValues, sectionOfField, specProfileOf, specValues } from "./settings-model";
 
 const base = { alerts: alerts(), boons: boons(), knowledge: null, models: [], readiness: readiness(), slurm: null, compressor: null, router: router() };
 
@@ -102,5 +102,66 @@ describe("the settings model", () => {
     expect(none.ok).toBe(false);
     expect(none.lines[1]).toContain("None of your models match");
     expect(describeEnergyTest({ cluster_watts: 0, node_count: 0 })).toEqual({ ok: false, lines: ["The query ran but returned no data."] });
+  });
+});
+
+describe("cluster inventory settings", () => {
+  const form = (fields: Record<string, string>) => (name: string) => fields[name] ?? null;
+
+  it("reads each kind's source from the form, off when unset", () => {
+    const parsed = inventorySettingsFromForm(form({
+      "inventory.accelerator_source": "kubernetes",
+      "inventory.accelerator_resource": " habana.ai/gaudi ",
+      "inventory.accelerator_selector": "pool!=user",
+      "inventory.cpu_source": "fixed",
+      "inventory.cpu_total": "512",
+    }));
+    expect(parsed).toEqual({
+      ok: true,
+      body: {
+        gpu: { source: "off", resource: "", node_selector: "", total: 0 },
+        accelerator: { source: "kubernetes", resource: "habana.ai/gaudi", node_selector: "pool!=user", total: 0 },
+        cpu: { source: "fixed", resource: "", node_selector: "", total: 512 },
+      },
+    });
+    expect(sectionOfField("inventory.cpu_total")).toBe("inventory");
+  });
+
+  it("refuses a source it could not read", () => {
+    expect(inventorySettingsFromForm(form({ "inventory.gpu_source": "kubernetes" }))).toMatchObject({ ok: false, error: expect.stringContaining("GPUs") });
+    expect(inventorySettingsFromForm(form({ "inventory.cpu_source": "fixed", "inventory.cpu_total": "0" }))).toMatchObject({ ok: false });
+    expect(inventorySettingsFromForm(form({ "inventory.cpu_source": "fixed", "inventory.cpu_total": "2.5" }))).toMatchObject({ ok: false });
+    expect(inventorySettingsFromForm(form({ "inventory.cpu_source": "slurm" }))).toMatchObject({ ok: false });
+  });
+
+  it("says what a test found, and when the gateway needs read access", () => {
+    const read = describeInventoryTest({
+      can_read_nodes: true,
+      can_read_pods: true,
+      resources: [{ name: "habana.ai/gaudi", nodes: 181, total: 1444, kind: "accelerator" }, { name: "cpu", nodes: 190, total: 30400, kind: "cpu" }],
+      kinds: [{ kind: "accelerator", source: "kubernetes", total: 1444, out_of_service: 68, requested: 1185, nodes: 181, forbidden: false }],
+    });
+    expect(read.ok).toBe(true);
+    expect(read.needsAccess).toBe(false);
+    expect(read.lines).toEqual([
+      "The nodes offer habana.ai/gaudi (1,444 on 181 nodes), cpu (30,400 on 190 nodes).",
+      "Accelerator cards: 1,444 on 181 nodes · 68 out of service (cordoned or down) · 1,185 requested by running pods · 191 free.",
+    ]);
+
+    const refused = describeInventoryTest({
+      can_read_nodes: false,
+      can_read_pods: false,
+      access_error: "listing the nodes failed: HTTP 403 (the gateway's ServiceAccount needs list on nodes, cluster-wide)",
+      resources: [],
+      kinds: [
+        { kind: "accelerator", source: "kubernetes", total: 0, out_of_service: 0, error: "listing the nodes failed: HTTP 403", forbidden: true },
+        { kind: "cpu", source: "fixed", total: 512, out_of_service: 0, forbidden: false },
+      ],
+    });
+    expect(refused).toMatchObject({ ok: false, needsAccess: true });
+    expect(refused.lines).toEqual(["The gateway isn't allowed to list nodes and pods yet. Grant it read access, then test again.", "CPU cores: 512 cores, as typed in."]);
+
+    const outside = describeInventoryTest({ kubernetes_unavailable: "not running in a Kubernetes pod", can_read_nodes: false, can_read_pods: false, resources: [], kinds: [{ kind: "gpu", source: "fixed", total: 64, out_of_service: 0, forbidden: false }] });
+    expect(outside).toMatchObject({ ok: true, needsAccess: false, lines: ["GPUs: 64 GPUs, as typed in."] });
   });
 });

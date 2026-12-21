@@ -1,12 +1,13 @@
 "use client";
 
 import { memo, useMemo, useState } from "react";
+import Link from "next/link";
 import { ChevronDown } from "lucide-react";
-import { fleetFilterLabel, modelTypeLabel, RANGE_LABEL, hardwareUnit, tilesCapacity, type FleetTile, type HardwareKindBusy, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
+import { clusterAllocated, clusterUse, clusterWorking, fleetFilterLabel, modelTypeLabel, RANGE_LABEL, hardwareUnit, tilesCapacity, type ClusterKindUse, type FleetTile, type HardwareKindBusy, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
 import type { FairshareLiveView } from "@/lib/obleth";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
-import { BACKGROUND_TONE, HealthGlyph, Meter, Panel, PanelLink } from "./ui";
+import { BACKGROUND_TONE, HealthGlyph, Meter, Panel, PanelLink, SegmentedBar } from "./ui";
 import { Pill } from "@/components/ui/pill";
 import { SectionLabel } from "@/components/ui/section-label";
 import { Segmented } from "@/components/ui/segmented";
@@ -136,11 +137,67 @@ export function rightNowScope(capacity: LiveCapacity): string {
     : `Cluster-wide across ${capacity.replicas} gateways`;
 }
 
+/** The cluster bar's parts, brightest first: the system's chart steps, and
+ *  the empty track for what nothing holds. */
+const CLUSTER_TONE = {
+  working: "bg-[hsl(var(--chart-1))]",
+  other: "bg-[hsl(var(--chart-2))]",
+  idle: "bg-[hsl(var(--chart-4))]",
+  free: "bg-muted",
+} as const;
+
+function clusterParts(u: ClusterKindUse) {
+  const r = (n: number) => Math.round(n);
+  return [
+    { key: "working", name: "Models working", value: r(u.modelsWorking), tone: CLUSTER_TONE.working },
+    ...(u.other === null ? [] : [{ key: "other", name: "Other work", value: r(u.other), tone: CLUSTER_TONE.other }]),
+    { key: "idle", name: "Models idle", value: r(u.modelsIdle), tone: CLUSTER_TONE.idle },
+    { key: "free", name: u.other === null ? "Not held by models" : "Free", value: r(u.free), tone: CLUSTER_TONE.free },
+  ];
+}
+
+function clusterLabel(u: ClusterKindUse): string {
+  const parts = clusterParts(u).map((p) => `${p.name} ${formatNumber(p.value)}`).join(", ");
+  return `${clusterWorking(u)}% of ${plural(Math.round(u.whole), hardwareUnit(u.kind))} working: ${parts}`;
+}
+
+/** The whole cluster for one kind: working, allocated, and the four parts. */
+function ClusterKind({ u, lead }: { u: ClusterKindUse; lead: boolean }) {
+  const parts = clusterParts(u);
+  return (
+    <div className="flex flex-col gap-2">
+      {lead ? (
+        <div className="flex items-baseline gap-2.5">
+          <span className="text-[40px] font-semibold leading-none tabular-nums">{clusterWorking(u)}%</span>
+          <span className="text-[13px] text-muted-foreground">of {plural(Math.round(u.whole), hardwareUnit(u.kind))} working</span>
+          <span className="ml-auto text-[12.5px] text-muted-foreground"><span className="font-medium tabular-nums text-foreground">{clusterAllocated(u)}%</span> allocated</span>
+        </div>
+      ) : (
+        <div className="flex items-baseline gap-2 text-[12.5px] text-muted-foreground">
+          <span><span className="font-medium tabular-nums text-foreground">{clusterWorking(u)}%</span> of {plural(Math.round(u.whole), hardwareUnit(u.kind))} working</span>
+          <span className="ml-auto"><span className="font-medium tabular-nums text-foreground">{clusterAllocated(u)}%</span> allocated</span>
+        </div>
+      )}
+      <SegmentedBar parts={parts} label={clusterLabel(u)} className={lead ? undefined : "h-1.5"} />
+      {lead && (
+        <p className="flex flex-wrap gap-x-3 gap-y-1 text-[11.5px] text-muted-foreground">
+          {parts.map((p) => (
+            <span key={p.key} className="inline-flex items-center gap-1.5"><span className={cn("h-2 w-2 rounded-sm", p.tone)} aria-hidden="true" />{p.name} <span className="tabular-nums text-foreground">{formatNumber(p.value)}</span></span>
+          ))}
+          {u.outOfService > 0 && <span>· {formatNumber(Math.round(u.outOfService))} out of service</span>}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /**
  * Live load for the models the fleet filter shows (`shown`), so the panel and
- * the tiles below always cover the same models.
+ * the tiles below always cover the same models. Above it, when the cluster
+ * inventory is set, the whole cluster: every model's hardware (`fleet`, not
+ * the filter's) laid over what the cluster has.
  */
-export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capacity: LiveCapacity; shown: FleetTile[]; filter: string; fairshare?: FairshareLiveView; onOpen: (name: string) => void }) {
+export function RightNow({ capacity, shown, fleet, filter, fairshare, onOpen }: { capacity: LiveCapacity; shown: FleetTile[]; fleet: FleetTile[]; filter: string; fairshare?: FairshareLiveView; onOpen: (name: string) => void }) {
   // Without the live view the tiles carry no load, so the gateway's own totals stand.
   const live = useMemo<LiveCapacity & Partial<TilesCapacity>>(() => (fairshare ? { ...capacity, ...tilesCapacity(shown, fairshare) } : capacity), [capacity, shown, fairshare]);
   const used = (t: FleetTile) => t.inFlight + t.background;
@@ -151,6 +208,9 @@ export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capac
   const pct = live.slots > 0 ? Math.round((live.inFlight / live.slots) * 100) : 0;
   const [main, ...others] = live.hardware?.kinds ?? [];
   const share = (k: HardwareKindBusy) => Math.round((k.busy / k.total) * 100);
+  const cluster = useMemo(() => (fairshare?.cluster_inventory?.length ? clusterUse(fleet, fairshare.cluster_inventory) : null), [fleet, fairshare]);
+  const read = cluster?.filter((u) => !u.error && u.whole > 0) ?? [];
+  const unread = cluster?.find((u) => u.error);
   return (
     <Panel
       title="Right now"
@@ -158,7 +218,27 @@ export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capac
       action={<Pill><HealthGlyph state="healthy" className="h-1.5 w-1.5" />Live</Pill>}
     >
       <div className="flex flex-col gap-2.5 px-[18px] pt-4">
-        {main ? (
+        {read.length > 0 && (
+          <>
+            <SectionLabel>Whole cluster</SectionLabel>
+            {read.map((u, i) => <ClusterKind key={u.kind} u={u} lead={i === 0} />)}
+            <SectionLabel className="pt-2">{fleetFilterLabel(filter)}</SectionLabel>
+          </>
+        )}
+        {read.length > 0 && main ? (
+          <>
+            {[main, ...others].map((k) => (
+              <div key={k.kind} className="grid grid-cols-[minmax(0,1fr)_minmax(0,7rem)] items-center gap-3">
+                <span className="text-[12.5px] text-muted-foreground"><span className="font-medium tabular-nums text-foreground">{share(k)}%</span> of {plural(k.total, hardwareUnit(k.kind))} busy</span>
+                <Meter value={k.busy} max={k.total} />
+              </div>
+            ))}
+            <p className="text-[12px] text-muted-foreground">
+              {formatNumber(live.inFlight)} in flight of {plural(live.slots, "slot")} · {pct}%
+              {live.hardware!.uncounted > 0 && <> · {plural(live.hardware!.uncounted, "model")} not counted</>}
+            </p>
+          </>
+        ) : main ? (
           <>
             <div className="flex items-baseline gap-2.5">
               <span className="text-[40px] font-semibold leading-none tabular-nums">{share(main)}%</span>
@@ -185,6 +265,14 @@ export function RightNow({ capacity, shown, filter, fairshare, onOpen }: { capac
             </div>
             <Meter value={live.inFlight} max={live.slots} className="h-2" />
           </>
+        )}
+        {fairshare && read.length === 0 && (
+          <p className="text-[12px] text-muted-foreground">
+            {unread
+              ? <>Whole cluster unreadable: {unread.forbidden ? "the gateway isn't allowed to list nodes and pods" : unread.error}. </>
+              : <>Only what models hold is shown. </>}
+            <Link href="/settings?tab=inventory" className="text-secondary-foreground underline-offset-2 hover:text-foreground hover:underline">{unread ? "Cluster inventory" : "Show the whole cluster"} ›</Link>
+          </p>
         )}
         <div className="grid grid-cols-3 gap-2 pt-1">
           <div><div className="text-lg font-semibold tabular-nums">{formatNumber(live.queued)}</div><div className="text-[11.5px] text-muted-foreground">queued</div></div>

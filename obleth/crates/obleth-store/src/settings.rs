@@ -380,6 +380,21 @@ impl Store {
         Ok(())
     }
 
+    /// Load the cluster inventory settings, or `None` if unset.
+    pub async fn get_inventory_settings(
+        &self,
+    ) -> Result<Option<obleth_config::ClusterInventorySettings>> {
+        self.get_setting("inventory").await
+    }
+
+    /// Persist the cluster inventory settings.
+    pub async fn put_inventory_settings(
+        &self,
+        settings: &obleth_config::ClusterInventorySettings,
+    ) -> Result<()> {
+        self.put_setting("inventory", settings).await
+    }
+
     /// Load the persisted energy-accounting settings, or `None` if unset.
     pub async fn get_energy_settings(&self) -> Result<Option<obleth_config::EnergySettings>> {
         self.get_setting("energy").await

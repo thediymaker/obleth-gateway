@@ -17,6 +17,7 @@ mod endpoints;
 pub mod energy_probe;
 mod error;
 mod identities;
+pub mod inventory;
 mod keys;
 mod keys_page;
 pub mod knowledge;
@@ -220,6 +221,8 @@ pub struct AdminState {
     pub network_owners: network_owners::NetworkOwners,
     /// JWT issuers the gateway accepts, from the same config as the data plane.
     pub jwt_issuers: Vec<obleth_config::JwtIssuerConfig>,
+    /// How big the cluster is, per hardware kind, for the overview.
+    pub inventory: Arc<inventory::Inventory>,
 }
 
 impl AdminState {
@@ -611,6 +614,11 @@ pub fn router(state: AdminState) -> Router {
             get(get_energy_settings).put(put_energy_settings),
         )
         .route("/api/v1/settings/energy/test", post(test_energy_query))
+        .route(
+            "/api/v1/settings/inventory",
+            get(get_inventory_settings).put(put_inventory_settings),
+        )
+        .route("/api/v1/settings/inventory/test", post(test_inventory))
         .route("/api/v1/settings/compressor", get(get_compressor_status))
         .route(
             "/api/v1/settings/charo",

@@ -7,7 +7,7 @@
 import { keyQueryParams, type KeyListQuery } from "@/lib/key-query";
 import { cache as reactCache } from "react";
 import { keyWatchQuery, usageQs, OblethApiError, API_TIMEOUT_MS, type AuditOptions, auditActorHeaders, api, apiStream, seg, qs, logFilterQuery } from "./client";
-import type { WeeklyWindow, GuardrailsPolicy, CompressionPolicy, Tenant, ApiKey, CreatedKey, LifecycleStatus, SetModelStatus, ModelReasoning, ModelFamily, ModelFamilyWrite, ModelRoute, ModelWriteFields, ModelEndpoint, CapacityDiscoveryFields, CapacityDiscoveryView, CapacityServicesView, ManagedModelSpec, PutManagedModel, ClusterResources, ModelReplica, DeploymentLaunch, DeploymentLaunchesParams, AutotuneWorkload, AutotuneReport, ModelHealthSummary, ModelHealthDetail, ModelActivation, ValidateModelBody, ValidateModelResult, ModelHealthConfigBody, CacheStats, McpServer, UsageAgg, KeyStats, BudgetUsage, KeySource, KeyRejectionAgg, KeyWatchParams, KeyUsageSummary, UsageModelAgg, UsageDailyRow, UsageLogEntry, SpanEntry, UsageLogParams, UsageLogFacets, UsageLogHistogram, UsageFailureGroups, UsageRetentionView, KeyPrefixView, NamedNetwork, NetworkSettingsView, CompactUsageResult, ResyncReport, ModelSpeedPoint, UsageSpeedParams, UsageDailyParams, LiveStats, OverviewView, OverviewSummaryView, FairshareGroup, FairshareLiveView, FairshareHistoryView, TenantUsageTimePoint, ModelUsageTimePoint, UsageBreakdownEntry, UsageFilter, AuditParams, DailyStatsView, AuditEntry, AlertSettingsView, UpdateAlertSettings, SlurmClusterView, SlurmClusters, SlurmClustersResponse, UpdateSlurmSettings, SlurmHealthView, AutoRouterSettingsView, UpdateAutoRouterSettings, RouterReadinessView, SnoozedAdviceView, AdviceReportView, RouteExplainView, SimulateRouteRequest, BoonSettingsView, UpdateBoonSettings, CompressorStatusView, CharoSettingsView, EnergySettingsView, UpdateEnergySettings, EnergyTestQuery, EnergyTestResult, ModelManifest, ModelImportReport, RestoreReport, TestAlertResult, Recipe, KnowledgeCollection, KnowledgeDocument, KnowledgeHit, KnowledgeReindexResult, ModelKnowledgeCollections, KnowledgeSettingsView, UpdateKnowledgeSettings, AdminBatch, AdminBatchList, BatchListParams, BatchUsageView, VersionInfo } from "./types";
+import type { WeeklyWindow, GuardrailsPolicy, CompressionPolicy, Tenant, ApiKey, CreatedKey, LifecycleStatus, SetModelStatus, ModelReasoning, ModelFamily, ModelFamilyWrite, ModelRoute, ModelWriteFields, ModelEndpoint, CapacityDiscoveryFields, CapacityDiscoveryView, CapacityServicesView, ManagedModelSpec, PutManagedModel, ClusterResources, ModelReplica, DeploymentLaunch, DeploymentLaunchesParams, AutotuneWorkload, AutotuneReport, ModelHealthSummary, ModelHealthDetail, ModelActivation, ValidateModelBody, ValidateModelResult, ModelHealthConfigBody, CacheStats, McpServer, UsageAgg, KeyStats, BudgetUsage, KeySource, KeyRejectionAgg, KeyWatchParams, KeyUsageSummary, UsageModelAgg, UsageDailyRow, UsageLogEntry, SpanEntry, UsageLogParams, UsageLogFacets, UsageLogHistogram, UsageFailureGroups, UsageRetentionView, KeyPrefixView, NamedNetwork, NetworkSettingsView, CompactUsageResult, ResyncReport, ModelSpeedPoint, UsageSpeedParams, UsageDailyParams, LiveStats, OverviewView, OverviewSummaryView, FairshareGroup, FairshareLiveView, FairshareHistoryView, TenantUsageTimePoint, ModelUsageTimePoint, UsageBreakdownEntry, UsageFilter, AuditParams, DailyStatsView, AuditEntry, AlertSettingsView, UpdateAlertSettings, SlurmClusterView, SlurmClusters, SlurmClustersResponse, UpdateSlurmSettings, SlurmHealthView, AutoRouterSettingsView, UpdateAutoRouterSettings, RouterReadinessView, SnoozedAdviceView, AdviceReportView, RouteExplainView, SimulateRouteRequest, BoonSettingsView, UpdateBoonSettings, CompressorStatusView, CharoSettingsView, EnergySettingsView, UpdateEnergySettings, EnergyTestQuery, EnergyTestResult, ClusterInventorySettings, InventoryTest, ModelManifest, ModelImportReport, RestoreReport, TestAlertResult, Recipe, KnowledgeCollection, KnowledgeDocument, KnowledgeHit, KnowledgeReindexResult, ModelKnowledgeCollections, KnowledgeSettingsView, UpdateKnowledgeSettings, AdminBatch, AdminBatchList, BatchListParams, BatchUsageView, VersionInfo } from "./types";
 
 export * from "./types";
 export { API_TIMEOUT_MS, OblethApiError, seg } from "./client";
@@ -860,6 +860,18 @@ export const obleth = {
     api<EnergyTestResult>("/settings/energy/test", {
       method: "POST",
       body: JSON.stringify(query),
+    }),
+  getInventorySettings: reactCache(() => api<ClusterInventorySettings>("/settings/inventory")),
+  setInventorySettings: (body: ClusterInventorySettings, options?: AuditOptions) =>
+    api<ClusterInventorySettings>("/settings/inventory", {
+      method: "PUT",
+      headers: auditActorHeaders(options),
+      body: JSON.stringify(body),
+    }),
+  testInventory: (body: ClusterInventorySettings) =>
+    api<InventoryTest>("/settings/inventory/test", {
+      method: "POST",
+      body: JSON.stringify(body),
     }),
   /** Every Slurm cluster, each carrying the provisioner's state. */
   getSlurmClusters: reactCache(async (): Promise<SlurmClusters> => {

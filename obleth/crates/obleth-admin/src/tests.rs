@@ -205,6 +205,7 @@ pub(crate) mod harness {
     ) -> AdminState {
         AdminState {
             jwt_issuers: issuers,
+            inventory: Default::default(),
             ..test_state(
                 store,
                 redis,
@@ -253,6 +254,7 @@ pub(crate) mod harness {
             compressor: Default::default(),
             network_owners: crate::network_owners::NetworkOwners::disabled(),
             jwt_issuers: vec![],
+            inventory: Default::default(),
             health: ModelHealthRuntime {
                 scheduled_enabled: false,
                 default_interval_secs: 60,
@@ -398,6 +400,74 @@ async fn bad_admin_input_is_400_not_coerced() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}
+
+/// The cluster inventory settings save trimmed, read back as saved, refuse
+/// a source that cannot be read, and test without being saved; the live
+/// view carries what they read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn cluster_inventory_settings_save_test_and_reach_the_live_view() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let path = "/api/v1/settings/inventory";
+    let settings = serde_json::json!({
+        "accelerator": {"source": "kubernetes", "resource": " habana.ai/gaudi ",
+                        "node_selector": " pool!=user "},
+        "cpu": {"source": "fixed", "total": 512},
+    });
+    let (status, saved) = send(&t.app, json_request("PUT", path, settings.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["accelerator"]["resource"], "habana.ai/gaudi");
+    assert_eq!(saved["accelerator"]["node_selector"], "pool!=user");
+    assert_eq!(saved["gpu"]["source"], "off");
+    let (_, read) = send(&t.app, json_request("GET", path, serde_json::Value::Null)).await;
+    assert_eq!(read, saved);
+
+    let (status, body) = send(
+        &t.app,
+        json_request(
+            "PUT",
+            path,
+            serde_json::json!({"accelerator": {"source": "kubernetes"}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("accelerator"));
+
+    // A test reads the settings sent, not the saved ones. Outside a pod
+    // there is no Kubernetes API to read, and a fixed total needs none.
+    let fixed_only = serde_json::json!({"gpu": {"source": "fixed", "total": 64}});
+    let (status, test) = send(
+        &t.app,
+        json_request("POST", "/api/v1/settings/inventory/test", fixed_only),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{test}");
+    assert_eq!(test["kinds"].as_array().map(Vec::len), Some(1));
+    assert_eq!(test["kinds"][0]["kind"], "gpu");
+    assert_eq!(test["kinds"][0]["total"], 64.0);
+
+    let (_, live) = send(
+        &t.app,
+        json_request("GET", "/api/v1/fairshare/live", serde_json::Value::Null),
+    )
+    .await;
+    let kinds: Vec<&str> = live["cluster_inventory"]
+        .as_array()
+        .expect("cluster_inventory")
+        .iter()
+        .filter_map(|k| k["kind"].as_str())
+        .collect();
+    assert_eq!(kinds, ["accelerator", "cpu"], "{live}");
+
+    let (status, _) = send(&t.app, json_request("PUT", path, serde_json::json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 /// An `update_model` audit row lists the fields the update changed, with

@@ -14,7 +14,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ t
   // Old links: Slurm moved to Deployments, retrieval to Knowledge.
   if (tab === "slurm") redirect("/deployments?slurm=1");
   if (tab === "knowledge") redirect("/knowledge?tab=retrieval");
-  const [advice, alerts, router, boons, compressor, charo, energy, knowledge, models, retention, keyPrefix, networks, slurm, readiness, gateway, latest] =
+  const [advice, alerts, router, boons, compressor, charo, energy, inventory, knowledge, models, retention, keyPrefix, networks, slurm, readiness, gateway, latest] =
     await Promise.all([
       safe(obleth.getAdvice(), null),
       safe(obleth.getAlertSettings(), null),
@@ -23,6 +23,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ t
       safe(obleth.getCompressorStatus(), null),
       safe(obleth.getCharoSettings(), null),
       safe(obleth.getEnergySettings(), null),
+      safe(obleth.getInventorySettings(), null),
       safe(obleth.getKnowledgeSettings(), null),
       safe(obleth.listModels(), []),
       safe(obleth.getUsageRetention(), null),
@@ -38,7 +39,7 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ t
     <SettingsPage
       anchor={tab ? TAB_ANCHOR[tab] : undefined}
       data={{
-        advice, alerts, router, readiness, boons, compressor, knowledge, energy, charo, retention, keyPrefix, networks, slurm, models,
+        advice, alerts, router, readiness, boons, compressor, knowledge, energy, inventory, charo, retention, keyPrefix, networks, slurm, models,
         version: {
           gateway,
           controlPlane: { version: CONTROL_PLANE_VERSION, sha: CONTROL_PLANE_SHA },

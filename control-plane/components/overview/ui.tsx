@@ -54,6 +54,21 @@ export function Meter({ value, max, className, strong, background = 0 }: { value
   );
 }
 
+/** One whole split into parts: a thin bar, fully rounded, a 2px gap between
+ *  parts, widths proportional to the values. A part at zero draws nothing.
+ *  The parts' names and amounts are the caller's legend and `label`. */
+export function SegmentedBar({ parts, label, className }: { parts: { value: number; tone: string }[]; label: string; className?: string }) {
+  const whole = parts.reduce((a, p) => a + Math.max(0, p.value), 0);
+  const shown = parts.filter((p) => p.value > 0);
+  return (
+    <span role="img" aria-label={label} className={cn("flex h-2 gap-0.5", className)}>
+      {whole > 0 && shown.map((p, i) => (
+        <span key={i} className={cn("block h-full min-w-[3px]", p.tone, i === 0 && "rounded-l-full", i === shown.length - 1 && "rounded-r-full")} style={{ flexGrow: p.value, flexBasis: 0 }} />
+      ))}
+    </span>
+  );
+}
+
 /** The tone of background work wherever it is drawn beside interactive work. */
 export const BACKGROUND_TONE = "bg-[hsl(var(--chart-4))]";
 

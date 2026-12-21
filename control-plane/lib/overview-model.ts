@@ -3,6 +3,8 @@ import type {
   CapacityDiscoveryView,
   FairshareLiveView,
   HardwareKind,
+  HardwareInventory,
+  InventorySourceKind,
   ModelHardware,
   ModelHealthSummary,
   ModelRoute,
@@ -242,6 +244,64 @@ export function hardwareBusy(tiles: FleetTile[]): HardwareBusy {
   }
   const order: HardwareKind[] = ["gpu", "accelerator", "cpu"];
   return { kinds: order.flatMap((k) => kinds.get(k) ?? []), uncounted: serving.length - counted };
+}
+
+/** One hardware kind across the whole cluster: every unit in service is
+ *  models working, models holding but idle, other work, or free. */
+export interface ClusterKindUse {
+  kind: HardwareKind;
+  source: InventorySourceKind;
+  /** What the parts add up to: the units in service, or more when models
+   *  hold more than the source counts (nodes left out by a selector). */
+  whole: number;
+  /** Units on nodes that are cordoned or down. */
+  outOfService: number;
+  /** Each model's units times the share of its slots in use. */
+  modelsWorking: number;
+  /** The rest of the units models hold. */
+  modelsIdle: number;
+  /** What other pods hold; null when the source cannot see them (a fixed total). */
+  other: number | null;
+  /** Units nothing holds; with a fixed total, every unit models do not hold. */
+  free: number;
+  error: string | null;
+  forbidden: boolean;
+}
+
+/** Working (models working plus other work, whose own load is unknown and
+ *  counts as working) over the whole, 0-100. */
+export function clusterWorking(u: ClusterKindUse): number {
+  return u.whole > 0 ? Math.round(((u.modelsWorking + (u.other ?? 0)) / u.whole) * 100) : 0;
+}
+
+/** Held by anything over the whole, 0-100. */
+export function clusterAllocated(u: ClusterKindUse): number {
+  return u.whole > 0 ? Math.round(((u.modelsWorking + u.modelsIdle + (u.other ?? 0)) / u.whole) * 100) : 0;
+}
+
+/**
+ * The cluster per kind the inventory reads (see {@link HardwareInventory}),
+ * with what every model holds laid over it. `all` is every model's tile, not
+ * the fleet filter's: a model of another type still holds its hardware, and
+ * leaving it out would show its units as other work.
+ */
+export function clusterUse(all: FleetTile[], inventory: HardwareInventory[]): ClusterKindUse[] {
+  const held = new Map(hardwareBusy(all).kinds.map((k) => [k.kind, k]));
+  const order: HardwareKind[] = ["gpu", "accelerator", "cpu"];
+  return [...inventory]
+    .sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind))
+    .map((inv) => {
+      const models = held.get(inv.kind);
+      const total = models?.total ?? 0;
+      const working = Math.min(models?.busy ?? 0, total);
+      const base = { kind: inv.kind, source: inv.source, outOfService: inv.out_of_service, error: inv.error ?? null, forbidden: inv.forbidden };
+      if (inv.error) return { ...base, whole: 0, modelsWorking: 0, modelsIdle: 0, other: null, free: 0 };
+      const inService = Math.max(0, inv.total - inv.out_of_service);
+      const requested = inv.requested ?? null;
+      const other = requested === null ? null : Math.max(0, requested - total);
+      const used = total + (other ?? 0);
+      return { ...base, whole: Math.max(inService, used), modelsWorking: working, modelsIdle: total - working, other, free: Math.max(0, inService - used) };
+    });
 }
 
 /** "accelerator", "GPU" or "CPU core": one unit of a kind, for {@link plural}. */

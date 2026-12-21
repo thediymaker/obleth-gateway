@@ -206,7 +206,7 @@ export function OverviewDashboard({
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_400px]">
         <TrafficPanel series={series} range={win.range} hasErrors={hasErrors} split={split} />
-        <RightNow capacity={capacity} shown={shown} filter={fleetFilter} fairshare={fairshare} onOpen={setPeek} />
+        <RightNow capacity={capacity} shown={shown} fleet={fleet} filter={fleetFilter} fairshare={fairshare} onOpen={setPeek} />
       </div>
 
       <Fleet fleet={fleet} shown={shown} filter={fleetFilter} onFilter={setFleetFilter} range={win.range} onOpen={setPeek} />

@@ -1,18 +1,20 @@
 //! The one kind of Kubernetes call capacity discovery makes: list
 //! EndpointSlices in a namespace, those of one named Service or those of
-//! every Service, and count their ready endpoints.
+//! every Service, and count their ready endpoints. The paged list itself
+//! ([`KubeClient::list_all`]) is shared with the cluster inventory, which
+//! builds its own paths (see [`crate::inventory::cluster`]).
 //!
 //! Plain `reqwest` against the API server rather than a Kubernetes client
-//! crate: one read-only endpoint does not justify the `kube`/`k8s-openapi`
+//! crate: a few read-only endpoints do not justify the `kube`/`k8s-openapi`
 //! dependency tree and its compile time, and the gateway already ships
 //! `reqwest` with rustls. In a pod the client uses the mounted ServiceAccount
 //! (API server from `KUBERNETES_SERVICE_HOST`/`_PORT`, the cluster CA, and the
 //! token re-read on every call, since projected tokens rotate).
 //!
-//! Least privilege by construction: the only path this client can build is
-//! `/apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices`, so the
-//! gateway needs nothing but `get`/`list`/`watch` on `endpointslices` in the
-//! `discovery.k8s.io` group. An EndpointSlice holds a Service's endpoint
+//! Least privilege by construction: the only path this module builds is
+//! `/apis/discovery.k8s.io/v1/namespaces/{ns}/endpointslices`, so capacity
+//! discovery needs nothing but `get`/`list`/`watch` on `endpointslices` in
+//! the `discovery.k8s.io` group. An EndpointSlice holds a Service's endpoint
 //! addresses, ports, readiness and the name of the pod behind each endpoint,
 //! never a pod spec, environment or Secret. Only the fields discovery counts
 //! are deserialized, and nothing read here is logged.
@@ -21,6 +23,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 const SERVICE_ACCOUNT_DIR: &str = "/var/run/secrets/kubernetes.io/serviceaccount";
@@ -123,23 +126,36 @@ impl KubeClient {
     }
 
     /// The URL of one page of EndpointSlices in `namespace` matching the
-    /// label `selector`: the only request this client makes. The first page
-    /// is asked for at `resourceVersion=0`, which the API server may answer
-    /// from its watch cache instead of etcd.
+    /// label `selector`.
     fn slices_url(
         &self,
         namespace: &str,
         selector: &str,
         cont: Option<&str>,
     ) -> Result<reqwest::Url, String> {
-        let mut url = reqwest::Url::parse(&format!(
-            "{}/apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices",
-            self.base
-        ))
-        .map_err(|e| format!("bad Kubernetes API URL: {e}"))?;
+        self.list_url(
+            &format!("/apis/discovery.k8s.io/v1/namespaces/{namespace}/endpointslices"),
+            &[("labelSelector", selector)],
+            cont,
+        )
+    }
+
+    /// The URL of one page of the list at `path` with `params`. The first
+    /// page is asked for at `resourceVersion=0`, which the API server may
+    /// answer from its watch cache instead of etcd.
+    pub(crate) fn list_url(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        cont: Option<&str>,
+    ) -> Result<reqwest::Url, String> {
+        let mut url = reqwest::Url::parse(&format!("{}{path}", self.base))
+            .map_err(|e| format!("bad Kubernetes API URL: {e}"))?;
         {
             let mut q = url.query_pairs_mut();
-            q.append_pair("labelSelector", selector);
+            for (k, v) in params.iter().filter(|(_, v)| !v.is_empty()) {
+                q.append_pair(k, v);
+            }
             q.append_pair("limit", &PAGE_LIMIT.to_string());
             match cont {
                 Some(token) => {
@@ -186,18 +202,41 @@ impl KubeClient {
         selector: &str,
         what: &str,
     ) -> Result<Vec<EndpointSlice>, String> {
+        let url = |cont: Option<&str>| self.slices_url(namespace, selector, cont);
+        self.list_all(
+            url,
+            &format!("the EndpointSlices of {what} in {namespace}"),
+            "get/list/watch on endpointslices (discovery.k8s.io) in this namespace",
+        )
+        .await
+        .map_err(|e| e.message)
+    }
+
+    /// Every page of a list. `needs` names the permission a 403 lacks.
+    pub(crate) async fn list_all<T: DeserializeOwned>(
+        &self,
+        url: impl Fn(Option<&str>) -> Result<reqwest::Url, String>,
+        what: &str,
+        needs: &str,
+    ) -> Result<Vec<T>, ListError> {
+        let fail = |message: String| ListError {
+            message,
+            forbidden: false,
+        };
         let mut out = Vec::new();
         let mut cont: Option<String> = None;
         loop {
-            let url = self.slices_url(namespace, selector, cont.as_deref())?;
-            let mut req = self.http.get(url).header("accept", "application/json");
-            if let Some(token) = self.bearer()? {
+            let mut req = self
+                .http
+                .get(url(cont.as_deref()).map_err(fail)?)
+                .header("accept", "application/json");
+            if let Some(token) = self.bearer().map_err(fail)? {
                 req = req.bearer_auth(token);
             }
             let res = req
                 .send()
                 .await
-                .map_err(|e| format!("Kubernetes API unreachable: {e}"))?;
+                .map_err(|e| fail(format!("Kubernetes API unreachable: {e}")))?;
             let status = res.status();
             if !status.is_success() {
                 let body = res.text().await.unwrap_or_default();
@@ -205,26 +244,29 @@ impl KubeClient {
                     .ok()
                     .and_then(|s| s.message)
                     .unwrap_or_default();
-                let hint = if status == reqwest::StatusCode::FORBIDDEN {
-                    " (the gateway's ServiceAccount needs get/list/watch on endpointslices \
-                     (discovery.k8s.io) in this namespace)"
+                let forbidden = status == reqwest::StatusCode::FORBIDDEN;
+                let hint = if forbidden {
+                    format!(" (the gateway's ServiceAccount needs {needs})")
                 } else {
-                    ""
+                    String::new()
                 };
-                return Err(format!(
-                    "listing the EndpointSlices of {what} in {namespace} failed: \
-                     HTTP {}{}{hint}",
-                    status.as_u16(),
-                    if message.is_empty() {
-                        String::new()
-                    } else {
-                        format!(": {message}")
-                    },
-                ));
+                return Err(ListError {
+                    message: format!(
+                        "listing {what} failed: HTTP {}{}{hint}",
+                        status.as_u16(),
+                        if message.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {message}")
+                        },
+                    ),
+                    forbidden,
+                });
             }
-            let page: EndpointSliceList = res.json().await.map_err(|e| {
-                format!("unreadable EndpointSlice list for {what} in {namespace}: {e}")
-            })?;
+            let page: List<T> = res
+                .json()
+                .await
+                .map_err(|e| fail(format!("unreadable list of {what}: {e}")))?;
             out.extend(page.items);
             match page.metadata.cont.filter(|c| !c.is_empty()) {
                 Some(next) => cont = Some(next),
@@ -234,6 +276,14 @@ impl KubeClient {
     }
 }
 
+/// Why a list failed, and whether the API server refused it for want of
+/// permission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListError {
+    pub message: String,
+    pub forbidden: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiStatus {
     #[serde(default)]
@@ -241,9 +291,10 @@ struct ApiStatus {
 }
 
 #[derive(Debug, Deserialize)]
-struct EndpointSliceList {
-    #[serde(default)]
-    items: Vec<EndpointSlice>,
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+struct List<T> {
+    #[serde(default = "Vec::new", deserialize_with = "null_as_empty")]
+    items: Vec<T>,
     #[serde(default)]
     metadata: ListMeta,
 }

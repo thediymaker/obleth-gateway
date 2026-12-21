@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEntry, FairshareLiveView, ModelHealthSummary, ModelRoute, TenantFairshareView, UsageModelAgg } from "@/lib/obleth";
-import { buildAttention, buildFleet, buildSeries, changeLabel, describeAudit, filterFleet, fleetFilterOrDefault, tilesCapacity } from "./overview-model";
+import { buildAttention, buildFleet, buildSeries, changeLabel, clusterAllocated, clusterUse, clusterWorking, describeAudit, filterFleet, fleetFilterOrDefault, tilesCapacity } from "./overview-model";
 
 const HOUR = 3_600_000;
 const model = (name: string, extra: Partial<ModelRoute> = {}) =>
@@ -241,6 +241,37 @@ describe("tilesCapacity", () => {
       uncounted: 1,
     });
     expect(tilesCapacity(tiles, view).hardware).toBeUndefined();
+  });
+
+  it("lays every model's hardware over the whole cluster, per kind the inventory reads", () => {
+    const withHardware = fairshare({
+      model_hardware: { big: { kind: "accelerator", units: 8 }, small: { kind: "accelerator", units: 1 }, cpu: { kind: "cpu", units: 64 } },
+      pools: [pool("big", 16), pool("small", 4), pool("cpu", 4)],
+    });
+    const tiles = buildFleet([
+      model("big", { max_in_flight: 16 }),
+      model("small", { max_in_flight: 16 }),
+      model("cpu", { max_in_flight: 16 }),
+    ], [], withHardware, []);
+    const use = clusterUse(tiles, [
+      { kind: "cpu", source: "fixed", total: 512, out_of_service: 0, forbidden: false },
+      { kind: "gpu", source: "kubernetes", total: 0, out_of_service: 0, error: "listing the pods failed: HTTP 403", forbidden: true },
+      // 32 cards, 8 of them on a cordoned node; pods on the rest request 14, the models 9 of them.
+      { kind: "accelerator", source: "kubernetes", total: 32, out_of_service: 8, requested: 14, nodes: 4, forbidden: false },
+    ]);
+    expect(use.map((u) => u.kind)).toEqual(["gpu", "accelerator", "cpu"]);
+    expect(use[0]).toMatchObject({ error: "listing the pods failed: HTTP 403", forbidden: true, whole: 0 });
+    const [, gaudi, cpu] = use;
+    expect(gaudi).toMatchObject({ whole: 24, outOfService: 8, modelsWorking: 8.25, modelsIdle: 0.75, other: 5, free: 10 });
+    expect(clusterWorking(gaudi)).toBe(55);
+    expect(clusterAllocated(gaudi)).toBe(58);
+    // A fixed total cannot see other work: everything models do not hold is "not held".
+    expect(cpu).toMatchObject({ whole: 512, modelsWorking: 16, modelsIdle: 48, other: null, free: 448 });
+    expect(clusterWorking(cpu)).toBe(3);
+    // Models counted on nodes the source leaves out still fit in the whole.
+    const [small] = clusterUse(tiles, [{ kind: "accelerator", source: "kubernetes", total: 8, out_of_service: 0, requested: 4, forbidden: false }]);
+    expect(small).toMatchObject({ whole: 9, other: 0, free: 0 });
+    expect(clusterAllocated(small)).toBe(100);
   });
 
   it("opens on chat models when there are any, else on all", () => {

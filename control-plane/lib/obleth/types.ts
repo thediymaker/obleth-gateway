@@ -207,6 +207,62 @@ export interface ModelHardware {
   units: number;
 }
 
+/** Where one hardware kind's cluster size comes from. */
+export type InventorySourceKind = "off" | "kubernetes" | "fixed";
+
+export interface InventorySource {
+  source: InventorySourceKind;
+  /** `kubernetes`: the node resource that counts the kind, e.g. `habana.ai/gaudi`. */
+  resource: string;
+  /** `kubernetes`: a label selector for the nodes to count; empty for every node. */
+  node_selector: string;
+  /** `fixed`: how many the cluster has. */
+  total: number;
+}
+
+/** How big the cluster is, per hardware kind (Settings → Cluster inventory). */
+export interface ClusterInventorySettings {
+  gpu: InventorySource;
+  accelerator: InventorySource;
+  cpu: InventorySource;
+}
+
+/** One hardware kind's cluster, as its source reads it. */
+export interface HardwareInventory {
+  kind: HardwareKind;
+  source: InventorySourceKind;
+  /** Units on the counted nodes, out of service or not, or the fixed total. */
+  total: number;
+  /** Units on counted nodes that are cordoned or not ready. */
+  out_of_service: number;
+  /** Units the pods on counted nodes in service request; absent for a fixed total. */
+  requested?: number | null;
+  nodes?: number | null;
+  /** Why it could not be read; the numbers are then 0. */
+  error?: string | null;
+  /** The Kubernetes API refused for want of permission. */
+  forbidden: boolean;
+}
+
+/** A resource the cluster's nodes offer. */
+export interface FoundResource {
+  name: string;
+  nodes: number;
+  total: number;
+  kind?: HardwareKind | null;
+}
+
+/** What testing the cluster inventory settings found. */
+export interface InventoryTest {
+  /** Why the gateway cannot reach the Kubernetes API at all. */
+  kubernetes_unavailable?: string | null;
+  can_read_nodes: boolean;
+  can_read_pods: boolean;
+  access_error?: string | null;
+  resources: FoundResource[];
+  kinds: HardwareInventory[];
+}
+
 export interface ModelRoute {
   id: string;
   model_name: string;
@@ -1476,6 +1532,8 @@ export interface FairshareLiveView {
    *  times the replicas serving it, in its kind. A model with no count set
    *  is absent. */
   model_hardware?: Record<string, ModelHardware>;
+  /** How big the cluster is, per kind with a source set; empty when every kind is off. */
+  cluster_inventory?: HardwareInventory[];
   /** Hard ceiling on global in-flight admission, independent of pool sums,
    *  as the answering gateway enforces it. */
   hard_ceiling?: number;
