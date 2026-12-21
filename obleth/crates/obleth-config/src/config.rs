@@ -997,6 +997,9 @@ pub const DEFAULT_BACKGROUND_SLOT_TOKENS: u32 = 0;
 pub struct BatchSettings {
     pub max_file_bytes: usize,
     pub max_lines: usize,
+    /// Batches one key may have in progress; 0 (the default) sets no limit.
+    /// The runner fills a model's free capacity from all of a key's batches
+    /// together, so more batches add no load, only more work queued.
     pub max_active_per_key: i64,
     /// Shortest and longest completion window a batch may ask for.
     pub window_min: Duration,
@@ -1062,7 +1065,7 @@ impl BatchSettings {
         BatchSettings {
             max_file_bytes: r.parse("OBLETH_BATCH_MAX_FILE_BYTES", 200 * 1024 * 1024),
             max_lines: r.parse("OBLETH_BATCH_MAX_LINES", 50_000),
-            max_active_per_key: r.parse("OBLETH_BATCH_MAX_ACTIVE_PER_KEY", 10),
+            max_active_per_key: r.parse("OBLETH_BATCH_MAX_ACTIVE_PER_KEY", 0),
             window_min: window(r, "OBLETH_BATCH_WINDOW_MIN", Duration::from_secs(3600)),
             window_max: window(r, "OBLETH_BATCH_WINDOW_MAX", Duration::from_secs(7 * 86400)),
             max_attempts: r.parse("OBLETH_BATCH_MAX_ATTEMPTS", 2).max(1),

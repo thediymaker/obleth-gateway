@@ -295,7 +295,8 @@ obleth:
     slotTokens: "0"
     maxLines: 50000
     maxFileBytes: 209715200
-    maxActivePerKey: 10
+    # Batches one key may have in progress; 0 (the default) sets no limit.
+    maxActivePerKey: 0
     # completion_window bounds, as <n>h or <n>d.
     windowMin: 1h
     windowMax: 7d
