@@ -1,6 +1,7 @@
 //! The overview, stats, capacity discovery and live fair-share views.
 
 use super::*;
+use crate::inventory::HardwareInventory;
 use obleth_config::HardwareKind;
 
 /// Live counters of the answering gateway replica.
@@ -263,6 +264,9 @@ pub struct FairshareLiveView {
     /// else its enabled endpoints, else one), in its `hardware_kind`. A
     /// model with no `hardware_per_replica` is absent.
     pub model_hardware: std::collections::BTreeMap<String, ModelHardware>,
+    /// How big the cluster is, per hardware kind with a source set on the
+    /// settings page (see [`crate::inventory`]); empty when every kind is off.
+    pub cluster_inventory: Vec<HardwareInventory>,
 }
 
 /// The hardware one model holds: `units` of `kind`.
@@ -1390,6 +1394,7 @@ pub(crate) async fn get_fairshare_live(
         model_in_flight,
         model_queued,
         model_hardware,
+        cluster_inventory: state.inventory.current(&state.store).await.to_vec(),
     }))
 }
 

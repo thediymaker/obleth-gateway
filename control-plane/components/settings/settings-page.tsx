@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { saveSettingsAction } from "@/app/actions";
 import { AlertsSection } from "@/components/settings/alerts-section";
 import { BoonsSection } from "@/components/settings/boons-section";
+import { InventorySection } from "@/components/settings/inventory-section";
 import { AboutSection, AssistantSection, DataSection, EnergySection, KeysSection, type VersionInfo } from "@/components/settings/other-sections";
 import { NeedsYouSection, needsYouCount } from "@/components/settings/needs-you";
 import { RoutingSection } from "@/components/settings/routing-section";
@@ -16,6 +17,7 @@ import type {
   AutoRouterSettingsView,
   BoonSettingsView,
   CharoSettingsView,
+  ClusterInventorySettings,
   CompressorStatusView,
   EnergySettingsView,
   KeyPrefixView,
@@ -42,6 +44,8 @@ export interface SettingsData {
   compressor: CompressorStatusView | null;
   knowledge: KnowledgeSettingsView | null;
   energy: EnergySettingsView | null;
+  /** How big the cluster is, per hardware kind; null when it could not be read. */
+  inventory: ClusterInventorySettings | null;
   charo: CharoSettingsView | null;
   retention: UsageRetentionView | null;
   /** The prefix new API keys start with; null when it could not be read. */
@@ -70,6 +74,7 @@ const SEARCH: FindItem[] = [
   { id: "boon-speculation", label: "Speculation", words: "drafter draft verify gates boon" },
   { id: "boon-compression", label: "Compression", words: "dedup lossy compact boon" },
   { id: "set-energy", label: "Energy", words: "power prometheus watts carbon co2 pue kwh" },
+  { id: "inventory", label: "Cluster inventory", words: "cluster size nodes gpu accelerator gaudi cpu cores kubernetes total capacity free idle" },
   { id: "set-assistant", label: "Assistant", words: "charo playground agent benchmark" },
   { id: "set-key-prefix", label: "Key prefix", words: "api key prefix obl sk format" },
   { id: "set-named-networks", label: "Named networks", words: "network name cidr range campus vpn cluster private address subnet ours own" },
@@ -121,6 +126,7 @@ export function SettingsPage({ data, anchor }: { data: SettingsData; anchor?: st
     { id: "routing", label: "Routing", count: data.router ? (data.router.classifier_enabled ? "auto on" : "heuristics") : undefined },
     { id: "boons", label: "Boons", count: boonsOn !== null ? `${boonsOn} of ${BOONS.length} on` : undefined },
     { id: "energy", label: "Energy", count: data.energy ? (data.energy.enabled ? "on" : "off") : undefined },
+    { id: "inventory", label: "Cluster inventory", count: data.inventory ? (Object.values(data.inventory).some((s) => s.source !== "off") ? "on" : "off") : undefined },
     { id: "assistant", label: "Assistant", count: data.charo ? (data.charo.enabled ? "on" : "off") : undefined },
     { id: "keys", label: "Keys", count: data.keyPrefix ? `${data.keyPrefix.prefix}_` : undefined },
     { id: "networks", label: "Networks", count: data.networks ? (data.networks.networks.length ? `${data.networks.networks.length} named` : "none named") : undefined },
@@ -154,6 +160,7 @@ export function SettingsPage({ data, anchor }: { data: SettingsData; anchor?: st
             {data.router ? <RoutingSection settings={data.router} models={data.models} readiness={data.readiness} /> : <Unreadable id="routing" title="Routing" />}
             {data.boons ? <BoonsSection settings={data.boons} models={data.models} knowledge={data.knowledge} compressor={data.compressor} /> : <Unreadable id="boons" title="Boons" />}
             {data.energy ? <EnergySection settings={data.energy} /> : <Unreadable id="energy" title="Energy" />}
+            {data.inventory ? <InventorySection settings={data.inventory} /> : <Unreadable id="inventory" title="Cluster inventory" />}
             {data.charo ? <AssistantSection settings={data.charo} models={data.models} /> : <Unreadable id="assistant" title="Assistant" />}
             {data.keyPrefix ? <KeysSection settings={data.keyPrefix} /> : <Unreadable id="keys" title="Keys" />}
             {data.networks ? <NetworksSection settings={data.networks} /> : <Unreadable id="networks" title="Networks" />}

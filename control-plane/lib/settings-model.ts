@@ -1,5 +1,10 @@
 import type {
   AlertSettingsView,
+  ClusterInventorySettings,
+  HardwareKind,
+  InventorySource,
+  InventorySourceKind,
+  InventoryTest,
   AutoRouterSettingsView,
   BoonSettingsView,
   CompressorStatusView,
@@ -11,7 +16,7 @@ import type {
   SpeculationCategoryGate,
 } from "@/lib/obleth";
 import { boonsWaitingOnFunctionCalling } from "@/lib/boon-availability";
-import { plural } from "./format";
+import { formatNumber, plural } from "./format";
 
 /**
  * The Settings page's pure logic: its sections, the presets they offer, and
@@ -19,7 +24,7 @@ import { plural } from "./format";
  */
 
 /** Sections that save, in the order the save runs them. */
-export const SAVE_SECTIONS = ["alerts", "routing", "boons", "energy", "assistant", "keys", "networks", "retention"] as const;
+export const SAVE_SECTIONS = ["alerts", "routing", "boons", "energy", "inventory", "assistant", "keys", "networks", "retention"] as const;
 export type SaveSection = (typeof SAVE_SECTIONS)[number];
 
 export const SECTION_LABEL: Record<SaveSection, string> = {
@@ -27,6 +32,7 @@ export const SECTION_LABEL: Record<SaveSection, string> = {
   routing: "Routing",
   boons: "Boons",
   energy: "Energy",
+  inventory: "Cluster inventory",
   assistant: "Assistant",
   keys: "Keys",
   networks: "Networks",
@@ -46,6 +52,7 @@ export const TAB_ANCHOR: Record<string, string> = {
   boons: "boons",
   compression: "boon-compression",
   energy: "energy",
+  inventory: "inventory",
   keys: "keys",
   networks: "networks",
   data: "data",
@@ -312,4 +319,108 @@ export function describeResync(report: { keys: number; models: number; mcp_serve
   const evicted = report.keys_pruned + report.model_names_pruned + report.mcp_servers_pruned;
   if (evicted === 0) return `${republished} No stale entries found.`;
   return `${republished} Evicted ${plural(report.keys_pruned, "stale key")}, ${plural(report.model_names_pruned, "stale model name")}, and ${plural(report.mcp_servers_pruned, "stale MCP server")}.`;
+}
+
+/** The hardware kinds the cluster inventory counts, in display order. */
+export const INVENTORY_KINDS: { kind: HardwareKind; label: string; unit: string }[] = [
+  { kind: "gpu", label: "GPUs", unit: "GPU" },
+  { kind: "accelerator", label: "Accelerator cards", unit: "card" },
+  { kind: "cpu", label: "CPU cores", unit: "core" },
+];
+
+/** The Helm value that grants the Kubernetes source its read. */
+export const INVENTORY_HELM_SNIPPET = `obleth:
+  clusterInventory:
+    clusterRead: true`;
+
+/** The same grant for a gateway not installed with the Helm chart. */
+export function inventoryRbacYaml(namespace: string, serviceAccount: string): string {
+  return `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: obleth-cluster-inventory
+rules:
+  - apiGroups: [""]
+    resources: ["nodes", "pods"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: obleth-cluster-inventory
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: obleth-cluster-inventory
+subjects:
+  - kind: ServiceAccount
+    name: ${serviceAccount}
+    namespace: ${namespace}`;
+}
+
+/** The cluster inventory settings from the settings form (`inventory.<kind>_source`, ...). */
+export function inventorySettingsFromForm(get: (field: string) => FormDataEntryValue | null): { ok: true; body: ClusterInventorySettings } | { ok: false; error: string } {
+  const text = (field: string) => String(get(field) ?? "").trim();
+  const body = {} as ClusterInventorySettings;
+  for (const { kind, label } of INVENTORY_KINDS) {
+    const raw = text(`inventory.${kind}_source`) || "off";
+    if (raw !== "off" && raw !== "kubernetes" && raw !== "fixed") return { ok: false, error: `${label}: unknown source "${raw}".` };
+    const source = raw as InventorySourceKind;
+    const entry: InventorySource = { source, resource: text(`inventory.${kind}_resource`), node_selector: text(`inventory.${kind}_selector`), total: 0 };
+    if (source === "kubernetes" && !entry.resource) return { ok: false, error: `${label}: name the node resource that counts them, such as habana.ai/gaudi.` };
+    if (source === "fixed") {
+      const total = Number(text(`inventory.${kind}_total`));
+      if (!Number.isInteger(total) || total < 1) return { ok: false, error: `${label}: a fixed total is a whole number, 1 or more.` };
+      entry.total = total;
+    }
+    body[kind] = entry;
+  }
+  return { ok: true, body };
+}
+
+function units(n: number): string {
+  return formatNumber(Math.round(n));
+}
+
+/** What a cluster inventory test found, as lines to show under the Test button. */
+export function describeInventoryTest(result: InventoryTest): { ok: boolean; lines: string[]; needsAccess: boolean } {
+  const lines: string[] = [];
+  const kubernetes = result.kinds.some((k) => k.source === "kubernetes");
+  let needsAccess = false;
+  if (result.kubernetes_unavailable) {
+    if (kubernetes) lines.push(`The gateway can't reach the Kubernetes API: ${result.kubernetes_unavailable}. Use a fixed total instead.`);
+  } else if (!result.can_read_nodes || !result.can_read_pods) {
+    needsAccess = result.kinds.some((k) => k.forbidden) || /needs list/.test(result.access_error ?? "");
+    lines.push(needsAccess ? "The gateway isn't allowed to list nodes and pods yet. Grant it read access, then test again." : `Reading the cluster failed: ${result.access_error ?? "no reason given"}.`);
+  } else if (result.resources.length) {
+    const shown = result.resources.slice(0, 4).map((r) => `${r.name} (${units(r.total)} on ${plural(r.nodes, "node")})`);
+    const more = result.resources.length > 4 ? ` and ${result.resources.length - 4} more` : "";
+    lines.push(`The nodes offer ${shown.join(", ")}${more}.`);
+  }
+  let ok = !needsAccess;
+  for (const k of result.kinds) {
+    const label = INVENTORY_KINDS.find((x) => x.kind === k.kind)!;
+    if (k.error) {
+      ok = false;
+      if (!k.forbidden && !result.kubernetes_unavailable) lines.push(`${label.label}: ${k.error}`);
+      continue;
+    }
+    if (k.source === "fixed") {
+      lines.push(`${label.label}: ${plural(k.total, label.unit)}, as typed in.`);
+      continue;
+    }
+    if (!k.nodes) {
+      ok = false;
+      lines.push(`${label.label}: no node has this resource. Check its name, and the node selector.`);
+      continue;
+    }
+    const inService = k.total - k.out_of_service;
+    const used = k.requested ?? 0;
+    const parts = [`${units(k.total)} on ${plural(k.nodes, "node")}`];
+    if (k.out_of_service > 0) parts.push(`${units(k.out_of_service)} out of service (cordoned or down)`);
+    parts.push(`${units(used)} requested by running pods`, `${units(Math.max(0, inService - used))} free`);
+    lines.push(`${label.label}: ${parts.join(" · ")}.`);
+  }
+  if (!lines.length) lines.push("Every kind is off: nothing to read.");
+  return { ok, lines, needsAccess };
 }

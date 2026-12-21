@@ -5,19 +5,20 @@
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
 import { obleth } from "@/lib/obleth";
-import type { CharoSettingsView, EnergyTestQuery, EnergyTestResult, ResyncReport, UpdateAlertSettings, UpdateAutoRouterSettings, UpdateBoonSettings, SpeculationCategoryGate, UpdateEnergySettings, UpdateKnowledgeSettings, UpdateSlurmSettings, SlurmHealthView, NamedNetwork } from "@/lib/obleth";
+import type { CharoSettingsView, ClusterInventorySettings, InventoryTest, EnergyTestQuery, EnergyTestResult, ResyncReport, UpdateAlertSettings, UpdateAutoRouterSettings, UpdateBoonSettings, SpeculationCategoryGate, UpdateEnergySettings, UpdateKnowledgeSettings, UpdateSlurmSettings, SlurmHealthView, NamedNetwork } from "@/lib/obleth";
 import { requireAdmin } from "@/lib/auth/roles";
 import { keyPrefixProblem } from "@/lib/key-prefix";
 import { cleanNamedNetworks, namedNetworksProblem, parseNamedNetworksField } from "@/lib/named-networks";
 import { actionError, type ActionResult } from "@/lib/action-result";
 import { formNumber, trimmed } from "@/lib/form-helpers";
+import { inventorySettingsFromForm } from "@/lib/settings-model";
 import { firstIssue, loadModel, modelUpdateKeys, SettingsSaveResult } from "./shared";
 
-type SettingsPageSection = "alerts" | "routing" | "boons" | "energy" | "assistant" | "keys" | "networks" | "retention";
+type SettingsPageSection = "alerts" | "routing" | "boons" | "energy" | "inventory" | "assistant" | "keys" | "networks" | "retention";
 
-const SETTINGS_PAGE_ORDER: SettingsPageSection[] = ["alerts", "routing", "boons", "energy", "assistant", "keys", "networks", "retention"];
+const SETTINGS_PAGE_ORDER: SettingsPageSection[] = ["alerts", "routing", "boons", "energy", "inventory", "assistant", "keys", "networks", "retention"];
 
-const SETTINGS_PAGE_LABEL: Record<SettingsPageSection, string> = { alerts: "Alerts", routing: "Routing", boons: "Boons", energy: "Energy", assistant: "Assistant", keys: "Keys", networks: "Networks", retention: "Data" };
+const SETTINGS_PAGE_LABEL: Record<SettingsPageSection, string> = { alerts: "Alerts", routing: "Routing", boons: "Boons", energy: "Energy", inventory: "Cluster inventory", assistant: "Assistant", keys: "Keys", networks: "Networks", retention: "Data" };
 
 const BOON_BOOLS = [
   "vision_enabled", "structured_output_enabled", "tool_loop_enabled", "image_generation_enabled", "web_search_enabled", "speculation_enabled",
@@ -165,6 +166,10 @@ export async function saveSettingsAction(formData: FormData): Promise<SettingsSa
       if (body.enabled && !body.prometheus_url) return fail(section, "Energy needs a Prometheus URL.");
       if (body.enabled && !body.power_query && !body.model_power_query) return fail(section, "Energy needs a power query, per model or per node.");
       res = await setEnergySettingsAction(body);
+    } else if (section === "inventory") {
+      const parsed = inventorySettingsFromForm((field) => formData.get(field));
+      if (!parsed.ok) return fail(section, parsed.error);
+      res = await setInventorySettingsAction(parsed.body);
     } else if (section === "assistant") {
       const limits = ["bench_max_concurrency", "bench_max_duration_s", "bench_max_requests"].map((k) => num("assistant", k));
       if (limits.some((v) => v === undefined || !Number.isInteger(v) || v < 1)) return fail(section, "Benchmark limits are whole numbers of 1 or more.");
@@ -340,6 +345,28 @@ export async function testEnergyQueryAction(
   try {
     const data = await obleth.testEnergyQuery(query);
     return { ok: true, data };
+  } catch (e) {
+    return actionError(e);
+  }
+}
+
+async function setInventorySettingsAction(body: ClusterInventorySettings): Promise<ActionResult> {
+  const session = await requireAdmin();
+  try {
+    await obleth.setInventorySettings(body, { auditActor: session.email });
+  } catch (e) {
+    return actionError(e);
+  }
+  revalidatePath("/settings");
+  revalidatePath("/");
+  return { ok: true };
+}
+
+/** Read the cluster with settings not yet saved: what the gateway may read, and what it finds. */
+export async function testInventoryAction(body: ClusterInventorySettings): Promise<ActionResult & { data?: InventoryTest }> {
+  await requireAdmin();
+  try {
+    return { ok: true, data: await obleth.testInventory(body) };
   } catch (e) {
     return actionError(e);
   }

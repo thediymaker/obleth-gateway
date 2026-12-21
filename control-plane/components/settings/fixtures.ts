@@ -43,6 +43,7 @@ export function settingsData(over: Partial<SettingsData> = {}): SettingsData {
     compressor: null,
     knowledge: { enabled: false } as KnowledgeSettingsView,
     energy: { enabled: false, prometheus_url: "", power_query: "", model_power_query: "", model_power_label: "model", model_requests_query: "", poll_interval_secs: 60, energy_cost_per_kwh: 0, carbon_g_per_kwh: 0, pue: 1 } as EnergySettingsView,
+    inventory: { gpu: { source: "off", resource: "", node_selector: "", total: 0 }, accelerator: { source: "kubernetes", resource: "habana.ai/gaudi", node_selector: "", total: 0 }, cpu: { source: "off", resource: "", node_selector: "", total: 0 } },
     charo: { enabled: true, brain_model: "north-mini-code", tools_enabled: { run_benchmark: true }, bench_max_concurrency: 40, bench_max_duration_s: 120, bench_max_requests: 500 } as CharoSettingsView,
     retention: { days: 180, configured: false },
     keyPrefix: { prefix: "obl", configured: true, default_prefix: "sk" },

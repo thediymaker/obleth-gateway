@@ -412,6 +412,37 @@ Service that model would use by default and where it was found. See
 [`values-capacity-discovery.yaml`](obleth/examples/values-capacity-discovery.yaml)
 for settings and examples.
 
+## Cluster inventory
+
+The Overview can show how much of the whole cluster is working, held by
+models, used by other work, or free, not only how busy the models are. Each
+hardware kind (GPUs, accelerator cards, CPU cores) gets its source on the
+dashboard's **Settings → Cluster inventory**:
+
+- **Kubernetes**: the nodes that carry a resource such as `habana.ai/gaudi` or
+  `nvidia.com/gpu` (optionally only those matching a label selector), and what
+  the pods on them request. A cordoned or not-ready node counts as out of
+  service.
+- **Fixed total**: a number you type in, for clusters the gateway cannot read.
+  The Overview then splits only what models hold from what they do not.
+- **Off** (the default): the Overview shows only what models hold.
+
+The Kubernetes source needs `list` on nodes and pods cluster-wide, which the
+chart grants only when asked:
+
+```yaml
+obleth:
+  clusterInventory:
+    clusterRead: true
+```
+
+That renders a ClusterRole and a ClusterRoleBinding to the gateway's
+ServiceAccount. The gateway reads only each node's readiness, cordon and
+allocatable resources, and each pod's node and resource requests: no pod
+names, namespaces, images, environment or Secrets. **Test** on the settings
+page says whether the grant is in place and lists the resources the nodes
+offer.
+
 ## What the chart starts
 
 A self-contained demo install brings up:

@@ -24,9 +24,10 @@ spec:
       # drain + 10s OTLP shutdown + 10s margin.
       terminationGracePeriodSeconds: {{ add (int (dig "shutdownGraceSecs" 300 .Values.obleth | default 300)) 45 }}
       securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
-      {{- if include "obleth.capacityDiscoveryRbac" . }}
-      # The kubernetes capacity source reads Services' EndpointSlices with this
-      # account's token (see templates/capacity-discovery-rbac.yaml).
+      {{- if include "obleth.serviceAccount" . }}
+      # Capacity discovery and the cluster inventory read the Kubernetes API
+      # with this account's token (see templates/capacity-discovery-rbac.yaml
+      # and templates/cluster-inventory-rbac.yaml).
       serviceAccountName: {{ include "obleth.fullname" . }}
       automountServiceAccountToken: true
       {{- end }}

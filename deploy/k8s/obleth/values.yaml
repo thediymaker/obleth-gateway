@@ -370,6 +370,20 @@ obleth:
     # such a model is refused until it names its own Service.
     defaultService: ""
 
+  # The cluster inventory: how big the cluster is, so the Overview can show
+  # how much of it is working, held by models, used by other work, or free.
+  # Each hardware kind's source (Kubernetes, a fixed total, or off) is set on
+  # the Settings page; this only grants what the Kubernetes source reads.
+  clusterInventory:
+    # true renders a ClusterRole granting list on nodes and pods, bound to
+    # the gateway's ServiceAccount (created if capacity discovery has not
+    # already). The gateway reads only each node's readiness, cordon and
+    # allocatable resources, and each pod's node and resource requests: no
+    # pod names, namespaces, images, environment or Secrets. Whoever runs
+    # helm must be allowed to create ClusterRoles. false: the Kubernetes
+    # source reports that it is not allowed, and fixed totals still work.
+    clusterRead: false
+
 # Off by default. With obleth.fairshareSharedSlots (or fairshareReplicaAware)
 # on, the fairshare limits hold across every replica, so scaling moves CPU
 # capacity, not the concurrency reaching your upstream. A pod that joins

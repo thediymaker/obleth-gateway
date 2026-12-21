@@ -1138,6 +1138,118 @@ pub struct CompressionPolicy {
     pub allow_lossy: bool,
 }
 
+/// How big the cluster is, per hardware kind, so the overview can show how
+/// much of all of it is working, held by models, used by other work, or
+/// free. One `app_settings` row (key `inventory`). Every kind is off until an
+/// operator sets it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(default)]
+pub struct ClusterInventorySettings {
+    pub gpu: InventorySource,
+    pub accelerator: InventorySource,
+    pub cpu: InventorySource,
+}
+
+impl ClusterInventorySettings {
+    /// Each kind with its source, in display order.
+    pub fn kinds(&self) -> [(HardwareKind, &InventorySource); 3] {
+        [
+            (HardwareKind::Gpu, &self.gpu),
+            (HardwareKind::Accelerator, &self.accelerator),
+            (HardwareKind::Cpu, &self.cpu),
+        ]
+    }
+
+    /// Whether any kind reads the cluster from Kubernetes.
+    pub fn reads_kubernetes(&self) -> bool {
+        self.kinds()
+            .iter()
+            .any(|(_, s)| s.source == InventorySourceKind::Kubernetes)
+    }
+
+    /// Why the settings cannot be saved, if they cannot.
+    pub fn validate(&self) -> Result<(), String> {
+        for (kind, s) in self.kinds() {
+            match s.source {
+                InventorySourceKind::Off => {}
+                InventorySourceKind::Kubernetes => {
+                    let r = s.resource.trim();
+                    if r.is_empty() {
+                        return Err(format!(
+                            "{}: name the node resource that counts it, such as habana.ai/gaudi",
+                            kind.as_str()
+                        ));
+                    }
+                    if !r
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/'))
+                    {
+                        return Err(format!(
+                            "{}: `{r}` is not a Kubernetes resource name",
+                            kind.as_str()
+                        ));
+                    }
+                }
+                InventorySourceKind::Fixed => {
+                    if s.total == 0 {
+                        return Err(format!(
+                            "{}: a fixed total must be 1 or more",
+                            kind.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Where one hardware kind's cluster size comes from.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(default)]
+pub struct InventorySource {
+    pub source: InventorySourceKind,
+    /// `kubernetes`: the node resource that counts this kind, such as
+    /// `habana.ai/gaudi`, `nvidia.com/gpu` or `cpu`.
+    pub resource: String,
+    /// `kubernetes`: a label selector for the nodes to count; empty counts
+    /// every node that has the resource.
+    pub node_selector: String,
+    /// `fixed`: how many the cluster has.
+    pub total: u64,
+}
+
+/// See [`InventorySource`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InventorySourceKind {
+    /// Not counted: the overview shows only what models hold.
+    #[default]
+    Off,
+    /// Read from the nodes and running pods of the Kubernetes cluster the
+    /// gateway runs in. Needs read access to nodes and pods cluster-wide.
+    Kubernetes,
+    /// A total the operator types in, for clusters the gateway cannot read.
+    Fixed,
+}
+
+/// The kind a well-known node resource counts, for suggesting one; `None`
+/// for any other resource.
+pub fn known_resource_kind(resource: &str) -> Option<HardwareKind> {
+    match resource {
+        "cpu" => Some(HardwareKind::Cpu),
+        r if r.ends_with("/gpu") || r.starts_with("gpu.intel.com/") => Some(HardwareKind::Gpu),
+        r if r.starts_with("habana.ai/")
+            || r.starts_with("aws.amazon.com/neuron")
+            || r.starts_with("google.com/tpu")
+            || r.starts_with("cloud-tpus.google.com/") =>
+        {
+            Some(HardwareKind::Accelerator)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1651,5 +1763,51 @@ mod tests {
             serde_json::from_str(r#"{"classifier_enabled":false}"#).unwrap();
         assert_eq!(v.messages_default_model, None);
         assert_eq!(v.verdicts_default_model, None);
+    }
+
+    #[test]
+    fn cluster_inventory_is_off_until_set_and_checked_when_saved() {
+        let none: ClusterInventorySettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(none, ClusterInventorySettings::default());
+        assert!(!none.reads_kubernetes());
+        assert!(none.validate().is_ok());
+
+        let gaudi: ClusterInventorySettings = serde_json::from_str(
+            r#"{"accelerator":{"source":"kubernetes","resource":"habana.ai/gaudi"},
+                "cpu":{"source":"fixed","total":512}}"#,
+        )
+        .unwrap();
+        assert!(gaudi.reads_kubernetes());
+        assert_eq!(gaudi.cpu.total, 512);
+        assert!(gaudi.validate().is_ok());
+
+        let mut unnamed = gaudi.clone();
+        unnamed.accelerator.resource = " ".into();
+        assert!(unnamed.validate().unwrap_err().contains("accelerator"));
+        let mut odd = gaudi.clone();
+        odd.accelerator.resource = "habana.ai/gaudi?x=1".into();
+        assert!(odd.validate().is_err());
+        let mut empty = gaudi;
+        empty.cpu.total = 0;
+        assert!(empty.validate().unwrap_err().contains("cpu"));
+    }
+
+    #[test]
+    fn well_known_node_resources_suggest_their_kind() {
+        assert_eq!(
+            known_resource_kind("nvidia.com/gpu"),
+            Some(HardwareKind::Gpu)
+        );
+        assert_eq!(known_resource_kind("amd.com/gpu"), Some(HardwareKind::Gpu));
+        assert_eq!(
+            known_resource_kind("habana.ai/gaudi"),
+            Some(HardwareKind::Accelerator)
+        );
+        assert_eq!(
+            known_resource_kind("aws.amazon.com/neuroncore"),
+            Some(HardwareKind::Accelerator)
+        );
+        assert_eq!(known_resource_kind("cpu"), Some(HardwareKind::Cpu));
+        assert_eq!(known_resource_kind("example.com/widget"), None);
     }
 }

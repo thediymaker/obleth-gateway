@@ -204,6 +204,22 @@ account.
 {{- end -}}
 
 {{/*
+Whether the cluster inventory may read nodes and pods cluster-wide.
+*/}}
+{{- define "obleth.clusterInventoryRbac" -}}
+{{- $ci := .Values.obleth.clusterInventory | default dict -}}
+{{- if $ci.clusterRead -}}true{{- end -}}
+{{- end -}}
+
+{{/*
+Whether the gateway runs as its own ServiceAccount: when anything it reads
+from the Kubernetes API is granted to it.
+*/}}
+{{- define "obleth.serviceAccount" -}}
+{{- if or (include "obleth.capacityDiscoveryRbac" .) (include "obleth.clusterInventoryRbac" .) -}}true{{- end -}}
+{{- end -}}
+
+{{/*
 config.d override for the bundled ClickHouse. The stock image logs at trace
 and keeps its own system log tables (query_log, text_log, metric_log, ...)
 forever, which on a busy gateway outgrows the usage ledger many times over.
