@@ -1464,19 +1464,21 @@ async fn create(
         Some(m @ serde_json::Value::Object(map)) if map.len() <= 16 => Some(m.to_string()),
         Some(_) => return Err(invalid("`metadata` must be an object of at most 16 keys")),
     };
-    let active = batches
-        .store
-        .active_batch_count(resolved.tenant_id, resolved.key_id)
-        .await
-        .map_err(store_error)?;
-    if active >= cfg.max_active_per_key {
-        return Err(error_json(
-            StatusCode::TOO_MANY_REQUESTS,
-            &format!(
-                "this key already has {active} batches in progress; the most allowed is {}",
-                cfg.max_active_per_key
-            ),
-        ));
+    if cfg.max_active_per_key > 0 {
+        let active = batches
+            .store
+            .active_batch_count(resolved.tenant_id, resolved.key_id)
+            .await
+            .map_err(store_error)?;
+        if active >= cfg.max_active_per_key {
+            return Err(error_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &format!(
+                    "this key already has {active} batches in progress; the most allowed is {}",
+                    cfg.max_active_per_key
+                ),
+            ));
+        }
     }
     let owner = batches.owner_of(resolved);
     let file = batches
@@ -1518,18 +1520,9 @@ async fn create(
     if let Err(errors) = checked {
         return fail_batch(batches, &new, errors).await;
     }
-    // The model must exist and be open to the caller now, by the pipeline's
-    // own rule (an alias or a variant resolves like a request would); each
-    // request is checked again by the pipeline when it runs.
-    let route = crate::proxy::resolve_model(state, &model_name).await;
-    let allowed = route.as_deref().is_some_and(|route| {
-        crate::proxy::model_permitted(
-            resolved,
-            route,
-            crate::proxy::variant_called(route, &model_name),
-        )
-    });
-    if !allowed {
+    // The model must exist and be open to the caller now; each request is
+    // checked again by the pipeline when it runs.
+    if !model_callable(state, resolved, &model_name).await {
         return fail_batch(batches, &new, vec![serde_json::json!({
             "code": "model_not_found",
             "message": format!("model {model_name:?} does not exist or is not available to this key"),
@@ -1547,6 +1540,30 @@ async fn create(
     let b = writer.finish().await.map_err(store_error)?;
     tracing::info!(batch = %b.id, model = %b.model, total = b.total, tenant = %resolved.tenant_name, "batch created");
     Ok(json(batch_object(&b, &FullModels::new())))
+}
+
+/// Whether a request from this key could name `model`, by the pipeline's own
+/// rule: an alias or a variant resolves like a request would, and a family is
+/// callable when the key may use any of its members, called as the family.
+/// Which member answers depends on each request's reasoning effort, so the
+/// pipeline checks that one when the request runs.
+pub(crate) async fn model_callable(state: &AppState, resolved: &ResolvedKey, model: &str) -> bool {
+    if let Some(route) = crate::proxy::resolve_model(state, model).await {
+        let variant = crate::proxy::variant_called(&route, model);
+        return crate::proxy::model_permitted(resolved, &route, variant);
+    }
+    let Some(family) = state.families.get(model) else {
+        return false;
+    };
+    for level in obleth_config::ReasoningLevel::ALL {
+        let (_, member) = family.member_for(Some(level));
+        if let Some(route) = crate::proxy::resolve_model(state, member).await {
+            if crate::proxy::model_permitted(resolved, &route, Some(&family.name)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Record a batch that failed validation and answer with it.

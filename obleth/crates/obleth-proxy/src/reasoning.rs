@@ -815,6 +815,67 @@ mod pipeline {
         );
     }
 
+    /// A batch may name a family, as a single request may: it is callable
+    /// when the key may use any member, through the family's name or the
+    /// member's own.
+    #[tokio::test]
+    async fn a_batch_may_name_a_family_the_key_can_use() {
+        let Some(gw) = gateway().await else { return };
+        let id = Uuid::new_v4();
+        let (instruct, think) = (format!("b-instruct-{id}"), format!("b-think-{id}"));
+        gw.register(route(
+            &instruct,
+            "http://127.0.0.1:1/v1",
+            Default::default(),
+        ))
+        .await;
+        gw.register(route(&think, "http://127.0.0.1:1/v1", Default::default()))
+            .await;
+        let (family, empty) = (format!("b-fam-{id}"), format!("b-empty-{id}"));
+        let members = |none: &str, think: &str| FamilyMembers {
+            none: none.into(),
+            low: think.into(),
+            medium: think.into(),
+            high: think.into(),
+        };
+        let family_of = |name: &str, members: FamilyMembers| ModelFamily {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            description: String::new(),
+            default_level: ReasoningLevel::None,
+            members,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        gw.state.families.store(vec![
+            family_of(&family, members(&instruct, &think)),
+            family_of(&empty, members("not-registered-a", "not-registered-b")),
+        ]);
+        let key = |allowed: Option<Vec<&str>>| {
+            let mut k = crate::boons::test_support::test_key();
+            k.allowed_models = allowed.map(|l| l.into_iter().map(String::from).collect());
+            k
+        };
+        let callable = |k: obleth_config::ResolvedKey, name: String| {
+            let state = gw.state.clone();
+            async move { crate::batches::model_callable(&state, &k, &name).await }
+        };
+
+        assert!(callable(key(None), family.clone()).await);
+        assert!(
+            callable(key(None), instruct.clone()).await,
+            "a model as before"
+        );
+        assert!(callable(key(Some(vec![&family])), family.clone()).await);
+        assert!(
+            callable(key(Some(vec![&think])), family.clone()).await,
+            "one member is enough; the pipeline checks the one each request picks"
+        );
+        assert!(!callable(key(Some(vec!["other"])), family.clone()).await);
+        assert!(!callable(key(None), empty).await, "no member is registered");
+        assert!(!callable(key(None), format!("b-unknown-{id}")).await);
+    }
+
     #[tokio::test]
     async fn the_responses_surface_effort_is_translated_per_model() {
         let Some(gw) = gateway().await else { return };
