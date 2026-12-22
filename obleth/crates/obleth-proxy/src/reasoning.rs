@@ -448,6 +448,42 @@ mod pipeline {
                 .unwrap();
             crate::proxy::proxy_handler(State(self.state.clone()), req).await
         }
+
+        /// `body` run as the batch runner runs an item, and the item's line in
+        /// the output file, parsed.
+        async fn batch_line(&self, body: Value) -> Value {
+            let mut key = crate::boons::test_support::test_key();
+            key.key_id = Uuid::new_v4();
+            key.tenant_id = Uuid::new_v4();
+            let req = crate::batches::item_request(
+                "/v1/chat/completions",
+                body,
+                Arc::new(key),
+                crate::proxy::BackgroundShare {
+                    share: 1.0,
+                    admission_wait: Duration::from_secs(5),
+                    slot: None,
+                },
+            );
+            let resp = crate::proxy::run_internal(self.state.clone(), req, Uuid::new_v4()).await;
+            let row = obleth_store::batches::OutputRow {
+                line: 0,
+                custom_id: "c0".into(),
+                status: "succeeded".into(),
+                response_status: Some(i32::from(resp.status().as_u16())),
+                response_bytes: None,
+                attempts: 1,
+                error: None,
+                request_id: None,
+                response_headers: crate::batches::recorded_headers(resp.headers()),
+            };
+            let answer = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            crate::batches::write_output_line(&mut out, "batch_t", &row, Some(&answer));
+            serde_json::from_slice(&out).unwrap()
+        }
     }
 
     async fn gateway() -> Option<Gateway> {
@@ -874,6 +910,118 @@ mod pipeline {
         assert!(!callable(key(Some(vec!["other"])), family.clone()).await);
         assert!(!callable(key(None), empty).await, "no member is registered");
         assert!(!callable(key(None), format!("b-unknown-{id}")).await);
+    }
+
+    /// A batch item's output line says what a single request's headers say:
+    /// the level served (and asked for, when that differs) and the retired
+    /// model a redirect came from; a line with none of them has no
+    /// `headers`.
+    #[tokio::test]
+    async fn a_batch_line_records_the_level_served_and_the_redirect() {
+        let Some(gw) = gateway().await else { return };
+        let (seen, base) = spawn_upstream().await;
+        let id = Uuid::new_v4();
+        let (two, as_is) = (format!("bl-two-{id}"), format!("bl-as-is-{id}"));
+        gw.register(route(&two, &base, two_level_map())).await;
+        gw.register(route(&as_is, &base, ModelReasoning::default()))
+            .await;
+        let (instruct, think) = (format!("bl-instruct-{id}"), format!("bl-think-{id}"));
+        let unsupported = ModelReasoning {
+            mode: ReasoningMode::Unsupported,
+            ..Default::default()
+        };
+        gw.register(route(&instruct, &base, unsupported.clone()))
+            .await;
+        gw.register(route(&think, &base, unsupported)).await;
+        let family = format!("bl-fam-{id}");
+        gw.state.families.store(vec![ModelFamily {
+            id: Uuid::new_v4(),
+            name: family.clone(),
+            description: String::new(),
+            default_level: ReasoningLevel::None,
+            members: FamilyMembers {
+                none: instruct.clone(),
+                low: think.clone(),
+                medium: think.clone(),
+                high: think.clone(),
+            },
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }]);
+        let retired = format!("bl-retired-{id}");
+        let mut old = route(&retired, &base, ModelReasoning::default());
+        old.lifecycle = obleth_config::ModelLifecycle {
+            status: obleth_config::ModelStatus::Retired,
+            replacement: two.clone(),
+            changed_at: Some(chrono::Utc::now()),
+            redirect: true,
+            ..Default::default()
+        };
+        gw.register(old).await;
+        let headers = |line: &Value| line["response"].get("headers").cloned();
+
+        // One model, a level asked for: served as asked.
+        let mut body = chat(&two);
+        body["reasoning_effort"] = json!("high");
+        let line = gw.batch_line(body).await;
+        assert_eq!(line["response"]["status_code"], 200);
+        assert_eq!(
+            headers(&line),
+            Some(json!({ SERVED_HEADER: "high" })),
+            "{line}"
+        );
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap()["reasoning_effort"],
+            "max"
+        );
+
+        // A level the model serves as another: both.
+        let mut body = chat(&two);
+        body["reasoning_effort"] = json!("none");
+        let line = gw.batch_line(body).await;
+        assert_eq!(
+            headers(&line),
+            Some(json!({ SERVED_HEADER: "low", REQUESTED_HEADER: "none" }))
+        );
+
+        // No level asked for, and a model that leaves it alone: no headers.
+        let line = gw.batch_line(chat(&as_is)).await;
+        assert_eq!(line["response"]["status_code"], 200);
+        assert_eq!(headers(&line), None, "{line}");
+
+        // A family name: the default level picks the member.
+        let line = gw.batch_line(chat(&family)).await;
+        assert_eq!(headers(&line), Some(json!({ SERVED_HEADER: "none" })));
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap()["model"],
+            format!("{instruct}-upstream")
+        );
+        let mut body = chat(&family);
+        body["reasoning_effort"] = json!("high");
+        let line = gw.batch_line(body).await;
+        assert_eq!(headers(&line), Some(json!({ SERVED_HEADER: "high" })));
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap()["model"],
+            format!("{think}-upstream")
+        );
+
+        // A retired model with a redirect: its replacement answers, at the
+        // level asked for, and the line names the model the caller asked for.
+        let mut body = chat(&retired);
+        body["reasoning_effort"] = json!("high");
+        let line = gw.batch_line(body).await;
+        assert_eq!(line["response"]["status_code"], 200);
+        assert_eq!(
+            headers(&line),
+            Some(json!({
+                SERVED_HEADER: "high",
+                crate::lifecycle::REDIRECTED_FROM_HEADER: retired,
+            }))
+        );
+        assert_eq!(
+            seen.lock().unwrap().pop().unwrap()["model"],
+            format!("{two}-upstream")
+        );
     }
 
     #[tokio::test]
