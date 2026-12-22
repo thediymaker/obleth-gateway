@@ -220,6 +220,8 @@ pub struct OutputRow {
     /// JSON text.
     pub error: Option<String>,
     pub request_id: Option<Uuid>,
+    /// The obleth headers the answer was given, as a JSON object (text).
+    pub response_headers: Option<String>,
 }
 
 /// Which file of a batch to read.
@@ -781,7 +783,8 @@ impl Store {
                 "update batch_items
                  set status = 'pending', attempts = 0, next_attempt_at = now(),
                      finished_at = null, response_status = null, response_bytes = null,
-                     request_id = null, lease_owner = null, lease_until = null
+                     request_id = null, response_headers = null, lease_owner = null,
+                     lease_until = null
                  where batch_id = $1 and status = 'failed'",
             )
             .bind(id)
@@ -989,13 +992,15 @@ impl Store {
     }
 
     /// Finish an item `instance` holds with the upstream's successful answer,
-    /// already stored (`response_bytes` long) under the item's attempt.
+    /// already stored (`response_bytes` long) under the item's attempt, and
+    /// the obleth headers it was given (`response_headers`, a JSON object).
     /// Returns false when the item is no longer this runner's (its lease
     /// lapsed and another took it, or the batch was cancelled).
     ///
     /// Only the item's own row is written. The batch's counts are recomputed
     /// from its items by [`Store::advance_batches`]; updating them here would
     /// make every finishing request wait on the batch row's lock.
+    #[allow(clippy::too_many_arguments)]
     pub async fn complete_batch_item(
         &self,
         batch_id: &str,
@@ -1004,12 +1009,13 @@ impl Store {
         status_code: i32,
         response_bytes: i32,
         request_id: Uuid,
+        response_headers: Option<&str>,
     ) -> Result<bool> {
         let done = sqlx::query(
             "update batch_items
              set status = 'succeeded', response_status = $4, response_bytes = $5,
-                 request_id = $6, error = null, lease_owner = null, lease_until = null,
-                 finished_at = now()
+                 request_id = $6, response_headers = $7::jsonb, error = null,
+                 lease_owner = null, lease_until = null, finished_at = now()
              where batch_id = $1 and line = $2 and lease_owner = $3 and status = 'running'",
         )
         .bind(batch_id)
@@ -1018,14 +1024,16 @@ impl Store {
         .bind(status_code)
         .bind(response_bytes)
         .bind(request_id)
+        .bind(response_headers)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
     }
 
     /// Finish an item `instance` holds as failed, with `error` (JSON text)
-    /// and, when the upstream answered, its status and the size of its body
-    /// (already stored under the item's attempt).
+    /// and, when the upstream answered, its status, the size of its body
+    /// (already stored under the item's attempt) and the obleth headers it
+    /// was given (`response_headers`, a JSON object).
     #[allow(clippy::too_many_arguments)]
     pub async fn fail_batch_item(
         &self,
@@ -1036,12 +1044,13 @@ impl Store {
         response_bytes: Option<i32>,
         error: &str,
         request_id: Option<Uuid>,
+        response_headers: Option<&str>,
     ) -> Result<bool> {
         let done = sqlx::query(
             "update batch_items
              set status = 'failed', response_status = $4, response_bytes = $5,
-                 error = $6::jsonb, request_id = $7, lease_owner = null, lease_until = null,
-                 finished_at = now()
+                 error = $6::jsonb, request_id = $7, response_headers = $8::jsonb,
+                 lease_owner = null, lease_until = null, finished_at = now()
              where batch_id = $1 and line = $2 and lease_owner = $3 and status = 'running'",
         )
         .bind(batch_id)
@@ -1051,6 +1060,7 @@ impl Store {
         .bind(response_bytes)
         .bind(error)
         .bind(request_id)
+        .bind(response_headers)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -1335,7 +1345,8 @@ impl Store {
         };
         let rows = sqlx::query(&format!(
             "select line, custom_id, status, response_status, response_bytes, attempts,
-                    error::text as error, request_id
+                    error::text as error, request_id,
+                    response_headers::text as response_headers
              from batch_items
              where batch_id = $1 and line > $2 and {filter}
              order by line limit $3"
@@ -1356,6 +1367,7 @@ impl Store {
                     attempts: r.try_get("attempts")?,
                     error: r.try_get("error")?,
                     request_id: r.try_get("request_id")?,
+                    response_headers: r.try_get("response_headers")?,
                 })
             })
             .collect()
@@ -1579,7 +1591,15 @@ mod tests {
             .await
             .unwrap();
         assert!(store
-            .complete_batch_item(&batch.id, item[0].line, "gw-a", 200, 2, Uuid::new_v4())
+            .complete_batch_item(
+                &batch.id,
+                item[0].line,
+                "gw-a",
+                200,
+                2,
+                Uuid::new_v4(),
+                None
+            )
             .await
             .unwrap());
         // Another replica is advancing: this one does nothing this tick.
@@ -1712,7 +1732,15 @@ mod tests {
 
         // A finished request no longer counts.
         assert!(store
-            .complete_batch_item(&busy.id, claimed[0].line, "gw-a", 200, 11, Uuid::new_v4())
+            .complete_batch_item(
+                &busy.id,
+                claimed[0].line,
+                "gw-a",
+                200,
+                11,
+                Uuid::new_v4(),
+                None
+            )
             .await
             .unwrap());
         assert_eq!(counts(all).await.get(&busy.id), Some(&2));
@@ -1751,13 +1779,13 @@ mod tests {
         let rid = Uuid::new_v4();
         for item in &a {
             assert!(store
-                .complete_batch_item(&batch.id, item.line, "gw-a", 200, 11, rid)
+                .complete_batch_item(&batch.id, item.line, "gw-a", 200, 11, rid, None)
                 .await
                 .unwrap());
         }
         // Not gw-a's item: refused.
         assert!(!store
-            .complete_batch_item(&batch.id, 3, "gw-a", 200, 2, rid)
+            .complete_batch_item(&batch.id, 3, "gw-a", 200, 2, rid, None)
             .await
             .unwrap());
         assert!(store
@@ -1768,7 +1796,8 @@ mod tests {
                 Some(400),
                 Some(3),
                 r#"{"code":"bad"}"#,
-                None
+                None,
+                Some(r#"{"x-obleth-redirected-from":"old-model"}"#)
             )
             .await
             .unwrap());
@@ -1793,7 +1822,15 @@ mod tests {
             .iter()
             .any(|d| d.id == batch.id));
         store
-            .complete_batch_item(&batch.id, 4, "gw-a", 200, 2, rid)
+            .complete_batch_item(
+                &batch.id,
+                4,
+                "gw-a",
+                200,
+                2,
+                rid,
+                Some(r#"{"x-obleth-reasoning-effort":"high"}"#),
+            )
             .await
             .unwrap();
 
@@ -1825,12 +1862,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(page[0].line, 2);
+        // An answer's headers come back as the JSON object they went in as;
+        // an answer given none has none.
+        let headers = |r: &OutputRow| {
+            r.response_headers
+                .as_deref()
+                .map(|h| serde_json::from_str::<serde_json::Value>(h).unwrap())
+        };
+        assert_eq!(headers(&rows[0]), None);
+        assert_eq!(
+            headers(&rows[3]),
+            Some(serde_json::json!({ "x-obleth-reasoning-effort": "high" }))
+        );
         let errs = store
             .batch_output_rows(&batch.id, BatchOutput::Error, -1, 100)
             .await
             .unwrap();
         assert_eq!(errs.len(), 1);
         assert_eq!(errs[0].response_status, Some(400));
+        assert_eq!(
+            headers(&errs[0]),
+            Some(serde_json::json!({ "x-obleth-redirected-from": "old-model" }))
+        );
         assert_eq!(
             store
                 .active_batch_count(owner.tenant_id, owner.key_id.unwrap())
@@ -1906,7 +1959,15 @@ mod tests {
             .await
             .unwrap();
         store
-            .complete_batch_item(&batch.id, items[0].line, "gw-a", 200, 2, Uuid::new_v4())
+            .complete_batch_item(
+                &batch.id,
+                items[0].line,
+                "gw-a",
+                200,
+                2,
+                Uuid::new_v4(),
+                None,
+            )
             .await
             .unwrap();
         store.refresh_batch_counts().await.unwrap();
@@ -1958,7 +2019,7 @@ mod tests {
             .unwrap()[0]
             .line;
         store
-            .complete_batch_item(&batch.id, line, "gw", 200, 2, Uuid::new_v4())
+            .complete_batch_item(&batch.id, line, "gw", 200, 2, Uuid::new_v4(), None)
             .await
             .unwrap();
         store.cancel_batch(&batch.id, owner).await.unwrap();
@@ -2094,12 +2155,21 @@ mod tests {
             .await
             .unwrap();
         store
-            .complete_batch_item(&batch.id, items[0].line, "gw", 200, 2, Uuid::new_v4())
+            .complete_batch_item(&batch.id, items[0].line, "gw", 200, 2, Uuid::new_v4(), None)
             .await
             .unwrap();
         for item in &items[1..] {
             store
-                .fail_batch_item(&batch.id, item.line, "gw", Some(503), None, "{}", None)
+                .fail_batch_item(
+                    &batch.id,
+                    item.line,
+                    "gw",
+                    Some(503),
+                    None,
+                    "{}",
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
         }
@@ -2138,7 +2208,16 @@ mod tests {
         // A batch that ended takes nothing back.
         for item in &again {
             store
-                .fail_batch_item(&batch.id, item.line, "gw", Some(503), None, "{}", None)
+                .fail_batch_item(
+                    &batch.id,
+                    item.line,
+                    "gw",
+                    Some(503),
+                    None,
+                    "{}",
+                    None,
+                    None,
+                )
                 .await
                 .unwrap();
         }
@@ -2205,7 +2284,15 @@ mod tests {
             .iter()
             .any(|d| d.id == batch.id));
         store
-            .complete_batch_item(&batch.id, running[0].line, "gw", 200, 2, Uuid::new_v4())
+            .complete_batch_item(
+                &batch.id,
+                running[0].line,
+                "gw",
+                200,
+                2,
+                Uuid::new_v4(),
+                None,
+            )
             .await
             .unwrap();
         let done = store.advance_batches(&|| uid("file")).await.unwrap();

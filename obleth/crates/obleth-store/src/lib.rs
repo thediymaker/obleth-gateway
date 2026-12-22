@@ -159,6 +159,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0054_model_cached_input_cost"),
     migration!("0055_model_accelerators_per_replica"),
     migration!("0056_model_hardware_kind"),
+    migration!("0057_batch_item_response_headers"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`

@@ -1002,6 +1002,10 @@ struct OutputLine<'a> {
 #[derive(serde::Serialize)]
 struct OutputResponse<'a> {
     body: AnswerBody<'a>,
+    /// obleth extension: the headers the answer was given that say how it
+    /// was served ([`RECORDED_HEADERS`]); left out when it was given none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    headers: Option<serde_json::Value>,
     request_id: Option<String>,
     status_code: i32,
 }
@@ -1045,6 +1049,10 @@ pub(crate) fn write_output_line(
 ) {
     let response = row.response_status.map(|status_code| OutputResponse {
         body: AnswerBody::of(answer),
+        headers: row
+            .response_headers
+            .as_deref()
+            .and_then(|h| serde_json::from_str(h).ok()),
         request_id: row.request_id.map(|r| r.to_string()),
         status_code,
     });
@@ -2124,8 +2132,58 @@ async fn fill(
     Ok(())
 }
 
+/// The response headers a batch item keeps for its line in the output file:
+/// how the request was served, as a single request's response says it.
+const RECORDED_HEADERS: [&str; 3] = [
+    crate::reasoning::SERVED_HEADER,
+    crate::reasoning::REQUESTED_HEADER,
+    crate::lifecycle::REDIRECTED_FROM_HEADER,
+];
+
+/// The [`RECORDED_HEADERS`] in `headers`, as a JSON object (text); `None`
+/// when there are none.
+pub(crate) fn recorded_headers(headers: &HeaderMap) -> Option<String> {
+    let kept: serde_json::Map<String, serde_json::Value> = RECORDED_HEADERS
+        .iter()
+        .filter_map(|name| {
+            let value = headers.get(*name)?.to_str().ok()?;
+            Some((name.to_string(), value.into()))
+        })
+        .collect();
+    (!kept.is_empty()).then(|| serde_json::Value::Object(kept).to_string())
+}
+
 fn error_text(code: &str, message: &str) -> String {
     serde_json::json!({ "code": code, "message": message }).to_string()
+}
+
+/// A batch item's request to `endpoint`, for [`crate::proxy::run_internal`]:
+/// `body` sent as `resolved`, as background work with `share`. The owner was
+/// checked when the batch was submitted. Only the runner sets this.
+pub(crate) fn item_request(
+    endpoint: &str,
+    body: serde_json::Value,
+    resolved: Arc<ResolvedKey>,
+    share: BackgroundShare,
+) -> Request<Body> {
+    let input = PipelineInput {
+        credential: Some(crate::jwt_auth::Credential {
+            resolved,
+            device_id: String::new(),
+            auth_kind: "batch",
+        }),
+        body: Some(body),
+        batch: Some(share),
+        ..PipelineInput::default()
+    };
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri(endpoint)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::empty())
+        .expect("static request parts");
+    req.extensions_mut().insert(input);
+    req
 }
 
 /// Send one item through the pipeline and record how it ended.
@@ -2168,6 +2226,7 @@ async fn run_item(
                         "key_not_found",
                         "the API key that created this batch no longer exists",
                     ),
+                    None,
                     None,
                 )
                 .await
@@ -2229,6 +2288,7 @@ async fn run_item(
                     None,
                     &error_text("input_missing", "the batch's input file is gone"),
                     None,
+                    None,
                 )
                 .await
                 .map_err(finish_err);
@@ -2260,6 +2320,7 @@ async fn run_item(
                 None,
                 &error_text("invalid_body", "the stored request is not JSON"),
                 None,
+                None,
             )
             .await
             .map_err(finish_err);
@@ -2269,30 +2330,17 @@ async fn run_item(
         .to_std()
         .unwrap_or(Duration::from_secs(1))
         .min(MAX_ADMISSION_WAIT);
-    // The item's owner was checked when the batch was submitted; the request
-    // is background work with the batch's share. Only the runner sets this.
-    let input = PipelineInput {
-        credential: Some(crate::jwt_auth::Credential {
-            resolved: resolved.clone(),
-            device_id: String::new(),
-            auth_kind: "batch",
-        }),
-        body: Some(body),
-        batch: Some(BackgroundShare {
+    let req = item_request(
+        &batch.endpoint,
+        body,
+        resolved,
+        BackgroundShare {
             share: cfg.share,
             admission_wait: wait,
             slot: Some(slot),
-        }),
-        ..PipelineInput::default()
-    };
+        },
+    );
     let request_id = Uuid::new_v4();
-    let mut req = Request::builder()
-        .method(Method::POST)
-        .uri(batch.endpoint.as_str())
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::empty())
-        .expect("static request parts");
-    req.extensions_mut().insert(input);
     let ran = tokio::time::timeout(wait + ITEM_RUN_LIMIT, async {
         let resp = crate::proxy::run_internal(state.clone(), req, request_id).await;
         let status = resp.status();
@@ -2300,14 +2348,16 @@ async fn run_item(
             .extensions()
             .get::<crate::proxy::CapacityTimeout>()
             .is_some();
+        let headers = recorded_headers(resp.headers());
         (
             status,
             model_full,
+            headers,
             axum::body::to_bytes(resp.into_body(), ITEM_RESPONSE_MAX).await,
         )
     })
     .await;
-    let Ok((status, model_full, bytes)) = ran else {
+    let Ok((status, model_full, headers, bytes)) = ran else {
         tracing::warn!(batch = %batch.id, line = item.line, "a batch request ran past its time limit");
         let error = error_text("timeout", "the request ran past the batch's time limit");
         let _ = if item.attempts < cfg.max_attempts {
@@ -2331,6 +2381,7 @@ async fn run_item(
                     None,
                     &error,
                     Some(request_id),
+                    None,
                 )
                 .await
         }
@@ -2383,6 +2434,7 @@ async fn run_item(
                         status.as_u16() as i32,
                         len,
                         request_id,
+                        headers.as_deref(),
                     )
                     .await,
                 true,
@@ -2418,6 +2470,7 @@ async fn run_item(
                         "the answer was larger than a batch keeps",
                     ),
                     Some(request_id),
+                    None,
                 )
                 .await,
             false,
@@ -2456,6 +2509,7 @@ async fn run_item(
                         len,
                         &error_text(&status.as_u16().to_string(), "request failed"),
                         Some(request_id),
+                        headers.as_deref(),
                     )
                     .await,
                 len.is_some(),
@@ -2787,6 +2841,7 @@ mod tests {
             attempts: 1,
             error: None,
             request_id: Some(Uuid::nil()),
+            response_headers: None,
         }
     }
 
@@ -2926,6 +2981,7 @@ mod tests {
             attempts: 1,
             error: None,
             request_id: None,
+            response_headers: None,
         };
         let v = output_line("batch_abc", &ok, Some(br#"{"id":"chatcmpl-1"}"#));
         assert_eq!(v["id"], "batch_req_abc_3");
@@ -2943,9 +2999,78 @@ mod tests {
             attempts: 1,
             error: Some(r#"{"code":"batch_expired","message":"late"}"#.into()),
             request_id: None,
+            response_headers: None,
         };
         let v = output_line("batch_abc", &expired, None);
         assert!(v["response"].is_null());
         assert_eq!(v["error"]["code"], "batch_expired");
+    }
+
+    fn header_map(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        pairs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    header::HeaderName::from_static(k),
+                    header::HeaderValue::from_static(v),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_answer_keeps_only_the_headers_that_say_how_it_was_served() {
+        let h = header_map(&[
+            ("x-obleth-reasoning-effort", "low"),
+            ("x-obleth-reasoning-effort-requested", "none"),
+            ("x-obleth-redirected-from", "old-model"),
+            ("x-obleth-request-id", "r1"),
+            ("x-obleth-model-status", "retired"),
+            ("content-type", "application/json"),
+        ]);
+        let kept: serde_json::Value = serde_json::from_str(&recorded_headers(&h).unwrap()).unwrap();
+        assert_eq!(
+            kept,
+            serde_json::json!({
+                "x-obleth-reasoning-effort": "low",
+                "x-obleth-reasoning-effort-requested": "none",
+                "x-obleth-redirected-from": "old-model",
+            })
+        );
+        assert_eq!(
+            recorded_headers(&header_map(&[("x-obleth-request-id", "r1")])),
+            None,
+            "nothing to keep: no object at all"
+        );
+    }
+
+    #[test]
+    fn an_output_line_carries_its_answers_headers_or_none() {
+        let mut row = answered(0, 2);
+        row.response_headers = Some(r#"{"x-obleth-reasoning-effort": "high"}"#.into());
+        let v = output_line("batch_abc", &row, Some(b"{}"));
+        assert_eq!(
+            v["response"]["headers"],
+            serde_json::json!({ "x-obleth-reasoning-effort": "high" })
+        );
+        assert_eq!(v["response"]["status_code"], 200);
+
+        // Given none, the line is the OpenAI line as before.
+        let v = output_line("batch_abc", &answered(1, 2), Some(b"{}"));
+        assert!(v["response"].get("headers").is_none(), "{v}");
+
+        // A failed answer keeps them too.
+        let failed = OutputRow {
+            status: "failed".into(),
+            response_status: Some(404),
+            error: Some(r#"{"code":"404","message":"request failed"}"#.into()),
+            response_headers: Some(r#"{"x-obleth-redirected-from": "old-model"}"#.into()),
+            ..answered(2, 2)
+        };
+        let v = output_line("batch_abc", &failed, Some(b"{}"));
+        assert_eq!(
+            v["response"]["headers"]["x-obleth-redirected-from"],
+            "old-model"
+        );
     }
 }
