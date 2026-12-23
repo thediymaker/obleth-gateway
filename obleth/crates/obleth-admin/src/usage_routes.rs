@@ -379,7 +379,8 @@ pub(crate) async fn get_usage_logs(
 /// What the requests matching the log's filters are made of: the busiest
 /// status codes, models, tenants, keys and request types, each with its
 /// failures, and the status code and model pairs that fail most. Tenant and
-/// key ids come back with their names.
+/// key ids come back with their names: the live one, or for a deleted tenant
+/// or key the one recorded on its requests.
 #[utoipa::path(
     get, path = "/api/v1/usage/logs/facets", tag = "usage",
     params(usage::UsageLogQuery),
@@ -398,24 +399,24 @@ pub(crate) async fn get_usage_log_facets(
     };
     let known = names::resolve_names(&state, ids(&facets.tenants), ids(&facets.keys)).await?;
     for t in &mut facets.tenants {
-        t.label = Uuid::parse_str(&t.value)
+        if let Some(name) = Uuid::parse_str(&t.value)
             .ok()
             .and_then(|id| known.tenant_name(&id))
-            .unwrap_or_default()
-            .to_string();
+        {
+            t.label = name.to_string();
+        }
     }
     for k in &mut facets.keys {
-        k.label = Uuid::parse_str(&k.value)
+        if let Some(key) = Uuid::parse_str(&k.value)
             .ok()
             .and_then(|id| known.keys.get(&id))
-            .map(|k| {
-                if k.name.is_empty() {
-                    k.key_prefix.clone()
-                } else {
-                    format!("{} · {}", k.name, k.key_prefix)
-                }
-            })
-            .unwrap_or_default();
+        {
+            k.label = if key.name.is_empty() {
+                key.key_prefix.clone()
+            } else {
+                format!("{} · {}", key.name, key.key_prefix)
+            };
+        }
     }
     Ok(Json(facets))
 }

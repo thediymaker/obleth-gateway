@@ -783,8 +783,9 @@ pub async fn query_usage_log_histogram(
 /// Most values a facet lists.
 const LOG_FACET_LIMIT: u64 = 12;
 
-/// One value of a facet. `label` is the tenant's or key's name, resolved by
-/// the handler; the other facets leave it empty.
+/// One value of a facet. `label` is the tenant's or key's name: the one
+/// recorded on its requests, which the handler replaces with the live name
+/// while the tenant or key still exists. The other facets leave it empty.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct UsageLogFacet {
     pub value: String,
@@ -840,7 +841,9 @@ fn facet_mask(grouped: &[u32]) -> u64 {
 /// Every facet and the most common failures in one scan: a grouping set per
 /// dimension (`d0`..), and one of failed requests by status and model
 /// (`fail_status`, `fail_model`; zero and empty on successes, which are
-/// dropped). Each set keeps its [`LOG_FACET_LIMIT`] busiest rows.
+/// dropped). Each set keeps its [`LOG_FACET_LIMIT`] busiest rows. The tenant
+/// and key sets also carry the names recorded on their requests, so a deleted
+/// tenant or key still has one.
 fn usage_log_facets_sql(filter: &str) -> String {
     let dims = LOG_FACET_DIMENSIONS.len() as u32;
     let columns: Vec<String> = LOG_FACET_DIMENSIONS
@@ -854,7 +857,8 @@ fn usage_log_facets_sql(filter: &str) -> String {
         "select grouping({names}, fail_status, fail_model) as g, {columns}, \
          if(status_code >= 400, status_code, 0) as fail_status, \
          if(status_code >= 400, model, '') as fail_model, \
-         count() as requests, countIf(status_code >= 400) as errors \
+         count() as requests, countIf(status_code >= 400) as errors, \
+         any(tenant_name) as recorded_tenant, any(key_name) as recorded_key \
          from usage{filter} \
          group by grouping sets ({sets}, (fail_status, fail_model)) \
          having g != {failures} or fail_status != 0 \
@@ -877,10 +881,13 @@ struct UsageLogFacetsRow {
     fail_model: String,
     requests: u64,
     errors: u64,
+    recorded_tenant: String,
+    recorded_key: String,
 }
 
 /// Each facet of the requests matching the log's filters, and the most common
-/// failures, from one scan. Labels are left to the handler.
+/// failures, from one scan. Tenants and keys are labelled with the names
+/// recorded on their requests; the handler puts the live names over them.
 pub async fn query_usage_log_facets(
     client: &clickhouse::Client,
     q: UsageLogQuery,
@@ -907,9 +914,14 @@ fn facets_from_rows(rows: Vec<UsageLogFacetsRow>) -> UsageLogFacets {
                 requests: row.requests,
             });
         } else if let Some(i) = (0..dims).find(|&i| row.g == facet_mask(&[i])) {
+            let label = match LOG_FACET_DIMENSIONS[i as usize].0 {
+                "tenants" => row.recorded_tenant,
+                "keys" => row.recorded_key,
+                _ => String::new(),
+            };
             facets[i as usize].push(UsageLogFacet {
                 value: std::mem::take(&mut row.d[i as usize]),
-                label: String::new(),
+                label,
                 requests: row.requests,
                 errors: row.errors,
             });
@@ -3757,9 +3769,9 @@ mod alias_tests {
             0,
         );
         let sql = usage_log_facets_sql(&filter);
-        // g, six dimensions, the failure pair, two counts.
+        // g, six dimensions, the failure pair, two counts, two recorded names.
         let items = select_items(&sql);
-        assert_eq!(items.len(), 11);
+        assert_eq!(items.len(), 13);
         // `grouping(...)` names the grouping columns by alias, as it must;
         // no other item may read one.
         for (expr, alias) in items.iter().filter(|(_, a)| a != "g") {
@@ -3778,6 +3790,29 @@ mod alias_tests {
         assert_eq!(facet_mask(&[0]), 0b0111_1111);
         assert_eq!(facet_mask(&[5]), 0b1111_1011);
         assert_eq!(facet_mask(&[6, 7]), 252);
+    }
+
+    #[test]
+    fn log_facets_label_tenants_and_keys_with_their_recorded_names() {
+        let row = |i: u32, value: &str| {
+            let mut d: [String; 6] = Default::default();
+            d[i as usize] = value.into();
+            UsageLogFacetsRow {
+                g: facet_mask(&[i]),
+                d,
+                fail_status: 0,
+                fail_model: String::new(),
+                requests: 3,
+                errors: 0,
+                recorded_tenant: "lab".into(),
+                recorded_key: "nightly".into(),
+            }
+        };
+        let facets = facets_from_rows(vec![row(1, "m"), row(2, "t1"), row(3, "k1")]);
+        assert_eq!(facets.tenants[0].label, "lab");
+        assert_eq!(facets.keys[0].label, "nightly");
+        // Only tenants and keys have names.
+        assert_eq!(facets.models[0].label, "");
     }
 
     #[test]
