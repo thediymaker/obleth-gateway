@@ -183,8 +183,17 @@ obleth:
   # replays what it can first). Each replica needs storage of its own, never
   # shared with another: an `ephemeral` volumeClaimTemplate gives every pod
   # its own claim (deleted with the pod); a `persistentVolumeClaim` fits a
-  # single replica only (the chart refuses it with more, or with the HPA on),
-  # and the pod replacing it in a rollout must be able to mount it too.
+  # single replica only (the chart refuses it with more, or with the HPA on).
+  # With a persistentVolumeClaim a rollout stops the old pod before it starts
+  # the new one, so the gateway is down while the old pod drains: up to
+  # shutdownGraceSecs + 45 s when long streams are running.
+  # The gateway runs as user and group 10001. With a walVolume set, its pod
+  # gets fsGroup 10001 so it can write to the volume; a
+  # podSecurityContext.fsGroup of your own is used instead (false for none,
+  # where the platform assigns one, as OpenShift does). NFS, hostPath and some CSI drivers
+  # ignore fsGroup: give 10001 write access there yourself. The gateway tests
+  # this when it starts, logs an error if it cannot write, and exports it as
+  # obleth_telemetry_wal_writable.
   #   walVolume:
   #     ephemeral:
   #       volumeClaimTemplate:
@@ -378,10 +387,13 @@ obleth:
   clusterInventory:
     # true renders a ClusterRole granting list on nodes and pods, bound to
     # the gateway's ServiceAccount (created if capacity discovery has not
-    # already). The gateway reads only each node's readiness, cordon and
-    # allocatable resources, and each pod's node and resource requests: no
-    # pod names, namespaces, images, environment or Secrets. Whoever runs
-    # helm must be allowed to create ClusterRoles. false: the Kubernetes
+    # already). Of what that returns the gateway keeps only each node's
+    # readiness, cordon and allocatable resources, and each pod's node and
+    # resource requests. The permission itself is wider: whoever holds the
+    # gateway's token can read every pod's spec in every namespace, including
+    # environment values written into it (not Secrets). Where that is too
+    # much, leave this off and use fixed totals. Whoever runs helm must be
+    # allowed to create ClusterRoles. false: the Kubernetes
     # source reports that it is not allowed, and fixed totals still work.
     clusterRead: false
 

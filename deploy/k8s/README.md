@@ -437,11 +437,21 @@ obleth:
 ```
 
 That renders a ClusterRole and a ClusterRoleBinding to the gateway's
-ServiceAccount. The gateway reads only each node's readiness, cordon and
-allocatable resources, and each pod's node and resource requests: no pod
-names, namespaces, images, environment or Secrets. **Test** on the settings
-page says whether the grant is in place and lists the resources the nodes
-offer.
+ServiceAccount. Of what it reads the gateway keeps only each node's readiness,
+cordon and allocatable resources, and each pod's node and resource requests.
+The permission itself is wider: whoever holds the gateway's token can read
+every pod's spec in every namespace, including environment values written into
+it (not Secrets). Where that is too much, leave it off and use a fixed total.
+**Test** on the settings page says whether the grant is in place and lists the
+resources the nodes offer.
+
+Two things keep the split right:
+
+- Count the nodes your models run on. A label selector that leaves some of
+  them out makes other work look smaller, because what those models hold is
+  taken off what is requested on the nodes that are counted.
+- Give each model its **hardware per replica**. A model without one cannot be
+  told from other work, and the Overview says how many there are.
 
 ## What the chart starts
 

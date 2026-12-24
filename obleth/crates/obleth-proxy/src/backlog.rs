@@ -12,7 +12,7 @@
 //!   views; this replica's alone outside shared mode),
 //!
 //! adds them up per upstream model (the name the engines serve, through the
-//! routes' names, aliases and variants) and exports the result as
+//! routes' names, aliases, variants and families) and exports the result as
 //! `obleth_background_backlog{upstream_model}` on the metrics listener.
 //! Both parts are cluster-wide, so every replica reports the same numbers
 //! and a scraper may read any one of them. A claimed item is counted by
@@ -20,9 +20,13 @@
 //! no request is counted twice.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use obleth_config::routing::Candidate;
+use obleth_config::serving::models_by_name;
+use obleth_config::ModelFamily;
 
 use crate::state::AppState;
 
@@ -34,41 +38,32 @@ const REFRESH: Duration = Duration::from_secs(5);
 /// keep a model scaled up for work that may be gone.
 const BATCH_COUNT_MAX_AGE: Duration = Duration::from_secs(60);
 
-/// Every name a request may use for a model (its name, aliases and
-/// variants) to the upstream model it is sent as.
-fn upstream_names(candidates: &[Candidate]) -> HashMap<&str, &str> {
-    let mut names = HashMap::new();
-    for c in candidates {
-        let m = &c.model;
-        let upstream = m.upstream_model.as_str();
-        names.insert(m.model_name.as_str(), upstream);
-        for alias in &m.aliases {
-            names.insert(alias.as_str(), upstream);
-        }
-        for variant in &m.variants {
-            names.insert(variant.name.as_str(), upstream);
-        }
-    }
-    names
-}
-
 /// The backlog per upstream model: `batch` items per batch model name plus
-/// `waiting` background requests per route name. A name no route answers to
-/// any more (a deleted model) is left out: nothing could scale for it.
+/// `waiting` background requests per route name. A batch that names a family
+/// counts for the member its default level picks: each line's own level is
+/// not known until it runs. A retired model that redirects counts for its
+/// replacement. A name nothing answers to any more (a deleted model) is left
+/// out: nothing could scale for it.
 fn per_upstream(
     candidates: &[Candidate],
+    families: &[Arc<ModelFamily>],
+    now: DateTime<Utc>,
     batch: &[(String, i64)],
     waiting: &HashMap<String, usize>,
 ) -> HashMap<String, i64> {
-    let names = upstream_names(candidates);
+    let names = models_by_name(
+        candidates.iter().map(|c| c.model.as_ref()),
+        families.iter().map(|f| f.as_ref()),
+        now,
+    );
     let mut out: HashMap<String, i64> = HashMap::new();
     let counts = batch
         .iter()
         .map(|(name, n)| (name.as_str(), *n))
         .chain(waiting.iter().map(|(name, n)| (name.as_str(), *n as i64)));
     for (name, n) in counts {
-        if let Some(upstream) = names.get(name) {
-            *out.entry((*upstream).to_string()).or_default() += n;
+        if let Some(model) = names.get(name).and_then(|m| m.first()) {
+            *out.entry(model.upstream_model.clone()).or_default() += n;
         }
     }
     out.retain(|_, n| *n > 0);
@@ -128,7 +123,13 @@ pub(crate) fn spawn(state: AppState) {
                 continue;
             };
             let candidates = state.model_registry.load();
-            let backlog = per_upstream(&candidates, items, &waiting);
+            let backlog = per_upstream(
+                &candidates,
+                &state.families.all(),
+                Utc::now(),
+                items,
+                &waiting,
+            );
             state.metrics.set_background_backlog(&backlog);
         }
     });
@@ -137,9 +138,7 @@ pub(crate) fn spawn(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-
-    use obleth_config::ModelVariant;
+    use obleth_config::{FamilyMembers, ModelStatus, ModelVariant, ReasoningLevel};
 
     fn candidate(name: &str, upstream: &str, aliases: &[&str], variants: &[&str]) -> Candidate {
         let mut model = crate::boons::test_support::test_route();
@@ -173,7 +172,7 @@ mod tests {
             ("deleted-model".to_string(), 99),
         ];
         let waiting = HashMap::from([("glm-5-3".to_string(), 3), ("qwen38-27b".to_string(), 4)]);
-        let backlog = per_upstream(&candidates, &batch, &waiting);
+        let backlog = per_upstream(&candidates, &[], Utc::now(), &batch, &waiting);
         assert_eq!(
             backlog,
             HashMap::from([
@@ -190,8 +189,64 @@ mod tests {
             candidate("b", "engine", &[], &[]),
         ];
         let batch = vec![("a".to_string(), 1), ("b".to_string(), 2)];
-        let backlog = per_upstream(&candidates, &batch, &HashMap::new());
+        let backlog = per_upstream(&candidates, &[], Utc::now(), &batch, &HashMap::new());
         assert_eq!(backlog, HashMap::from([("engine".to_string(), 3)]));
+    }
+
+    /// A batch may name a family, or a retired model that redirects: its
+    /// items count for the engine that will run them.
+    #[test]
+    fn families_and_redirects_count_where_they_run() {
+        let mut old = candidate("old", "old-engine", &["old-alias"], &[]);
+        let mut gone = candidate("gone", "gone-engine", &[], &[]);
+        for (c, redirect) in [(&mut old, true), (&mut gone, false)] {
+            let model = Arc::make_mut(&mut c.model);
+            model.lifecycle.status = ModelStatus::Retired;
+            model.lifecycle.replacement = "instruct".into();
+            model.lifecycle.redirect = redirect;
+        }
+        let candidates = vec![
+            old,
+            gone,
+            candidate("instruct", "instruct-engine", &[], &[]),
+            candidate("think", "think-engine", &[], &[]),
+        ];
+        let family = |name: &str, default_level, none: &str, high: &str| {
+            Arc::new(ModelFamily {
+                id: uuid::Uuid::new_v4(),
+                name: name.into(),
+                description: String::new(),
+                default_level,
+                members: FamilyMembers {
+                    none: none.into(),
+                    low: high.into(),
+                    medium: high.into(),
+                    high: high.into(),
+                },
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            })
+        };
+        let families = [
+            family("qwen", ReasoningLevel::Medium, "instruct", "think"),
+            family("missing", ReasoningLevel::None, "nowhere", "nowhere"),
+        ];
+        let batch = vec![
+            ("qwen".to_string(), 50_000),
+            ("old".to_string(), 3),
+            ("old-alias".to_string(), 4),
+            ("gone".to_string(), 1),
+            ("missing".to_string(), 9),
+        ];
+        let backlog = per_upstream(&candidates, &families, Utc::now(), &batch, &HashMap::new());
+        assert_eq!(
+            backlog,
+            HashMap::from([
+                ("think-engine".to_string(), 50_000),
+                ("instruct-engine".to_string(), 7),
+                ("gone-engine".to_string(), 1),
+            ])
+        );
     }
 
     #[test]
@@ -199,6 +254,8 @@ mod tests {
         let candidates = vec![candidate("a", "engine", &[], &[])];
         let backlog = per_upstream(
             &candidates,
+            &[],
+            Utc::now(),
             &[("a".to_string(), 0)],
             &HashMap::from([("a".to_string(), 0)]),
         );

@@ -28,6 +28,7 @@ pub struct Metrics {
     background_backlog: IntGaugeVec,
     telemetry_rows_lost: IntCounterVec,
     telemetry_spill_age: IntGauge,
+    telemetry_wal_writable: IntGauge,
     cache_lookups: IntCounterVec,
     tokens_saved: IntCounter,
     pub(crate) compression_tokens_saved: IntCounter,
@@ -177,6 +178,11 @@ impl Metrics {
             "How long the oldest usage spill on this replica has waited in the WAL for ClickHouse; 0 when none waits",
         )
         .unwrap();
+        let telemetry_wal_writable = IntGauge::new(
+            "obleth_telemetry_wal_writable",
+            "1 when this replica can spill usage to its WAL; 0 when the write test at startup or the last spill failed, so usage is lost while ClickHouse is unreachable",
+        )
+        .unwrap();
         let cache_lookups = IntCounterVec::new(
             Opts::new(
                 "obleth_cache_lookups_total",
@@ -287,6 +293,9 @@ impl Metrics {
         registry
             .register(Box::new(telemetry_spill_age.clone()))
             .unwrap();
+        registry
+            .register(Box::new(telemetry_wal_writable.clone()))
+            .unwrap();
         registry.register(Box::new(cache_lookups.clone())).unwrap();
         registry.register(Box::new(tokens_saved.clone())).unwrap();
         registry
@@ -345,6 +354,7 @@ impl Metrics {
             background_backlog,
             telemetry_rows_lost,
             telemetry_spill_age,
+            telemetry_wal_writable,
             cache_lookups,
             tokens_saved,
             compression_tokens_saved,
@@ -437,8 +447,11 @@ impl Metrics {
         }
     }
 
-    /// Export how long the oldest usage spill has waited for replay.
-    pub fn set_telemetry_spill_age(&self, stats: &obleth_telemetry::TelemetryStats) {
+    /// Export how long the oldest usage spill has waited for replay, and
+    /// whether usage can be spilled at all.
+    pub fn set_telemetry_wal(&self, stats: &obleth_telemetry::TelemetryStats) {
+        self.telemetry_wal_writable
+            .set(i64::from(stats.wal_writable()));
         self.telemetry_spill_age
             .set(stats.oldest_spill_age().as_secs() as i64);
     }
@@ -621,7 +634,7 @@ mod tests {
             value("stream=\"usage\"", "outcome=\"dropped\"").as_deref(),
             Some("0")
         );
-        m.set_telemetry_spill_age(&stats);
+        m.set_telemetry_wal(&stats);
         assert!(
             m.encode()
                 .contains("obleth_telemetry_spill_oldest_age_seconds 0"),

@@ -377,7 +377,8 @@ pub(crate) async fn simulate_route(
             ..Default::default()
         },
     );
-    let weights = RouterWeights::from_settings(&settings);
+    let weights =
+        RouterWeights::from_settings(&settings).with_limits(state.fairshare.model_limits());
 
     // Same candidate assembly, same tier derivation, as the data plane's
     // registry refresh — including health and maintenance state.

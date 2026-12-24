@@ -42,6 +42,24 @@ describe("sentences", () => {
   });
 });
 
+describe("settings", () => {
+  // Every settings action the gateway audits (`grep -rn '"settings",' obleth/crates/obleth-admin/src`).
+  const PAGES: Record<string, string> = {
+    set_alert_settings: "/settings?tab=alerts",
+    set_auto_router_settings: "/settings?tab=routing",
+    set_boon_settings: "/settings?tab=boons",
+    set_charo_settings: "/settings?tab=assistant",
+    set_energy_settings: "/settings?tab=energy",
+    set_inventory_settings: "/settings?tab=inventory",
+    set_named_networks: "/settings?tab=networks",
+    set_usage_retention: "/settings?tab=data",
+  };
+
+  it.each(Object.entries(PAGES))("links %s to its section", (action, href) => {
+    expect(thingHref(ev({ entity_type: "settings", entity_id: "x", action }), {}, liveSets({}))).toBe(href);
+  });
+});
+
 describe("bursts", () => {
   it("folds the same change by the same person within a minute", () => {
     const burst = ["a", "b", "c", "d"].map((m, i) => ev({ entity_id: m, ts: `2026-09-25T16:06:${String(50 - i * 10).padStart(2, "0")}Z` }));

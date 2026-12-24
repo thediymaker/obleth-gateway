@@ -549,3 +549,42 @@ async fn a_gateway_with_nothing_in_a_pool_still_follows_its_cluster_count() {
     })
     .await;
 }
+
+/// The load a gateway publishes for a model it does not use itself is the
+/// cluster's only while slots are shared. When the backend goes away it
+/// returns to the gateway's own (nothing), or a full model would look full
+/// here for the whole outage; once slots are shared again it is read anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_shared_mode_forgets_what_the_others_held() {
+    let cluster = InMemoryCluster::new();
+    let gws = gateways(&cluster, 2, 4096, config());
+    for fs in &gws {
+        wait_for_mode(fs, SlotMode::Shared).await;
+    }
+    drop(admit_now(&gws[0], req(4)).await);
+    let mut permits = Vec::new();
+    for _ in 0..4 {
+        permits.push(admit_now(&gws[1], req(4)).await);
+    }
+    wait_until("the first gateway sees the model full", || {
+        gws[0].model_load().get(MODEL) == Some(&4)
+    })
+    .await;
+
+    cluster.set_failing(true);
+    // A request for another model finds the backend gone.
+    let other = AdmitRequest::new(Uuid::new_v4(), "other", 1).model_cap(4);
+    let _held = admit_now(&gws[0], other).await;
+    wait_for_mode(&gws[0], SlotMode::Fallback).await;
+    wait_until("the full model is forgotten", || {
+        !gws[0].model_load().contains_key(MODEL)
+    })
+    .await;
+
+    cluster.set_failing(false);
+    wait_for_mode(&gws[0], SlotMode::Shared).await;
+    wait_until("the first gateway sees the model full again", || {
+        gws[0].model_load().get(MODEL) == Some(&4)
+    })
+    .await;
+}

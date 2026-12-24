@@ -348,20 +348,63 @@ fn bind_owner<'q>(
 /// Rows per insert when copying a batch's lines into `batch_items`.
 const ITEM_CHUNK: usize = 1000;
 
-/// Claims a batch's next pending items in line order. `batch_items_pending_line_idx`
-/// returns them in that order, so it reads only the rows it takes.
-const CLAIM_ITEMS_SQL: &str = "update batch_items i
+/// Claims the next pending items of a set of batches: the first of each batch
+/// in the order given, then the second of each, and so on, each batch's in
+/// line order. `batch_items_pending_line_idx` returns a batch's items in that
+/// order, so only the rows considered are read. They are considered without a
+/// lock, more of them than are wanted ([`CLAIM_SPARE`]), so that items another
+/// runner is taking at the same moment are passed over and not waited on; the
+/// lock then checks that each is still pending.
+const CLAIM_ITEMS_SQL: &str = "with next as (
+         select b.id as batch_id, b.place, due.line, due.nth
+         from unnest($1::text[]) with ordinality as b(id, place)
+         cross join lateral (
+             select d.line, row_number() over (order by d.line) as nth
+             from (select line from batch_items
+                   where batch_id = b.id and status = 'pending' and next_attempt_at <= now()
+                   order by line
+                   limit $5) d) due
+         order by due.nth, b.place
+         limit $5),
+     taken as (
+         select i.batch_id, i.line
+         from next n
+         join batch_items i on i.batch_id = n.batch_id and i.line = n.line
+         where i.status = 'pending' and i.next_attempt_at <= now()
+         order by n.nth, n.place
+         limit $3
+         for update of i skip locked)
+     update batch_items i
      set status = 'running', lease_owner = $2,
          lease_until = now() + make_interval(secs => $4),
          attempts = i.attempts + 1
-     where (i.batch_id, i.line) in (
-         select batch_id, line from batch_items
-         where batch_id = $1 and status = 'pending' and next_attempt_at <= now()
-         order by line
-         limit $3
-         for update skip locked)
+     from taken t
+     where i.batch_id = t.batch_id and i.line = t.line
      returning i.batch_id, i.line, i.custom_id, i.input_offset, i.input_length,
                i.attempts";
+
+/// How many items a claim considers for each one it is asked for.
+const CLAIM_SPARE: i64 = 4;
+
+/// Batches of one owner (a key and a model) the runner works on at a time,
+/// those with the earliest deadlines; the owner's later ones wait their turn.
+/// It keeps the runner's list and its claims the same size however many
+/// batches a key creates.
+const RUNNABLE_PER_OWNER: i64 = 1000;
+
+/// What the runner needs to know of a batch. Not the whole record: every
+/// replica reads all of these once a second, and a record carries what the
+/// caller stored with it (`metadata`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunnableBatch {
+    pub id: String,
+    pub key_id: Uuid,
+    pub model: String,
+    pub endpoint: String,
+    pub input_file_id: String,
+    pub deadline_at: DateTime<Utc>,
+}
+
 impl Store {
     // ---- files ------------------------------------------------------------
 
@@ -913,16 +956,34 @@ impl Store {
     // ---- runner -----------------------------------------------------------
 
     /// Batches with work the runner may start: `in_progress`, before their
-    /// deadline, earliest deadline first.
-    pub async fn runnable_batches(&self) -> Result<Vec<BatchRecord>> {
-        let rows = sqlx::query(&format!(
-            "select {BATCH_COLUMNS} from batches
-             where status = 'in_progress' and deadline_at > now()
-             order by deadline_at, created_at"
-        ))
+    /// deadline, earliest deadline first, at most [`RUNNABLE_PER_OWNER`] per
+    /// key and model.
+    pub async fn runnable_batches(&self) -> Result<Vec<RunnableBatch>> {
+        let rows = sqlx::query(
+            "select id, key_id, model, endpoint, input_file_id, deadline_at
+             from (select id, key_id, model, endpoint, input_file_id, deadline_at, created_at,
+                          row_number() over (partition by key_id, model
+                                             order by deadline_at, created_at) as nth
+                   from batches
+                   where status = 'in_progress' and deadline_at > now()) b
+             where nth <= $1
+             order by deadline_at, created_at",
+        )
+        .bind(RUNNABLE_PER_OWNER)
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(row_to_batch).collect()
+        rows.iter()
+            .map(|r| {
+                Ok(RunnableBatch {
+                    id: r.try_get("id")?,
+                    key_id: r.try_get("key_id")?,
+                    model: r.try_get("model")?,
+                    endpoint: r.try_get("endpoint")?,
+                    input_file_id: r.try_get("input_file_id")?,
+                    deadline_at: r.try_get("deadline_at")?,
+                })
+            })
+            .collect()
     }
 
     /// Items of runnable batches that could start now and no runner has
@@ -944,21 +1005,23 @@ impl Store {
             .collect()
     }
 
-    /// Claim up to `limit` pending items of a batch for `instance`, leased
-    /// for `lease_secs`. Items another runner holds are skipped, never
-    /// waited on.
+    /// Claim up to `limit` pending items of `batch_ids` for `instance`,
+    /// leased for `lease_secs`: one of each batch in the order given, then a
+    /// second of each. Items another runner holds are skipped, never waited
+    /// on. Returned by batch and line.
     pub async fn claim_batch_items(
         &self,
-        batch_id: &str,
+        batch_ids: &[&str],
         instance: &str,
         limit: i64,
         lease_secs: i64,
     ) -> Result<Vec<ClaimedItem>> {
         let rows = sqlx::query(CLAIM_ITEMS_SQL)
-            .bind(batch_id)
+            .bind(batch_ids)
             .bind(instance)
             .bind(limit.max(0))
             .bind(lease_secs as f64)
+            .bind(limit.max(0) * CLAIM_SPARE)
             .fetch_all(&self.pool)
             .await?;
         let mut items = rows
@@ -974,7 +1037,7 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        items.sort_by_key(|i| i.line);
+        items.sort_by(|a, b| (&a.batch_id, a.line).cmp(&(&b.batch_id, b.line)));
         Ok(items)
     }
 
@@ -1554,18 +1617,19 @@ mod tests {
             .await
             .unwrap();
         let plan: Vec<String> = sqlx::query_scalar(&format!("explain {CLAIM_ITEMS_SQL}"))
-            .bind(&batch.id)
+            .bind([&batch.id])
             .bind("gw-a")
             .bind(64_i64)
             .bind(60.0_f64)
+            .bind(64 * CLAIM_SPARE)
             .fetch_all(&store.pool)
             .await
             .unwrap();
         let plan = plan.join("\n");
         assert!(plan.contains("batch_items_pending_line_idx"), "{plan}");
-        assert!(!plan.contains("Sort"), "{plan}");
+        assert!(!plan.contains("Seq Scan on batch_items"), "{plan}");
         let claimed = store
-            .claim_batch_items(&batch.id, "gw-a", 64, 60)
+            .claim_batch_items(&[&batch.id], "gw-a", 64, 60)
             .await
             .unwrap();
         assert_eq!(claimed.first().map(|i| i.line), Some(0));
@@ -1587,7 +1651,7 @@ mod tests {
         let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
         let batch = make_batch(&store, owner, 1, Utc::now() + chrono::Duration::hours(1)).await;
         let item = store
-            .claim_batch_items(&batch.id, "gw-a", 1, 60)
+            .claim_batch_items(&[&batch.id], "gw-a", 1, 60)
             .await
             .unwrap();
         assert!(store
@@ -1666,7 +1730,10 @@ mod tests {
         assert_eq!((counts.get(&done), counts.get(&late)), (None, None));
 
         // A claimed item is the runner's: counted by fairshare or the engine.
-        let claimed = store.claim_batch_items(&a.id, "gw-a", 2, 60).await.unwrap();
+        let claimed = store
+            .claim_batch_items(&[&a.id], "gw-a", 2, 60)
+            .await
+            .unwrap();
         assert_eq!(ready(store.clone()).await.get(&busy), Some(&6));
         // An item waiting out a retry delay cannot start yet.
         assert!(store
@@ -1710,7 +1777,7 @@ mod tests {
         assert!(store.running_batch_items(&[]).await.unwrap().is_empty());
 
         let claimed = store
-            .claim_batch_items(&busy.id, "gw-a", 3, 60)
+            .claim_batch_items(&[&busy.id], "gw-a", 3, 60)
             .await
             .unwrap();
         assert_eq!(claimed.len(), 3);
@@ -1765,11 +1832,11 @@ mod tests {
         );
 
         let a = store
-            .claim_batch_items(&batch.id, "gw-a", 3, 60)
+            .claim_batch_items(&[&batch.id], "gw-a", 3, 60)
             .await
             .unwrap();
         let b = store
-            .claim_batch_items(&batch.id, "gw-b", 3, 60)
+            .claim_batch_items(&[&batch.id], "gw-b", 3, 60)
             .await
             .unwrap();
         assert_eq!(a.iter().map(|i| i.line).collect::<Vec<_>>(), vec![0, 1, 2]);
@@ -1807,7 +1874,7 @@ mod tests {
             .await
             .unwrap());
         let again = store
-            .claim_batch_items(&batch.id, "gw-a", 10, 60)
+            .claim_batch_items(&[&batch.id], "gw-a", 10, 60)
             .await
             .unwrap();
         assert_eq!(again.len(), 1);
@@ -1955,7 +2022,7 @@ mod tests {
             .is_empty());
 
         let items = store
-            .claim_batch_items(&batch.id, "gw-a", 1, 60)
+            .claim_batch_items(&[&batch.id], "gw-a", 1, 60)
             .await
             .unwrap();
         store
@@ -2014,7 +2081,7 @@ mod tests {
 
         // Over: its input is due at once, and taken by one claimer only.
         let line = store
-            .claim_batch_items(&batch.id, "gw", 1, 60)
+            .claim_batch_items(&[&batch.id], "gw", 1, 60)
             .await
             .unwrap()[0]
             .line;
@@ -2120,7 +2187,7 @@ mod tests {
         let batch = make_batch(&store, owner, 2, Utc::now() + chrono::Duration::hours(1)).await;
         // Leased for no time at all: lapsed at once.
         let claimed = store
-            .claim_batch_items(&batch.id, "dead", 2, 0)
+            .claim_batch_items(&[&batch.id], "dead", 2, 0)
             .await
             .unwrap();
         assert_eq!(claimed.len(), 2);
@@ -2131,7 +2198,7 @@ mod tests {
         // Both go back, however often their runners died, on their first try
         // again.
         let again = store
-            .claim_batch_items(&batch.id, "alive", 5, 60)
+            .claim_batch_items(&[&batch.id], "alive", 5, 60)
             .await
             .unwrap();
         assert_eq!(again.iter().map(|i| i.line).collect::<Vec<_>>(), vec![0, 1]);
@@ -2151,7 +2218,7 @@ mod tests {
         let other = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
         let batch = make_batch(&store, owner, 3, Utc::now() + chrono::Duration::hours(1)).await;
         let items = store
-            .claim_batch_items(&batch.id, "gw", 3, 60)
+            .claim_batch_items(&[&batch.id], "gw", 3, 60)
             .await
             .unwrap();
         store
@@ -2192,7 +2259,7 @@ mod tests {
         assert_eq!((b.completed, b.failed), (1, 0));
         // They run again, on their first try; the answered one stays.
         let again = store
-            .claim_batch_items(&batch.id, "gw", 5, 60)
+            .claim_batch_items(&[&batch.id], "gw", 5, 60)
             .await
             .unwrap();
         assert_eq!(again.len(), 2);
@@ -2240,7 +2307,7 @@ mod tests {
         let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
         let batch = make_batch(&store, owner, 2, Utc::now() + chrono::Duration::hours(1)).await;
         let running = store
-            .claim_batch_items(&batch.id, "gw", 1, 60)
+            .claim_batch_items(&[&batch.id], "gw", 1, 60)
             .await
             .unwrap();
         store.cancel_batch(&batch.id, owner).await.unwrap().unwrap();
@@ -2267,13 +2334,13 @@ mod tests {
         // Cancel: pending items are cancelled, the running one finishes.
         let batch = make_batch(&store, owner, 3, Utc::now() + chrono::Duration::hours(1)).await;
         let running = store
-            .claim_batch_items(&batch.id, "gw", 1, 60)
+            .claim_batch_items(&[&batch.id], "gw", 1, 60)
             .await
             .unwrap();
         let b = store.cancel_batch(&batch.id, owner).await.unwrap().unwrap();
         assert_eq!(b.status, "cancelling");
         assert!(store
-            .claim_batch_items(&batch.id, "gw", 5, 60)
+            .claim_batch_items(&[&batch.id], "gw", 5, 60)
             .await
             .unwrap()
             .is_empty());
@@ -2331,5 +2398,89 @@ mod tests {
             .unwrap();
         assert!(errs.iter().all(|r| r.status == "expired"));
         assert!(errs[0].error.as_deref().unwrap().contains("batch_expired"));
+    }
+
+    /// One claim over an owner's batches takes the first item of each in the
+    /// order given, then the second of each; what a batch has not got goes to
+    /// the others, and an item waiting out a delay is passed over.
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_claim_is_spread_over_an_owners_batches() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let later = Utc::now() + chrono::Duration::hours(1);
+        let a = make_batch(&store, owner, 50, later).await;
+        let b = make_batch(&store, owner, 2, later).await;
+        let c = make_batch(&store, owner, 50, later).await;
+        let taken = |items: &[ClaimedItem], id: &str| -> Vec<i32> {
+            items
+                .iter()
+                .filter(|i| i.batch_id == id)
+                .map(|i| i.line)
+                .collect()
+        };
+        let ids = [a.id.as_str(), b.id.as_str(), c.id.as_str()];
+        let got = store.claim_batch_items(&ids, "gw", 8, 60).await.unwrap();
+        assert_eq!(got.len(), 8);
+        assert_eq!(taken(&got, &a.id), [0, 1, 2]);
+        assert_eq!(taken(&got, &b.id), [0, 1]);
+        assert_eq!(taken(&got, &c.id), [0, 1, 2]);
+        // The first in the order given gets the odd one.
+        let turned = [c.id.as_str(), a.id.as_str(), b.id.as_str()];
+        let got = store.claim_batch_items(&turned, "gw", 1, 60).await.unwrap();
+        assert_eq!((got[0].batch_id.as_str(), got[0].line), (c.id.as_str(), 3));
+        // An item waiting out a delay is not due.
+        store
+            .retry_batch_item(&a.id, 0, "gw", 600.0, "{}", false)
+            .await
+            .unwrap();
+        let got = store
+            .claim_batch_items(&[&a.id], "gw", 2, 60)
+            .await
+            .unwrap();
+        assert_eq!(taken(&got, &a.id), [3, 4]);
+        assert!(store
+            .claim_batch_items(&[], "gw", 8, 60)
+            .await
+            .unwrap()
+            .is_empty());
+        for id in ids {
+            store.cancel_batch(id, owner).await.unwrap();
+        }
+    }
+
+    /// Two runners claiming at the same moment never take the same item, and
+    /// neither comes away empty while there is work for both.
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_runners_never_claim_the_same_item() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let later = Utc::now() + chrono::Duration::hours(1);
+        let a = make_batch(&store, owner, 100, later).await;
+        let b = make_batch(&store, owner, 100, later).await;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..10 {
+            let ids = [a.id.as_str(), b.id.as_str()];
+            let (x, y) = tokio::join!(
+                store.claim_batch_items(&ids, "gw-a", 8, 60),
+                store.claim_batch_items(&ids, "gw-b", 8, 60),
+            );
+            let (x, y) = (x.unwrap(), y.unwrap());
+            assert!(!x.is_empty() && !y.is_empty());
+            for i in x.into_iter().chain(y) {
+                assert!(seen.insert((i.batch_id.clone(), i.line)), "{i:?} twice");
+                assert_eq!(i.attempts, 1);
+            }
+        }
+        for id in [&a.id, &b.id] {
+            store.cancel_batch(id, owner).await.unwrap();
+        }
     }
 }

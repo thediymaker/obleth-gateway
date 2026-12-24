@@ -324,6 +324,9 @@ pub(super) fn anthropic_error(
         .unwrap_or_else(|_| error_json(StatusCode::INTERNAL_SERVER_ERROR, "response build failed"))
 }
 
+/// How far into a message a length refusal is looked for.
+const LENGTH_REFUSAL_CHARS: usize = 400;
+
 /// Whether an upstream's 400 message is a context-length rejection in its
 /// own words: a request refused this way by an upstream that holds less is
 /// tried on one that holds more (see `upstream_load`), and this surface words
@@ -337,8 +340,17 @@ pub(super) fn anthropic_error(
 /// context-compaction — keyed on `prompt is too long` — never fires on the
 /// unmodified message. Matched case-insensitively against a short, specific
 /// list rather than any 400: this must not relabel an unrelated bad request.
+/// A length refusal says so in its first words. Some servers' validation
+/// errors go on to quote the request, whose text may hold any of these
+/// phrases, so only the start is read, up to where a quoted input begins.
 pub(crate) fn looks_like_context_length_error(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
+    let start: String = message.chars().take(LENGTH_REFUSAL_CHARS).collect();
+    let mut lower = start.to_ascii_lowercase();
+    for quoted in ["input_value=", "'input':", "\"input\":", "\\\"input\\\":"] {
+        if let Some(at) = lower.find(quoted) {
+            lower.truncate(at);
+        }
+    }
     [
         "context length",
         "maximum context",
@@ -1237,6 +1249,14 @@ mod tests {
         ));
         assert!(!looks_like_context_length_error("`model` is required"));
         assert!(!looks_like_context_length_error("rate limit exceeded"));
+        // The caller's own words, quoted in a validation error.
+        assert!(!looks_like_context_length_error(
+            "1 validation error: {'type': 'missing', 'loc': ('body', 'tools', 0), 'input': {'text': 'why too many tokens?'}}"
+        ));
+        assert!(!looks_like_context_length_error(&format!(
+            "tools.0.function.name is required; got {} maximum context",
+            "x".repeat(400)
+        )));
     }
 
     #[tokio::test]

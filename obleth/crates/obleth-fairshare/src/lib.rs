@@ -101,6 +101,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use obleth_config::routing::ModelLimits;
 use obleth_config::{Admission, FairshareAlgorithm, SessionAffinityConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
@@ -507,6 +508,7 @@ pub struct FairShare {
     stats: Arc<Stats>,
     model_load: Arc<RwLock<HashMap<String, usize>>>,
     model_wait: Arc<RwLock<HashMap<String, Duration>>>,
+    limits: Arc<RwLock<ModelLimits>>,
     shared: Arc<OnceLock<Arc<dyn SharedSlots>>>,
 }
 
@@ -536,6 +538,11 @@ impl FairShare {
         stats.replicas.store(1, Ordering::Relaxed);
         let model_load = Arc::new(RwLock::new(HashMap::new()));
         let model_wait = Arc::new(RwLock::new(HashMap::new()));
+        let limits = Arc::new(RwLock::new(ModelLimits {
+            default_cap: default_model_max_in_flight.max(1),
+            divisor: 1,
+            ..Default::default()
+        }));
         let scheduler = Scheduler {
             algorithm,
             capacity,
@@ -559,6 +566,7 @@ impl FairShare {
             stats: stats.clone(),
             model_load: model_load.clone(),
             model_wait: model_wait.clone(),
+            limits: limits.clone(),
         };
         tokio::spawn(scheduler.run(rx));
         FairShare {
@@ -566,6 +574,7 @@ impl FairShare {
             stats,
             model_load,
             model_wait,
+            limits,
             shared: Arc::new(OnceLock::new()),
         }
     }
@@ -582,6 +591,12 @@ impl FairShare {
             .read()
             .map(|m| m.clone())
             .unwrap_or_default()
+    }
+
+    /// The limits a model's [`FairShare::model_load`] is held to: what the
+    /// scheduler admits by now, split the way it splits them. Cheap.
+    pub fn model_limits(&self) -> ModelLimits {
+        self.limits.read().map(|l| l.clone()).unwrap_or_default()
     }
 
     /// How long a request arriving now is expected to wait for `model`, when

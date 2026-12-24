@@ -48,6 +48,7 @@ cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
 cached_script!(crash_strike_script, scripts::CRASH_STRIKE);
 cached_script!(lease_script, scripts::LEASE);
+cached_script!(lease_release_script, scripts::LEASE_RELEASE);
 cached_script!(resolved_write_script, scripts::RESOLVED_WRITE);
 cached_script!(resolved_delete_script, scripts::RESOLVED_DELETE);
 cached_script!(resolved_refresh_script, scripts::RESOLVED_REFRESH);
@@ -127,6 +128,8 @@ const PROVISIONER_VERSION_KEY: &str = "obleth:provisioner:version";
 /// a provisioner can poll green for days while every tick fails against
 /// slurmrestd and holds all replica state frozen.
 const PROVISIONER_TICK_KEY: &str = "obleth:provisioner:tick";
+/// The cluster inventory one replica read, for the others.
+const INVENTORY_READING_KEY: &str = "obleth:inventory:reading";
 /// Lease of the periodic resolver refresh: the one gateway that holds it
 /// refreshes the shared caches for all (see [`RedisStore::hold_lease`]).
 pub const REWARM_LEASE_KEY: &str = "obleth:rewarm_lease";
@@ -280,6 +283,19 @@ impl RedisStore {
         let mut conn = self.conn.clone();
         let v: Option<String> = conn.get(PROVISIONER_TICK_KEY).await?;
         Ok(v)
+    }
+
+    /// Publish a cluster inventory reading for the other replicas.
+    pub async fn set_inventory_reading(&self, json: &str, ttl_secs: u64) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let _: () = conn.set_ex(INVENTORY_READING_KEY, json, ttl_secs).await?;
+        Ok(())
+    }
+
+    /// The last cluster inventory reading any replica published, if fresh.
+    pub async fn get_inventory_reading(&self) -> Result<Option<String>> {
+        let mut conn = self.conn.clone();
+        Ok(conn.get(INVENTORY_READING_KEY).await?)
     }
 
     /// Refresh this replica's heartbeat for `ttl`, reclaim the shared slots
@@ -628,6 +644,18 @@ impl RedisStore {
             .invoke_async(&mut conn)
             .await?;
         Ok(held == 1)
+    }
+
+    /// Give up the lease at `key` if `holder` has it, so another can take it
+    /// now rather than when it runs out. False when `holder` had none.
+    pub async fn release_lease(&self, key: &str, holder: &str) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let released: i64 = lease_release_script()
+            .key(key)
+            .arg(holder)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(released == 1)
     }
 
     fn crash_key(model: &str, fingerprint: &str) -> String {

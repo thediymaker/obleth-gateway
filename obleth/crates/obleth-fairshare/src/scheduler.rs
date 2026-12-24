@@ -162,6 +162,8 @@ pub(crate) struct Scheduler {
     /// Per model with requests waiting, how long one arriving now is expected
     /// to wait for a place ([`expected_wait`]).
     pub(crate) model_wait: Arc<RwLock<HashMap<String, Duration>>>,
+    /// The limits as published for the `auto` router.
+    pub(crate) limits: Arc<RwLock<ModelLimits>>,
 }
 
 /// How long a request arriving at a full pool is expected to wait. Requests
@@ -313,6 +315,7 @@ impl Scheduler {
             for pool in self.pools.values_mut() {
                 pool.set_divisor(divisor);
             }
+            self.publish_limits();
         }
         if mode != self.mode {
             if self.mode == SlotMode::Shared {
@@ -341,6 +344,20 @@ impl Scheduler {
             // of the loop turn, so a caller admitted under the new mode never
             // reads the old one.
             self.stats.mode.store(mode.to_u8(), Ordering::Relaxed);
+            // Load and wait are read from the cluster's counts in one mode and
+            // from this replica's in the others. A pool nothing passes through
+            // would otherwise keep the figures of the mode just left.
+            let keys: Vec<PoolKey> = self.pools.keys().cloned().collect();
+            for key in &keys {
+                self.publish_model_load(key);
+            }
+        }
+    }
+
+    fn publish_limits(&self) {
+        if let Ok(mut shared) = self.limits.write() {
+            shared.overrides = Arc::new(self.model_caps.clone());
+            shared.divisor = self.divisor;
         }
     }
 
@@ -525,6 +542,7 @@ impl Scheduler {
                     }
                 }
                 self.model_caps = caps;
+                self.publish_limits();
                 // Same as a replica-count change: growth dispatches waiters,
                 // a shrink leaves every held permit alone.
                 self.dispatch_all();
@@ -838,7 +856,7 @@ impl Scheduler {
         let pools: Vec<PoolKey> = self
             .pools
             .iter()
-            .filter(|(_, p)| p.cluster_in_flight.is_some() && p.quiet())
+            .filter(|(_, p)| p.quiet())
             .map(|(key, _)| key.clone())
             .collect();
         let Some(s) = self.shared.as_mut() else {
@@ -871,7 +889,7 @@ impl Scheduler {
             let Some(pool) = self.pools.get_mut(&key).filter(|p| p.quiet()) else {
                 continue;
             };
-            if pool.cluster_in_flight.is_some_and(|seen| seen != count) {
+            if pool.cluster_in_flight != Some(count) {
                 pool.cluster_in_flight = Some(count);
                 self.publish_model_load(&key);
             }

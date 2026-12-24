@@ -203,6 +203,23 @@ account.
 {{- if and $cd.enabled $cd.namespaces -}}true{{- end -}}
 {{- end -}}
 
+{{- /*
+The gateway pod's securityContext: podSecurityContext, plus, when a volume of
+the operator's holds the telemetry WAL, the image's group as fsGroup. Most
+block storage mounts a new filesystem as root:root 0755, on which the gateway
+could spill nothing. A podSecurityContext.fsGroup of the operator's own wins;
+false leaves it out (OpenShift assigns one itself).
+*/}}
+{{- define "obleth.gatewayPodSecurityContext" -}}
+{{- $ctx := deepCopy (.Values.podSecurityContext | default dict) -}}
+{{- if and .Values.obleth.walVolume (not (hasKey $ctx "fsGroup")) -}}
+{{- $ctx = merge $ctx (dict "fsGroup" 10001 "fsGroupChangePolicy" "OnRootMismatch") -}}
+{{- else if eq (toString $ctx.fsGroup) "false" -}}
+{{- $ctx = omit $ctx "fsGroup" "fsGroupChangePolicy" -}}
+{{- end -}}
+{{- toYaml $ctx -}}
+{{- end -}}
+
 {{/*
 Whether the cluster inventory may read nodes and pods cluster-wide.
 */}}

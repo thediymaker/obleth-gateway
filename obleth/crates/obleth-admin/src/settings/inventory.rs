@@ -43,7 +43,7 @@ pub(crate) async fn put_inventory_settings(
     let settings = trimmed(body);
     settings.validate().map_err(AdminError::BadRequest)?;
     state.store.put_inventory_settings(&settings).await?;
-    state.inventory.forget().await;
+    state.inventory.forget();
     state
         .audit(
             &headers,

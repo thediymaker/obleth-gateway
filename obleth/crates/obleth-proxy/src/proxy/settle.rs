@@ -229,12 +229,15 @@ pub(super) struct DrainedSettlement {
 /// (502), or the upstream reported an error inside its own 200. A failed
 /// response is billed like a broken-off stream, never with the admission
 /// estimate (which is `max_tokens` when the client set it), and is never
-/// cached. A clean one settles with its reported usage, or the estimate
-/// when the upstream reported none.
+/// cached. A clean one settles with its reported usage. When the upstream
+/// reported none whole, each count it did state (`stated`) stands, the output
+/// is otherwise counted from the text streamed, never above the estimate, and
+/// the estimate stands in where nothing could be counted.
 pub(super) fn drained_settlement(
     status_code: u16,
     failure: Option<u16>,
     usage: Option<UpstreamUsage>,
+    stated: StatedCounts,
     streamed_chars: usize,
     est: CostEstimate,
 ) -> DrainedSettlement {
@@ -250,14 +253,27 @@ pub(super) fn drained_settlement(
         }
         None => DrainedSettlement {
             status: status_code,
-            tokens: usage.unwrap_or(UpstreamUsage::uncached(
-                est.input_tokens,
-                est.estimated_output_tokens,
-            )),
+            tokens: usage.unwrap_or_else(|| {
+                let (input, cached) = stated.input.unwrap_or((est.input_tokens, 0));
+                let output = stated.output.unwrap_or_else(|| match streamed_chars {
+                    0 => est.estimated_output_tokens,
+                    chars => obleth_tokenizer::output_tokens_from_chars(chars)
+                        .min(est.estimated_output_tokens),
+                });
+                UpstreamUsage::new(input, output, cached)
+            }),
             billed: true,
             cacheable: status_code == 200,
         },
     }
+}
+
+/// The usage counts a response stated apart from each other (see
+/// `stated_counts`): the prompt's, with its cached part, and the output's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct StatedCounts {
+    pub(super) input: Option<(u32, u32)>,
+    pub(super) output: Option<u32>,
 }
 
 /// Tokens and billing for a stream that failed: the upstream broke it off, or
@@ -474,19 +490,24 @@ impl StreamAccounting {
     /// Runtime shutdown remains best-effort, just like the asynchronous
     /// telemetry sink; a partial answer is never cached.
     fn on_cancel(&self, tokens: Option<UpstreamUsage>) -> impl FnOnce() + Send + 'static {
+        let reason = match &tokens {
+            None => "client disconnected before the request reached the model",
+            Some(tokens) if tokens.output == 0 => "client disconnected before the model answered",
+            Some(_) => "client disconnected while the answer was being sent",
+        };
+        self.on_cancel_saying(tokens, reason)
+    }
+
+    /// [`Self::on_cancel`] with the reason the request log gives.
+    fn on_cancel_saying(
+        &self,
+        tokens: Option<UpstreamUsage>,
+        reason: &'static str,
+    ) -> impl FnOnce() + Send + 'static {
         let mut accounting = self.clone();
         move || {
             let elapsed = accounting.request_start.elapsed().as_millis() as u32;
-            accounting.fail(
-                obleth_config::ErrorClass::ClientCancel,
-                match &tokens {
-                    None => "client disconnected before the request reached the model",
-                    Some(tokens) if tokens.output == 0 => {
-                        "client disconnected before the model answered"
-                    }
-                    Some(_) => "client disconnected while the answer was being sent",
-                },
-            );
+            accounting.fail(obleth_config::ErrorClass::ClientCancel, reason);
             let (tokens, billed) = match tokens {
                 Some(tokens) => (tokens, true),
                 None => (UpstreamUsage::default(), false),
@@ -505,6 +526,16 @@ impl StreamAccounting {
     /// free. A request the gateway itself fails or times out is still unbilled.
     pub(crate) fn arm_dispatched(&self, guard: &mut crate::completion::CompletionGuard) {
         guard.rearm(self.on_cancel(Some(UpstreamUsage::uncached(self.est.input_tokens, 0))));
+    }
+
+    /// While a request waits to be tried again after every upstream so far
+    /// refused it: a client that leaves now is billed nothing, as it would be
+    /// had it waited for the refusal.
+    pub(super) fn arm_refused(&self, guard: &mut crate::completion::CompletionGuard) {
+        guard.rearm(self.on_cancel_saying(
+            None,
+            "client disconnected while the request waited to be tried again",
+        ));
     }
 
     pub(super) fn arm_estimate(&self, guard: &mut crate::completion::CompletionGuard) {
@@ -1226,7 +1257,7 @@ mod tests {
         };
         // An error event after "Hello, world and more" (21 characters)
         // streamed, with no usage reported: the delivered text is billed.
-        let failed = drained_settlement(200, Some(500), None, 21, est);
+        let failed = drained_settlement(200, Some(500), None, StatedCounts::default(), 21, est);
         assert_eq!(
             failed,
             DrainedSettlement {
@@ -1237,7 +1268,7 @@ mod tests {
             }
         );
         // An error before any output: nothing generated, nothing billed.
-        let empty = drained_settlement(200, Some(400), None, 0, est);
+        let empty = drained_settlement(200, Some(400), None, StatedCounts::default(), 0, est);
         assert_eq!(
             empty,
             DrainedSettlement {
@@ -1250,7 +1281,14 @@ mod tests {
         // Usage the upstream did report (an aborted generation still sends
         // it) wins over the estimate from text.
         let reported = UpstreamUsage::new(12, 7, 4);
-        let aborted = drained_settlement(200, Some(502), Some(reported), 99, est);
+        let aborted = drained_settlement(
+            200,
+            Some(502),
+            Some(reported),
+            StatedCounts::default(),
+            99,
+            est,
+        );
         assert_eq!((aborted.status, aborted.tokens), (502, reported));
         assert!(aborted.billed && !aborted.cacheable);
         // The admission estimate (here `max_tokens`) is a ceiling, never the
@@ -1269,7 +1307,7 @@ mod tests {
         };
         let reported = UpstreamUsage::new(12, 7, 4);
         assert_eq!(
-            drained_settlement(200, None, Some(reported), 28, est),
+            drained_settlement(200, None, Some(reported), StatedCounts::default(), 28, est),
             DrainedSettlement {
                 status: 200,
                 tokens: reported,
@@ -1277,13 +1315,33 @@ mod tests {
                 cacheable: true,
             }
         );
-        // With no usage reported the estimate stands in, as before.
+        // With no usage reported the text streamed is counted, never above
+        // the estimate; with none counted the estimate stands in.
+        let unreported =
+            |stated, chars| drained_settlement(200, None, None, stated, chars, est).tokens;
+        let none = StatedCounts::default();
+        assert_eq!(unreported(none, 28), UpstreamUsage::uncached(30, 7));
+        assert_eq!(unreported(none, 0), UpstreamUsage::uncached(30, 8192));
         assert_eq!(
-            drained_settlement(200, None, None, 28, est).tokens,
+            unreported(none, 1_000_000),
             UpstreamUsage::uncached(30, 8192)
         );
+        // Each count the upstream did state is used.
+        let prompt = StatedCounts {
+            input: Some((12, 4)),
+            output: None,
+        };
+        assert_eq!(unreported(prompt, 28), UpstreamUsage::new(12, 7, 4));
+        let output = StatedCounts {
+            input: None,
+            output: Some(9),
+        };
+        assert_eq!(unreported(output, 28), UpstreamUsage::uncached(30, 9));
         // Only a 200 is ever cached.
-        assert!(!drained_settlement(206, None, Some(reported), 0, est).cacheable);
+        assert!(
+            !drained_settlement(206, None, Some(reported), StatedCounts::default(), 0, est)
+                .cacheable
+        );
     }
 
     /// Settlement samples the completion-length average for 200s only (see

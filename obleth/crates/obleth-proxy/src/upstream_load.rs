@@ -199,11 +199,27 @@ const REFUSAL_PEEK: usize = 16 * 1024;
 
 /// Whether an answer of `status` with `body` refuses the request for its
 /// length, so that an upstream holding more may still take it. Any other
-/// 400 (a bad parameter, say) would be refused there too.
+/// 400 (a bad parameter, say) would be refused there too. A 400 is judged by
+/// its error code and message, never by the rest of the body: a validation
+/// error can quote the request, and the request can say anything.
 pub fn refused_for_length(status: u16, body: &[u8]) -> bool {
     match status {
         413 => true,
-        400 => crate::proxy::looks_like_context_length_error(&String::from_utf8_lossy(body)),
+        400 => {
+            let json = serde_json::from_slice::<serde_json::Value>(body);
+            // JSON cut off at the peek: longer than any length refusal is.
+            if json.is_err() && body.trim_ascii_start().starts_with(b"{") {
+                return false;
+            }
+            let code = json.ok().is_some_and(|v| {
+                [v.pointer("/error/code"), v.get("code")]
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c.as_str() == Some("context_length_exceeded"))
+            });
+            code || obleth_config::upstream_message(body)
+                .is_some_and(|m| crate::proxy::looks_like_context_length_error(&m))
+        }
         _ => false,
     }
 }
@@ -415,12 +431,19 @@ mod tests {
             r#"{"error":{"message":"Too long","code":"context_length_exceeded"}}"#,
             r#"{"error":{"message":"The input (9000 tokens) is longer than the model's context length (4096 tokens)."}}"#,
             r#"{"error":{"message":"too many tokens: 9000 > 4096"}}"#,
+            r#"{"error":{"message":"the prompt exceeds the maximum context length"}}"#,
+            "This model's maximum context length is 4096 tokens.",
         ] {
             assert!(refused_for_length(400, message.as_bytes()), "{message}");
         }
         for message in [
             r#"{"error":{"message":"temperature must be at most 2","code":400}}"#,
             r#"{"error":{"message":"The model `x` does not exist."}}"#,
+            // The caller's words, quoted beside the message or in it.
+            r#"{"detail":[{"type":"missing","loc":["body","tools",0],"msg":"Field required","input":{"text":"too many tokens"}}]}"#,
+            r#"{"error":{"message":"[{'type': 'missing', 'msg': 'Field required', 'input': {'content': 'the maximum context length is'}}]","code":400}}"#,
+            r#"{"error":{"message":"bad tool","param":"context length"}}"#,
+            r#"{"error":{"message":"Field required","input":"cut off, too many tokens"#,
             "",
         ] {
             assert!(!refused_for_length(400, message.as_bytes()), "{message}");

@@ -4,6 +4,51 @@ The release workflow uses the matching `## vX.Y.Z` section below as the GitHub
 Release notes. Add a section here when cutting a release; if none exists, the
 workflow falls back to auto-generated notes.
 
+## Unreleased
+
+Fixes from a review of v2.17.0 and what followed it. Batches: their metadata is bounded, claims cost one statement however many batches wait, and a request that panics no longer holds its batch open. Auto judges a model's room by the limits the scheduler admits by. A busy copy of a model is not waited for while another is free. Usage spilled during a ClickHouse outage survives a volume the gateway could not write and two gateways on one volume. The cluster inventory reads large clusters in pages, in the background, once for all replicas.
+
+> **Upgrade notes.**
+>
+> - **Batch metadata has limits:** 16 keys, 64 characters per key, 512 per value, as OpenAI's API has, and `POST /v1/batches` takes a body of up to 256 KiB. More answers `400` or `413`. Batches already created keep theirs.
+> - **With `obleth.walVolume` set to a `persistentVolumeClaim`, a rollout now stops the old gateway before it starts the new one.** The gateway is down while the old pod drains, up to `shutdownGraceSecs` + 45 seconds with long streams running.
+> - **With `obleth.walVolume` set, the gateway pod gets `fsGroup: 10001`.** Set `podSecurityContext.fsGroup` to your own, or to `false` where the platform assigns one (OpenShift).
+> - **Telemetry spill moves to a directory per gateway process** under `<OBLETH_WAL_PATH>.segments/`. Spill of earlier releases is replayed; an earlier release does not find spill written by this one, so roll back only once `obleth_telemetry_spill_oldest_age_seconds` is 0.
+
+**Security**
+
+- **A key could exhaust the gateway's memory with batch metadata.** Metadata had no size limit, and every replica read all of it for every batch in progress once a second. It is now bounded, and the batch runner no longer reads it.
+- **The cluster inventory's permission is described as wide as it is.** `obleth.clusterInventory.clusterRead` lets whoever holds the gateway's token read every pod's spec in every namespace, including environment values written into it. The chart, its README and the settings page said only what the gateway keeps.
+- **An identity key signed in with never writes over an admin change** made while it was read, such as disabling or deleting the key.
+
+**Gateway**
+
+- **A key's many batches no longer slow the batch runner.** It claimed the requests of each batch in a statement of its own, over every batch in progress; one statement now claims for all of a key's batches of a model, spread evenly over them, and the 1,000 with the earliest deadlines are worked on at a time.
+- **A batch request that panics is tried again, with the try counted,** instead of keeping its batch in progress for good. An upstream's `Retry-After` too large to add to the clock no longer causes one.
+- **A batch is checked against the model its requests will run on:** retired models follow their redirect, or refuse the batch with their retirement message, before the key's allowed models are checked.
+- **Requests a batch makes to a model family, or to a retired name, count in the backlog of the model that serves them,** so an autoscaler that reads the gauge sees them, and the batch says when that model is full.
+- **Auto judges a model's room by the scheduler's own limits:** the default cap for a model that sets none, and each replica's share when slots are split. It used to take such a model to have room when it was full. The score of a model without a cap is unchanged.
+- **Load read from the cluster is dropped when a gateway stops sharing slots,** so a model that was full before a Redis outage does not look full to Auto throughout it.
+- **A copy of a model that asks for a wait of more than a second is not waited for while another copy is free.** The request goes there at once, and waits only when there is nowhere else to go. A request whose client leaves during such a wait is not billed.
+- **A stream that reports no whole usage is billed for the text it produced,** tool calls included and never more than the admission estimate, instead of always the estimate.
+- **Only the upstream's own message decides whether a refusal is about length.** A `400` that quoted a prompt containing such words was reported to the client as `context_length_exceeded`.
+- **The shared cache refresh recovers sooner.** A stopping gateway gives up its lease, a failed refresh is tried again after 30 seconds rather than the full period, one runs shortly after Redis comes back, and entries changed by a refresh that failed halfway are announced.
+
+**Telemetry**
+
+- **The gateway tests at start whether it can write its WAL,** logs an error when it cannot, and exports `obleth_telemetry_wal_writable`. On most block storage a `walVolume` was mounted unwritable, and usage spilled there was lost.
+- **Two gateways on one WAL volume no longer remove each other's spill.** Each writes to a directory of its own, and takes over another's once its process is gone.
+- **The daily rollup's reconcile no longer stalls with several replicas.** Replicas that waited for each other left claims that kept every one of them waiting after a failed first try.
+
+**Dashboard**
+
+- **The Overview says how many models have no hardware count** and may appear as other work in the whole-cluster panel.
+- **Work on a cordoned node still counts.** Draining a node that served a model made other people's work disappear from the panel.
+- **The cluster inventory reads large clusters in pages, about once a minute for all replicas,** and serves its last reading while the next is made, so a slow Kubernetes API no longer holds up the Overview and Fairshare pages. Pod requests count sidecars, overhead and pod-level resources, as the scheduler does.
+- **A deleted key or tenant goes by the last name its requests recorded** in the request log's filters and failure groups.
+- **Load older waits for a new filter's rows** rather than paging back through the last filter's.
+- **Audit entries for the cluster inventory and named networks link to their settings section.**
+
 ## v2.17.0
 
 Auto routing counts the requests waiting for a model: among full models the shortest queue wins, a higher route bias still favours a model once it queues, and a conversation whose model is full moves to one at its level or above that has room, never to a lower level. Each request's ledger row records the wait its model's queue expected (`wait_estimate_ms`). Retries wait as long as an upstream's `Retry-After` asks, within 60 seconds, and a model makes at most 10. The gateway serves without waiting for ClickHouse schema setup, replays its telemetry spill when it stops, and can keep the spill on a volume of your choice. One gateway at a time refreshes the shared Redis caches, and a refresh never undoes an admin change. A compressor without its model is alive but not ready. Nothing changes in Postgres; ClickHouse gets one column, added by the gateway at start, and its daily rollup is reconciled with the raw ledger once. Read [Upgrades](https://obleth.com/docs/operate/upgrades) before upgrading: a model's retries are capped, the compressor's readiness probe changed, and Compose moves the telemetry WAL to a volume.

@@ -2104,6 +2104,45 @@ mod pipeline {
         assert_eq!(gw.settled(), 1);
     }
 
+    /// A copy of the model that is idle answers at once; the wait a busy one
+    /// asked for is only for a model with nowhere else to go.
+    #[tokio::test]
+    async fn a_busy_upstream_is_not_waited_for_while_another_is_free() {
+        let Some(gw) = gateway().await else { return };
+        let (busy, own) = spawn_busy_upstream(usize::MAX, "30").await;
+        let (free, other) = spawn_busy_upstream(0, "30").await;
+        let mut model = route("busy-and-free", &own);
+        model.cache_enabled = false;
+        model.max_retries = 3;
+        model.retry_backoff_ms = 0;
+        model.endpoints = vec![obleth_config::ResolvedEndpoint {
+            id: "other".into(),
+            api_base: other,
+            api_key: None,
+            priority: 0,
+            weight: 1,
+            enabled: true,
+            healthy: true,
+            max_in_flight: None,
+            launched: true,
+            context_window: None,
+        }];
+        gw.register(model).await;
+        let (secret, _) = gw.tenant().await;
+
+        // Whichever is asked first, no request waits.
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            let (status, _, text) = gw.chat(&secret, &request("busy-and-free", false)).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(free.load(Ordering::SeqCst), 8);
+        assert!(busy.load(Ordering::SeqCst) <= 8);
+        assert_eq!(gw.requests_with_status("2xx"), 8);
+        assert_eq!(gw.settled(), 8);
+    }
+
     #[tokio::test]
     async fn a_retry_after_past_the_retry_window_is_not_waited_for() {
         let Some(gw) = gateway().await else { return };

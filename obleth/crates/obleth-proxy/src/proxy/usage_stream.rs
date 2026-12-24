@@ -13,7 +13,8 @@ pub(super) const TAIL_CAP: usize = 16 * 1024;
 /// Some upstreams mirror the same reasoning text under both
 /// `reasoning_content` and `reasoning` in one delta; counting both would
 /// double the estimate, so `reasoning` is only counted when the chunk has no
-/// `reasoning_content` text of its own.
+/// `reasoning_content` text of its own. A tool call's arguments are output
+/// like any other text.
 pub(super) fn delta_text_chars(chunk: &[u8]) -> usize {
     let content = field_text_chars(chunk, b"\"content\"");
     let reasoning_content = field_text_chars(chunk, b"\"reasoning_content\"");
@@ -23,7 +24,8 @@ pub(super) fn delta_text_chars(chunk: &[u8]) -> usize {
         field_text_chars(chunk, b"\"reasoning\"")
     };
     let text = field_text_chars(chunk, b"\"text\"");
-    content + reasoning_content + reasoning + text
+    let arguments = field_text_chars(chunk, b"\"arguments\"");
+    content + reasoning_content + reasoning + text + arguments
 }
 
 /// Characters in every string value that follows `key` in the chunk.
@@ -112,6 +114,24 @@ pub(super) fn extract_usage(tail: &str) -> Option<UpstreamUsage> {
         .max()?;
     let usage = serde_json::from_str(enclosing_json_object(tail, at)?).ok()?;
     reported_usage(&usage)
+}
+
+/// What a response tail states of its usage when no one object states it
+/// whole: some upstreams send the prompt's count in one event and the
+/// output's in the next. Each is the last count of its kind, when that one is
+/// a whole number.
+pub(super) fn stated_counts(tail: &str) -> StatedCounts {
+    let last = |key: &str| -> Option<(u32, serde_json::Value)> {
+        let at = tail.rfind(&format!("\"{key}\""))?;
+        let usage: serde_json::Value =
+            serde_json::from_str(enclosing_json_object(tail, at)?).ok()?;
+        let count = u32::try_from(usage.get(key)?.as_u64()?).ok()?;
+        Some((count, usage))
+    };
+    StatedCounts {
+        input: last("prompt_tokens").map(|(n, usage)| (n, cached_prompt_tokens(&usage) as u32)),
+        output: last("completion_tokens").map(|(n, _)| n),
+    }
 }
 
 /// The JSON object that byte offset `at` sits in: from the nearest `{` before
@@ -218,6 +238,11 @@ mod tests {
         let null = content_event("");
         assert_eq!(delta_text_chars(null.as_bytes()), 0);
         assert_eq!(delta_text_chars(br#"{"content": null}"#), 0);
+        let call = sse(serde_json::json!({
+            "choices": [{ "delta": { "tool_calls": [{ "index": 0,
+                "function": { "arguments": "{\"q\":1}" } }] } }],
+        }));
+        assert_eq!(delta_text_chars(call.as_bytes()), 7);
     }
 
     #[test]
@@ -301,28 +326,30 @@ mod tests {
     }
 
     /// Settlement for a clean stream whose tail is `tail`, with 28 characters
-    /// of text streamed: reported usage, or the admission estimate without it.
+    /// of text streamed: reported usage, or what can be told without it.
     fn settled_tokens(tail: &str) -> UpstreamUsage {
         let est = CostEstimate {
             input_tokens: 30,
             estimated_output_tokens: 8192,
             open_ended: false,
         };
-        drained_settlement(200, None, extract_usage(tail), 28, est).tokens
+        drained_settlement(200, None, extract_usage(tail), stated_counts(tail), 28, est).tokens
     }
 
-    const ESTIMATE: UpstreamUsage = UpstreamUsage::uncached(30, 8192);
+    /// The prompt's estimate and the 28 characters streamed.
+    const COUNTED: UpstreamUsage = UpstreamUsage::uncached(30, 7);
 
     #[test]
     fn a_null_output_count_is_not_read_from_the_next_number() {
         // `total_tokens` after a `null` output count is not the output.
         let tail = r#"data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":null,"total_tokens":25}}"#;
         assert_eq!(extract_usage(tail), None);
-        assert_eq!(settled_tokens(tail), ESTIMATE);
+        // The prompt's count stands; the output is counted from the text.
+        assert_eq!(settled_tokens(tail), UpstreamUsage::uncached(20, 7));
     }
 
     #[test]
-    fn counts_from_two_partial_usage_events_are_never_combined() {
+    fn a_clean_stream_with_its_usage_in_two_events_settles_with_both() {
         // One event reports the prompt, a later one the output: neither is a
         // whole usage object.
         let tail = concat!(
@@ -333,7 +360,7 @@ mod tests {
             "data: [DONE]\n\n",
         );
         assert_eq!(extract_usage(tail), None);
-        assert_eq!(settled_tokens(tail), ESTIMATE);
+        assert_eq!(settled_tokens(tail), UpstreamUsage::uncached(10, 7));
         // A prompt-only object whose total implies output is partial too.
         let total = r#"data: {"choices":[],"usage":{"prompt_tokens":10,"total_tokens":17}}"#;
         assert_eq!(extract_usage(total), None);
@@ -349,7 +376,7 @@ mod tests {
             r#"data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"prompt_tokens_details":{"cached_tok"#,
         );
         assert_eq!(extract_usage(tail), None);
-        assert_eq!(settled_tokens(tail), ESTIMATE);
+        assert_eq!(settled_tokens(tail), COUNTED);
         // Malformed counts are not usage either.
         for usage in [
             serde_json::json!({ "prompt_tokens": "10", "completion_tokens": 2 }),

@@ -59,15 +59,13 @@ use futures_util::{StreamExt, TryStreamExt};
 use obleth_config::{parse_window, BatchSettings, JobScope, ResolvedKey};
 use obleth_store::batches::{
     BatchFile, BatchOutput, BatchRecord, ClaimedItem, NewBatch, NewBatchFile, NewBatchItem,
-    OutputRow, PURPOSE_BATCH, PURPOSE_BATCH_ERROR, PURPOSE_BATCH_OUTPUT,
+    OutputRow, RunnableBatch, PURPOSE_BATCH, PURPOSE_BATCH_ERROR, PURPOSE_BATCH_OUTPUT,
 };
 use obleth_store::JobOwner;
 use uuid::Uuid;
 
 use crate::object_store::{ObjectError, ObjectStore};
-use crate::proxy::{
-    error_json, invalid_request, read_body, BackgroundShare, BodyTooLarge, PipelineInput,
-};
+use crate::proxy::{error_json, invalid_request, BackgroundShare, PipelineInput};
 use crate::state::AppState;
 
 /// Endpoints a batch may target. Each runs down the pipeline unchanged.
@@ -1081,17 +1079,28 @@ pub(crate) fn write_output_line(
 
 // ---- batches --------------------------------------------------------------
 
-/// The models with background requests waiting for a slot, on any replica:
-/// a batch for one of them that makes no progress is waiting for capacity.
+/// The names a batch may have been created with (a model's name, alias or
+/// variant, or a family) whose model has background requests waiting for a
+/// slot, on any replica: a batch with one of them that makes no progress is
+/// waiting for capacity.
 pub(crate) type FullModels = std::collections::HashSet<String>;
 
 async fn full_models(state: &AppState) -> FullModels {
-    state
+    let waiting = state
         .fairshare
         .background_waiting()
         .await
-        .map(|waiting| waiting.into_keys().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        return FullModels::new();
+    }
+    let families = state.families.all();
+    obleth_config::serving::full_names(
+        state.model_registry.load().iter().map(|c| c.model.as_ref()),
+        families.iter().map(|f| f.as_ref()),
+        Utc::now(),
+        |model| waiting.contains_key(model),
+    )
 }
 
 /// A batch in the OpenAI shape, with obleth's extension fields under
@@ -1430,13 +1439,65 @@ async fn read_request(
     Ok(out)
 }
 
+/// The most a `POST /v1/batches` body may hold. The requests are in the input
+/// file; the body is a few names and the metadata, which at its limits comes
+/// to well under this however it is escaped.
+const CREATE_BODY_MAX: usize = 256 * 1024;
+
+/// OpenAI's limits on a batch's metadata: keys, characters in a key, and
+/// characters in a value.
+const METADATA_KEYS: usize = 16;
+const METADATA_KEY_CHARS: usize = 64;
+const METADATA_VALUE_CHARS: usize = 512;
+
+/// A batch's metadata as the JSON text to store. A value need not be a
+/// string; one that is not counts by its JSON text.
+fn batch_metadata(metadata: Option<&serde_json::Value>) -> Result<Option<String>, String> {
+    let map = match metadata {
+        None | Some(serde_json::Value::Null) => return Ok(None),
+        Some(serde_json::Value::Object(map)) if map.len() <= METADATA_KEYS => map,
+        Some(_) => {
+            return Err(format!(
+                "`metadata` must be an object of at most {METADATA_KEYS} keys"
+            ))
+        }
+    };
+    for (key, value) in map {
+        if key.chars().count() > METADATA_KEY_CHARS {
+            return Err(format!(
+                "a `metadata` key may have at most {METADATA_KEY_CHARS} characters"
+            ));
+        }
+        let chars = match value {
+            serde_json::Value::String(s) => s.chars().count(),
+            other => other.to_string().chars().count(),
+        };
+        if chars > METADATA_VALUE_CHARS {
+            return Err(format!(
+                "the `metadata` value of {key:?} is over {METADATA_VALUE_CHARS} characters"
+            ));
+        }
+    }
+    Ok(Some(serde_json::Value::Object(map.clone()).to_string()))
+}
+
 async fn create(
     state: &AppState,
     batches: &Batches,
     resolved: &ResolvedKey,
     body: Body,
 ) -> Handled {
-    let bytes = read_body(body).await.map_err(BodyTooLarge::openai)?;
+    let bytes = axum::body::to_bytes(body, CREATE_BODY_MAX)
+        .await
+        .map_err(|_| {
+            error_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                &format!(
+                    "the request body is over the {} KiB a batch may be created with; its requests belong in the input file",
+                    CREATE_BODY_MAX / 1024
+                ),
+            )
+        })?;
     let req: serde_json::Value =
         serde_json::from_slice(&bytes).map_err(|_| invalid("the request body is not JSON"))?;
     let input_file_id = req
@@ -1467,11 +1528,7 @@ async fn create(
                 cfg.window_max.as_secs() / 3600
             ))
         })?;
-    let metadata = match req.get("metadata") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(m @ serde_json::Value::Object(map)) if map.len() <= 16 => Some(m.to_string()),
-        Some(_) => return Err(invalid("`metadata` must be an object of at most 16 keys")),
-    };
+    let metadata = batch_metadata(req.get("metadata")).map_err(|msg| invalid(&msg))?;
     if cfg.max_active_per_key > 0 {
         let active = batches
             .store
@@ -1530,13 +1587,24 @@ async fn create(
     }
     // The model must exist and be open to the caller now; each request is
     // checked again by the pipeline when it runs.
-    if !model_callable(state, resolved, &model_name).await {
-        return fail_batch(batches, &new, vec![serde_json::json!({
-            "code": "model_not_found",
-            "message": format!("model {model_name:?} does not exist or is not available to this key"),
-            "param": "body.model",
-            "line": 1,
-        })])
+    if let Err(refused) = model_callable(state, resolved, &model_name).await {
+        let (code, message) = match refused {
+            NotCallable::Unavailable => (
+                "model_not_found",
+                format!("model {model_name:?} does not exist or is not available to this key"),
+            ),
+            NotCallable::Retired(message) => (crate::lifecycle::RETIRED_CODE, message),
+        };
+        return fail_batch(
+            batches,
+            &new,
+            vec![serde_json::json!({
+                "code": code,
+                "message": message,
+                "param": "body.model",
+                "line": 1,
+            })],
+        )
         .await;
     }
     // Every line is valid: store the items a run at a time, in one
@@ -1550,28 +1618,72 @@ async fn create(
     Ok(json(batch_object(&b, &FullModels::new())))
 }
 
+/// Why no request from a key could name a model.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NotCallable {
+    /// Unknown, disabled, or not open to the key; which one is not said.
+    Unavailable,
+    /// Retired, with the sentence a single request is refused with.
+    Retired(String),
+}
+
 /// Whether a request from this key could name `model`, by the pipeline's own
-/// rule: an alias or a variant resolves like a request would, and a family is
-/// callable when the key may use any of its members, called as the family.
-/// Which member answers depends on each request's reasoning effort, so the
-/// pipeline checks that one when the request runs.
-pub(crate) async fn model_callable(state: &AppState, resolved: &ResolvedKey, model: &str) -> bool {
+/// rule: an alias or a variant resolves like a request would, a retired model
+/// is refused or stands aside for its replacement before the key's access is
+/// checked, and a family is callable when the key may use any of its members,
+/// called as the family. Which member answers depends on each request's
+/// reasoning effort, so the pipeline checks that one when the request runs.
+pub(crate) async fn model_callable(
+    state: &AppState,
+    resolved: &ResolvedKey,
+    model: &str,
+) -> Result<(), NotCallable> {
     if let Some(route) = crate::proxy::resolve_model(state, model).await {
-        let variant = crate::proxy::variant_called(&route, model);
-        return crate::proxy::model_permitted(resolved, &route, variant);
+        let variant = crate::proxy::variant_called(&route, model).map(str::to_string);
+        return route_callable(state, resolved, route, variant.as_deref()).await;
     }
     let Some(family) = state.families.get(model) else {
-        return false;
+        return Err(NotCallable::Unavailable);
     };
+    let mut refused = NotCallable::Unavailable;
     for level in obleth_config::ReasoningLevel::ALL {
         let (_, member) = family.member_for(Some(level));
         if let Some(route) = crate::proxy::resolve_model(state, member).await {
-            if crate::proxy::model_permitted(resolved, &route, Some(&family.name)) {
-                return true;
+            match route_callable(state, resolved, route, Some(&family.name)).await {
+                Ok(()) => return Ok(()),
+                Err(why) => refused = why,
             }
         }
     }
-    false
+    Err(refused)
+}
+
+/// [`model_callable`] for the route a name resolved to.
+async fn route_callable(
+    state: &AppState,
+    resolved: &ResolvedKey,
+    route: Arc<obleth_config::ResolvedModel>,
+    variant: Option<&str>,
+) -> Result<(), NotCallable> {
+    let (route, variant) = match crate::lifecycle::gate(state, &route, Utc::now()).await {
+        crate::lifecycle::Gate::Serve(_) => (route, variant),
+        crate::lifecycle::Gate::Redirect(next, _) => (next, None),
+        crate::lifecycle::Gate::Refuse(_, message) => {
+            // Said only to a key that could use the model.
+            return Err(
+                if crate::proxy::model_permitted(resolved, &route, variant) {
+                    NotCallable::Retired(message)
+                } else {
+                    NotCallable::Unavailable
+                },
+            );
+        }
+    };
+    if route.enabled && crate::proxy::model_permitted(resolved, &route, variant) {
+        Ok(())
+    } else {
+        Err(NotCallable::Unavailable)
+    }
 }
 
 /// Record a batch that failed validation and answer with it.
@@ -2026,17 +2138,21 @@ async fn clean_up(batches: &Batches) {
     }
 }
 
-/// The runnable batches as last read. An item finishing wakes the runner
-/// many times a second on a busy replica; those wakes reuse this list, and
-/// only the 1 s tick reads it again.
+/// The runnable batches as last read, and the owners found to have nothing
+/// more to claim. An item finishing wakes the runner many times a second on a
+/// busy replica; those wakes reuse both, and only the 1 s tick starts afresh.
 #[derive(Default)]
 struct Runnable {
-    batches: Option<Vec<Arc<BatchRecord>>>,
+    batches: Option<Vec<Arc<RunnableBatch>>>,
+    /// Owners whose last claim returned less than it asked for: all they have
+    /// left is running, waiting out a retry delay or held by another replica.
+    dry: std::collections::HashSet<Owner>,
 }
 
 impl Runnable {
     fn expire(&mut self) {
         self.batches = None;
+        self.dry.clear();
     }
 
     /// The batches, read with `read` when the list has expired, leaving out
@@ -2044,10 +2160,10 @@ impl Runnable {
     async fn get<F, Fut>(
         &mut self,
         read: F,
-    ) -> Result<Vec<Arc<BatchRecord>>, obleth_store::StoreError>
+    ) -> Result<Vec<Arc<RunnableBatch>>, obleth_store::StoreError>
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<Vec<BatchRecord>, obleth_store::StoreError>>,
+        Fut: std::future::Future<Output = Result<Vec<RunnableBatch>, obleth_store::StoreError>>,
     {
         if self.batches.is_none() {
             self.batches = Some(read().await?.into_iter().map(Arc::new).collect());
@@ -2065,8 +2181,8 @@ impl Runnable {
 
 /// The owners with runnable batches, each with its batches in the order
 /// given (earliest deadline first), owners in the order first met.
-fn by_owner(runnable: Vec<Arc<BatchRecord>>) -> Vec<(Owner, Vec<Arc<BatchRecord>>)> {
-    let mut owners: Vec<(Owner, Vec<Arc<BatchRecord>>)> = Vec::new();
+fn by_owner(runnable: Vec<Arc<RunnableBatch>>) -> Vec<(Owner, Vec<Arc<RunnableBatch>>)> {
+    let mut owners: Vec<(Owner, Vec<Arc<RunnableBatch>>)> = Vec::new();
     let mut at: HashMap<Owner, usize> = HashMap::new();
     for batch in runnable {
         let owner = (batch.model.clone(), batch.key_id);
@@ -2080,9 +2196,10 @@ fn by_owner(runnable: Vec<Arc<BatchRecord>>) -> Vec<(Owner, Vec<Arc<BatchRecord>
 }
 
 /// Claim work for every owner whose waiting items are fewer than
-/// [`QUEUE_BUFFER`], and start it. The room is spread evenly across the
-/// owner's batches, starting from a different one each `turn`, so when slots
-/// free one at a time every batch still gets its share of them.
+/// [`QUEUE_BUFFER`], and start it: one claim per owner, however many batches
+/// it has. The room is spread evenly across the owner's batches, starting
+/// from a different one each `turn`, so when slots free one at a time every
+/// batch still gets its share of them.
 async fn fill(
     state: &AppState,
     batches: &Batches,
@@ -2093,43 +2210,77 @@ async fn fill(
     turn: usize,
 ) -> Result<(), obleth_store::StoreError> {
     let cfg = &batches.cfg;
-    let runnable = runnable.get(|| batches.store.runnable_batches()).await?;
-    for (owner, theirs) in by_owner(runnable) {
-        let mut room = QUEUE_BUFFER.saturating_sub(in_flight.lock().unwrap().waiting(&owner));
-        let n = theirs.len();
-        for i in 0..n {
-            if room == 0 {
-                break;
-            }
-            let batch = &theirs[(turn + i) % n];
-            let want = room.div_ceil(n - i);
-            let items = batches
-                .store
-                .claim_batch_items(&batch.id, &cfg.instance, want as i64, LEASE_SECS)
-                .await?;
-            // Only what was claimed waits for a slot: a batch with nothing
-            // left to claim leaves its part of the room to the owner's others.
-            room -= items.len();
-            in_flight.lock().unwrap().add(&owner, items.len());
-            for item in items {
-                let (state, batches, owners, in_flight, batch, finished) = (
-                    state.clone(),
-                    batches.clone(),
-                    owners.clone(),
-                    in_flight.clone(),
-                    batch.clone(),
-                    finished.clone(),
-                );
-                let slot = SlotWait::new(&in_flight, owner.clone(), &finished);
-                tokio::spawn(async move {
-                    run_item(&state, &batches, &owners, &batch, item, slot).await;
-                    in_flight.lock().unwrap().done();
-                    finished.notify_one();
-                });
-            }
+    let list = runnable.get(|| batches.store.runnable_batches()).await?;
+    for (owner, mut theirs) in by_owner(list) {
+        let room = QUEUE_BUFFER.saturating_sub(in_flight.lock().unwrap().waiting(&owner));
+        if room == 0 || runnable.dry.contains(&owner) {
+            continue;
+        }
+        let first = turn % theirs.len();
+        theirs.rotate_left(first);
+        let ids: Vec<&str> = theirs.iter().map(|b| b.id.as_str()).collect();
+        let items = batches
+            .store
+            .claim_batch_items(&ids, &cfg.instance, room as i64, LEASE_SECS)
+            .await?;
+        if items.len() < room {
+            runnable.dry.insert(owner.clone());
+        }
+        in_flight.lock().unwrap().add(&owner, items.len());
+        for item in items {
+            let Some(batch) = theirs.iter().find(|b| b.id == item.batch_id).cloned() else {
+                continue; // Only the batches asked for are claimed from.
+            };
+            let slot = SlotWait::new(in_flight, owner.clone(), finished);
+            let (state, batches, owners) = (state.clone(), batches.clone(), owners.clone());
+            let (in_flight, finished) = (in_flight.clone(), finished.clone());
+            tokio::spawn(async move {
+                let (line, attempts) = (item.line, item.attempts);
+                let run = {
+                    let (batches, batch) = (batches.clone(), batch.clone());
+                    async move { run_item(&state, &batches, &owners, &batch, item, slot).await }
+                };
+                if ended_in_panic(run).await {
+                    after_panic(&batches, &batch.id, line, attempts).await;
+                }
+                in_flight.lock().unwrap().done();
+                finished.notify_one();
+            });
         }
     }
     Ok(())
+}
+
+/// Run `work` in a task of its own; true when it panicked. A panic in one
+/// item then ends that item only: the caller still counts it as done and
+/// hands it back.
+async fn ended_in_panic(work: impl std::future::Future<Output = ()> + Send + 'static) -> bool {
+    tokio::spawn(work).await.is_err_and(|e| e.is_panic())
+}
+
+/// Hand back an item whose task panicked. The attempt counts, unlike other
+/// failures of the gateway's own, so that a request that panics every time
+/// ends as failed and not in a loop.
+async fn after_panic(batches: &Batches, batch_id: &str, line: i32, attempts: i32) {
+    tracing::error!(batch = %batch_id, line, "a batch item's task panicked");
+    let (store, cfg) = (&batches.store, &batches.cfg);
+    let me = cfg.instance.as_str();
+    let error = error_text(
+        "internal_error",
+        "the gateway failed while running the request",
+    );
+    let recorded = if attempts < cfg.max_attempts {
+        store
+            .retry_batch_item(batch_id, line, me, backoff(attempts), &error, false)
+            .await
+    } else {
+        store
+            .fail_batch_item(batch_id, line, me, None, None, &error, None, None)
+            .await
+    };
+    if let Err(e) = recorded {
+        tracing::warn!(error = %e, batch = %batch_id, line, "could not record a batch item");
+    }
 }
 
 /// The response headers a batch item keeps for its line in the output file:
@@ -2191,7 +2342,7 @@ async fn run_item(
     state: &AppState,
     batches: &Batches,
     owners: &moka::future::Cache<Uuid, Option<Arc<ResolvedKey>>>,
-    batch: &BatchRecord,
+    batch: &RunnableBatch,
     item: ClaimedItem,
     slot: SlotWait,
 ) {
@@ -2797,7 +2948,7 @@ mod tests {
         let key_a = Uuid::new_v4();
         let key_b = Uuid::new_v4();
         let batch = |id: &str, model: &str, key: Uuid, hours: i64| {
-            Arc::new(BatchRecord {
+            Arc::new(RunnableBatch {
                 model: model.into(),
                 key_id: key,
                 ..batch_due(id, now + chrono::Duration::hours(hours))
@@ -2912,34 +3063,60 @@ mod tests {
         assert_eq!(rows_within(&[failed.clone(), failed], OUTPUT_PAGE_BYTES), 2);
     }
 
-    fn batch_due(id: &str, deadline_at: DateTime<Utc>) -> BatchRecord {
-        BatchRecord {
+    fn batch_due(id: &str, deadline_at: DateTime<Utc>) -> RunnableBatch {
+        RunnableBatch {
             id: id.into(),
-            tenant_id: Uuid::nil(),
             key_id: Uuid::nil(),
             model: "m".into(),
             endpoint: "/v1/chat/completions".into(),
             input_file_id: "file_in".into(),
-            output_file_id: None,
-            error_file_id: None,
-            completion_window: "24h".into(),
             deadline_at,
-            status: "in_progress".into(),
-            total: 1,
-            completed: 0,
-            failed: 0,
-            last_progress_at: None,
-            metadata: None,
-            errors: None,
-            created_at: Utc::now(),
-            in_progress_at: None,
-            finalizing_at: None,
-            completed_at: None,
-            failed_at: None,
-            expired_at: None,
-            cancelling_at: None,
-            cancelled_at: None,
         }
+    }
+
+    /// Metadata is bounded the way OpenAI bounds it, so what a caller stores
+    /// with a batch stays small. A value that is not a string counts by its
+    /// JSON text.
+    #[test]
+    fn metadata_is_bounded() {
+        use serde_json::json;
+        let stored = |v: serde_json::Value| batch_metadata(Some(&v));
+        assert_eq!(batch_metadata(None), Ok(None));
+        assert_eq!(stored(json!(null)), Ok(None));
+        let fine = json!({ "k".repeat(64): "é".repeat(512), "run": 7, "on": true });
+        assert_eq!(stored(fine.clone()), Ok(Some(fine.to_string())));
+        for (bad, why) in [
+            (json!("text"), "at most 16 keys"),
+            (
+                (0..17)
+                    .map(|i| (i.to_string(), json!(1)))
+                    .collect::<serde_json::Map<_, _>>()
+                    .into(),
+                "at most 16 keys",
+            ),
+            (json!({ "k".repeat(65): "v" }), "at most 64 characters"),
+            (json!({ "k": "v".repeat(513) }), "over 512 characters"),
+            (json!({ "k": ["v".repeat(510)] }), "over 512 characters"),
+        ] {
+            let said = stored(bad).unwrap_err();
+            assert!(said.contains(why), "{said}");
+        }
+        // At its limits, and escaped the longest way, it fits the body.
+        let largest = METADATA_KEYS * (METADATA_KEY_CHARS + METADATA_VALUE_CHARS) * 12;
+        assert!(largest + 64 * 1024 < CREATE_BODY_MAX);
+    }
+
+    /// An owner found to have nothing more to claim is not asked for again
+    /// until the next tick; a panic in an item's task is told apart from its
+    /// end.
+    #[tokio::test]
+    async fn a_dry_owner_waits_for_the_tick_and_a_panic_is_caught() {
+        let mut runnable = Runnable::default();
+        runnable.dry.insert(("m".into(), Uuid::nil()));
+        runnable.expire();
+        assert!(runnable.dry.is_empty());
+        assert!(!ended_in_panic(async {}).await);
+        assert!(ended_in_panic(async { panic!("expected by this test") }).await);
     }
 
     /// The runnable batches are read on the tick and reused on the wakes an

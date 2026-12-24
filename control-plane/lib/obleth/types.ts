@@ -237,6 +237,8 @@ export interface HardwareInventory {
   out_of_service: number;
   /** Units the pods on counted nodes in service request; absent for a fixed total. */
   requested?: number | null;
+  /** Units the pods on cordoned nodes request: in use, on nodes that take no new work. */
+  requested_cordoned?: number;
   nodes?: number | null;
   /** Why it could not be read; the numbers are then 0. */
   error?: string | null;

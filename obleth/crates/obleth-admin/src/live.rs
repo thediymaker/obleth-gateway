@@ -1394,7 +1394,7 @@ pub(crate) async fn get_fairshare_live(
         model_in_flight,
         model_queued,
         model_hardware,
-        cluster_inventory: state.inventory.current(&state.store).await.to_vec(),
+        cluster_inventory: state.inventory.current(&state.store, &state.redis).await,
     }))
 }
 

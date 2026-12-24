@@ -283,7 +283,12 @@ export function RequestLogs({
     setHistory(null);
   }
 
+  // Just after a filter or range change the rows on screen are still the last
+  // one's. Paging back from them would keep them under the new filter.
+  const settling = !history && head.isPlaceholderData;
+
   async function loadOlder() {
+    if (settling) return;
     // The first page back pauses the list as shown and pins the window it was read in.
     const from = history ?? (head.data && { ...head.data, done: false, failed: false });
     const last = from?.rows[from.rows.length - 1];
@@ -490,7 +495,7 @@ export function RequestLogs({
             <span>{formatNumber(rows.length)} shown of {formatNumber(total)} {winLabel} · ◇ traced</span>
             <span className="flex items-center gap-3">
               {history?.failed && !loadingOlder && <span role="alert" className="text-foreground">Couldn&apos;t load older requests.</span>}
-              <Button type="button" variant="outline" size="sm" disabled={lastPage || loadingOlder} onClick={loadOlder}>{loadingOlder ? "Loading…" : lastPage ? "That's all" : history?.failed ? "Try again" : "Load older"}</Button>
+              <Button type="button" variant="outline" size="sm" disabled={lastPage || loadingOlder || settling} onClick={loadOlder}>{loadingOlder ? "Loading…" : lastPage ? "That's all" : history?.failed ? "Try again" : "Load older"}</Button>
             </span>
           </div>
         )}

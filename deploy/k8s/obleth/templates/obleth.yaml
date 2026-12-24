@@ -7,6 +7,11 @@ spec:
   {{- if not .Values.hpa.enabled }}
   replicas: {{ .Values.obleth.replicas }}
   {{- end }}
+  {{- if (.Values.obleth.walVolume | default dict).persistentVolumeClaim }}
+  # One claim for the old and the new pod: the old one must be gone, and its
+  # last usage spilled or replayed, before the new one mounts it.
+  strategy: { type: Recreate }
+  {{- end }}
   selector:
     matchLabels:
       app.kubernetes.io/name: obleth
@@ -23,7 +28,7 @@ spec:
       # pod is killed during a rollout or drain: + 5s preStop + 20s telemetry
       # drain + 10s OTLP shutdown + 10s margin.
       terminationGracePeriodSeconds: {{ add (int (dig "shutdownGraceSecs" 300 .Values.obleth | default 300)) 45 }}
-      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      securityContext: {{- include "obleth.gatewayPodSecurityContext" . | nindent 8 }}
       {{- if include "obleth.serviceAccount" . }}
       # Capacity discovery and the cluster inventory read the Kubernetes API
       # with this account's token (see templates/capacity-discovery-rbac.yaml

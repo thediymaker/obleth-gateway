@@ -316,6 +316,35 @@ describe("paging back through a busy log", () => {
     expect(retried).toBe(failed);
   });
 
+  it("does not page back from the last filter's rows while the new filter's are read", async () => {
+    const base = Date.now() - 600_000;
+    add(0, 119, (n) => base + n * 1_000);
+    await render();
+    const answer = globalThis.fetch;
+    let release = () => {};
+    const held = new Promise<void>((r) => { release = r; });
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      if (url.startsWith("/api/live/usage/logs?") && url.includes("model=glm-5-3")) await held;
+      return answer(url);
+    }));
+    const box = host.querySelector<HTMLInputElement>('input[aria-label="Search requests"]')!;
+    await act(async () => type(box, "model:glm-5-3"));
+    await act(async () => box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    // The rows shown are still the ones read without the filter.
+    expect(shown()).toHaveLength(50);
+    expect(button("Load older")!.disabled).toBe(true);
+    await click("Load older");
+    expect(pages()).toHaveLength(0);
+    release();
+    await vi.waitFor(async () => {
+      await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+      expect(button("Load older")!.disabled).toBe(false);
+    });
+    await click("Load older");
+    expect(pages()).toHaveLength(1);
+    expect(pages()[0]).toContain("model=glm-5-3");
+  });
+
   it("stops at an empty page", async () => {
     const base = Date.now() - 600_000;
     add(0, 99, (n) => base + n * 1_000);

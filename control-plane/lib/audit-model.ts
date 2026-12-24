@@ -68,7 +68,9 @@ const SETTINGS_NAMES: Record<string, string> = {
   set_boon_settings: "boon settings",
   set_charo_settings: "assistant settings",
   set_energy_settings: "energy settings",
+  set_inventory_settings: "cluster inventory settings",
   set_knowledge_settings: "retrieval settings",
+  set_named_networks: "named networks",
   set_slurm_settings: "Slurm settings",
   set_usage_retention: "usage retention",
 };
@@ -79,6 +81,8 @@ const SETTINGS_TABS: Record<string, string> = {
   set_boon_settings: "boons",
   set_charo_settings: "assistant",
   set_energy_settings: "energy",
+  set_inventory_settings: "inventory",
+  set_named_networks: "networks",
   set_usage_retention: "data",
 };
 

@@ -999,7 +999,8 @@ pub struct BatchSettings {
     pub max_lines: usize,
     /// Batches one key may have in progress; 0 (the default) sets no limit.
     /// The runner fills a model's free capacity from all of a key's batches
-    /// together, so more batches add no load, only more work queued.
+    /// together, so more batches do not run more requests at once. They do
+    /// take room in Postgres: a row per batch and a row per request line.
     pub max_active_per_key: i64,
     /// Shortest and longest completion window a batch may ask for.
     pub window_min: Duration,
@@ -1089,8 +1090,8 @@ pub fn parse_window(raw: &str) -> Option<Duration> {
     let (n, unit) = raw.split_at(raw.len().checked_sub(1)?);
     let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
     match unit {
-        "h" => Some(Duration::from_secs(n * 3600)),
-        "d" => Some(Duration::from_secs(n * 86400)),
+        "h" => n.checked_mul(3600).map(Duration::from_secs),
+        "d" => n.checked_mul(86400).map(Duration::from_secs),
         _ => None,
     }
 }

@@ -299,6 +299,8 @@ pub struct TelemetryStats {
     /// Unix milliseconds at which the oldest spill still waiting for replay
     /// was written; 0 when nothing waits.
     oldest_spill_ms: AtomicU64,
+    /// Set when the last write to the WAL directory failed.
+    wal_unwritable: AtomicBool,
 }
 
 impl TelemetryStats {
@@ -340,6 +342,16 @@ impl TelemetryStats {
                 .unwrap_or_default()
                 .saturating_sub(Duration::from_millis(ms)),
         }
+    }
+
+    /// Whether usage can be spilled: false when the write test at startup, or
+    /// the last spill since, failed.
+    pub fn wal_writable(&self) -> bool {
+        !self.wal_unwritable.load(Ordering::Relaxed)
+    }
+
+    fn set_wal_writable(&self, writable: bool) {
+        self.wal_unwritable.store(!writable, Ordering::Relaxed);
     }
 
     fn set_oldest_spill(&self, written: Option<SystemTime>) {
@@ -406,16 +418,27 @@ impl TelemetrySink {
         }
         let schema_ready = Arc::new(AtomicBool::new(false));
         let setup = SchemaSetup::new(schema_client.clone(), database, &schema_ready, wal_path);
+        let probed = wal::Wal::new(wal_path).probe().await;
         // The schema client stays database-less: a `database` URL parameter
         // naming a database that does not exist yet fails every statement,
         // including the `CREATE DATABASE` that would fix it.
-        Ok(Self::spawn(
+        let sink = Self::spawn(
             schema_client.with_database(database),
             schema_ready,
             wal_path,
             flush_interval,
             setup.run(),
-        ))
+        );
+        if let Err(e) = probed {
+            sink.stats.set_wal_writable(false);
+            tracing::error!(
+                error = %e,
+                wal_path,
+                "the telemetry WAL cannot be written: usage recorded while ClickHouse is \
+                 unreachable will be lost. Give the gateway's user write access to its directory"
+            );
+        }
+        Ok(sink)
     }
 
     /// Spawn the flushers, and `setup`, which sets `schema_ready` once the
@@ -602,11 +625,24 @@ impl SchemaSetup {
             tokio::time::sleep_until(backoff.next).await;
         }
         let mut backoff = Backoff::default();
+        let mut claim = Claim::new(ROLLUP_RECONCILE_CLAIM);
+        let mut waits = 0u32;
         loop {
-            match reconcile_rollup(&self.client, &self.database).await {
+            match reconcile_rollup(&self.client, &self.database, &mut claim).await {
                 Ok(true) => return,
                 // Another replica is reconciling; see whether it finished.
-                Ok(false) => tokio::time::sleep(CLAIM_LEASE).await,
+                Ok(false) => {
+                    waits += 1;
+                    if waits > 1 {
+                        tracing::info!(
+                            waits,
+                            "still waiting for another replica to reconcile usage_daily"
+                        );
+                    }
+                    // Spread, so replicas that wait do not all look at once.
+                    let spread = Uuid::new_v4().as_u128() % 60_000;
+                    tokio::time::sleep(CLAIM_LEASE + Duration::from_millis(spread as u64)).await;
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "usage_daily reconcile failed; retrying");
                     backoff.fail();
@@ -734,7 +770,9 @@ impl Flusher {
     }
 
     async fn write_wal(&self, batch: &[UsageRecord]) {
-        match self.wal.append(batch).await {
+        let written = self.wal.append(batch).await;
+        self.stats.set_wal_writable(written.is_ok());
+        match written {
             Ok(()) => self
                 .stats
                 .lose(Stream::Usage, Outcome::Spilled, batch.len() as u64),
@@ -1572,13 +1610,17 @@ fn rollup_select() -> String {
 /// a retry nor the view's own rows are ever counted twice. Groups the rollup
 /// holds more of than the raw ledger (days already pruned from it) are left
 /// alone. Benchmark traffic never enters the rollup (see the view).
-async fn reconcile_rollup(client: &Client, database: &str) -> Result<bool, TelemetryError> {
+async fn reconcile_rollup(
+    client: &Client,
+    database: &str,
+    claim: &mut Claim,
+) -> Result<bool, TelemetryError> {
     if meta_count(client, database, ROLLUP_RECONCILED).await? > 0 {
         return Ok(true);
     }
-    let Some(claim) = won_claim(client, database, ROLLUP_RECONCILE_CLAIM).await? else {
+    if !claim.win(client, database).await? {
         return Ok(false);
-    };
+    }
     let months = client
         .query(&format!(
             "SELECT DISTINCT toYYYYMM(ts) AS month FROM {database}.usage
@@ -1595,7 +1637,7 @@ async fn reconcile_rollup(client: &Client, database: &str) -> Result<bool, Telem
         reconcile_month(client, database, month).await?;
         meta_put(client, database, &done, "1").await?;
         // Renew the claim, so a long run keeps it.
-        meta_put(client, database, ROLLUP_RECONCILE_CLAIM, &claim).await?;
+        claim.renew(client, database).await?;
         tracing::info!(month, "usage_daily reconciled with the raw ledger");
     }
     meta_put(client, database, ROLLUP_RECONCILED, "1").await?;
@@ -1929,37 +1971,91 @@ async fn meta_put(
     Ok(())
 }
 
-/// ClickHouse has no compare-and-set, so replicas elect one to do a job:
-/// each records a claim stamped with the server's clock, waits for
-/// concurrent claims to land, and only the earliest live claim proceeds,
-/// returned so its holder can renew it. A claim made after another was
-/// already visible is later, so it loses even if the first claimant has long
-/// since decided it won. A claim not renewed within [`CLAIM_LEASE`] belongs
-/// to a replica that stopped, and is ignored.
-async fn won_claim(
-    client: &Client,
-    database: &str,
-    key: &str,
-) -> Result<Option<String>, TelemetryError> {
-    let now_ms = client
-        .query("SELECT toUnixTimestamp64Milli(now64(3))")
-        .fetch_one::<i64>()
-        .await?;
-    let claim = format!("{now_ms:020}-{}", Uuid::new_v4());
-    meta_put(client, database, key, &claim).await?;
-    tokio::time::sleep(CLAIM_SETTLE).await;
-    let winner = client
-        .query(&format!(
-            "SELECT min(value) FROM (
-                 SELECT value FROM {database}.usage_meta WHERE key = ?
-                 GROUP BY value HAVING max(updated_at) > now64(3) - toIntervalSecond(?)
-             )"
-        ))
-        .bind(key)
-        .bind(CLAIM_LEASE.as_secs())
-        .fetch_one::<String>()
-        .await?;
-    Ok((winner == claim).then_some(claim))
+/// One process's claim to a job that a single replica does.
+///
+/// ClickHouse has no compare-and-set, so replicas elect one: a replica that
+/// sees no live claim records its own, stamped with the server's clock, waits
+/// for concurrent claims to land, and only the earliest live claim proceeds.
+/// A claim made after another was already visible is later, so it loses even
+/// if the first claimant has long since decided it won. A claim not renewed
+/// within [`CLAIM_LEASE`] belongs to a replica that stopped, and is ignored.
+///
+/// A replica that only waits leaves nothing behind: it looks before it
+/// claims, and withdraws a claim that lost. Otherwise its claim would be the
+/// earliest when the next replica looks, and none would ever win.
+struct Claim {
+    /// The `usage_meta` key the claims are recorded under.
+    key: &'static str,
+    /// The claim this process last won with. It keeps the job through a
+    /// failed attempt while that claim is live.
+    held: Option<String>,
+}
+
+impl Claim {
+    fn new(key: &'static str) -> Self {
+        Self { key, held: None }
+    }
+
+    fn withdrawn_key(&self) -> String {
+        format!("{}_withdrawn", self.key)
+    }
+
+    /// The earliest live claim of any replica, if there is one.
+    async fn earliest(
+        &self,
+        client: &Client,
+        database: &str,
+    ) -> Result<Option<String>, TelemetryError> {
+        let earliest = client
+            .query(&format!(
+                "SELECT min(value) FROM (
+                     SELECT value FROM {database}.usage_meta
+                     WHERE key = ? AND value NOT IN (
+                         SELECT value FROM {database}.usage_meta WHERE key = ?
+                     )
+                     GROUP BY value HAVING max(updated_at) > now64(3) - toIntervalSecond(?)
+                 )"
+            ))
+            .bind(self.key)
+            .bind(self.withdrawn_key())
+            .bind(CLAIM_LEASE.as_secs())
+            .fetch_one::<String>()
+            .await?;
+        Ok((!earliest.is_empty()).then_some(earliest))
+    }
+
+    /// True when this process has the job.
+    async fn win(&mut self, client: &Client, database: &str) -> Result<bool, TelemetryError> {
+        if let Some(live) = self.earliest(client, database).await? {
+            if self.held.as_ref() != Some(&live) {
+                return Ok(false);
+            }
+            self.renew(client, database).await?;
+            return Ok(true);
+        }
+        self.held = None;
+        let now_ms = client
+            .query("SELECT toUnixTimestamp64Milli(now64(3))")
+            .fetch_one::<i64>()
+            .await?;
+        let claim = format!("{now_ms:020}-{}", Uuid::new_v4());
+        meta_put(client, database, self.key, &claim).await?;
+        tokio::time::sleep(CLAIM_SETTLE).await;
+        if self.earliest(client, database).await?.as_ref() == Some(&claim) {
+            self.held = Some(claim);
+            return Ok(true);
+        }
+        meta_put(client, database, &self.withdrawn_key(), &claim).await?;
+        Ok(false)
+    }
+
+    /// Keep a won claim live, so a long run keeps the job.
+    async fn renew(&self, client: &Client, database: &str) -> Result<(), TelemetryError> {
+        match &self.held {
+            Some(claim) => meta_put(client, database, self.key, claim).await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3281,8 +3377,16 @@ mod clickhouse_tests {
             .await
             .unwrap();
         // Two starts.
-        assert!(reconcile_rollup(&client, &database).await.unwrap());
-        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert!(
+            reconcile_rollup(&client, &database, &mut Claim::new(ROLLUP_RECONCILE_CLAIM))
+                .await
+                .unwrap()
+        );
+        assert!(
+            reconcile_rollup(&client, &database, &mut Claim::new(ROLLUP_RECONCILE_CLAIM))
+                .await
+                .unwrap()
+        );
         assert_eq!(mismatched_groups(&client, &database).await, 0);
         let sum = format!("SELECT sum(requests) FROM {database}.usage_daily");
         assert_eq!(scalar(&client, &sum).await, 32);
@@ -3306,9 +3410,10 @@ mod clickhouse_tests {
             .execute()
             .await
             .unwrap();
+        let [mut first, mut second] = [(); 2].map(|()| Claim::new(ROLLUP_RECONCILE_CLAIM));
         let (a, b) = tokio::join!(
-            reconcile_rollup(&client, &database),
-            reconcile_rollup(&client, &database)
+            reconcile_rollup(&client, &database, &mut first),
+            reconcile_rollup(&client, &database, &mut second)
         );
         // One reconciles; the other finds the claim taken.
         assert_eq!(
@@ -3322,7 +3427,11 @@ mod clickhouse_tests {
         assert_eq!(scalar(&client, &sum).await, 10);
         // Later starts see the marker; a reconcile run again anyway finds
         // nothing missing.
-        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert!(
+            reconcile_rollup(&client, &database, &mut Claim::new(ROLLUP_RECONCILE_CLAIM))
+                .await
+                .unwrap()
+        );
         client
             .query(&format!(
                 "ALTER TABLE {database}.usage_meta DELETE WHERE startsWith(key, 'rollup_reconcile') \
@@ -3331,28 +3440,53 @@ mod clickhouse_tests {
             .execute()
             .await
             .unwrap();
-        assert!(reconcile_rollup(&client, &database).await.unwrap());
+        assert!(
+            reconcile_rollup(&client, &database, &mut Claim::new(ROLLUP_RECONCILE_CLAIM))
+                .await
+                .unwrap()
+        );
         assert_eq!(scalar(&client, &sum).await, 10);
         drop_database(&client, &database).await;
     }
 
     /// Of claims made together exactly one wins, and a claim made after it
-    /// loses, even though the winner decided before the claim existed.
+    /// loses, even though the winner decided before the claim existed. The
+    /// winner keeps the job when it tries again, and once its claim has
+    /// lapsed a replica that waited gets it: waiting leaves no claim behind.
     #[tokio::test]
     async fn only_the_earliest_live_claim_wins() {
         let Some((client, database)) = fixture() else {
             return;
         };
         ensure_schema(&client, &database).await.unwrap();
-        let (a, b) = tokio::join!(
-            won_claim(&client, &database, "test_claim"),
-            won_claim(&client, &database, "test_claim")
-        );
-        assert_eq!([a.unwrap(), b.unwrap()].iter().flatten().count(), 1);
-        assert_eq!(
-            won_claim(&client, &database, "test_claim").await.unwrap(),
-            None
-        );
+        let [mut a, mut b, mut c] = [(); 3].map(|()| Claim::new("test_claim"));
+        let (won_a, won_b) = tokio::join!(a.win(&client, &database), b.win(&client, &database));
+        let (won_a, won_b) = (won_a.unwrap(), won_b.unwrap());
+        assert!(won_a != won_b, "{won_a} {won_b}");
+        let (mut winner, mut loser) = if won_a { (a, b) } else { (b, a) };
+        assert!(!c.win(&client, &database).await.unwrap());
+        assert!(winner.win(&client, &database).await.unwrap());
+        assert!(!loser.win(&client, &database).await.unwrap());
+
+        // The winner stops: its claim is no longer renewed.
+        let lapsed = winner.held.clone().unwrap();
+        for sql in [
+            format!(
+                "ALTER TABLE {database}.usage_meta DELETE \
+                 WHERE key = 'test_claim' AND value = '{lapsed}' SETTINGS mutations_sync = 2"
+            ),
+            format!(
+                "INSERT INTO {database}.usage_meta (key, value, updated_at) \
+                 SELECT 'test_claim', '{lapsed}', now64(3) - toIntervalSecond({})",
+                CLAIM_LEASE.as_secs()
+            ),
+        ] {
+            client.query(&sql).execute().await.unwrap();
+        }
+        assert!(loser.win(&client, &database).await.unwrap());
+        assert!(!c.win(&client, &database).await.unwrap());
+        // And it does not get it back while another has it.
+        assert!(!winner.win(&client, &database).await.unwrap());
         drop_database(&client, &database).await;
     }
 
@@ -3403,6 +3537,8 @@ mod clickhouse_tests {
             let batch: Vec<_> = (first + 1..=first + 500).map(record).collect();
             spill.append(&batch).await.unwrap();
         }
+        // The process that spilled it is gone.
+        drop(spill);
         let url = test_clickhouse_url().unwrap();
         let sink = TelemetrySink::start(
             &url,
@@ -3418,7 +3554,6 @@ mod clickhouse_tests {
         sink.shutdown().await;
         let usage = format!("SELECT count() FROM {database}.usage");
         assert_eq!(scalar(&client, &usage).await, 2000);
-        assert!(spill.next_batch().await.unwrap().is_none());
         assert_eq!(sink.stats().oldest_spill_age(), Duration::ZERO);
         drop_database(&client, &database).await;
         let _ = tokio::fs::remove_dir_all(&directory).await;

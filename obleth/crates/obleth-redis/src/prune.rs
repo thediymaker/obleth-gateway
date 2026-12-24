@@ -16,12 +16,14 @@ impl RedisStore {
     /// from Postgres after `snapshot`) does not list, except one an admin
     /// change fenced since, in one SCAN of the keyspace however many
     /// namespaces are asked for (each SCAN walks the whole keyspace; `MATCH`
-    /// only filters what it returns). Returns the ids deleted, per namespace.
+    /// only filters what it returns). The ids deleted go into `pruned`, per
+    /// namespace, on a failure too.
     pub async fn prune_stale_resolved(
         &self,
         known: &[(Resolver, &HashSet<String>)],
         snapshot: &Snapshot,
-    ) -> Result<HashMap<Resolver, Vec<String>>> {
+        pruned: &mut HashMap<Resolver, Vec<String>>,
+    ) -> Result<()> {
         let mut conn = self.conn.clone();
         let pattern = format!("{}*", common_prefix(known.iter().map(|(r, _)| r.prefix())));
         let mut stale: HashMap<Resolver, Vec<String>> = HashMap::new();
@@ -49,16 +51,18 @@ impl RedisStore {
             }
             cursor = next;
         }
-        let mut pruned = HashMap::new();
         for (resolver, mut ids) in stale {
             ids.sort();
             ids.dedup();
-            let deleted = self
-                .refresh_delete_resolved(resolver, &ids, snapshot)
-                .await?;
-            pruned.insert(resolver, deleted);
+            self.refresh_delete_resolved(
+                resolver,
+                &ids,
+                snapshot,
+                pruned.entry(resolver).or_default(),
+            )
+            .await?;
         }
-        Ok(pruned)
+        Ok(())
     }
 }
 
@@ -106,8 +110,9 @@ mod tests {
                 Namespace::McpServers => Resolver::McpServers,
             };
             let snapshot = store.resolver_snapshot().await.unwrap();
-            let mut pruned = store
-                .prune_stale_resolved(&[(resolver, known)], &snapshot)
+            let mut pruned = HashMap::new();
+            store
+                .prune_stale_resolved(&[(resolver, known)], &snapshot, &mut pruned)
                 .await
                 .unwrap();
             pruned.remove(&resolver).unwrap_or_default()
@@ -250,7 +255,11 @@ mod tests {
             resolvers.iter().map(|r| (*r, &known[r])).collect();
 
         let snapshot = store.resolver_snapshot().await.unwrap();
-        let pruned = store.prune_stale_resolved(&asked, &snapshot).await.unwrap();
+        let mut pruned = HashMap::new();
+        store
+            .prune_stale_resolved(&asked, &snapshot, &mut pruned)
+            .await
+            .unwrap();
 
         for r in resolvers {
             assert_eq!(pruned[&r], vec![format!("stale-{tag}")], "{r:?}");

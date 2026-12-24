@@ -47,7 +47,7 @@ pub const AUTO_MODEL_NAME: &str = "auto";
 
 /// Borrowed view of the scoring knobs, so `select_model` stays pure and can be
 /// called with ad-hoc values by the simulate endpoint.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RouterWeights {
     pub capacity: f64,
     pub cost: f64,
@@ -60,9 +60,47 @@ pub struct RouterWeights {
     /// With tiering on, serve a request from the lowest tier that meets its
     /// difficulty and has room, instead of from any tier at or above it.
     pub right_size: bool,
+    /// The limits the scheduler admits by, when there is a scheduler to ask.
+    pub limits: ModelLimits,
+}
+
+/// The per-model limits a gateway's scheduler admits requests by, so that
+/// `auto` calls a model full when the scheduler would.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelLimits {
+    /// Pool sizes that stand in for the models' own `max_in_flight`
+    /// (capacity discovery), by model name.
+    pub overrides: Arc<HashMap<String, usize>>,
+    /// The size of a model with neither; 0 when it is not known.
+    pub default_cap: usize,
+    /// How many ways the limits are split: the number of gateways when each
+    /// admits its share by its own count, else 1. 0 is read as 1.
+    pub divisor: usize,
+}
+
+impl ModelLimits {
+    /// This gateway's part of the model's configured limit, if it has one.
+    fn configured(&self, model: &ResolvedModel) -> Option<f64> {
+        self.overrides
+            .get(&model.model_name)
+            .copied()
+            .or(model.max_in_flight)
+            .filter(|cap| *cap > 0)
+            .map(|cap| self.part(cap))
+    }
+
+    fn part(&self, cap: usize) -> f64 {
+        cap.div_ceil(self.divisor.max(1)) as f64
+    }
 }
 
 impl RouterWeights {
+    /// These weights with the limits `limits` for the models.
+    pub fn with_limits(mut self, limits: ModelLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     pub fn from_settings(s: &crate::AutoRouterSettings) -> Self {
         RouterWeights {
             capacity: s.capacity_weight,
@@ -76,6 +114,7 @@ impl RouterWeights {
             temperature: s.temperature.max(0.0),
             difficulty_enabled: s.difficulty_enabled,
             right_size: s.difficulty_enabled && s.right_size_enabled,
+            limits: ModelLimits::default(),
         }
     }
 
@@ -131,24 +170,37 @@ impl Candidate {
 }
 
 /// How full `c` is: the requests holding or waiting for its slots over its
-/// cap (the model's `max_in_flight`, else the router's soft cap). Above 1
-/// while requests queue for it.
+/// configured limit (discovered capacity, else the model's `max_in_flight`),
+/// or the router's soft cap for a model with none. Above 1 while requests
+/// queue for it.
 pub fn load_ratio(
     c: &Candidate,
     busyness: &HashMap<String, usize>,
     weights: &RouterWeights,
 ) -> f64 {
     let load = busyness.get(&c.model.model_name).copied().unwrap_or(0) as f64;
-    let cap = match c.model.max_in_flight {
-        Some(cap) if cap > 0 => cap as f64,
-        _ => weights.soft_cap,
-    };
+    let cap = weights
+        .limits
+        .configured(&c.model)
+        .unwrap_or(weights.soft_cap);
     load / cap
 }
 
-/// Whether `c` can take another request without it waiting.
+/// Whether `c` can take another request without it waiting: the limit is the
+/// one the scheduler admits by, so a model with none of its own has the
+/// gateway's default. The soft cap only says how busy such a model reads
+/// when candidates are scored; it stands in here when the default is unknown.
 pub fn has_room(c: &Candidate, busyness: &HashMap<String, usize>, weights: &RouterWeights) -> bool {
-    load_ratio(c, busyness, weights) < 1.0
+    let load = busyness.get(&c.model.model_name).copied().unwrap_or(0) as f64;
+    let limits = &weights.limits;
+    let cap = limits.configured(&c.model).unwrap_or_else(|| {
+        if limits.default_cap > 0 {
+            limits.part(limits.default_cap)
+        } else {
+            weights.soft_cap
+        }
+    });
+    load < cap
 }
 
 /// The tags the classifier is offered for an `auto` request: every tag a
@@ -2340,6 +2392,43 @@ mod tests {
         assert!(has_room(&c, &load(1), &weights));
         assert!(!has_room(&c, &load(2), &weights));
         assert!(!has_room(&c, &load(5), &weights));
+    }
+
+    /// The limit is the one the scheduler admits by: discovered capacity over
+    /// the model's own, the gateway's default for a model with none, and only
+    /// this gateway's part when the gateways split it.
+    #[test]
+    fn room_is_judged_by_the_schedulers_limits() {
+        let load = |n: usize| -> HashMap<String, usize> { [("m".to_string(), n)].into() };
+        let weights = |overrides: &[(&str, usize)], default_cap, divisor| {
+            RouterWeights::default().with_limits(ModelLimits {
+                overrides: Arc::new(overrides.iter().map(|(m, c)| (m.to_string(), *c)).collect()),
+                default_cap,
+                divisor,
+            })
+        };
+        let bare = healthy(model("m"));
+        let mut own = model("m");
+        own.max_in_flight = Some(64);
+        let own = healthy(own);
+
+        let grown = weights(&[("m", 128)], 32, 1);
+        assert!(has_room(&bare, &load(127), &grown));
+        assert!(!has_room(&bare, &load(128), &grown));
+        let shrunk = weights(&[("m", 16)], 32, 1);
+        assert!(!has_room(&own, &load(16), &shrunk));
+        assert_eq!(load_ratio(&own, &load(8), &shrunk), 0.5);
+
+        let plain = weights(&[], 32, 1);
+        assert!(has_room(&bare, &load(31), &plain));
+        assert!(!has_room(&bare, &load(32), &plain));
+        // How busy a model with no limit reads is still the soft cap's to say.
+        assert_eq!(load_ratio(&bare, &load(4), &plain), 0.5);
+
+        let split = weights(&[], 32, 3);
+        assert!(has_room(&own, &load(21), &split));
+        assert!(!has_room(&own, &load(22), &split));
+        assert!(!has_room(&bare, &load(11), &split));
     }
 
     #[test]

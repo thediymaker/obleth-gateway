@@ -17,6 +17,8 @@ jobs:
         run: bash scripts/check-versions.sh
       - name: chart and Compose give ClickHouse the same config
         run: bash scripts/check-clickhouse-config.sh
+      - name: Check the telemetry WAL volume renders writable and unshared
+        run: bash scripts/check-wal-volume.sh
 
   rust:
     runs-on: ubuntu-latest

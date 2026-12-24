@@ -653,6 +653,9 @@ impl JwtAuth {
                         return Err(AuthFailure::Unauthorized);
                     }
                 };
+            // Taken before Postgres is read, so that a change an admin saves
+            // from here on wins over the copy read below.
+            let snapshot = state.redis.resolver_snapshot().await;
             let provisioned = self
                 .store
                 .provision_identity_key_with(
@@ -700,27 +703,109 @@ impl JwtAuth {
                     ),
                 );
             }
-            if let Err(e) = state
-                .redis
-                .put_resolved_key(&provisioned.hash, &provisioned.resolved)
-                .await
-            {
-                // The shared `redis_key_lookup_failed` alert path covers
-                // Redis outages; a single warm-on-write miss here is not
-                // itself alert-worthy.
-                tracing::debug!(error = %e, "failed to warm identity key into redis");
-            }
-            let resolved = Arc::new(provisioned.resolved);
-            state
-                .key_cache
-                .insert(provisioned.hash.clone(), resolved.clone())
-                .await;
+            let resolved = match snapshot {
+                Ok(snapshot) => {
+                    warm_identity_key(
+                        &state.redis,
+                        &provisioned.hash,
+                        &provisioned.resolved,
+                        &snapshot,
+                    )
+                    .await
+                }
+                Err(e) => Err(e),
+            };
+            let resolved = match resolved {
+                Ok(Some(resolved)) => {
+                    let resolved = Arc::new(resolved);
+                    state
+                        .key_cache
+                        .insert(provisioned.hash.clone(), resolved.clone())
+                        .await;
+                    resolved
+                }
+                // Deleted since it was read.
+                Ok(None) => return Err(AuthFailure::Unauthorized),
+                Err(e) => {
+                    // The shared `redis_key_lookup_failed` alert path covers
+                    // Redis outages; a single warm-on-write miss here is not
+                    // itself alert-worthy. The copy just read serves this
+                    // request and is not kept.
+                    tracing::debug!(error = %e, "failed to warm identity key into redis");
+                    Arc::new(provisioned.resolved)
+                }
+            };
             Ok(Authenticated {
                 resolved,
                 device_id: identity.device_id.clone(),
             })
         }
         .await
+    }
+}
+
+/// Put a key read from Postgres after `snapshot` into Redis, unless an admin
+/// changed or deleted it since, and return the key as Redis then has it:
+/// `None` when it is gone.
+async fn warm_identity_key(
+    redis: &obleth_redis::RedisStore,
+    hash: &str,
+    key: &ResolvedKey,
+    snapshot: &obleth_redis::Snapshot,
+) -> Result<Option<ResolvedKey>, obleth_redis::RedisError> {
+    redis
+        .refresh_resolved_bulk(
+            obleth_redis::Resolver::Keys,
+            &[(hash.to_string(), key)],
+            snapshot,
+            &mut Vec::new(),
+        )
+        .await?;
+    redis.get_resolved_key(hash).await
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::warm_identity_key;
+
+    /// An admin change saved after the key was read from Postgres stays, and
+    /// is what the sign-in goes on with. Integration test; runs only when
+    /// `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn a_sign_in_never_writes_over_an_admin_change() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let redis = obleth_redis::RedisStore::connect(&url).await.unwrap();
+        let hash = format!("test-signin-{}", uuid::Uuid::new_v4());
+        let mut read = crate::boons::test_support::test_key();
+        read.disabled = false;
+
+        // Nothing changed meanwhile: written, and returned.
+        let snapshot = redis.resolver_snapshot().await.unwrap();
+        let got = warm_identity_key(&redis, &hash, &read, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(got.map(|k| k.disabled), Some(false));
+
+        // Disabled after the read.
+        let snapshot = redis.resolver_snapshot().await.unwrap();
+        let mut disabled = read.clone();
+        disabled.disabled = true;
+        redis.put_resolved_key(&hash, &disabled).await.unwrap();
+        let got = warm_identity_key(&redis, &hash, &read, &snapshot)
+            .await
+            .unwrap();
+        assert_eq!(got.map(|k| k.disabled), Some(true));
+
+        // Deleted after the read: not brought back.
+        let snapshot = redis.resolver_snapshot().await.unwrap();
+        redis.delete_resolved_key(&hash).await.unwrap();
+        assert!(warm_identity_key(&redis, &hash, &read, &snapshot)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
 

@@ -265,15 +265,17 @@ impl RedisStore {
 
     /// Write many entries of one namespace from `snapshot`: an entry an admin
     /// change fenced after it keeps that change, and one already holding its
-    /// value is not written. Returns the ids written.
+    /// value is not written. The ids written are added to `written`, on a
+    /// failure too: those of the chunks before it, and all of the chunk that
+    /// failed, which Redis may have applied before the answer was lost.
     pub async fn refresh_resolved_bulk<T: Serialize>(
         &self,
         resolver: Resolver,
         entries: &[(String, T)],
         snapshot: &Snapshot,
-    ) -> Result<Vec<String>> {
+        written: &mut Vec<String>,
+    ) -> Result<()> {
         let mut conn = self.conn.clone();
-        let mut written = Vec::new();
         for chunk in entries.chunks(PIPELINE_CHUNK) {
             let mut invocation = resolved_refresh_script().prepare_invoke();
             invocation.arg(snapshot.current()?);
@@ -284,23 +286,30 @@ impl RedisStore {
                     .key(key)
                     .arg(serde_json::to_string(value)?);
             }
-            let at: Vec<usize> = invocation.invoke_async(&mut conn).await?;
+            let at: Vec<usize> = match invocation.invoke_async(&mut conn).await {
+                Ok(at) => at,
+                Err(e) => {
+                    written.extend(chunk.iter().map(|(id, _)| id.clone()));
+                    return Err(e.into());
+                }
+            };
             written.extend(at.into_iter().map(|n| chunk[n - 1].0.clone()));
         }
-        Ok(written)
+        Ok(())
     }
 
     /// Delete entries of one namespace that `snapshot` no longer lists, under
     /// every key each may live at, except those an admin change fenced after
-    /// it. Returns the ids deleted.
+    /// it. The ids deleted are added to `deleted`, on a failure too, as
+    /// [`RedisStore::refresh_resolved_bulk`] does.
     pub async fn refresh_delete_resolved(
         &self,
         resolver: Resolver,
         ids: &[String],
         snapshot: &Snapshot,
-    ) -> Result<Vec<String>> {
+        deleted: &mut Vec<String>,
+    ) -> Result<()> {
         let mut conn = self.conn.clone();
-        let mut deleted = Vec::new();
         let per_entry = resolver.redis_keys("").len();
         for chunk in ids.chunks(PIPELINE_CHUNK) {
             let mut invocation = resolved_refresh_delete_script().prepare_invoke();
@@ -311,10 +320,16 @@ impl RedisStore {
                     invocation.key(key);
                 }
             }
-            let at: Vec<usize> = invocation.invoke_async(&mut conn).await?;
+            let at: Vec<usize> = match invocation.invoke_async(&mut conn).await {
+                Ok(at) => at,
+                Err(e) => {
+                    deleted.extend_from_slice(chunk);
+                    return Err(e.into());
+                }
+            };
             deleted.extend(at.into_iter().map(|n| chunk[n - 1].clone()));
         }
-        Ok(deleted)
+        Ok(())
     }
 }
 
@@ -402,17 +417,25 @@ mod tests {
             .await
             .unwrap();
 
-        let written = store
+        let mut written = Vec::new();
+        store
             .refresh_resolved_bulk(
                 Resolver::Models,
                 &entries(&[&edited, &removed, &untouched], &old),
                 &snapshot,
+                &mut written,
             )
             .await
             .unwrap();
         assert_eq!(written, vec![untouched.clone()]);
-        let deleted = store
-            .refresh_delete_resolved(Resolver::Models, std::slice::from_ref(&readded), &snapshot)
+        let mut deleted = Vec::new();
+        store
+            .refresh_delete_resolved(
+                Resolver::Models,
+                std::slice::from_ref(&readded),
+                &snapshot,
+                &mut deleted,
+            )
             .await
             .unwrap();
         assert!(deleted.is_empty(), "{deleted:?}");
@@ -434,8 +457,9 @@ mod tests {
             (edited.clone(), old.clone()),
             (untouched.clone(), old.clone()),
         ];
-        let written = store
-            .refresh_resolved_bulk(Resolver::Models, &rows, &later)
+        let mut written = Vec::new();
+        store
+            .refresh_resolved_bulk(Resolver::Models, &rows, &later, &mut written)
             .await
             .unwrap();
         assert_eq!(written, vec![edited.clone()]);
@@ -446,7 +470,7 @@ mod tests {
             ..later
         };
         assert!(store
-            .refresh_resolved_bulk(Resolver::Models, &rows, &stale)
+            .refresh_resolved_bulk(Resolver::Models, &rows, &stale, &mut Vec::new())
             .await
             .is_err());
 
@@ -483,11 +507,13 @@ mod tests {
             let _: () = conn.set(key, "{}").await.unwrap();
         }
         let snapshot = store.resolver_snapshot().await.unwrap();
-        let deleted = store
+        let mut deleted = Vec::new();
+        store
             .refresh_delete_resolved(
                 Resolver::Keys,
                 &[current.clone(), legacy_only.clone()],
                 &snapshot,
+                &mut deleted,
             )
             .await
             .unwrap();

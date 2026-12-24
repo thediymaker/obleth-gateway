@@ -1016,3 +1016,10 @@ end
 redis.call('SET', KEYS[1], ARGV[1], 'PX', tonumber(ARGV[2]))
 return 1
 "#;
+
+/// Delete a lease if the caller holds it. KEYS[1] = the lease; ARGV[1] = the
+/// holder. Returns 1 when it was deleted.
+pub const LEASE_RELEASE: &str = r#"
+if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
+return 0
+"#;

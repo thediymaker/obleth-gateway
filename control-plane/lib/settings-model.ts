@@ -335,7 +335,9 @@ export const INVENTORY_HELM_SNIPPET = `obleth:
 
 /** The same grant for a gateway not installed with the Helm chart. */
 export function inventoryRbacYaml(namespace: string, serviceAccount: string): string {
-  return `apiVersion: rbac.authorization.k8s.io/v1
+  return `# Whoever holds the gateway's token can then read every pod's spec, in every
+# namespace, including environment values written into it.
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: obleth-cluster-inventory
@@ -416,8 +418,9 @@ export function describeInventoryTest(result: InventoryTest): { ok: boolean; lin
     }
     const inService = k.total - k.out_of_service;
     const used = k.requested ?? 0;
+    const cordoned = k.requested_cordoned ?? 0;
     const parts = [`${units(k.total)} on ${plural(k.nodes, "node")}`];
-    if (k.out_of_service > 0) parts.push(`${units(k.out_of_service)} out of service (cordoned or down)`);
+    if (k.out_of_service > 0) parts.push(`${units(k.out_of_service)} out of service (cordoned or down)${cordoned > 0 ? `, ${units(cordoned)} of them still in use` : ""}`);
     parts.push(`${units(used)} requested by running pods`, `${units(Math.max(0, inService - used))} free`);
     lines.push(`${label.label}: ${parts.join(" · ")}.`);
   }

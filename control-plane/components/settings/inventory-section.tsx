@@ -107,7 +107,7 @@ export function InventorySection({ settings }: { settings: ClusterInventorySetti
         {result?.needsAccess && (
           <Notice>
             <div className="flex flex-col gap-3">
-              <p>The Kubernetes source needs <span className="font-mono text-[12px]">list</span> on nodes and pods, cluster-wide. The gateway reads only each node&apos;s readiness and resources, and each pod&apos;s node and resource requests.</p>
+              <p>The Kubernetes source needs <span className="font-mono text-[12px]">list</span> on nodes and pods, cluster-wide. The gateway reads only each node&apos;s readiness and resources, and each pod&apos;s node and resource requests. The permission itself is wider: whoever holds the gateway&apos;s token can read every pod&apos;s spec in every namespace, including environment values written into it.</p>
               <CopyBlock label="With the Helm chart, add to your values and upgrade:" text={INVENTORY_HELM_SNIPPET} />
               <CopyBlock label="Otherwise, apply this with the gateway's namespace and ServiceAccount filled in:" text={inventoryRbacYaml("<gateway namespace>", "<gateway service account>")} />
             </div>

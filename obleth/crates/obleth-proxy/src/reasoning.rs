@@ -594,7 +594,8 @@ mod pipeline {
             before + 1,
             "one row for the refusal"
         );
-        // The sink spills to segment files under `<wal>.segments/`.
+        // The sink spills to segment files in its own directory under
+        // `<wal>.segments/`.
         let segments = gw.wal_dir.join("usage.wal.segments");
         let mut row = None;
         for _ in 0..60 {
@@ -603,6 +604,9 @@ mod pipeline {
                 continue;
             };
             row = entries
+                .flatten()
+                .filter_map(|e| std::fs::read_dir(e.path()).ok())
+                .flatten()
                 .flatten()
                 .filter_map(|e| std::fs::read_to_string(e.path()).ok())
                 .flat_map(|text| {
@@ -894,7 +898,11 @@ mod pipeline {
         };
         let callable = |k: obleth_config::ResolvedKey, name: String| {
             let state = gw.state.clone();
-            async move { crate::batches::model_callable(&state, &k, &name).await }
+            async move {
+                crate::batches::model_callable(&state, &k, &name)
+                    .await
+                    .is_ok()
+            }
         };
 
         assert!(callable(key(None), family.clone()).await);
@@ -910,6 +918,49 @@ mod pipeline {
         assert!(!callable(key(Some(vec!["other"])), family.clone()).await);
         assert!(!callable(key(None), empty).await, "no member is registered");
         assert!(!callable(key(None), format!("b-unknown-{id}")).await);
+
+        // A retired model: checked on the replacement it redirects to, and
+        // refused with the reason when it does not redirect.
+        let retired = |name: &str, redirect: bool| {
+            let mut m = route(name, "http://127.0.0.1:1/v1", ModelReasoning::default());
+            m.lifecycle = obleth_config::ModelLifecycle {
+                status: obleth_config::ModelStatus::Retired,
+                replacement: instruct.clone(),
+                changed_at: Some(chrono::Utc::now()),
+                redirect,
+                ..Default::default()
+            };
+            m
+        };
+        let (moved, gone) = (format!("b-moved-{id}"), format!("b-gone-{id}"));
+        gw.register(retired(&moved, true)).await;
+        gw.register(retired(&gone, false)).await;
+        assert!(callable(key(Some(vec![&instruct])), moved.clone()).await);
+        assert!(!callable(key(Some(vec![&moved])), moved.clone()).await);
+        let why = |k| {
+            let (state, gone) = (gw.state.clone(), gone.clone());
+            async move { crate::batches::model_callable(&state, &k, &gone).await }
+        };
+        match why(key(None)).await {
+            Err(crate::batches::NotCallable::Retired(said)) => {
+                assert!(said.contains(&gone) && said.contains(&instruct), "{said}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            why(key(Some(vec![&instruct]))).await,
+            Err(crate::batches::NotCallable::Unavailable),
+            "a key without the model is not told it is retired"
+        );
+        let mut off = route(
+            &format!("b-off-{id}"),
+            "http://127.0.0.1:1/v1",
+            ModelReasoning::default(),
+        );
+        off.enabled = false;
+        let name = off.model_name.clone();
+        gw.register(off).await;
+        assert!(!callable(key(None), name).await, "disabled");
     }
 
     /// A batch item's output line says what a single request's headers say:

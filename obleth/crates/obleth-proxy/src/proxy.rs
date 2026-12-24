@@ -858,7 +858,8 @@ async fn run_pipeline(
         // model carrying the structured_output boon can serve requests that
         // need it, because the boon engine emulates the capability.
         let grants = crate::router::BoonGrants::from_settings(&state.boons.settings());
-        let weights = crate::router::RouterWeights::from_settings(&router_settings);
+        let weights = crate::router::RouterWeights::from_settings(&router_settings)
+            .with_limits(state.fairshare.model_limits());
         // Exactly one draw per request, whichever branch runs below. The router
         // only reads it when it samples, so at the default temperature of 0 —
         // where the pick is the exact argmax — the clock read is skipped
@@ -1831,7 +1832,7 @@ async fn run_pipeline(
                             let usage = s.final_set.then_some(s.usage);
                             (
                                 s.ttft_ms,
-                                drained_settlement(200, s.failure, usage, 0, est),
+                                drained_settlement(200, s.failure, usage, StatedCounts::default(), 0, est),
                                 std::mem::take(&mut s.spans),
                             )
                         };
@@ -1955,6 +1956,9 @@ async fn run_pipeline(
     let mut at_target: Option<crate::upstream_load::Held> = None;
 
     let pacing = RetryPacing::new(backoff);
+    // Set once an attempt ended without the upstream refusing it: the model
+    // may have read the prompt, whatever a later attempt is answered.
+    let mut may_have_run = false;
 
     accounting.arm_dispatched(&mut settle_guard);
     // Set when an upstream refused the request for its length: only one that
@@ -2045,8 +2049,16 @@ async fn run_pipeline(
             match timeout(req_timeout, send_fut).await {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
-                    let wait = (is_retryable_status(status) && configured_left)
-                        .then(|| pacing.wait(retry_after(resp.headers()), attempt))
+                    let asked = retry_after(resp.headers());
+                    // Another upstream may be idle: it is tried at once rather
+                    // than after a wait this one asked for.
+                    let elsewhere = asked.is_some_and(|wait| wait > FAILOVER_OVER)
+                        && more_targets
+                        && targets[ti + 1..].iter().any(|t| {
+                            outgrown.is_none_or(|w| crate::upstream_load::holds_more_than(t, w))
+                        });
+                    let wait = (is_retryable_status(status) && configured_left && !elsewhere)
+                        .then(|| pacing.wait(asked, attempt))
                         .flatten();
                     if is_retryable_status(status) && (wait.is_some() || more_targets) {
                         last_err = Some(format!("upstream status {status}"));
@@ -2054,6 +2066,11 @@ async fn run_pipeline(
                         drop(resp);
                         if let Some(wait) = wait {
                             state.metrics.record_upstream_attempt("retry");
+                            // Refused so far: a client that leaves during the
+                            // wait has had nothing run for it.
+                            if !may_have_run {
+                                accounting.arm_refused(&mut settle_guard);
+                            }
                             wait_off_upstream(
                                 &mut at_target,
                                 &state.upstream_load,
@@ -2062,6 +2079,7 @@ async fn run_pipeline(
                                 wait,
                             )
                             .await;
+                            accounting.arm_dispatched(&mut settle_guard);
                             continue;
                         }
                         state.metrics.record_upstream_attempt("failover");
@@ -2100,6 +2118,7 @@ async fn run_pipeline(
                     let read_timed_out = e.is_timeout() && !e.is_connect();
                     timed_out |= read_timed_out;
                     let connection_error = is_connection_error(&e);
+                    may_have_run |= !e.is_connect();
                     last_err = Some(e.to_string());
                     last_reason = Some(if read_timed_out {
                         format!(
@@ -2144,6 +2163,7 @@ async fn run_pipeline(
                 }
                 Err(_) => {
                     timed_out = true;
+                    may_have_run = true;
                     last_err = Some(format!("timed out after {req_timeout:?}"));
                     last_reason = Some(format!(
                         "no answer from the model server within {}",
@@ -2583,7 +2603,7 @@ async fn run_pipeline(
                         });
                         (
                             s.ttft_ms,
-                            drained_settlement(status_code, s.failure, usage, s.failed_turn_chars, est),
+                            drained_settlement(status_code, s.failure, usage, StatedCounts::default(), s.failed_turn_chars, est),
                             std::mem::take(&mut s.spans),
                         )
                     };
@@ -3044,7 +3064,10 @@ async fn run_pipeline(
         // shrink effective concurrency whenever Redis is slow.
         drop(permit);
 
-        let usage = extract_usage(&String::from_utf8_lossy(&tail));
+        let (usage, stated) = {
+            let tail = String::from_utf8_lossy(&tail);
+            (extract_usage(&tail), stated_counts(&tail))
+        };
         let total_ms = request_start.elapsed().as_millis() as u32;
         let finished = output_monitor.map(crate::output_monitor::OutputMonitor::finish);
         accounting.monitor(scan_policy.as_ref(), finished.as_ref());
@@ -3079,7 +3102,7 @@ async fn run_pipeline(
             let status = failure
                 .as_ref()
                 .map_or(crate::upstream_failure::DEFAULT_FAILURE_STATUS, |f| f.status);
-            let settled = drained_settlement(status_code, Some(status), usage, streamed_chars, est);
+            let settled = drained_settlement(status_code, Some(status), usage, StatedCounts::default(), streamed_chars, est);
             accounting.fail_stream(
                 settled.status,
                 true,
@@ -3140,11 +3163,18 @@ async fn run_pipeline(
                     );
                 }
             }
+            // Text is counted event by event; a body in one piece spans chunks
+            // and would be counted short.
+            let counted_chars = match &failure_watch {
+                Some(watch) if watch.is_sse() || failure.is_some() => streamed_chars,
+                _ => 0,
+            };
             let settled = drained_settlement(
                 status_code,
                 failure.as_ref().map(|f| f.status),
                 usage,
-                streamed_chars,
+                stated,
+                counted_chars,
                 est,
             );
             accounting.fail_stream(
@@ -4158,6 +4188,10 @@ fn backoff_for(base: Duration, attempt: u32) -> Duration {
 /// answered with what it has, rather than hold its admission slot waiting.
 const RETRY_WINDOW: Duration = Duration::from_secs(60);
 
+/// The longest a request waits for an upstream that asked it to come back
+/// later (`Retry-After`) when it has another upstream to go to.
+const FAILOVER_OVER: Duration = Duration::from_secs(1);
+
 /// How long a request's retries wait, and until when they may.
 struct RetryPacing {
     base: Duration,
@@ -4172,12 +4206,22 @@ impl RetryPacing {
         }
     }
 
-    /// The wait before retrying attempt `attempt` (0-based): what the
-    /// upstream asked for in `Retry-After`, else the backoff with jitter.
-    /// `None` when the wait would end past the deadline.
+    /// The wait before retrying attempt `attempt` (0-based): the backoff with
+    /// jitter, or what the upstream asked for in `Retry-After` when that is
+    /// longer, with up to a tenth more so that requests refused together do
+    /// not return together. `None` when the wait would end past the deadline.
     fn wait(&self, retry_after: Option<Duration>, attempt: u32) -> Option<Duration> {
-        let wait = retry_after.unwrap_or_else(|| jittered(backoff_for(self.base, attempt)));
-        (tokio::time::Instant::now() + wait <= self.deadline).then_some(wait)
+        let left = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let backoff = jittered(backoff_for(self.base, attempt));
+        // Compared before it is spread: an upstream may ask for any number.
+        let asked = retry_after.unwrap_or_default();
+        if asked > left || backoff > left {
+            return None;
+        }
+        let spread = asked.mul_f64(1.0 + rand::random::<f64>() / 10.0);
+        Some(spread.max(backoff).min(left))
     }
 }
 
@@ -5921,7 +5965,12 @@ mod tests {
         let load = crate::upstream_load::UpstreamLoad::default();
         let mut held = Some(load.hold("m", "http://a"));
         let wait = pacing.wait(Some(Duration::from_secs(7)), 0).unwrap();
-        assert_eq!(wait, Duration::from_secs(7));
+        assert!(wait >= Duration::from_secs(7) && wait <= Duration::from_millis(7700));
+        // Asked for no wait, the backoff still applies.
+        let none = pacing.wait(Some(Duration::ZERO), 0).unwrap();
+        assert!(none >= Duration::from_millis(50), "{none:?}");
+        // Any number an upstream may send is only too long.
+        assert_eq!(pacing.wait(Some(Duration::from_secs(u64::MAX)), 0), None);
         let started = tokio::time::Instant::now();
         {
             let waiting = wait_off_upstream(&mut held, &load, "m", "http://a", wait);
@@ -5930,16 +5979,15 @@ mod tests {
             assert_eq!(load.in_flight("m", "http://a"), 0);
             waiting.await;
         }
-        assert_eq!(started.elapsed(), Duration::from_secs(7));
+        // The clock runs in whole milliseconds.
+        let waited = started.elapsed();
+        assert!(waited >= wait && waited < wait + Duration::from_millis(2));
         assert_eq!(load.in_flight("m", "http://a"), 1);
         assert!(held.is_some());
         // A wait that would end past the window is not made.
         assert_eq!(pacing.wait(Some(RETRY_WINDOW), 1), None);
-        tokio::time::advance(RETRY_WINDOW - Duration::from_secs(8)).await;
-        assert_eq!(
-            pacing.wait(Some(Duration::from_secs(1)), 1),
-            Some(Duration::from_secs(1))
-        );
+        tokio::time::advance(RETRY_WINDOW - waited - Duration::from_secs(1)).await;
+        assert!(pacing.wait(Some(Duration::from_millis(900)), 1).is_some());
         assert_eq!(pacing.wait(Some(Duration::from_secs(2)), 1), None);
     }
 

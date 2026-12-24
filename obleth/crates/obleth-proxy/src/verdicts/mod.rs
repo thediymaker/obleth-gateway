@@ -923,7 +923,8 @@ async fn handler_inner(
         // Verdicts runs no boons: a model that sees images only through the
         // vision boon's describer cannot answer about them here.
         grants.vision_active = false;
-        let weights = crate::router::RouterWeights::from_settings(&router_settings);
+        let weights = crate::router::RouterWeights::from_settings(&router_settings)
+            .with_limits(state.fairshare.model_limits());
         let uniform = if weights.samples() {
             crate::router::splitmix_uniform()
         } else {

@@ -3,7 +3,7 @@
 import { memo, useMemo, useState } from "react";
 import Link from "next/link";
 import { ChevronDown } from "lucide-react";
-import { clusterAllocated, clusterUse, clusterWorking, fleetFilterLabel, modelTypeLabel, RANGE_LABEL, hardwareUnit, tilesCapacity, type ClusterKindUse, type FleetTile, type HardwareKindBusy, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
+import { clusterAllocated, clusterUse, clusterWorking, fleetFilterLabel, modelTypeLabel, RANGE_LABEL, hardwareUnit, modelsAmongOther, tilesCapacity, type ClusterKindUse, type FleetTile, type HardwareKindBusy, type OverviewRange, type TilesCapacity } from "@/lib/overview-model";
 import type { FairshareLiveView } from "@/lib/obleth";
 import { clock, compact, formatMs, formatNumber, plural } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -210,6 +210,7 @@ export function RightNow({ capacity, shown, fleet, filter, fairshare, onOpen }: 
   const share = (k: HardwareKindBusy) => Math.round((k.busy / k.total) * 100);
   const cluster = useMemo(() => (fairshare?.cluster_inventory?.length ? clusterUse(fleet, fairshare.cluster_inventory) : null), [fleet, fairshare]);
   const read = cluster?.filter((u) => !u.error && u.whole > 0) ?? [];
+  const uncounted = modelsAmongOther(fleet, read);
   const unread = cluster?.find((u) => u.error);
   return (
     <Panel
@@ -222,6 +223,12 @@ export function RightNow({ capacity, shown, fleet, filter, fairshare, onOpen }: 
           <>
             <SectionLabel>Whole cluster</SectionLabel>
             {read.map((u, i) => <ClusterKind key={u.kind} u={u} lead={i === 0} />)}
+            {uncounted > 0 && (
+              <p className="text-[12px] text-muted-foreground">
+                {plural(uncounted, "model")} {uncounted === 1 ? "has" : "have"} no hardware count and may appear as other work.{" "}
+                <Link href="/models" className="text-secondary-foreground underline-offset-2 hover:text-foreground hover:underline">Set it on the model ›</Link>
+              </p>
+            )}
             <SectionLabel className="pt-2">{fleetFilterLabel(filter)}</SectionLabel>
           </>
         )}
