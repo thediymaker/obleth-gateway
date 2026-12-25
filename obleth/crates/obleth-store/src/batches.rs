@@ -488,9 +488,13 @@ const CLAIM_ITEMS_SQL: &str = "with next as (
 
 /// Starts a claim's transaction, and ends a claim that runs for longer. Lines
 /// waiting out a retry delay are read and passed over, so a claim can find
-/// a great many of them in its way. Postgres expects it to read far more than
-/// it does, and compiling it for that takes longer than running it.
+/// a great many of them in its way. See [`COUNT_BEGIN`] for `jit`.
 const CLAIM_BEGIN: &str = "begin; set local statement_timeout = '2s'; set local jit = off";
+
+/// Starts a recount's transaction. Postgres expects both statements to read
+/// far more than they do, and compiling them for it takes many times as long
+/// as running them.
+const COUNT_BEGIN: &str = "begin; set local jit = off";
 
 /// How many items a claim considers for each one it is asked for.
 const CLAIM_SPARE: i64 = 4;
@@ -1388,31 +1392,36 @@ impl Store {
 
     /// Recompute the counts of active batches from their items: `completed` is
     /// succeeded items, `failed` is failed and expired ones. Only batches with
-    /// an item finished since a minute before their last progress are read: an
-    /// item's `finished_at` is its transaction's start, so one that commits
-    /// just after a recount can carry a slightly earlier time.
+    /// an item finished since a minute before they were last counted are read:
+    /// an item's `finished_at` is its transaction's start, so one that commits
+    /// just after a recount can carry a slightly earlier time. `counted_at` is
+    /// written even when the counts did not change, so that a batch with
+    /// nothing more finishing is left alone a minute later. Returns how many
+    /// batches were counted.
+    ///
+    /// Written so that Postgres reads no batch but those: the last finish as a
+    /// `max` is one look into `batch_items_finished_idx` per batch (an
+    /// `exists` reads the entry of every finished item), and the lateral count
+    /// reads one batch's items (a join may read the whole table).
     pub async fn refresh_batch_counts(&self) -> Result<u64> {
+        let mut tx = self.pool.begin_with(COUNT_BEGIN).await?;
         let done = sqlx::query(
-            "update batches b set completed = c.ok, failed = c.bad, last_progress_at = c.last
-             from (select i.batch_id,
-                          count(*) filter (where i.status = 'succeeded')::int as ok,
-                          count(*) filter (where i.status in ('failed', 'expired'))::int as bad,
-                          max(i.finished_at) filter (where i.status in ('succeeded', 'failed'))
-                              as last
-                   from batch_items i
-                   join batches a on a.id = i.batch_id
-                   where a.status in ('in_progress', 'cancelling')
-                     and exists (select 1 from batch_items f
-                                 where f.batch_id = a.id and f.finished_at is not null
-                                   and f.finished_at > coalesce(a.last_progress_at, '-infinity')
-                                       - interval '1 minute')
-                   group by i.batch_id) c
-             where b.id = c.batch_id
-               and (b.completed, b.failed, b.last_progress_at)
-                   is distinct from (c.ok, c.bad, c.last)",
+            "update batches b set completed = c.ok, failed = c.bad, last_progress_at = c.last,
+                                  counted_at = now()
+             from batches a
+             cross join lateral (
+                 select count(*) filter (where i.status = 'succeeded')::int as ok,
+                        count(*) filter (where i.status in ('failed', 'expired'))::int as bad,
+                        max(i.finished_at) filter (where i.status in ('succeeded', 'failed')) as last
+                 from batch_items i where i.batch_id = a.id) c
+             where b.id = a.id and a.status in ('in_progress', 'cancelling')
+               and (select max(f.finished_at) from batch_items f
+                    where f.batch_id = a.id and f.finished_at is not null)
+                   > coalesce(a.counted_at, '-infinity') - interval '1 minute'",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(done.rows_affected())
     }
 
@@ -2830,6 +2839,72 @@ mod tests {
         assert_eq!(limit, "0");
         let items = store.claim_batch_items(&[&batch.id], "gw", 1, 60).await;
         assert_eq!(items.unwrap().len(), 1);
+        store.cancel_batch(&batch.id, owner).await.unwrap();
+    }
+
+    /// A batch is counted while its requests finish, and left alone once none
+    /// has for a minute, however long ago the last one was.
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_batch_nothing_finishes_in_is_not_counted_again() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let batch = make_batch(&store, owner, 3, Utc::now() + chrono::Duration::hours(1)).await;
+        let counted_at = || async {
+            let at: Option<DateTime<Utc>> =
+                sqlx::query_scalar("select counted_at from batches where id = $1")
+                    .bind(&batch.id)
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap();
+            at
+        };
+        store.refresh_batch_counts().await.unwrap();
+        assert_eq!(counted_at().await, None, "nothing has finished");
+        let items = store
+            .claim_batch_items(&[&batch.id], "gw", 2, 60)
+            .await
+            .unwrap();
+        store
+            .complete_batch_item(&items[0], "gw", 200, 2, None)
+            .await
+            .unwrap();
+        store.refresh_batch_counts().await.unwrap();
+        let first = counted_at().await.expect("counted");
+        // Within the minute it is counted again, though nothing changed.
+        store.refresh_batch_counts().await.unwrap();
+        assert!(counted_at().await.unwrap() > first);
+
+        // The last one finished an hour ago, and it has been counted since:
+        // left alone.
+        for sql in [
+            "update batch_items set finished_at = finished_at - interval '1 hour'
+             where batch_id = $1 and finished_at is not null",
+            "update batches set last_progress_at = last_progress_at - interval '1 hour'
+             where id = $1",
+        ] {
+            sqlx::query(sql)
+                .bind(&batch.id)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        let last = counted_at().await;
+        store.refresh_batch_counts().await.unwrap();
+        assert_eq!(counted_at().await, last);
+
+        // The next one to finish is counted.
+        store
+            .complete_batch_item(&items[1], "gw", 200, 2, None)
+            .await
+            .unwrap();
+        store.refresh_batch_counts().await.unwrap();
+        assert!(counted_at().await > last);
+        let b = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
+        assert_eq!(b.completed, 2);
         store.cancel_batch(&batch.id, owner).await.unwrap();
     }
 
