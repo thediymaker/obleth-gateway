@@ -2200,24 +2200,28 @@ pub(crate) fn spawn_runner(
 /// Apart from the rest of the housekeeping, which can take long: a lease must
 /// not lapse because of it.
 async fn leases(work: Arc<Work>) {
-    let (store, cfg) = (&work.batches.store, &work.batches.cfg);
     let mut tick = tokio::time::interval(HOUSEKEEPING);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let runs = work.in_flight.lock().unwrap().leases();
-        if let Err(e) = store
-            .renew_batch_leases(&cfg.instance, &runs, LEASE_SECS)
-            .await
-        {
-            tracing::warn!(error = %e, "batch lease renewal failed");
-        }
-        match store.sweep_batch_leases().await {
+        match renew_and_sweep(&work).await {
             Ok(0) => {}
             Ok(n) => tracing::info!(items = n, "batch items whose lease lapsed were swept"),
-            Err(e) => tracing::warn!(error = %e, "batch lease sweep failed"),
+            Err(e) => tracing::warn!(error = %e, "batch lease renewal failed"),
         }
     }
+}
+
+/// Renew, and only then sweep: after an outage longer than a lease, a sweep
+/// without the renewal would take this runner's own items from it, and they
+/// would run, and be billed, twice. Returns how many items were swept.
+async fn renew_and_sweep(work: &Work) -> Result<u64, obleth_store::StoreError> {
+    let (store, cfg) = (&work.batches.store, &work.batches.cfg);
+    let runs = work.in_flight.lock().unwrap().leases();
+    store
+        .renew_batch_leases(&cfg.instance, &runs, LEASE_SECS)
+        .await?;
+    store.sweep_batch_leases().await
 }
 
 /// Finish batches and delete what is due. Every replica does this; each step
@@ -4115,6 +4119,21 @@ mod tests {
         assert!(holds.held(&(model.clone(), failing.key_id)));
         assert!(!holds.held(&(model.clone(), key.key_id)));
         run.end(&[batch], &key).await;
+    }
+
+    /// A runner whose renewal fails sweeps nothing: after an outage its own
+    /// items are among those whose lease lapsed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_failed_renewal_sweeps_nothing() {
+        let Some(run) = running(BatchSettings::default()).await else {
+            return;
+        };
+        assert!(renew_and_sweep(&run.work).await.is_ok());
+        // Postgres refuses the renewal: no text holds a NUL.
+        let in_flight = &run.work.in_flight;
+        let item = ("batch\0".to_string(), 0);
+        in_flight.lock().unwrap().runs.insert(Uuid::new_v4(), item);
+        assert!(renew_and_sweep(&run.work).await.is_err());
     }
 
     /// A claim looks at an owner's batches a few at a time and goes on until

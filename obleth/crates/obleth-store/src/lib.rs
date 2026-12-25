@@ -616,6 +616,42 @@ mod tests {
         .expect("fingerprint")
     }
 
+    /// 0058 gives up waiting for a table's lock and tries again, but not before
+    /// Postgres has made an autovacuum of the table give way, which it does
+    /// once a statement has waited for `deadlock_timeout`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_batch_runs_migration_outwaits_an_autovacuum() {
+        let Some(url) = crate::test_support::test_db_url() else {
+            eprintln!("skipping: set OBLETH_TEST_DATABASE_URL to run");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        let (_, sql) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "0058_batch_runs")
+            .unwrap();
+        for deadlock_timeout in ["1s", "2500ms"] {
+            let mut tx = store.pool.begin().await.unwrap();
+            sqlx::raw_sql(&format!(
+                "set local deadlock_timeout = '{deadlock_timeout}'"
+            ))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+            let longer: bool = sqlx::query_scalar(
+                "select current_setting('lock_timeout')::interval
+                      > current_setting('deadlock_timeout')::interval",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert!(longer, "with deadlock_timeout {deadlock_timeout}");
+            tx.rollback().await.unwrap();
+        }
+    }
+
     /// Versioned migrations on a database of their own: a first run applies
     /// and records every file; a second runs none; a database with the
     /// schema but no record (an older gateway's) is brought to the same
