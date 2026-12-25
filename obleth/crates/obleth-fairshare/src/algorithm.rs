@@ -126,6 +126,21 @@ pub fn group_slot_caps(max: usize, groups: &[(String, i64)]) -> HashMap<String, 
     weighted_caps(max, groups)
 }
 
+/// What each of `items`, furthest behind first, may hold of `max` slots while
+/// the others wait. With a slot for everyone that is [`weighted_caps`], a
+/// remainder going to the one furthest behind. With fewer, there is no cap:
+/// some would get none, always the same ones as long as everyone waits, so
+/// standing alone decides.
+pub(crate) fn slot_caps<K>(max: usize, items: &[(K, i64)]) -> HashMap<K, usize>
+where
+    K: Clone + Eq + Hash,
+{
+    if max < items.len() {
+        return items.iter().map(|(k, _)| (k.clone(), max)).collect();
+    }
+    weighted_caps(max, items)
+}
+
 /// Split `max` integer slots across weighted items using largest-remainder
 /// apportionment. Each active item is guaranteed at least one slot when total
 /// capacity allows (`max >= items.len()`). Used both to divide global capacity
@@ -417,6 +432,22 @@ mod tests {
             );
             assert_eq!(got.iter().sum::<usize>(), cap, "caps must sum to the pool");
         }
+    }
+
+    /// So the scheduler splits by [`slot_caps`]: below that, nobody has a cap.
+    #[test]
+    fn slot_caps_hold_nobody_back_with_fewer_slots_than_contenders() {
+        for (max, n) in [(1usize, 2usize), (2, 3), (2, 5)] {
+            let items: Vec<(usize, i64)> = (0..n).map(|i| (i, 100 + i as i64)).collect();
+            let caps = slot_caps(max, &items);
+            assert!((0..n).all(|i| caps[&i] == max), "max={max} n={n}: {caps:?}");
+        }
+        // With one for everyone, the split by weight, the odd slot to the
+        // one listed first.
+        let items = [("behind", 100), ("ahead", 100)];
+        assert_eq!(slot_caps(2, &items), weighted_caps(2, &items));
+        assert_eq!(slot_caps(3, &items)["behind"], 2);
+        assert_eq!(slot_caps(3, &items)["ahead"], 1);
     }
 
     /// Paying for the min-one raises must not take a slot back from an item

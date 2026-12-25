@@ -65,6 +65,9 @@ mod affinity;
 mod algorithm;
 mod capacity;
 pub mod history;
+// Used by nothing yet: the pool keeps its own order until the next change.
+#[allow(dead_code)]
+mod order;
 mod pool;
 mod replicas;
 mod scheduler;
