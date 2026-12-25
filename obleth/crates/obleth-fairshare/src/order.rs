@@ -38,7 +38,10 @@
 //! # Forgetting
 //! A key or tenant with nothing waiting or running is forgotten once it is
 //! at or below the level, where it would start again anyway. One above it
-//! is kept for its lead, within bounds.
+//! is kept for its lead, within bounds. Forgetting a tenant also forgets the
+//! leads its keys have over each other, so one that was ahead when it went
+//! quiet is left to the housekeeping ([`PoolOrder::forget_quiet_tenants`]),
+//! not dropped by the first grant that catches up with it.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -61,8 +64,8 @@ pub(crate) const MAX_QUIET_TENANTS: usize = 512;
 /// [`MAX_QUIET_TENANTS`], so ranking them is done once per batch.
 const QUIET_TENANT_EVICT_BATCH: usize = MAX_QUIET_TENANTS / 8;
 
-/// Idle keys, and quiet tenants, a grant forgets at most, so that no grant
-/// is slow because many caught up at once.
+/// Idle keys a grant forgets at most, so that no grant is slow because many
+/// caught up at once.
 const FORGET_PER_GRANT: usize = 16;
 
 pub(crate) type GroupId = Arc<str>;
@@ -723,7 +726,6 @@ impl PoolOrder {
         self.group_clock = self.group_clock.max(self.group_low.unwrap_or(group_began));
         let scope = self.scope_mut(group);
         scope.clock = scope.clock.max(scope.low.unwrap_or(tenant_began));
-        self.forget_caught_up_tenants(group, FORGET_PER_GRANT);
         self.forget_empty_groups();
         charged
     }
@@ -1222,16 +1224,15 @@ impl PoolOrder {
         }
     }
 
-    /// After a scan: forget up to `most` quiet tenants in `group`'s scope
-    /// that their level has reached.
-    fn forget_caught_up_tenants(&mut self, group: &GroupId, most: usize) {
-        for _ in 0..most {
-            let scope = self.scope(group);
-            let level = Standing(scope.level());
-            let Some((_, id)) = scope.quiet.first().filter(|(v, _)| *v <= level) else {
-                return;
-            };
-            self.drop_tenant(*id);
+    /// After a scan: forget the quiet tenants in `group`'s scope that their
+    /// level has reached.
+    fn forget_caught_up_tenants(&mut self, group: &GroupId) {
+        let scope = self.scope(group);
+        let level = Standing(scope.level());
+        let reached = scope.quiet.iter().take_while(|(v, _)| *v <= level);
+        // Listed first: the group goes with its last tenant.
+        for id in reached.map(|(_, id)| *id).collect::<Vec<_>>() {
+            self.drop_tenant(id);
         }
     }
 
@@ -1253,7 +1254,7 @@ impl PoolOrder {
         let groups: Vec<GroupId> = self.groups.keys().cloned().collect();
         for group in &groups {
             if self.groups.contains_key(group) {
-                self.forget_caught_up_tenants(group, usize::MAX);
+                self.forget_caught_up_tenants(group);
             }
             if self.groups.contains_key(group) && self.is_alone(group) {
                 let last = self.scope(group).quiet.first().map(|(_, id)| *id);

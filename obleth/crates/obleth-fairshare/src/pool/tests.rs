@@ -840,17 +840,10 @@ fn moved_key_into_a_quiet_tenant_starts_at_its_clock() {
         sim.queue(a, moved, 100);
         sim.queue(c, other, 100);
     }
-    for _ in 0..100 {
+    for _ in 0..600 {
         sim.grant();
     }
     assert!(sim.pool.served(&b).is_some(), "b is kept above the clock");
-    for _ in 0..500 {
-        sim.grant();
-    }
-    assert!(
-        sim.pool.served(&b).is_none(),
-        "and forgotten once the clock has reached it"
-    );
     sim.queue(b, moved, 100);
     let (mut run, mut longest) = (0, 0);
     for _ in 0..400 {

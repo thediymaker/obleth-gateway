@@ -303,11 +303,13 @@ fn compare(seed: u64) -> usize {
                     naive.unblock();
                 }
             },
+            19 if dice.roll(3) == 0 => {
+                order.forget_quiet_tenants();
+                naive.forget_quiet_tenants();
+            }
             19 => {
                 // A session's next request takes the slot held for it.
                 let Some(r) = running.iter().find(|r| r.claim.is_none()) else {
-                    order.forget_quiet_tenants();
-                    naive.forget_quiet_tenants();
                     continue;
                 };
                 let (tenant, key) = (r.tenant, r.key);
@@ -933,37 +935,106 @@ fn quiet_tenants_ahead_are_bounded_and_the_smallest_leads_go() {
     line.order.check();
 }
 
-/// However many have been caught up with at once, one grant forgets a few,
-/// and the next ones the rest.
+/// However many idle keys have been caught up with at once, one grant
+/// forgets a few, and the next ones the rest.
 #[test]
-fn a_grant_forgets_a_few_at_a_time() {
+fn a_grant_forgets_a_few_idle_keys_at_a_time() {
     let mut line = Line::weighted();
     line.queue(("a", 1, 11), 60);
     line.serve();
     let many = 100;
-    for t in 0..many {
-        line.queue(("a", 100 + t, 10_000 + t), 1);
+    for k in 0..many {
+        line.queue(("a", 1, 10_000 + k), 1);
     }
     for _ in 0..=many {
         line.serve();
     }
-    for t in 0..many {
-        let bill = line.bills[&(id(100 + t), id(10_000 + t))][0].clone();
+    for k in 0..many {
+        let bill = line.bills[&(id(1), id(10_000 + k))][0].clone();
         line.order.settle(&bill, 500.0);
-        line.order.release(id(100 + t), id(10_000 + t));
+        line.order.release(id(1), id(10_000 + k));
     }
-    assert_eq!(line.order.quiet.len(), many as usize);
-    while line.order.quiet.len() == many as usize {
+    let idle = |line: &Line| line.order.tenants[&id(1)].idle.len();
+    assert_eq!(idle(&line), many as usize);
+    while idle(&line) == many as usize {
         line.serve();
     }
     let mut left = many as usize - FORGET_PER_GRANT;
-    assert_eq!(line.order.quiet.len(), left);
+    assert_eq!(idle(&line), left);
     while left > 0 {
         line.serve();
-        let now = line.order.quiet.len();
+        let now = idle(&line);
         assert_eq!(left - now, left.min(FORGET_PER_GRANT), "from {left}");
         left = now;
     }
+}
+
+/// A tenant that goes quiet while ahead keeps the lead one of its keys has
+/// over another, though others are served past it before it comes back.
+#[test]
+fn a_quiet_tenants_keys_keep_their_leads_until_the_housekeeping() {
+    for housekeeping in [false, true] {
+        let mut line = Line::weighted();
+        line.queue(("a", 1, 11), 1);
+        line.queue(("a", 1, 12), 1);
+        line.queue(("a", 2, 21), 60);
+        line.serve();
+        let long = line.bills[&(id(1), id(11))][0].clone();
+        line.order.settle(&long, 900.0);
+        line.serve_one(1, false);
+        while line.order.keys[&id(12)].waiting() > 0 {
+            line.serve();
+        }
+        line.end(1, 11);
+        line.end(1, 12);
+        for _ in 0..30 {
+            line.serve();
+        }
+        assert!(line.at(1) < line.order.all.clock, "passed by the clock");
+        if housekeeping {
+            line.order.forget_quiet_tenants();
+            assert!(line.order.tenant(&id(1)).is_none());
+        }
+        // The key ahead asks first; only its lead puts it second.
+        line.queue(("a", 1, 11), 1);
+        line.queue(("a", 1, 12), 1);
+        let served = line.turns(6);
+        let first = served.iter().find(|k| **k != id(21));
+        assert_eq!(first, Some(&id(if housekeeping { 11 } else { 12 })));
+    }
+}
+
+/// Housekeeping that forgets the last tenants of a group, and the group with
+/// them. The level of a group can reach several at once, when the one that
+/// kept it down has left.
+#[test]
+fn housekeeping_may_forget_a_whole_group_at_once() {
+    let mut line = Line::by_group();
+    for (t, n) in [(1, 1), (2, 1), (3, 2)] {
+        line.queue(("a", t, t * 10 + 1), n);
+    }
+    line.queue(("b", 4, 41), 60);
+    let served: Vec<Uuid> = (0..6).map(|_| line.serve()).collect();
+    assert_eq!(times(&served, 41), 3, "{served:?}");
+    // The clock is at one, tenant 3 waits far below it, and the other two
+    // go quiet in between.
+    for (t, delta) in [(1, -50.0), (2, -50.0), (3, -90.0)] {
+        let bill = line.bills[&(id(t), id(t * 10 + 1))][0].clone();
+        line.order.settle(&bill, delta);
+    }
+    for t in 1..=3 {
+        line.end(t, t * 10 + 1);
+    }
+    assert_eq!(line.order.quiet.len(), 2);
+    let place = *line.order.keys[&id(31)].waiting.first().unwrap();
+    line.order.leave(id(31), place);
+    for _ in 0..5 {
+        line.serve();
+    }
+    line.order.forget_quiet_tenants();
+    assert_eq!(line.order.quiet.len(), 0);
+    assert!(!line.order.groups.contains_key("a"));
+    line.order.check();
 }
 
 /// Caps are divided among the gateways when they do not share their counts.

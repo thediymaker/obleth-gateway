@@ -419,7 +419,6 @@ impl Naive {
                 self.g(&name).v = self.g(&name).v.max(moved);
             }
         }
-        self.forget_reached_tenants(&name);
         self.forget_groups();
         Charged {
             ledger: 7,
