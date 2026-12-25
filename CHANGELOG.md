@@ -6,7 +6,7 @@ workflow falls back to auto-generated notes.
 
 ## Unreleased
 
-Fixes from a review of v2.17.0 and what followed it. Batches: their metadata is bounded, claims cost one statement however many batches wait, and a request that panics no longer holds its batch open. Auto judges a model's room by the limits the scheduler admits by. A busy copy of a model is not waited for while another is free. Usage spilled during a ClickHouse outage survives a volume the gateway could not write and two gateways on one volume. The cluster inventory reads large clusters in pages, in the background, once for all replicas.
+The Overview shows how busy the hardware is, for the models and for the whole cluster. Batches take a model family's name, have no limit per key by default, and say how each request was served. A model server's refusal of an over-long prompt reaches the client as OpenAI's `context_length_exceeded`. The rest are fixes from a review of v2.17.0 and what followed it. Batches: their metadata is bounded, claims cost one statement however many batches wait, and a request that panics no longer holds its batch open. Auto judges a model's room by the limits the scheduler admits by. A busy copy of a model is not waited for while another is free. Usage spilled during a ClickHouse outage survives a volume the gateway could not write and two gateways on one volume.
 
 > **Upgrade notes.**
 >
@@ -14,11 +14,20 @@ Fixes from a review of v2.17.0 and what followed it. Batches: their metadata is 
 > - **With `obleth.walVolume` set to a `persistentVolumeClaim`, a rollout now stops the old gateway before it starts the new one.** The gateway is down while the old pod drains, up to `shutdownGraceSecs` + 45 seconds with long streams running.
 > - **With `obleth.walVolume` set, the gateway pod gets `fsGroup: 10001`.** Set `podSecurityContext.fsGroup` to your own, or to `false` where the platform assigns one (OpenShift).
 > - **Telemetry spill moves to a directory per gateway process** under `<OBLETH_WAL_PATH>.segments/`. Spill of earlier releases is replayed; an earlier release does not find spill written by this one, so roll back only once `obleth_telemetry_spill_oldest_age_seconds` is 0.
+> - **A key may have any number of batches in progress by default.** `OBLETH_BATCH_MAX_ACTIVE_PER_KEY` (chart: `obleth.batches.maxActivePerKey`) went from 10 to 0, no limit. The runner fills a model's free capacity from all of a key's batches together, so the count held back queued work, not load. Set a number to keep a limit.
+> - **Three Postgres migrations, 0055 to 0057,** run when the gateway starts. They add the hardware count and its kind to models, and the response headers of batch requests.
+
+**Features**
+
+- **Right now shows how busy the hardware is, not only the slots.** A small model on one accelerator can have 64 slots and a large one on eight only a few, so a fleet whose large models are full could read as half idle. Set **Hardware per replica** under a model's capacity settings (`hardware_per_replica`, with `hardware_kind` `gpu`, `accelerator` or `cpu`; also in manifests and backups), and the Overview weighs each model's units by the share of its slots in use, each kind on its own. The slot figure stays on a line below, and models without a count are left out and counted there. `/fairshare/live` sends the units as `model_hardware`. (#128)
+- **The Overview can show the whole cluster:** models working, models idle, other work and free, for each kind of hardware. Pick a source under **Settings › Cluster inventory**: Kubernetes, which reads the nodes with a named resource and what their pods request, or a fixed total. It is off by default. The Kubernetes source needs a cluster-wide read that the chart grants with `obleth.clusterInventory.clusterRead`: whoever holds the gateway's token can then read every pod's spec in every namespace, including environment values written into it. **Test** says what is missing before you save. The cluster is read in pages about once a minute for all replicas, and `/fairshare/live` sends the reading as `cluster_inventory`.
+- **Right now covers the models the fleet filter shows,** which opens on chat models. Slots for audio or embeddings are not interchangeable with chat slots, and mixed in they read as idle capacity. Retired models have no tile and add no slots.
+- **A batch can name a model family.** It was refused with `model_not_found`. The key needs to be allowed any of the family's models, and each request is checked when it runs, at the level it asks for.
+- **A batch's output says how each request was served.** A line with a response carries `response.headers` with the reasoning level asked for and served, and the retired name a redirect came from, when there were any.
 
 **Security**
 
 - **A key could exhaust the gateway's memory with batch metadata.** Metadata had no size limit, and every replica read all of it for every batch in progress once a second. It is now bounded, and the batch runner no longer reads it.
-- **The cluster inventory's permission is described as wide as it is.** `obleth.clusterInventory.clusterRead` lets whoever holds the gateway's token read every pod's spec in every namespace, including environment values written into it. The chart, its README and the settings page said only what the gateway keeps.
 - **An identity key signed in with never writes over an admin change** made while it was read, such as disabling or deleting the key.
 
 **Gateway**
@@ -31,6 +40,7 @@ Fixes from a review of v2.17.0 and what followed it. Batches: their metadata is 
 - **Load read from the cluster is dropped when a gateway stops sharing slots,** so a model that was full before a Redis outage does not look full to Auto throughout it.
 - **A copy of a model that asks for a wait of more than a second is not waited for while another copy is free.** The request goes there at once, and waits only when there is nowhere else to go. A request whose client leaves during such a wait is not billed.
 - **A stream that reports no whole usage is billed for the text it produced,** tool calls included and never more than the admission estimate, instead of always the estimate.
+- **A model server's refusal of an over-long prompt reaches the client as `context_length_exceeded`.** Each server uses its own words and code, and a router in front can wrap them in its own, so OpenAI clients and coding agents gave up or sent the same prompt again instead of shortening the conversation. The answer now has OpenAI's shape with the server's own message. The trace and the ledger keep the original, and other errors pass through as before.
 - **Only the upstream's own message decides whether a refusal is about length.** A `400` that quoted a prompt containing such words was reported to the client as `context_length_exceeded`.
 - **The shared cache refresh recovers sooner.** A stopping gateway gives up its lease, a failed refresh is tried again after 30 seconds rather than the full period, one runs shortly after Redis comes back, and entries changed by a refresh that failed halfway are announced.
 
@@ -40,12 +50,13 @@ Fixes from a review of v2.17.0 and what followed it. Batches: their metadata is 
 - **Two gateways on one WAL volume no longer remove each other's spill.** Each writes to a directory of its own, and takes over another's once its process is gone.
 - **The daily rollup's reconcile no longer stalls with several replicas.** Replicas that waited for each other left claims that kept every one of them waiting after a failed first try.
 
+**Chart**
+
+- **`podSecurityContext.fsGroup: false` leaves `fsGroup` out of every pod.** It was left out of the gateway's pod only; the control plane, compressor, provisioner and benchmark backend were given `false`, which Kubernetes refuses.
+
 **Dashboard**
 
-- **The Overview says how many models have no hardware count** and may appear as other work in the whole-cluster panel.
-- **Work on a cordoned node still counts.** Draining a node that served a model made other people's work disappear from the panel.
-- **The cluster inventory reads large clusters in pages, about once a minute for all replicas,** and serves its last reading while the next is made, so a slow Kubernetes API no longer holds up the Overview and Fairshare pages. Pod requests count sidecars, overhead and pod-level resources, as the scheduler does.
-- **A deleted key or tenant goes by the last name its requests recorded** in the request log's filters and failure groups.
+- **A deleted key or tenant goes by the last name its requests recorded** in the request log's filters, a model's list of callers and failure groups.
 - **Load older waits for a new filter's rows** rather than paging back through the last filter's.
 - **Audit entries for the cluster inventory and named networks link to their settings section.**
 

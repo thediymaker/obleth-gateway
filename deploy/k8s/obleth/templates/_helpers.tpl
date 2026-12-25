@@ -214,7 +214,21 @@ false leaves it out (OpenShift assigns one itself).
 {{- $ctx := deepCopy (.Values.podSecurityContext | default dict) -}}
 {{- if and .Values.obleth.walVolume (not (hasKey $ctx "fsGroup")) -}}
 {{- $ctx = merge $ctx (dict "fsGroup" 10001 "fsGroupChangePolicy" "OnRootMismatch") -}}
-{{- else if eq (toString $ctx.fsGroup) "false" -}}
+{{- end -}}
+{{- include "obleth.withoutFalseFsGroup" $ctx -}}
+{{- end -}}
+
+{{- /*
+podSecurityContext for the other pods. fsGroup: false means none here too:
+Kubernetes takes a number only.
+*/}}
+{{- define "obleth.podSecurityContext" -}}
+{{- include "obleth.withoutFalseFsGroup" (deepCopy (.Values.podSecurityContext | default dict)) -}}
+{{- end -}}
+
+{{- define "obleth.withoutFalseFsGroup" -}}
+{{- $ctx := . -}}
+{{- if eq (toString $ctx.fsGroup) "false" -}}
 {{- $ctx = omit $ctx "fsGroup" "fsGroupChangePolicy" -}}
 {{- end -}}
 {{- toYaml $ctx -}}

@@ -42,7 +42,7 @@ spec:
         # OBLETH_ADMIN_TOKEN comes from the gateway's Secret, read at start.
         checksum/admin-token: {{ include "obleth.adminTokenChecksum" . }}
     spec:
-      securityContext: {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      securityContext: {{- include "obleth.podSecurityContext" . | nindent 8 }}
       containers:
         - name: control-plane
           image: {{ .Values.image.controlPlane }}:{{ .Values.image.tag | default (printf "v%s" .Chart.AppVersion) }}

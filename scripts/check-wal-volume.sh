@@ -37,4 +37,9 @@ has 'fsGroup' "$out" && fail "fsGroup: false still renders one"
 
 out=$(chart --set-json "obleth.walVolume=$claim" --show-only templates/control-plane.yaml)
 has 'fsGroup' "$out" && fail "the control plane gets the gateway's fsGroup"
+
+# Kubernetes takes a number only, so false must not reach any pod.
+out=$(chart --set compressor.enabled=true --set provisioner.enabled=true --set podSecurityContext.fsGroup=false)
+has 'fsGroup: false' "$out" && fail "fsGroup: false reaches a pod"
+[ "$(grep -c 'runAsNonRoot: true' <<<"$out")" -ge 5 ] || fail "a pod loses its podSecurityContext"
 echo "wal volume check: ok"
