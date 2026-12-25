@@ -16,9 +16,10 @@ pub(crate) enum Ctl {
         pool: PoolKey,
         session: Option<String>,
         slots: usize,
-        /// How long the request held its slot, and what it was billed.
+        /// How long the request held its slot, and the bill to settle; none
+        /// when it was pardoned.
         held: Duration,
-        charged: u32,
+        charged: Option<order::Charged>,
     },
     Snapshot {
         /// Include each pool's tenants and keys.
@@ -220,23 +221,29 @@ impl Scheduler {
     }
 
     /// What the same model's other pool holds and has waiting here, and the
-    /// floor it keeps ([`Pool::floor_at`]): in this replica's pool, and in
-    /// the whole model's for claims on the shared backend.
-    fn sibling_load(&self, key: &PoolKey) -> SiblingLoad {
+    /// floor it keeps in this replica's pool ([`Pool::floor_at`]).
+    fn sibling_load(&mut self, key: &PoolKey) -> SiblingLoad {
         key.sibling()
-            .and_then(|s| self.pools.get(&s))
+            .and_then(|s| self.pools.get_mut(&s))
             .map(|p| {
-                let (floor, claim_floor) = p.floors();
+                let (floor, _) = p.floors();
                 SiblingLoad {
                     slots: p.slots,
                     requests: p.in_flight,
                     queued: p.queued_total,
                     next: p.next_slots(floor),
                     floor,
-                    claim_floor: Some(claim_floor),
                 }
             })
             .unwrap_or_default()
+    }
+
+    /// The floor the same model's other pool keeps in the whole model's pool;
+    /// `None` when that pool does not exist on this replica, though it may
+    /// on another (see [`Pool::claim`]).
+    fn sibling_claim_floor(&self, key: &PoolKey) -> Option<usize> {
+        let sibling = self.pools.get(&key.sibling()?)?;
+        Some(sibling.floors().1)
     }
 
     /// This replica's part of the room `key`'s model servers have, for a
@@ -459,7 +466,7 @@ impl Scheduler {
                 charged,
             } => {
                 if let Some(pool) = self.pools.get_mut(&pool_key) {
-                    pool.settle(tenant, key, charged, held, slots);
+                    pool.settle(charged.as_ref(), held, slots);
                 }
                 // In shared mode the slot is the backend's, so a hold is kept
                 // there, where the session's next step can take it from any
@@ -1001,7 +1008,7 @@ impl Scheduler {
                 let Some(effective) = self.effective_of(&key, headroom, ceiling) else {
                     continue;
                 };
-                let sibling_floor = self.sibling_load(&key).claim_floor;
+                let sibling_floor = self.sibling_claim_floor(&key);
                 let Some(pool) = self.pools.get_mut(&key) else {
                     continue;
                 };
@@ -1047,7 +1054,7 @@ impl Scheduler {
         // replica while the step before it ran on another: each such queued
         // request tries once for the held slot alone, out of queue order.
         for key in self.pool_order.iter() {
-            let sibling_floor = self.sibling_load(key).claim_floor;
+            let sibling_floor = self.sibling_claim_floor(key);
             let Some(pool) = self.pools.get_mut(key).filter(|p| p.affinity.holds_on()) else {
                 continue;
             };
@@ -1152,6 +1159,7 @@ impl Scheduler {
                     key: key_id,
                     waiter,
                 } = claim;
+                pool.confirm(tenant, key_id, &waiter);
                 let admission = if waiter.fast {
                     Admission::Fast
                 } else {
@@ -1160,7 +1168,7 @@ impl Scheduler {
                 let waited = waiter.enqueued.elapsed();
                 let grant = Grant::new(tenant, key_id, waiter.session, waiter.jumped)
                     .holding(waiter.slots)
-                    .costing(waiter.cost);
+                    .billed(waiter.charged);
                 pool.send(grant, waiter.respond, admission, waited);
                 if let Some(s) = self.shared.as_mut() {
                     s.cluster_in_flight = Some(counts.global);
@@ -1183,10 +1191,10 @@ impl Scheduler {
                     SlotDenial::Pool => pool.blocked = true,
                     SlotDenial::Global if background => pool.blocked = true,
                     SlotDenial::Tenant => {
-                        pool.blocked_tenants.insert(tenant);
+                        pool.order.block_tenant(tenant);
                     }
                     SlotDenial::Key => {
-                        pool.blocked_keys.insert(key_id);
+                        pool.order.block_key(key_id);
                     }
                     SlotDenial::Global => {}
                 }

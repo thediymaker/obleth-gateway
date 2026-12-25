@@ -121,9 +121,10 @@ pub fn pool_shares(
     shares
 }
 
-/// Integer slot caps per group that sum to at most `max`.
+/// The slots each group may fill of `max` while the others wait: its part by
+/// weight, or all of them when there are fewer slots than groups.
 pub fn group_slot_caps(max: usize, groups: &[(String, i64)]) -> HashMap<String, usize> {
-    weighted_caps(max, groups)
+    slot_caps(max, groups)
 }
 
 /// What each of `items`, furthest behind first, may hold of `max` slots while

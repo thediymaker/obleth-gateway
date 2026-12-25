@@ -5,9 +5,12 @@
 //! (or the gateway default). Inside a pool, tenants compete under the
 //! **weighted** algorithm by minimizing `served / weight`, or under
 //! **hierarchical** by splitting the pool's slots across fairshare groups by
-//! group weight and then across the tenants in a group by tenant weight. Once a
-//! tenant wins a slot, the key inside it with the lowest `served / key_weight`
-//! is served. A single scheduler task owns every pool; nothing is shared. The
+//! group weight and then across the tenants in a group by tenant weight, or by
+//! `served / weight` alone when there are fewer slots than groups or tenants.
+//! Once a tenant wins a slot, the key inside it with the lowest
+//! `served / key_weight` is served. Whoever arrives starts level with the
+//! others, whatever was served before it came. The rules are in `order.rs`.
+//! A single scheduler task owns every pool; nothing is shared. The
 //! [`CapacityProvider`] is a total in-flight ceiling across all pools, not a
 //! fairness input; when it binds, pools are served round-robin.
 //!
@@ -65,8 +68,6 @@ mod affinity;
 mod algorithm;
 mod capacity;
 pub mod history;
-// Used by nothing yet: the pool keeps its own order until the next change.
-#[allow(dead_code)]
 mod order;
 mod pool;
 mod replicas;
@@ -100,7 +101,7 @@ pub use view::{
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -137,15 +138,6 @@ pub struct ServerLoad {
 /// How long a pool with no permits and no waiters is kept before housekeeping
 /// drops it.
 pub const IDLE_POOL_TTL: Duration = Duration::from_secs(600);
-
-/// Most idle keys a pool keeps per tenant for the lead they have over the
-/// tenant's key clock. Past it, the key with the smallest lead is forgotten,
-/// which forgives that lead.
-const MAX_IDLE_KEYS_PER_TENANT: usize = 512;
-
-/// How many of the smallest-lead idle keys go at once when a tenant is over
-/// [`MAX_IDLE_KEYS_PER_TENANT`], so the ranking pass runs once per batch.
-const IDLE_KEY_EVICT_BATCH: usize = MAX_IDLE_KEYS_PER_TENANT / 8;
 
 /// Housekeeping period: a sixtieth of the idle TTL, kept between 1 and 10 s.
 fn housekeeping_interval(idle_pool_ttl: Duration) -> Duration {
@@ -442,11 +434,11 @@ pub struct Permit {
     session: Option<String>,
     /// The pool slots it holds; all of them go back together.
     slots: usize,
-    /// When it was granted, and the cost its key was billed then: on release
-    /// the bill is settled to the slot time actually held (see
+    /// When it was granted, and what was billed for it then: on release the
+    /// bill is settled to the slot time actually held (see
     /// [`Pool::settle`]).
     granted: Instant,
-    charged: u32,
+    charged: Option<order::Charged>,
     /// Set through [`Pardon`]: the bill stays what was charged.
     pardoned: Arc<AtomicBool>,
 }
@@ -487,11 +479,10 @@ impl Drop for Permit {
                 session: self.session.take(),
                 slots: self.slots,
                 held: self.granted.elapsed(),
-                charged: if self.pardoned.load(Ordering::Relaxed) {
-                    0
-                } else {
-                    self.charged
-                },
+                charged: self
+                    .charged
+                    .take()
+                    .filter(|_| !self.pardoned.load(Ordering::Relaxed)),
             });
         }
     }

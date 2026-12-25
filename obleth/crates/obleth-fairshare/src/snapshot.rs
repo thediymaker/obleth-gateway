@@ -38,9 +38,9 @@ pub struct GroupFairshare {
     /// Occupancy above this group's apportioned cap, i.e. slots borrowed from
     /// siblings that were leaving capacity idle.
     pub borrowed: usize,
-    /// Service actually received by the group's tenants, excluding where
-    /// each tenant was placed on joining; the scheduler ranks groups by
-    /// this over weight. Not the sum of the tenant rows' `served_tokens`.
+    /// The score the scheduler ranks the group by, as a tenant's: the service
+    /// billed to its tenants plus where the group was placed on joining. Not
+    /// the sum of the tenant rows' `served_tokens`.
     pub served_tokens: f64,
     pub share_score: f64,
     pub weight_share: f64,

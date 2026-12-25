@@ -26,8 +26,10 @@
 //! ```
 //!
 //! Five equal groups on a pool of two, the fifth joining after 2 or 10 s
-//! (an even share is 20%): new, it had 26 to 29%; after a burst of its own,
-//! 6 to 21%, waiting up to 1.9 s for its first slot.
+//! (an even share is 20%): while groups had no clock and a cap applied with
+//! fewer slots than groups, it had 26 to 29% when new and 6 to 21% after a
+//! burst of its own, waiting up to 1.9 s for its first slot. Now it has 20%
+//! either way.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -377,6 +379,26 @@ async fn late_group(lead: Duration, burst: bool, windows: &[Duration]) -> Vec<f6
         mine.mean_wait()
     );
     shares
+}
+
+/// A fifth of the pool from its first second on, whether the group is new or
+/// had the pool to itself before the others came.
+async fn a_late_group_gets_its_part(burst: bool) {
+    let windows = [Duration::from_secs(1), Duration::from_secs(2)];
+    let shares = late_group(Duration::from_secs(1), burst, &windows).await;
+    for share in shares {
+        assert!((18.0..=22.0).contains(&share), "{share:.1}% instead of 20%");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_group_gets_its_part() {
+    a_late_group_gets_its_part(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_gets_its_part_after_a_burst() {
+    a_late_group_gets_its_part(true).await;
 }
 
 /// Prints the late group's shares in three windows of 2 s.

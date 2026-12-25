@@ -100,8 +100,7 @@ pub struct ReplicaGroupView {
     pub weight: i64,
     pub in_flight: usize,
     pub queued: usize,
-    /// Service the group's tenants received here, excluding the virtual time
-    /// each was placed at (see [`GroupFairshare::served_tokens`]).
+    /// The group's score here (see [`GroupFairshare::served_tokens`]).
     #[serde(default)]
     pub served: f64,
 }
@@ -272,11 +271,10 @@ pub(crate) fn share_order(
 /// that, as the scheduler computes them.
 ///
 /// Each merged pool's `cap` is its configured size, the size every replica
-/// enforces in shared mode, and `cluster_in_flight` is `None`. A tenant's
-/// and a key's `served_tokens` (and so `share_score`) is the sum of the
-/// scores each replica ranks it by, the same field a replica's own snapshot
-/// gives; a group's is its service, as there. Who goes next is still
-/// decided per replica.
+/// enforces in shared mode, and `cluster_in_flight` is `None`. A group's, a
+/// tenant's and a key's `served_tokens` (and so `share_score`) is the sum of
+/// the scores each replica ranks it by, the same field a replica's own
+/// snapshot gives. Who goes next is still decided per replica.
 pub fn merge_views(
     algorithm: FairshareAlgorithm,
     views: &[&ReplicaView],

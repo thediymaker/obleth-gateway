@@ -777,6 +777,34 @@ fn a_group_that_gets_a_refused_claim_starts_at_the_clock() {
     assert_eq!(line.order.groups["b"].v, line.order.group_clock);
 }
 
+/// Neither a refused claim nor a key that changes tenants again and again
+/// keeps a tenant known that has nothing left here.
+#[test]
+fn refused_claims_and_moves_leave_no_tenant_behind() {
+    let mut line = Line::weighted();
+    line.queue(("a", 2, 21), 5);
+    line.queue(("a", 1, 11), 1);
+    line.serve();
+    let (key, place) = line.serve_one(1, true);
+    assert_eq!(key, id(11));
+    let bill = line.bills[&(id(1), id(11))][0].clone();
+    line.order.refuse(&bill, place, true);
+    for tenant in [3, 1, 3, 4] {
+        line.queue(("a", tenant, 11), 1);
+    }
+    let places: Vec<Place> = line.order.keys[&id(11)].waiting.iter().copied().collect();
+    for place in places {
+        line.order.leave(id(11), place);
+    }
+    let known: Vec<&Uuid> = line
+        .order
+        .tenants
+        .keys()
+        .chain(line.order.quiet.keys())
+        .collect();
+    assert_eq!(known, [&id(2)]);
+}
+
 /// Under the weighted algorithm groups do not compete, so a tenant keeps its
 /// standing when it changes groups, and what it was billed stays its own.
 #[test]
