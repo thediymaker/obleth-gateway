@@ -88,6 +88,14 @@ pub enum StoreError {
     Protected(String),
 }
 
+impl StoreError {
+    /// Whether Postgres ended the statement for running past its time limit.
+    pub fn timed_out(&self) -> bool {
+        // query_canceled
+        matches!(self, StoreError::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014"))
+    }
+}
+
 type Result<T> = std::result::Result<T, StoreError>;
 
 /// One schema file from `schema/postgres/`: its version (the file name
@@ -160,6 +168,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0055_model_accelerators_per_replica"),
     migration!("0056_model_hardware_kind"),
     migration!("0057_batch_item_response_headers"),
+    migration!("0058_batch_runs"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`
@@ -170,6 +179,10 @@ const MIGRATE_LOCK_KEY: i64 = 0x0B1E_7480_0001;
 const CONTROL_PLANE_LOCK_KEY: i64 = 0x0B1E_7480_0002;
 /// Advisory-lock key letting one replica at a time advance batches.
 const BATCH_ADVANCE_LOCK_KEY: i64 = 0x0B1E_7480_0003;
+/// First half of the two-part advisory lock (its own key space, apart from the
+/// ones above) under which a key's new batches count its stored lines. The
+/// second half is a hash of the key's id.
+const BATCH_LINES_LOCK_CLASS: i32 = 0x0B1E_7480;
 
 /// Config-side counts for the dashboard overview (see `overview_counts`).
 pub struct OverviewCounts {

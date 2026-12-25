@@ -6,7 +6,7 @@ workflow falls back to auto-generated notes.
 
 ## Unreleased
 
-The Overview shows how busy the hardware is, for the models and for the whole cluster. Batches take a model family's name, have no limit per key by default, and say how each request was served. A model server's refusal of an over-long prompt reaches the client as OpenAI's `context_length_exceeded`. The rest are fixes from a review of v2.17.0 and what followed it. Batches: their metadata is bounded, claims cost one statement however many batches wait, and a request that panics no longer holds its batch open. Auto judges a model's room by the limits the scheduler admits by. A busy copy of a model is not waited for while another is free. Usage spilled during a ClickHouse outage survives a volume the gateway could not write and two gateways on one volume.
+The Overview shows how busy the hardware is, for the models and for the whole cluster. Batches take a model family's name, have no limit per key by default, and say how each request was served. A model server's refusal of an over-long prompt reaches the client as OpenAI's `context_length_exceeded`. The rest are fixes from a review of v2.17.0 and what followed it. Batches: their metadata and the lines a key may have stored are bounded, a key with many batches or an empty budget no longer slows the others, and a request whose end could not be recorded no longer holds its batch open or loses its answer. Auto judges a model's room by the limits the scheduler admits by. A busy copy of a model is not waited for while another is free. Usage spilled during a ClickHouse outage survives a volume the gateway could not write and two gateways on one volume.
 
 > **Upgrade notes.**
 >
@@ -15,7 +15,9 @@ The Overview shows how busy the hardware is, for the models and for the whole cl
 > - **With `obleth.walVolume` set, the gateway pod gets `fsGroup: 10001`.** Set `podSecurityContext.fsGroup` to your own, or to `false` where the platform assigns one (OpenShift).
 > - **Telemetry spill moves to a directory per gateway process** under `<OBLETH_WAL_PATH>.segments/`. Spill of earlier releases is replayed; an earlier release does not find spill written by this one, so roll back only once `obleth_telemetry_spill_oldest_age_seconds` is 0.
 > - **A key may have any number of batches in progress by default.** `OBLETH_BATCH_MAX_ACTIVE_PER_KEY` (chart: `obleth.batches.maxActivePerKey`) went from 10 to 0, no limit. The runner fills a model's free capacity from all of a key's batches together, so the count held back queued work, not load. Set a number to keep a limit.
-> - **Three Postgres migrations, 0055 to 0057,** run when the gateway starts. They add the hardware count and its kind to models, and the response headers of batch requests.
+> - **A key may have 2,000,000 request lines stored,** counted over all of its batches not deleted yet, finished ones included. A batch that would go over answers `429`. Set `OBLETH_BATCH_MAX_STORED_LINES_PER_KEY` (chart: `obleth.batches.maxStoredLinesPerKey`) to another number, or to 0 for no limit.
+> - **Batch answers are stored under new names.** Answers of earlier releases are read and deleted as before, but v2.17.0 does not find the new ones: during the rollout, or after a rollback, a results file it serves has no body for them. Download results once every replica runs this release.
+> - **Four Postgres migrations, 0055 to 0058,** run when the gateway starts. They add the hardware count and its kind to models, the response headers of batch requests, and three columns the batch runner keeps its place with. None rewrites a table.
 
 **Features**
 
@@ -32,7 +34,11 @@ The Overview shows how busy the hardware is, for the models and for the whole cl
 
 **Gateway**
 
-- **A key's many batches no longer slow the batch runner.** It claimed the requests of each batch in a statement of its own, over every batch in progress; one statement now claims for all of a key's batches of a model, spread evenly over them, and the 1,000 with the earliest deadlines are worked on at a time.
+- **A key's many batches no longer slow the batch runner.** It claimed the requests of each batch in a statement of its own, over every batch in progress. It now claims for several of a key's batches at once, a few at a time and spread evenly over them, leaves a batch with nothing to start alone for a while, and works on the 1,000 with the earliest deadlines at a time.
+- **One key's batches no longer hold up another's.** Each key's requests of a model are claimed on their own and with a time limit, so a claim that is slow or fails costs that key only. After a refusal by the key's own budget, or while the key is paused, the runner claims nothing more for it for five seconds, where it used to put back one request after another. Those requests are left out of the backlog gauge meanwhile, since more of the model would not run them.
+- **A batch request can no longer be left running for good.** When Postgres did not answer at the moment a request finished, the end was never recorded and the runner kept renewing the request's lease, so its batch stayed in progress until its window ended, or for good. The runner now tries for 40 seconds to record it, and renews only what it is working on.
+- **An answer is not lost when a request runs twice.** A run that had lost its lease could overwrite or delete the answer another run had recorded, and the line in the results came out empty. Every run now stores its answer under a name of its own, and can only finish the request it holds.
+- **A new batch can no longer lose its input file.** Creating a second batch from a file whose first batch had ended could race the cleanup, and every request then failed with `input_missing`. The file is now kept for 15 minutes after a batch was last created from it, and a batch whose file is being deleted is refused.
 - **A batch request that panics is tried again, with the try counted,** instead of keeping its batch in progress for good. An upstream's `Retry-After` too large to add to the clock no longer causes one.
 - **A batch is checked against the model its requests will run on:** retired models follow their redirect, or refuse the batch with their retirement message, before the key's allowed models are checked.
 - **Requests a batch makes to a model family, or to a retired name, count in the backlog of the model that serves them,** so an autoscaler that reads the gauge sees them, and the batch says when that model is full.

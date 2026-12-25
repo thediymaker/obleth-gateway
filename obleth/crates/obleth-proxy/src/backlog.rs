@@ -7,7 +7,10 @@
 //! the engines does not scale a model for it. Every [`REFRESH`] each replica
 //! counts, across the cluster,
 //!
-//! - batch items ready to run that no runner has claimed (Postgres), and
+//! - batch items ready to run that no runner has claimed (Postgres), without
+//!   those of a key whose requests this replica's runner is being refused for
+//!   the key's own sake (a budget, a pause): more of the model would not run
+//!   them, and
 //! - background requests waiting for a slot on any replica (the fairshare
 //!   views; this replica's alone outside shared mode),
 //!
@@ -15,7 +18,8 @@
 //! routes' names, aliases, variants and families) and exports the result as
 //! `obleth_background_backlog{upstream_model}` on the metrics listener.
 //! Both parts are cluster-wide, so every replica reports the same numbers
-//! and a scraper may read any one of them. A claimed item is counted by
+//! (but for the refused keys above, which each finds out for itself) and a
+//! scraper may read any one of them. A claimed item is counted by
 //! fairshare while it waits for its slot and by the engine once it runs, so
 //! no request is counted twice.
 

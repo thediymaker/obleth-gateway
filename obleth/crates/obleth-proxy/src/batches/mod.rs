@@ -35,7 +35,8 @@
 //! Routing, guardrails, boons, budgets and the usage ledger apply as for any
 //! request; ledger rows carry `request_type = "batch"`.
 //!
-//! An input file is deleted as soon as every batch reading it has ended, and
+//! An input file is deleted once every batch reading it has ended (and a
+//! quarter of an hour has passed since a batch was last created from it), and
 //! a batch with its answers once it has been over for
 //! `OBLETH_BATCH_RETENTION` (default 24h); a file no batch reads goes after
 //! the same time.
@@ -49,7 +50,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::http::{header, HeaderMap, Method, Request, Response, StatusCode};
@@ -58,8 +59,9 @@ use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use obleth_config::{parse_window, BatchSettings, JobScope, ResolvedKey};
 use obleth_store::batches::{
-    BatchFile, BatchOutput, BatchRecord, ClaimedItem, NewBatch, NewBatchFile, NewBatchItem,
-    OutputRow, RunnableBatch, PURPOSE_BATCH, PURPOSE_BATCH_ERROR, PURPOSE_BATCH_OUTPUT,
+    BatchFile, BatchOutput, BatchRecord, ClaimedItem, Created, NewBatch, NewBatchFile,
+    NewBatchItem, OutputRow, RunnableBatch, StoredAnswer, PURPOSE_BATCH, PURPOSE_BATCH_ERROR,
+    PURPOSE_BATCH_OUTPUT,
 };
 use obleth_store::JobOwner;
 use uuid::Uuid;
@@ -111,10 +113,20 @@ const OUTPUT_PAGE: i64 = 500;
 /// in more, smaller pages instead of holding 500 of them at once.
 const OUTPUT_PAGE_BYTES: i64 = 8 << 20;
 
-/// How long the runner's claim on an item lasts without renewal. Leases are
-/// renewed every [`HOUSEKEEPING`], so a live runner has several chances; a
-/// dead one's items return to the queue this long after it stopped.
+/// How long the runner's claim on an item lasts without renewal. The leases of
+/// the items it is working on are renewed every [`HOUSEKEEPING`], so a live
+/// runner has several chances; the items of a dead one, and any a live one
+/// lost track of, return to the queue this long after.
 const LEASE_SECS: i64 = 60;
+
+/// How long the runner goes on trying to record how a run ended while
+/// Postgres does not answer: a good part of the lease, since an item whose end
+/// is not recorded runs, and is billed, again.
+const RECORD_FOR: Duration = Duration::from_secs(40);
+
+/// The wait before the end of a run is recorded again: doubling from the
+/// first to the second.
+const RECORD_WAIT: (Duration, Duration) = (Duration::from_millis(250), Duration::from_secs(5));
 
 /// Longest a stopping runner waits for its running items before handing
 /// back the rest.
@@ -139,9 +151,35 @@ const QUEUE_BUFFER: usize = 8;
 /// How long a resolved batch owner is reused before it is read again.
 const OWNER_TTL: Duration = Duration::from_secs(30);
 
-/// How long an item waits before it is tried again while its owner may not
-/// send requests (disabled key, inactive tenant, outside its hours).
-const OWNER_PAUSE_SECS: f64 = 60.0;
+/// How long the runner claims nothing for an owner after one of its requests
+/// was refused for the owner's sake: its key or tenant is over a budget that
+/// frees up again, or may not send requests now (disabled key, inactive
+/// tenant, outside its hours). The next request would be refused as well, and
+/// each one put back with a delay is one more line every claim has to pass.
+const OWNER_HOLD: Duration = Duration::from_secs(5);
+
+/// Longest a request refused by its owner's budget waits before it is tried
+/// again. The budgets that refuse for now free up within the minute.
+const BUDGET_DELAY_MAX_SECS: f64 = 60.0;
+
+/// Batches one claim looks at first. The rest of an owner's follow in claims
+/// of their own while there is room, each of twice as many as long as they
+/// are answered within [`CLAIM_CHEAP`].
+const CLAIM_BATCHES: usize = 8;
+
+/// A claim that takes longer had a lot of lines waiting out a delay to pass.
+const CLAIM_CHEAP: Duration = Duration::from_millis(50);
+
+/// Claims this replica makes at a time, for all owners: a part of its
+/// Postgres connections (10 by default).
+const CLAIMS_AT_ONCE: usize = 4;
+
+/// How long a batch found to have nothing to start is left alone, as a
+/// multiple of the time finding out took, and at most. An ordinary one is
+/// looked at again on the next tick; one with tens of thousands of lines
+/// waiting out a delay is not read in full every second.
+const REST_FACTOR: u32 = 100;
+const REST_MAX: Duration = Duration::from_secs(60);
 
 /// Most an item may wait for a background slot before its turn is given
 /// back; it is retried at once, so this only bounds a single wait. Also the
@@ -205,6 +243,7 @@ pub struct Batches {
     store: obleth_store::Store,
     bucket: ObjectStore,
     cfg: Arc<BatchConfig>,
+    holds: Holds,
 }
 
 /// The object holding chunk `seq` of uploaded file `file_id`.
@@ -217,11 +256,23 @@ fn chunk_count(bytes: i64) -> u64 {
     (bytes.max(0) as u64).div_ceil(CHUNK_BYTES as u64)
 }
 
-/// The object holding the answer attempt `attempt` of line `line` got. The
-/// attempt is part of the name so a runner whose lease lapsed cannot
-/// overwrite the answer the item was finished with.
-fn result_key(batch_id: &str, line: i32, attempt: i32) -> String {
-    format!("batches/results/{batch_id}/{line}.{attempt}")
+/// The object holding the answer run `run_id` of line `line` got. Every run
+/// has a name of its own, so one whose lease lapsed can neither overwrite nor
+/// delete the answer the item was finished with.
+fn result_key(batch_id: &str, line: i32, run_id: Uuid) -> String {
+    format!("batches/results/{batch_id}/{line}.{run_id}")
+}
+
+/// The object a stored answer is in. Releases before run ids named it by the
+/// attempt.
+fn answer_key(batch_id: &str, answer: &StoredAnswer) -> String {
+    match answer.run_id {
+        Some(run_id) => result_key(batch_id, answer.line, run_id),
+        None => format!(
+            "batches/results/{batch_id}/{}.{}",
+            answer.line, answer.attempts
+        ),
+    }
 }
 
 impl Batches {
@@ -237,6 +288,7 @@ impl Batches {
                 // over (and keep renewing) the leases of the one before it.
                 instance: crate::replicas::instance_id(),
             }),
+            holds: Holds::default(),
         }
     }
 
@@ -282,8 +334,8 @@ impl Batches {
             .map_err(|e| e.to_string())?;
         self.delete_objects(
             answers
-                .into_iter()
-                .map(|(line, attempt)| result_key(id, line, attempt))
+                .iter()
+                .map(|answer| answer_key(id, answer))
                 .collect(),
         )
         .await
@@ -299,12 +351,15 @@ impl Batches {
         &self.cfg
     }
 
-    /// Items ready to run that no runner has claimed, per batch model name
-    /// (see [`crate::backlog`]).
+    /// Items ready to run that no runner has claimed, per batch model name,
+    /// without those of owners whose requests are being refused for now (see
+    /// [`crate::backlog`]).
     pub(crate) async fn ready_items_by_model(
         &self,
     ) -> Result<Vec<(String, i64)>, obleth_store::StoreError> {
-        self.store.ready_batch_items_by_model().await
+        self.store
+            .ready_batch_items_by_model(&self.holds.refused())
+            .await
     }
 
     fn owner_of(&self, resolved: &ResolvedKey) -> JobOwner {
@@ -772,16 +827,16 @@ async fn delete_file(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
         return Err(not_found("file", id));
     };
     if file.purpose == PURPOSE_BATCH {
-        if batches
+        if !batches
             .store
-            .batch_file_in_use(id)
+            .claim_batch_file(id)
             .await
             .map_err(store_error)?
         {
             return Err(invalid_request(
                 StatusCode::CONFLICT,
                 &format!(
-                    "File '{id}' is the input of a batch that is still running; it is deleted when the batch ends."
+                    "File '{id}' is the input of a batch that is still running; it is deleted after the batch ends."
                 ),
                 Some("id"),
                 Some("file_in_use"),
@@ -896,8 +951,17 @@ async fn output_page(
     let keys: Vec<Option<String>> = rows
         .iter()
         .map(|r| {
-            r.response_bytes
-                .map(|_| result_key(batch_id, r.line, r.attempts))
+            r.response_bytes.map(|_| {
+                let (line, attempts, run_id) = (r.line, r.attempts, r.run_id);
+                answer_key(
+                    batch_id,
+                    &StoredAnswer {
+                        line,
+                        attempts,
+                        run_id,
+                    },
+                )
+            })
         })
         .collect();
     let answers: Vec<Option<Bytes>> = futures_util::stream::iter(keys)
@@ -1481,6 +1545,22 @@ fn batch_metadata(metadata: Option<&serde_json::Value>) -> Result<Option<String>
     Ok(Some(serde_json::Value::Object(map.clone()).to_string()))
 }
 
+/// The answer to a batch that would take its key over the lines it may have
+/// stored (`OBLETH_BATCH_MAX_STORED_LINES_PER_KEY`): `stored` now, `more` in
+/// the new batch, when its file has been read.
+fn too_many_lines(cfg: &BatchSettings, stored: i64, more: Option<i64>) -> Response<Body> {
+    let max = cfg.max_stored_lines_per_key;
+    let more = more.map_or(String::new(), |n| format!(" and this one has {n}"));
+    error_json(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!(
+            "the batches of this key hold {stored} request lines{more}; the most it may have stored is {max}. \
+             A batch's lines count until it is deleted: with DELETE /v1/batches/{{id}} once it has stopped, or {}h after it ended",
+            cfg.retention.as_secs() / 3600
+        ),
+    )
+}
+
 async fn create(
     state: &AppState,
     batches: &Batches,
@@ -1545,6 +1625,21 @@ async fn create(
             ));
         }
     }
+    // Refused here if it can be, before a file of up to 200 MB is read; what
+    // counts is the check made when the batch is committed.
+    let max_stored = cfg.max_stored_lines_per_key;
+    let stored = if max_stored > 0 {
+        batches
+            .store
+            .stored_batch_lines(resolved.tenant_id, resolved.key_id)
+            .await
+            .map_err(store_error)?
+    } else {
+        0
+    };
+    if max_stored > 0 && stored >= max_stored {
+        return Err(too_many_lines(cfg, stored, None));
+    }
     let owner = batches.owner_of(resolved);
     let file = batches
         .store
@@ -1556,6 +1651,16 @@ async fn create(
         return Err(invalid(
             "`input_file_id` must name a file uploaded with purpose `batch`",
         ));
+    }
+    // From here until the batch is stored, only this keeps the cleanup from
+    // deleting the file, if the batches that read it before have ended.
+    if !batches
+        .store
+        .use_batch_file(input_file_id)
+        .await
+        .map_err(store_error)?
+    {
+        return Err(not_found("file", input_file_id));
     }
     // Check every line, keeping each valid one's place in the file (a few
     // dozen bytes per request).
@@ -1607,13 +1712,21 @@ async fn create(
         )
         .await;
     }
+    let lines = items.len() as i64;
+    if max_stored > 0 && stored + lines > max_stored {
+        return Err(too_many_lines(cfg, stored, Some(lines)));
+    }
     // Every line is valid: store the items a run at a time, in one
     // transaction, so the batch appears complete or not at all.
     let mut writer = batches.store.begin_batch(&new).await.map_err(store_error)?;
     for run in items.chunks(ITEM_RUN) {
         writer.add_items(run).await.map_err(store_error)?;
     }
-    let b = writer.finish().await.map_err(store_error)?;
+    let b = match writer.finish(max_stored).await.map_err(store_error)? {
+        Created::Batch(b) => b,
+        Created::InputGone => return Err(not_found("file", input_file_id)),
+        Created::TooManyLines { stored } => return Err(too_many_lines(cfg, stored, Some(lines))),
+    };
     tracing::info!(batch = %b.id, model = %b.model, total = b.total, tenant = %resolved.tenant_name, "batch created");
     Ok(json(batch_object(&b, &FullModels::new())))
 }
@@ -1805,9 +1918,9 @@ async fn delete_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
         .await
         .map_err(store_error)?
     {
-        if !batches
+        if batches
             .store
-            .batch_file_in_use(&input.id)
+            .claim_batch_file(&input.id)
             .await
             .map_err(store_error)?
         {
@@ -1827,18 +1940,54 @@ async fn delete_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
 /// A model and the API key that owns a batch for it.
 type Owner = (String, Uuid);
 
+/// Owners whose requests were refused for their own sake, and when that last
+/// happened. In memory, and so each replica finds out for itself.
+#[derive(Clone, Default)]
+struct Holds(Arc<Mutex<HashMap<Owner, Instant>>>);
+
+impl Holds {
+    fn hold(&self, owner: &Owner) {
+        self.0.lock().unwrap().insert(owner.clone(), Instant::now());
+    }
+
+    /// Whether to claim nothing for `owner` yet.
+    fn held(&self, owner: &Owner) -> bool {
+        self.0
+            .lock()
+            .unwrap()
+            .get(owner)
+            .is_some_and(|at| at.elapsed() < OWNER_HOLD)
+    }
+
+    /// The owners held now, and those held until a moment ago: they are being
+    /// tried again, and most are refused again.
+    fn refused(&self) -> Vec<Owner> {
+        let mut holds = self.0.lock().unwrap();
+        holds.retain(|_, at| at.elapsed() < OWNER_HOLD * 2);
+        holds.keys().cloned().collect()
+    }
+}
+
 /// What one replica's runner has in flight.
 #[derive(Default)]
 struct InFlight {
-    total: usize,
+    /// The runs being worked on, from their claim until their end is recorded:
+    /// run id to batch and line. Only their leases are renewed.
+    runs: HashMap<Uuid, (String, i32)>,
     /// Items claimed and not yet given a slot, per owner.
     waiting: HashMap<Owner, usize>,
 }
 
 impl InFlight {
-    fn add(&mut self, owner: &Owner, n: usize) {
-        self.total += n;
-        *self.waiting.entry(owner.clone()).or_default() += n;
+    fn add(&mut self, owner: &Owner, items: &[ClaimedItem]) {
+        if items.is_empty() {
+            return;
+        }
+        for item in items {
+            self.runs
+                .insert(item.run_id, (item.batch_id.clone(), item.line));
+        }
+        *self.waiting.entry(owner.clone()).or_default() += items.len();
     }
 
     fn waiting(&self, owner: &Owner) -> usize {
@@ -1854,8 +2003,16 @@ impl InFlight {
         }
     }
 
-    fn done(&mut self) {
-        self.total = self.total.saturating_sub(1);
+    fn done(&mut self, run_id: Uuid) {
+        self.runs.remove(&run_id);
+    }
+
+    /// The runs, as [`obleth_store::Store::renew_batch_leases`] takes them.
+    fn leases(&self) -> Vec<(String, i32, Uuid)> {
+        self.runs
+            .iter()
+            .map(|(run, (batch, line))| (batch.clone(), *line, *run))
+            .collect()
     }
 }
 
@@ -1963,10 +2120,7 @@ pub(crate) fn backoff(attempts: i32) -> f64 {
 }
 
 /// A running batch runner; [`Runner::finish`] hands its work back.
-pub(crate) struct Runner {
-    batches: Batches,
-    in_flight: Arc<Mutex<InFlight>>,
-}
+pub(crate) struct Runner(Arc<Work>);
 
 impl Runner {
     /// After shutdown was requested (the runner already stopped claiming):
@@ -1974,14 +2128,16 @@ impl Runner {
     /// still leased to the queue, so other replicas take them at once rather
     /// than after the lease lapses.
     pub(crate) async fn finish(self) {
-        let started = std::time::Instant::now();
-        while self.in_flight.lock().unwrap().total > 0 && started.elapsed() < STOP_WAIT {
+        let work = &self.0;
+        let started = Instant::now();
+        // A claim under way counts: what it takes is to be handed back too.
+        while work.busy() && started.elapsed() < STOP_WAIT {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        match self
-            .batches
+        let batches = &work.batches;
+        match batches
             .store
-            .release_batch_leases(&self.batches.cfg.instance)
+            .release_batch_leases(&batches.cfg.instance)
             .await
         {
             Ok(0) => {}
@@ -2009,23 +2165,10 @@ pub(crate) fn spawn_runner(
         share = batches.cfg.share,
         "batch runner started"
     );
-    let owners: moka::future::Cache<Uuid, Option<Arc<ResolvedKey>>> =
-        moka::future::Cache::builder()
-            .time_to_live(OWNER_TTL)
-            .max_capacity(10_000)
-            .build();
-    let in_flight = Arc::new(Mutex::new(InFlight::default()));
-    // An item given a slot, or finishing, is room for the next: fill again
-    // without waiting for the tick.
-    let finished = Arc::new(tokio::sync::Notify::new());
-    {
-        let batches = batches.clone();
-        tokio::spawn(async move { housekeeping(batches).await });
-    }
-    let handle = Runner {
-        batches: batches.clone(),
-        in_flight: in_flight.clone(),
-    };
+    let work = Arc::new(Work::new(state, batches.clone(), shutdown.clone()));
+    tokio::spawn(leases(work.clone()));
+    tokio::spawn(housekeeping(batches));
+    let handle = Runner(work.clone());
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2034,53 +2177,57 @@ pub(crate) fn spawn_runner(
         loop {
             turn = turn.wrapping_add(1);
             tokio::select! {
-                _ = tick.tick() => runnable.expire(),
-                _ = finished.notified() => {}
+                _ = tick.tick() => {
+                    runnable.expire();
+                    work.queues.lock().unwrap().expire();
+                }
+                _ = work.wake.notified() => {}
                 _ = shutdown.changed() => {}
             }
             if *shutdown.borrow() {
                 tracing::info!("shutdown requested; batch runner claims no more work");
                 return;
             }
-            let filled = fill(
-                &state,
-                &batches,
-                &owners,
-                &in_flight,
-                &finished,
-                &mut runnable,
-                turn,
-            );
-            if let Err(e) = filled.await {
-                tracing::warn!(error = %e, "batch runner could not claim work");
+            if let Err(e) = fill(&work, &mut runnable, turn).await {
+                tracing::warn!(error = %e, "batch runner could not read its batches");
             }
         }
     });
     Some(handle)
 }
 
-/// Renew this runner's leases, sweep lapsed ones, finish batches and delete
-/// what is due. Every replica does this; each step is safe to race.
-async fn housekeeping(batches: Batches) {
-    let mut tick = tokio::time::interval(ADVANCE);
-    let mut last_leases = std::time::Instant::now() - HOUSEKEEPING;
-    let mut last_cleanup = std::time::Instant::now() - CLEANUP;
+/// Renew the leases of what this runner is working on and sweep lapsed ones.
+/// Apart from the rest of the housekeeping, which can take long: a lease must
+/// not lapse because of it.
+async fn leases(work: Arc<Work>) {
+    let (store, cfg) = (&work.batches.store, &work.batches.cfg);
+    let mut tick = tokio::time::interval(HOUSEKEEPING);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tick.tick().await;
-        let store = &batches.store;
-        let cfg = &batches.cfg;
-        if last_leases.elapsed() >= HOUSEKEEPING {
-            last_leases = std::time::Instant::now();
-            if let Err(e) = store.renew_batch_leases(&cfg.instance, LEASE_SECS).await {
-                tracing::warn!(error = %e, "batch lease renewal failed");
-            }
-            match store.sweep_batch_leases().await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(items = n, "batch items whose lease lapsed were swept"),
-                Err(e) => tracing::warn!(error = %e, "batch lease sweep failed"),
-            }
+        let runs = work.in_flight.lock().unwrap().leases();
+        if let Err(e) = store
+            .renew_batch_leases(&cfg.instance, &runs, LEASE_SECS)
+            .await
+        {
+            tracing::warn!(error = %e, "batch lease renewal failed");
         }
-        match store.advance_batches(&new_file_id).await {
+        match store.sweep_batch_leases().await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!(items = n, "batch items whose lease lapsed were swept"),
+            Err(e) => tracing::warn!(error = %e, "batch lease sweep failed"),
+        }
+    }
+}
+
+/// Finish batches and delete what is due. Every replica does this; each step
+/// is safe to race.
+async fn housekeeping(batches: Batches) {
+    let mut tick = tokio::time::interval(ADVANCE);
+    let mut last_cleanup = Instant::now() - CLEANUP;
+    loop {
+        tick.tick().await;
+        match batches.store.advance_batches(&new_file_id).await {
             Ok(done) => {
                 for b in done {
                     tracing::info!(batch = %b.id, status = %b.status, "batch finished");
@@ -2089,7 +2236,7 @@ async fn housekeeping(batches: Batches) {
             Err(e) => tracing::warn!(error = %e, "batch status update failed"),
         }
         if last_cleanup.elapsed() >= CLEANUP {
-            last_cleanup = std::time::Instant::now();
+            last_cleanup = Instant::now();
             clean_up(&batches).await;
         }
     }
@@ -2138,21 +2285,114 @@ async fn clean_up(batches: &Batches) {
     }
 }
 
-/// The runnable batches as last read, and the owners found to have nothing
-/// more to claim. An item finishing wakes the runner many times a second on a
-/// busy replica; those wakes reuse both, and only the 1 s tick starts afresh.
+/// What the runner's claims and items share.
+struct Work {
+    state: AppState,
+    batches: Batches,
+    /// Resolved batch owners.
+    owners: moka::future::Cache<Uuid, Option<Arc<ResolvedKey>>>,
+    in_flight: Arc<Mutex<InFlight>>,
+    queues: Mutex<Queues>,
+    /// Held while a claim is made ([`CLAIMS_AT_ONCE`]).
+    claims: tokio::sync::Semaphore,
+    /// An item given a slot, or finishing, is room for the next: the runner
+    /// fills again without waiting for the tick.
+    wake: Arc<tokio::sync::Notify>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+}
+
+impl Work {
+    fn new(
+        state: AppState,
+        batches: Batches,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Self {
+        Work {
+            state,
+            batches,
+            owners: moka::future::Cache::builder()
+                .time_to_live(OWNER_TTL)
+                .max_capacity(10_000)
+                .build(),
+            in_flight: Default::default(),
+            queues: Default::default(),
+            claims: tokio::sync::Semaphore::new(CLAIMS_AT_ONCE),
+            wake: Default::default(),
+            shutdown,
+        }
+    }
+
+    /// Whether anything is claimed or being claimed.
+    fn busy(&self) -> bool {
+        !self.in_flight.lock().unwrap().runs.is_empty()
+            || !self.queues.lock().unwrap().claiming.is_empty()
+    }
+}
+
+/// What the runner found out about its owners' queues.
+#[derive(Default)]
+struct Queues {
+    /// Owners being claimed for. One claim of an owner at a time: a second
+    /// would read past the same lines.
+    claiming: HashSet<Owner>,
+    /// Batches found to have nothing to start, until when to leave them
+    /// alone: all they have left is running, waiting out a retry delay or held
+    /// by another replica.
+    resting: HashMap<String, Instant>,
+}
+
+impl Queues {
+    /// Let `batches` rest, after it took `took` to find nothing (more) in
+    /// them.
+    fn rest(&mut self, batches: &[Arc<RunnableBatch>], took: Duration) {
+        let until = Instant::now() + (took * REST_FACTOR).min(REST_MAX);
+        for b in batches {
+            self.resting.insert(b.id.clone(), until);
+        }
+    }
+
+    /// On the tick: a batch that has rested may be looked at again. Between
+    /// ticks none is, since an item finishing wakes the runner many times a
+    /// second on a busy replica.
+    fn expire(&mut self) {
+        let now = Instant::now();
+        self.resting.retain(|_, until| *until > now);
+    }
+}
+
+/// An owner's turn to be claimed for, until dropped.
+struct Claiming<'a> {
+    work: &'a Work,
+    owner: Owner,
+    /// Something was claimed: there may be room again already, or more.
+    claimed: bool,
+}
+
+impl Drop for Claiming<'_> {
+    fn drop(&mut self) {
+        self.work
+            .queues
+            .lock()
+            .unwrap()
+            .claiming
+            .remove(&self.owner);
+        if self.claimed {
+            self.work.wake.notify_one();
+        }
+    }
+}
+
+/// The runnable batches as last read. An item finishing wakes the runner many
+/// times a second on a busy replica; those wakes reuse the list, and only the
+/// 1 s tick reads it afresh.
 #[derive(Default)]
 struct Runnable {
     batches: Option<Vec<Arc<RunnableBatch>>>,
-    /// Owners whose last claim returned less than it asked for: all they have
-    /// left is running, waiting out a retry delay or held by another replica.
-    dry: std::collections::HashSet<Owner>,
 }
 
 impl Runnable {
     fn expire(&mut self) {
         self.batches = None;
-        self.dry.clear();
     }
 
     /// The batches, read with `read` when the list has expired, leaving out
@@ -2195,91 +2435,296 @@ fn by_owner(runnable: Vec<Arc<RunnableBatch>>) -> Vec<(Owner, Vec<Arc<RunnableBa
     owners
 }
 
-/// Claim work for every owner whose waiting items are fewer than
-/// [`QUEUE_BUFFER`], and start it: one claim per owner, however many batches
-/// it has. The room is spread evenly across the owner's batches, starting
-/// from a different one each `turn`, so when slots free one at a time every
-/// batch still gets its share of them.
+/// Start a claim for every owner whose waiting items are fewer than
+/// [`QUEUE_BUFFER`], each in a task of its own: one owner's slow or failing
+/// claims hold up nobody else's. `turn` picks the batch an owner's claim
+/// starts from, so when slots free one at a time every batch still gets its
+/// share of them.
 async fn fill(
-    state: &AppState,
-    batches: &Batches,
-    owners: &moka::future::Cache<Uuid, Option<Arc<ResolvedKey>>>,
-    in_flight: &Arc<Mutex<InFlight>>,
-    finished: &Arc<tokio::sync::Notify>,
+    work: &Arc<Work>,
     runnable: &mut Runnable,
     turn: usize,
 ) -> Result<(), obleth_store::StoreError> {
-    let cfg = &batches.cfg;
-    let list = runnable.get(|| batches.store.runnable_batches()).await?;
+    let store = &work.batches.store;
+    let list = runnable.get(|| store.runnable_batches()).await?;
     for (owner, mut theirs) in by_owner(list) {
-        let room = QUEUE_BUFFER.saturating_sub(in_flight.lock().unwrap().waiting(&owner));
-        if room == 0 || runnable.dry.contains(&owner) {
+        if work.in_flight.lock().unwrap().waiting(&owner) >= QUEUE_BUFFER
+            || work.batches.holds.held(&owner)
+        {
             continue;
+        }
+        {
+            let mut queues = work.queues.lock().unwrap();
+            theirs.retain(|b| !queues.resting.contains_key(&b.id));
+            if theirs.is_empty() || !queues.claiming.insert(owner.clone()) {
+                continue;
+            }
         }
         let first = turn % theirs.len();
         theirs.rotate_left(first);
-        let ids: Vec<&str> = theirs.iter().map(|b| b.id.as_str()).collect();
-        let items = batches
-            .store
-            .claim_batch_items(&ids, &cfg.instance, room as i64, LEASE_SECS)
-            .await?;
-        if items.len() < room {
-            runnable.dry.insert(owner.clone());
-        }
-        in_flight.lock().unwrap().add(&owner, items.len());
-        for item in items {
-            let Some(batch) = theirs.iter().find(|b| b.id == item.batch_id).cloned() else {
-                continue; // Only the batches asked for are claimed from.
-            };
-            let slot = SlotWait::new(in_flight, owner.clone(), finished);
-            let (state, batches, owners) = (state.clone(), batches.clone(), owners.clone());
-            let (in_flight, finished) = (in_flight.clone(), finished.clone());
-            tokio::spawn(async move {
-                let (line, attempts) = (item.line, item.attempts);
-                let run = {
-                    let (batches, batch) = (batches.clone(), batch.clone());
-                    async move { run_item(&state, &batches, &owners, &batch, item, slot).await }
-                };
-                if ended_in_panic(run).await {
-                    after_panic(&batches, &batch.id, line, attempts).await;
-                }
-                in_flight.lock().unwrap().done();
-                finished.notify_one();
-            });
-        }
+        let work = work.clone();
+        tokio::spawn(async move { claim_for(&work, owner, theirs).await });
     }
     Ok(())
 }
 
-/// Run `work` in a task of its own; true when it panicked. A panic in one
-/// item then ends that item only: the caller still counts it as done and
-/// hands it back.
-async fn ended_in_panic(work: impl std::future::Future<Output = ()> + Send + 'static) -> bool {
-    tokio::spawn(work).await.is_err_and(|e| e.is_panic())
+/// Claim work for one owner from its batches `theirs`, and start it, until
+/// [`QUEUE_BUFFER`] of its items wait for a slot or the batches have nothing
+/// more that may start. They are looked at a few at a time: a batch whose
+/// lines wait out a retry delay is read to its end to learn that, so a claim
+/// over all of them could take seconds, and find nothing.
+async fn claim_for(work: &Arc<Work>, owner: Owner, theirs: Vec<Arc<RunnableBatch>>) {
+    let batches = &work.batches;
+    let mut claiming = Claiming {
+        work,
+        owner: owner.clone(),
+        claimed: false,
+    };
+    let (mut at, mut size) = (0, CLAIM_BATCHES);
+    while at < theirs.len() && !*work.shutdown.borrow() && !batches.holds.held(&owner) {
+        let room = QUEUE_BUFFER.saturating_sub(work.in_flight.lock().unwrap().waiting(&owner));
+        if room == 0 {
+            return;
+        }
+        let look = &theirs[at..(at + size).min(theirs.len())];
+        let ids: Vec<&str> = look.iter().map(|b| b.id.as_str()).collect();
+        let (claim, took) = {
+            // Never closed, so this always is a permit.
+            let _one = work.claims.acquire().await;
+            let started = Instant::now();
+            let claim = batches
+                .store
+                .claim_batch_items(&ids, &batches.cfg.instance, room as i64, LEASE_SECS)
+                .await;
+            (claim, started.elapsed())
+        };
+        let items = match claim {
+            Ok(items) => items,
+            // Too much to read past in one go: each batch for itself, and one
+            // that is too much by itself is left alone for a while.
+            Err(e) if e.timed_out() => {
+                if look.len() == 1 {
+                    tracing::warn!(batch = %look[0].id, "claiming from a batch took too long");
+                    work.queues.lock().unwrap().rest(look, REST_MAX);
+                    at += 1;
+                }
+                size = 1;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, model = %owner.0, key = %owner.1, "batch runner could not claim work");
+                batches.holds.hold(&owner);
+                return;
+            }
+        };
+        work.in_flight.lock().unwrap().add(&owner, &items);
+        claiming.claimed |= !items.is_empty();
+        let full = items.len() >= room;
+        for item in items {
+            // Only the batches asked for are claimed from.
+            if let Some(batch) = look.iter().find(|b| b.id == item.batch_id) {
+                start(work, &owner, batch.clone(), item);
+            }
+        }
+        if full {
+            return;
+        }
+        work.queues.lock().unwrap().rest(look, took);
+        at += look.len();
+        size = if took < CLAIM_CHEAP {
+            size * 2
+        } else {
+            size.min(CLAIM_BATCHES)
+        };
+    }
 }
 
-/// Hand back an item whose task panicked. The attempt counts, unlike other
-/// failures of the gateway's own, so that a request that panics every time
-/// ends as failed and not in a loop.
-async fn after_panic(batches: &Batches, batch_id: &str, line: i32, attempts: i32) {
-    tracing::error!(batch = %batch_id, line, "a batch item's task panicked");
-    let (store, cfg) = (&batches.store, &batches.cfg);
-    let me = cfg.instance.as_str();
-    let error = error_text(
-        "internal_error",
-        "the gateway failed while running the request",
-    );
-    let recorded = if attempts < cfg.max_attempts {
-        store
-            .retry_batch_item(batch_id, line, me, backoff(attempts), &error, false)
-            .await
-    } else {
-        store
-            .fail_batch_item(batch_id, line, me, None, None, &error, None, None)
-            .await
+/// Run a claimed item in a task of its own, record how it ended, and make
+/// room for the next.
+fn start(work: &Arc<Work>, owner: &Owner, batch: Arc<RunnableBatch>, item: ClaimedItem) {
+    let slot = SlotWait::new(&work.in_flight, owner.clone(), &work.wake);
+    let work = work.clone();
+    tokio::spawn(async move {
+        let batches = &work.batches;
+        if let Some(run) = item.dropped_run {
+            delete_answer(batches, &result_key(&item.batch_id, item.line, run)).await;
+        }
+        let run = {
+            let (work, item) = (work.clone(), item.clone());
+            async move { run_item(&work, &batch, &item, slot).await }
+        };
+        let ended = or_after_panic(run, &item, batches.cfg.max_attempts).await;
+        settle(batches, &item, ended).await;
+        work.in_flight.lock().unwrap().done(item.run_id);
+        work.wake.notify_one();
+    });
+}
+
+/// How an item's run ended, to be recorded.
+#[derive(Debug, Clone, PartialEq)]
+enum Ended {
+    /// Answered, and the answer stored.
+    Succeeded {
+        status: StatusCode,
+        bytes: i32,
+        headers: Option<String>,
+    },
+    /// Finished without success. `bytes` is the size of its answer, when one
+    /// is stored.
+    Failed {
+        status: Option<StatusCode>,
+        bytes: Option<i32>,
+        headers: Option<String>,
+        error: String,
+    },
+    /// To be tried again.
+    Again {
+        delay: f64,
+        error: String,
+        /// The try is not counted.
+        refund: bool,
+    },
+}
+
+impl Ended {
+    /// Failed without an answer worth keeping.
+    fn failed(code: &str, message: &str) -> Self {
+        Ended::Failed {
+            status: None,
+            bytes: None,
+            headers: None,
+            error: error_text(code, message),
+        }
+    }
+
+    /// Back in the queue for `delay` seconds, for a reason that is not the
+    /// request's: the try is not counted.
+    fn unstarted(delay: f64, code: &str, message: &str) -> Self {
+        Ended::Again {
+            delay,
+            error: error_text(code, message),
+            refund: true,
+        }
+    }
+
+    /// Whether an answer was stored for it.
+    fn stored(&self) -> bool {
+        matches!(
+            self,
+            Ended::Succeeded { .. } | Ended::Failed { bytes: Some(_), .. }
+        )
+    }
+}
+
+/// Run `work` in a task of its own, so that a panic in one item ends that item
+/// only. The attempt then counts, unlike other failures of the gateway's own,
+/// so that a request that panics every time ends as failed and not in a loop.
+async fn or_after_panic(
+    work: impl std::future::Future<Output = Ended> + Send + 'static,
+    item: &ClaimedItem,
+    max_attempts: i32,
+) -> Ended {
+    match tokio::spawn(work).await {
+        Ok(ended) => ended,
+        Err(_) => {
+            tracing::error!(batch = %item.batch_id, line = item.line, "a batch item's task panicked");
+            let (code, message) = (
+                "internal_error",
+                "the gateway failed while running the request",
+            );
+            if item.attempts < max_attempts {
+                Ended::Again {
+                    delay: backoff(item.attempts),
+                    error: error_text(code, message),
+                    refund: false,
+                }
+            } else {
+                Ended::failed(code, message)
+            }
+        }
+    }
+}
+
+/// Record how an item's run ended. An answer stored for it is deleted again
+/// when the item turns out not to be this run's any more.
+///
+/// A store call that fails is made again for [`RECORD_FOR`]. After that the
+/// item is given up: its lease is no longer renewed, so it returns to the
+/// queue and runs once more.
+async fn settle(batches: &Batches, item: &ClaimedItem, ended: Ended) {
+    let (store, me) = (&batches.store, batches.cfg.instance.as_str());
+    let started = Instant::now();
+    let (mut wait, most) = RECORD_WAIT;
+    let mut failed = false;
+    let lost = loop {
+        let tried = match &ended {
+            Ended::Succeeded {
+                status,
+                bytes,
+                headers,
+            } => {
+                let status = i32::from(status.as_u16());
+                store
+                    .complete_batch_item(item, me, status, *bytes, headers.as_deref())
+                    .await
+            }
+            Ended::Failed {
+                status,
+                bytes,
+                headers,
+                error,
+            } => {
+                let status = status.map(|s| i32::from(s.as_u16()));
+                store
+                    .fail_batch_item(item, me, status, *bytes, error, headers.as_deref())
+                    .await
+            }
+            Ended::Again {
+                delay,
+                error,
+                refund,
+            } => {
+                store
+                    .retry_batch_item(item, me, *delay, error, *refund)
+                    .await
+            }
+        };
+        match tried {
+            Ok(true) => return,
+            Ok(false) => break !failed,
+            Err(e) if started.elapsed() + wait < RECORD_FOR => {
+                tracing::warn!(error = %e, batch = %item.batch_id, line = item.line, "could not record a batch item; trying again");
+                failed = true;
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(most);
+            }
+            Err(e) => {
+                tracing::error!(error = %e, batch = %item.batch_id, line = item.line, "could not record a batch item; it runs again once its lease lapses");
+                break false;
+            }
+        }
     };
-    if let Err(e) = recorded {
-        tracing::warn!(error = %e, batch = %batch_id, line, "could not record a batch item");
+    if !ended.stored() {
+        return;
+    }
+    // A try that failed may have been committed all the same, and only its
+    // answer lost. Then the item is not this run's to finish again, but the
+    // stored answer is the one it names. Kept when in doubt: an object nobody
+    // needs costs less than an answer that is gone.
+    let not_ours = lost
+        || matches!(
+            store.batch_item_run(&item.batch_id, item.line).await,
+            Ok(run) if run != Some(item.run_id)
+        );
+    if not_ours {
+        delete_answer(batches, &result_key(&item.batch_id, item.line, item.run_id)).await;
+    }
+}
+
+/// Delete an answer that was not kept.
+async fn delete_answer(batches: &Batches, key: &str) {
+    if let Err(e) = batches.bucket.delete(key).await {
+        tracing::warn!(error = %e, key = %key, "could not delete an answer that was not kept");
     }
 }
 
@@ -2304,8 +2749,10 @@ pub(crate) fn recorded_headers(headers: &HeaderMap) -> Option<String> {
     (!kept.is_empty()).then(|| serde_json::Value::Object(kept).to_string())
 }
 
+/// Why an item failed or is tried again, as the JSON text to store. An
+/// upstream's words can hold a NUL, which Postgres takes in no text.
 fn error_text(code: &str, message: &str) -> String {
-    serde_json::json!({ "code": code, "message": message }).to_string()
+    serde_json::json!({ "code": code, "message": message.replace('\0', "") }).to_string()
 }
 
 /// A batch item's request to `endpoint`, for [`crate::proxy::run_internal`]:
@@ -2337,25 +2784,22 @@ pub(crate) fn item_request(
     req
 }
 
-/// Send one item through the pipeline and record how it ended.
-async fn run_item(
-    state: &AppState,
-    batches: &Batches,
-    owners: &moka::future::Cache<Uuid, Option<Arc<ResolvedKey>>>,
-    batch: &RunnableBatch,
-    item: ClaimedItem,
-    slot: SlotWait,
-) {
-    let store = &batches.store;
-    let cfg = &batches.cfg;
-    let me = cfg.instance.as_str();
-    let finish_err = |e: obleth_store::StoreError| {
-        tracing::warn!(error = %e, batch = %batch.id, line = item.line, "could not record a batch item");
+/// Send one item through the pipeline.
+async fn run_item(work: &Work, batch: &RunnableBatch, item: &ClaimedItem, slot: SlotWait) -> Ended {
+    let (state, batches) = (&work.state, &work.batches);
+    let (store, cfg) = (&batches.store, &batches.cfg);
+    let owner: Owner = (batch.model.clone(), batch.key_id);
+    // Nothing of the owner's can run for now: the item goes back for as long
+    // as nothing more of the owner's is claimed.
+    let hold = |code: &str, message: &str| {
+        batches.holds.hold(&owner);
+        Ended::unstarted(OWNER_HOLD.as_secs_f64(), code, message)
     };
 
     // The owner, as of now: a disabled key or an inactive tenant pauses the
     // batch rather than failing it; a deleted key fails it.
-    let owner = owners
+    let resolved = work
+        .owners
         .try_get_with(batch.key_id, async {
             store
                 .resolved_key_by_id(batch.key_id)
@@ -2363,61 +2807,26 @@ async fn run_item(
                 .map(|r| r.map(Arc::new))
         })
         .await;
-    let resolved = match owner {
+    let resolved = match resolved {
         Ok(Some(r)) => r,
         Ok(None) => {
-            let _ = store
-                .fail_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    None,
-                    None,
-                    &error_text(
-                        "key_not_found",
-                        "the API key that created this batch no longer exists",
-                    ),
-                    None,
-                    None,
-                )
-                .await
-                .map_err(finish_err);
-            return;
+            return Ended::failed(
+                "key_not_found",
+                "the API key that created this batch no longer exists",
+            )
         }
         Err(e) => {
             tracing::warn!(error = %e, "could not resolve a batch owner");
-            let _ = store
-                .retry_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    OWNER_PAUSE_SECS,
-                    &error_text("owner_unavailable", "the batch owner could not be read"),
-                    true,
-                )
-                .await
-                .map_err(finish_err);
-            return;
+            return hold("owner_unavailable", "the batch owner could not be read");
         }
     };
     if crate::proxy::gate_resolved_key(state, &resolved, &crate::client::ClientInfo::in_process())
         .is_err()
     {
-        let _ = store
-            .retry_batch_item(
-                &batch.id,
-                item.line,
-                me,
-                OWNER_PAUSE_SECS,
-                &error_text(
-                    "owner_paused",
-                    "the key or its tenant may not send requests right now",
-                ),
-                true,
-            )
-            .await
-            .map_err(finish_err);
-        return;
+        return hold(
+            "owner_paused",
+            "the key or its tenant may not send requests right now",
+        );
     }
 
     let raw = match read_request(
@@ -2430,52 +2839,19 @@ async fn run_item(
     {
         Ok(raw) => raw,
         Err(ObjectError::NotFound) => {
-            let _ = store
-                .fail_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    None,
-                    None,
-                    &error_text("input_missing", "the batch's input file is gone"),
-                    None,
-                    None,
-                )
-                .await
-                .map_err(finish_err);
-            return;
+            return Ended::failed("input_missing", "the batch's input file is gone")
         }
         Err(e) => {
             tracing::warn!(error = %e, batch = %batch.id, line = item.line, "could not read a batch request");
-            let _ = store
-                .retry_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    STORAGE_PAUSE_SECS,
-                    &error_text("storage_unavailable", "the batch's input could not be read"),
-                    true,
-                )
-                .await
-                .map_err(finish_err);
-            return;
+            return Ended::unstarted(
+                STORAGE_PAUSE_SECS,
+                "storage_unavailable",
+                "the batch's input could not be read",
+            );
         }
     };
     let Some(body) = request_body(&raw) else {
-        let _ = store
-            .fail_batch_item(
-                &batch.id,
-                item.line,
-                me,
-                None,
-                None,
-                &error_text("invalid_body", "the stored request is not JSON"),
-                None,
-                None,
-            )
-            .await
-            .map_err(finish_err);
-        return;
+        return Ended::failed("invalid_body", "the stored request is not JSON");
     };
     let wait = (batch.deadline_at - Utc::now())
         .to_std()
@@ -2491,193 +2867,104 @@ async fn run_item(
             slot: Some(slot),
         },
     );
-    let request_id = Uuid::new_v4();
     let ran = tokio::time::timeout(wait + ITEM_RUN_LIMIT, async {
-        let resp = crate::proxy::run_internal(state.clone(), req, request_id).await;
+        let resp = crate::proxy::run_internal(state.clone(), req, item.run_id).await;
         let status = resp.status();
         let model_full = resp
             .extensions()
             .get::<crate::proxy::CapacityTimeout>()
             .is_some();
+        let over_budget = resp
+            .extensions()
+            .get::<crate::proxy::BudgetWait>()
+            .is_some();
         let headers = recorded_headers(resp.headers());
         (
             status,
             model_full,
+            over_budget,
             headers,
             axum::body::to_bytes(resp.into_body(), ITEM_RESPONSE_MAX).await,
         )
     })
     .await;
-    let Ok((status, model_full, headers, bytes)) = ran else {
+    let Ok((status, model_full, over_budget, headers, bytes)) = ran else {
         tracing::warn!(batch = %batch.id, line = item.line, "a batch request ran past its time limit");
-        let error = error_text("timeout", "the request ran past the batch's time limit");
-        let _ = if item.attempts < cfg.max_attempts {
-            store
-                .retry_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    backoff(item.attempts),
-                    &error,
-                    false,
-                )
-                .await
+        let (code, message) = ("timeout", "the request ran past the batch's time limit");
+        return if item.attempts < cfg.max_attempts {
+            Ended::Again {
+                delay: backoff(item.attempts),
+                error: error_text(code, message),
+                refund: false,
+            }
         } else {
-            store
-                .fail_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    None,
-                    None,
-                    &error,
-                    Some(request_id),
-                    None,
-                )
-                .await
-        }
-        .map_err(finish_err);
-        return;
+            Ended::failed(code, message)
+        };
     };
     // The model stayed full for the item's whole wait: it reached no upstream,
     // so it goes back in the queue at once with its attempt not counted. Only
     // the batch's deadline ends the wait for room.
     if model_full {
-        let _ = store
-            .retry_batch_item(
-                &batch.id,
-                item.line,
-                me,
-                0.0,
-                &error_text("model_full", "the model had no room for the request"),
-                true,
-            )
-            .await
-            .map_err(finish_err);
-        return;
+        return Ended::unstarted(0.0, "model_full", "the model had no room for the request");
     }
     let attempts_allowed = attempts_for(status, cfg.max_attempts);
-    // An answer worth keeping is stored before the item is finished with
-    // it; if the item turns out not to be this runner's any more, or cannot
-    // be finished, the object goes again.
-    let key = result_key(&batch.id, item.line, item.attempts);
-    let stored = |bytes: Bytes| {
-        let (bucket, key) = (batches.bucket.clone(), key.clone());
-        async move {
-            let len = bytes.len() as i32;
-            match bucket.put(&key, bytes).await {
-                Ok(()) => Some(len),
-                Err(e) => {
-                    tracing::warn!(error = %e, batch = %batch.id, line = item.line, "could not store a batch answer");
-                    None
-                }
+    // An answer worth keeping is stored before the item is finished with it;
+    // if the item turns out not to be this run's any more, the object goes
+    // again (see [`settle`]).
+    let stored = |bytes: Bytes| async {
+        let len = bytes.len() as i32;
+        let key = result_key(&batch.id, item.line, item.run_id);
+        match batches.bucket.put(&key, bytes).await {
+            Ok(()) => Some(len),
+            Err(e) => {
+                tracing::warn!(error = %e, batch = %batch.id, line = item.line, "could not store a batch answer");
+                None
             }
         }
     };
-    let (recorded, kept) = match (classify(status), bytes) {
+    match (classify(status), bytes) {
         (Outcome::Success, Ok(bytes)) => match stored(bytes).await {
-            Some(len) => (
-                store
-                    .complete_batch_item(
-                        &batch.id,
-                        item.line,
-                        me,
-                        status.as_u16() as i32,
-                        len,
-                        request_id,
-                        headers.as_deref(),
-                    )
-                    .await,
-                true,
-            ),
-            None => (
-                store
-                    .retry_batch_item(
-                        &batch.id,
-                        item.line,
-                        me,
-                        STORAGE_PAUSE_SECS,
-                        &error_text(
-                            "storage_unavailable",
-                            "the answer could not be stored; the request runs again",
-                        ),
-                        // The bucket's fault, not the request's.
-                        true,
-                    )
-                    .await,
-                false,
+            Some(bytes) => Ended::Succeeded {
+                status,
+                bytes,
+                headers,
+            },
+            // The bucket's fault, not the request's.
+            None => Ended::unstarted(
+                STORAGE_PAUSE_SECS,
+                "storage_unavailable",
+                "the answer could not be stored; the request runs again",
             ),
         },
-        (Outcome::Success, Err(_)) => (
-            store
-                .fail_batch_item(
-                    &batch.id,
-                    item.line,
-                    me,
-                    None,
-                    None,
-                    &error_text(
-                        "response_too_large",
-                        "the answer was larger than a batch keeps",
-                    ),
-                    Some(request_id),
-                    None,
-                )
-                .await,
-            false,
+        (Outcome::Success, Err(_)) => Ended::failed(
+            "response_too_large",
+            "the answer was larger than a batch keeps",
         ),
         (Outcome::Retry, bytes) if attempts_allowed.is_none_or(|most| item.attempts < most) => {
             let detail = bytes
                 .ok()
                 .map(|b| String::from_utf8_lossy(&b[..b.len().min(500)]).into_owned())
                 .unwrap_or_default();
-            (
-                store
-                    .retry_batch_item(
-                        &batch.id,
-                        item.line,
-                        me,
-                        backoff(item.attempts),
-                        &error_text(&status.as_u16().to_string(), &detail),
-                        false,
-                    )
-                    .await,
-                false,
-            )
+            let mut delay = backoff(item.attempts);
+            if over_budget {
+                batches.holds.hold(&owner);
+                delay = delay.min(BUDGET_DELAY_MAX_SECS);
+            }
+            Ended::Again {
+                delay,
+                error: error_text(status.as_str(), &detail),
+                refund: false,
+            }
         }
-        (_, bytes) => {
-            let len = match bytes {
+        (_, bytes) => Ended::Failed {
+            status: Some(status),
+            bytes: match bytes {
                 Ok(bytes) => stored(bytes).await,
                 Err(_) => None,
-            };
-            (
-                store
-                    .fail_batch_item(
-                        &batch.id,
-                        item.line,
-                        me,
-                        Some(status.as_u16() as i32),
-                        len,
-                        &error_text(&status.as_u16().to_string(), "request failed"),
-                        Some(request_id),
-                        headers.as_deref(),
-                    )
-                    .await,
-                len.is_some(),
-            )
-        }
-    };
-    let recorded = match recorded {
-        Ok(mine) => mine,
-        Err(e) => {
-            finish_err(e);
-            false
-        }
-    };
-    if kept && !recorded {
-        if let Err(e) = batches.bucket.delete(&key).await {
-            tracing::warn!(error = %e, key = %key, "could not delete an answer that was not kept");
-        }
+            },
+            headers,
+            error: error_text(status.as_str(), "request failed"),
+        },
     }
 }
 
@@ -2829,13 +3116,30 @@ mod tests {
     }
 
     #[test]
-    fn objects_are_named_by_file_chunk_and_answer_attempt() {
+    fn objects_are_named_by_file_chunk_and_run() {
         assert_eq!(chunk_key("file-1", 3), "batches/files/file-1/00003");
         assert_eq!(chunk_count(0), 0);
         assert_eq!(chunk_count(1), 1);
         assert_eq!(chunk_count(CHUNK_BYTES as i64), 1);
         assert_eq!(chunk_count(CHUNK_BYTES as i64 + 1), 2);
-        assert_eq!(result_key("batch_x", 7, 2), "batches/results/batch_x/7.2");
+        let answer = |run_id| StoredAnswer {
+            line: 7,
+            attempts: 2,
+            run_id,
+        };
+        assert_eq!(
+            answer_key("batch_x", &answer(Some(Uuid::nil()))),
+            "batches/results/batch_x/7.00000000-0000-0000-0000-000000000000"
+        );
+        assert_eq!(
+            answer_key("batch_x", &answer(Some(Uuid::nil()))),
+            result_key("batch_x", 7, Uuid::nil())
+        );
+        // One stored by a release that named answers by the attempt.
+        assert_eq!(
+            answer_key("batch_x", &answer(None)),
+            "batches/results/batch_x/7.2"
+        );
     }
 
     #[test]
@@ -2907,8 +3211,10 @@ mod tests {
         let other: Owner = ("m".into(), Uuid::new_v4());
         let waiting = |o: &Owner| in_flight.lock().unwrap().waiting(o);
 
-        in_flight.lock().unwrap().add(&owner, 3);
-        in_flight.lock().unwrap().add(&other, 1);
+        let items: Vec<ClaimedItem> = (0..4).map(|line| claimed("batch_a", line)).collect();
+        in_flight.lock().unwrap().add(&owner, &items[..3]);
+        in_flight.lock().unwrap().add(&other, &items[3..]);
+        in_flight.lock().unwrap().add(&other, &[]);
         let slots: Vec<SlotWait> = (0..3)
             .map(|_| SlotWait::new(&in_flight, owner.clone(), &wake))
             .collect();
@@ -2937,9 +3243,25 @@ mod tests {
         assert_eq!(waiting(&other), 1, "another owner's items are its own");
 
         // Running items stay in flight until they finish.
-        assert_eq!(in_flight.lock().unwrap().total, 4);
-        in_flight.lock().unwrap().done();
-        assert_eq!(in_flight.lock().unwrap().total, 3);
+        assert_eq!(in_flight.lock().unwrap().leases().len(), 4);
+        in_flight.lock().unwrap().done(items[0].run_id);
+        let leases = in_flight.lock().unwrap().leases();
+        assert_eq!(leases.len(), 3);
+        assert!(!leases.iter().any(|l| l.2 == items[0].run_id));
+        assert!(leases.contains(&("batch_a".into(), 3, items[3].run_id)));
+    }
+
+    fn claimed(batch_id: &str, line: i32) -> ClaimedItem {
+        ClaimedItem {
+            batch_id: batch_id.into(),
+            line,
+            custom_id: format!("c{line}"),
+            input_offset: 0,
+            input_length: 0,
+            attempts: 1,
+            run_id: Uuid::new_v4(),
+            dropped_run: None,
+        }
     }
 
     #[test]
@@ -2990,6 +3312,7 @@ mod tests {
             response_status: Some(200),
             response_bytes: Some(bytes),
             attempts: 1,
+            run_id: None,
             error: None,
             request_id: Some(Uuid::nil()),
             response_headers: None,
@@ -3106,17 +3429,50 @@ mod tests {
         assert!(largest + 64 * 1024 < CREATE_BODY_MAX);
     }
 
-    /// An owner found to have nothing more to claim is not asked for again
-    /// until the next tick; a panic in an item's task is told apart from its
-    /// end.
+    /// A panic in an item's task ends that item only, and counts as a try: the
+    /// request is tried again, and fails once it is out of them.
     #[tokio::test]
-    async fn a_dry_owner_waits_for_the_tick_and_a_panic_is_caught() {
-        let mut runnable = Runnable::default();
-        runnable.dry.insert(("m".into(), Uuid::nil()));
-        runnable.expire();
-        assert!(runnable.dry.is_empty());
-        assert!(!ended_in_panic(async {}).await);
-        assert!(ended_in_panic(async { panic!("expected by this test") }).await);
+    async fn a_panic_ends_one_item_and_costs_it_a_try() {
+        let panics = || async { panic!("expected by this test") };
+        let mut item = claimed("batch_a", 0);
+        let Ended::Again { refund, error, .. } = or_after_panic(panics(), &item, 2).await else {
+            panic!("tried again")
+        };
+        assert!(!refund && error.contains("internal_error"));
+        item.attempts = 2;
+        let ended = or_after_panic(panics(), &item, 2).await;
+        assert!(matches!(ended, Ended::Failed { status: None, .. }));
+        let fine = Ended::unstarted(0.0, "model_full", "full");
+        let kept = fine.clone();
+        assert_eq!(or_after_panic(async { kept }, &item, 2).await, fine);
+    }
+
+    /// A batch with nothing to start rests until the next tick, and one that
+    /// took long to look through for longer than that.
+    #[test]
+    fn a_batch_with_nothing_to_start_rests() {
+        let batch = |id: &str| Arc::new(batch_due(id, Utc::now()));
+        let mut queues = Queues::default();
+        queues.rest(&[batch("quick")], Duration::ZERO);
+        queues.rest(&[batch("slow")], Duration::from_millis(300));
+        queues.rest(&[batch("slowest")], Duration::from_secs(2));
+        assert_eq!(queues.resting.len(), 3, "whatever it took, until the tick");
+        queues.expire();
+        let mut left: Vec<&str> = queues.resting.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["slow", "slowest"]);
+        let rest = queues.resting["slowest"] - Instant::now();
+        assert!(rest <= REST_MAX, "{rest:?}");
+    }
+
+    /// What Postgres takes in no text does not reach it, and nothing else of
+    /// an upstream's words is lost.
+    #[test]
+    fn an_error_text_holds_no_nul() {
+        let text = error_text("503", "a\0b \"\\u0000\" \u{fffd}");
+        assert!(!text.contains('\0'));
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["message"], "ab \"\\u0000\" \u{fffd}");
     }
 
     /// The runnable batches are read on the tick and reused on the wakes an
@@ -3156,6 +3512,7 @@ mod tests {
             response_status: Some(200),
             response_bytes: Some(19),
             attempts: 1,
+            run_id: None,
             error: None,
             request_id: None,
             response_headers: None,
@@ -3174,6 +3531,7 @@ mod tests {
             response_status: None,
             response_bytes: None,
             attempts: 1,
+            run_id: None,
             error: Some(r#"{"code":"batch_expired","message":"late"}"#.into()),
             request_id: None,
             response_headers: None,
@@ -3249,5 +3607,615 @@ mod tests {
             v["response"]["headers"]["x-obleth-redirected-from"],
             "old-model"
         );
+    }
+
+    // ---- with a database --------------------------------------------------
+    //
+    // Integration tests; they run only when `OBLETH_TEST_DATABASE_URL` is set,
+    // and those that send requests need `OBLETH_TEST_REDIS_URL` too. The object
+    // store is one in memory.
+
+    type Objects = Arc<Mutex<HashMap<String, Bytes>>>;
+
+    /// An object store in memory: as much of S3 as the gateway uses, without
+    /// checking signatures. Object names are `/bucket/<key>`.
+    async fn memory_bucket() -> (ObjectStore, Objects) {
+        let objects = Objects::default();
+        let app = axum::Router::new().fallback({
+            let objects = objects.clone();
+            move |req: Request<Body>| {
+                let objects = objects.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let key = parts.uri.path().to_string();
+                    let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+                    let mut objects = objects.lock().unwrap();
+                    match parts.method {
+                        Method::PUT => {
+                            objects.insert(key, body);
+                            StatusCode::OK.into_response()
+                        }
+                        Method::DELETE => {
+                            objects.remove(&key);
+                            StatusCode::NO_CONTENT.into_response()
+                        }
+                        _ => {
+                            let Some(object) = objects.get(&key) else {
+                                return StatusCode::NOT_FOUND.into_response();
+                            };
+                            let range = parts.headers.get(header::RANGE).map(|r| {
+                                let (from, to) = r.to_str().unwrap()["bytes=".len()..]
+                                    .split_once('-')
+                                    .unwrap();
+                                from.parse::<usize>().unwrap()..=to.parse::<usize>().unwrap()
+                            });
+                            match range {
+                                Some(r) => {
+                                    (StatusCode::PARTIAL_CONTENT, object.slice(r)).into_response()
+                                }
+                                None => object.clone().into_response(),
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bucket = ObjectStore::new(
+            &format!("http://{addr}"),
+            "bucket".into(),
+            "us-east-1".into(),
+            "test".into(),
+            "test".into(),
+        )
+        .unwrap();
+        (bucket, objects)
+    }
+
+    /// The database URL, with the schema applied; `None` when not set.
+    async fn test_db() -> Option<String> {
+        let Ok(url) = std::env::var("OBLETH_TEST_DATABASE_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_DATABASE_URL to run");
+            return None;
+        };
+        let store = obleth_store::Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        Some(url)
+    }
+
+    /// Store an input file of `n` requests for `model`, and a batch of them.
+    async fn batch_of(
+        batches: &Batches,
+        key: &ResolvedKey,
+        model: &str,
+        n: usize,
+    ) -> Arc<RunnableBatch> {
+        let text: String = (0..n)
+            .map(|i| line(&format!("c{i}"), model) + "\n")
+            .collect();
+        let items = parse_input(text.as_bytes(), "/v1/chat/completions", n)
+            .unwrap()
+            .items;
+        let input = stored_input(batches, key, text).await;
+        let id = new_batch_id();
+        let made = batches
+            .store
+            .create_batch(
+                &NewBatch {
+                    id: &id,
+                    tenant_id: key.tenant_id,
+                    key_id: key.key_id,
+                    model,
+                    endpoint: "/v1/chat/completions",
+                    input_file_id: &input,
+                    completion_window: "24h",
+                    deadline_at: Utc::now() + chrono::Duration::hours(1),
+                    metadata: None,
+                },
+                &items,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(made, Created::Batch(_)), "{made:?}");
+        Arc::new(RunnableBatch {
+            key_id: key.key_id,
+            model: model.into(),
+            input_file_id: input,
+            ..batch_due(&id, Utc::now() + chrono::Duration::hours(1))
+        })
+    }
+
+    async fn stored_input(batches: &Batches, key: &ResolvedKey, text: String) -> String {
+        let input = new_file_id();
+        let bytes = text.len() as i64;
+        let new = NewBatchFile {
+            id: &input,
+            tenant_id: key.tenant_id,
+            key_id: key.key_id,
+            purpose: PURPOSE_BATCH,
+            filename: "in.jsonl",
+            bytes,
+            batch_id: None,
+        };
+        batches.store.begin_batch_file(&new).await.unwrap();
+        batches
+            .bucket
+            .put(&chunk_key(&input, 0), text.into())
+            .await
+            .unwrap();
+        batches
+            .store
+            .finish_batch_file(&input, bytes)
+            .await
+            .unwrap();
+        input
+    }
+
+    fn fresh_key() -> ResolvedKey {
+        let mut key = crate::boons::test_support::test_key();
+        key.key_id = Uuid::new_v4();
+        key.tenant_id = Uuid::new_v4();
+        key
+    }
+
+    async fn claim_one(batches: &Batches, batch: &RunnableBatch) -> ClaimedItem {
+        batches
+            .store
+            .claim_batch_items(&[&batch.id], &batches.cfg.instance, 1, LEASE_SECS)
+            .await
+            .unwrap()
+            .remove(0)
+    }
+
+    /// A way to Postgres that can be cut: a listener that passes connections
+    /// on, and what it does with them.
+    struct Wire {
+        url: String,
+        mode: Arc<Mutex<WireMode>>,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum WireMode {
+        Open,
+        /// Every connection ends, and no new one is made.
+        Down,
+        /// The next update of a row is made, and the connection lost before
+        /// its answer arrives; then open again.
+        LoseAnswer,
+    }
+
+    /// Whether to lose the answer that just came: once.
+    fn lose_answer(mode: &Mutex<WireMode>) -> bool {
+        let mut mode = mode.lock().unwrap();
+        let lose = *mode == WireMode::LoseAnswer;
+        if lose {
+            *mode = WireMode::Open;
+        }
+        lose
+    }
+
+    impl Wire {
+        async fn to(db: &str) -> Wire {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (rest, server) = db.split_once('@').expect("a user in the URL");
+            let (server, name) = server.split_once('/').expect("a database in the URL");
+            let server = server.to_string();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("{rest}@{}/{name}", listener.local_addr().unwrap());
+            let mode = Arc::new(Mutex::new(WireMode::Open));
+            let state = mode.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut client, _) = listener.accept().await.unwrap();
+                    if *state.lock().unwrap() == WireMode::Down {
+                        continue;
+                    }
+                    let mut pg = tokio::net::TcpStream::connect(&server).await.unwrap();
+                    let state = state.clone();
+                    tokio::spawn(async move {
+                        let (mut out, mut back) = ([0u8; 8192], [0u8; 8192]);
+                        loop {
+                            tokio::select! {
+                                n = client.read(&mut out) => match n {
+                                    Ok(n) if n > 0 => pg.write_all(&out[..n]).await.unwrap(),
+                                    _ => return,
+                                },
+                                n = pg.read(&mut back) => match n {
+                                    Ok(n) if n > 0 => {
+                                        let done = back[..n].windows(8).any(|w| w == b"UPDATE 1");
+                                        if done && lose_answer(&state) {
+                                            return;
+                                        }
+                                        if client.write_all(&back[..n]).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    _ => return,
+                                },
+                                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                            }
+                            if *state.lock().unwrap() == WireMode::Down {
+                                return;
+                            }
+                        }
+                    });
+                }
+            });
+            Wire { url, mode }
+        }
+
+        fn set(&self, mode: WireMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+
+        async fn store(&self) -> obleth_store::Store {
+            let pool = obleth_config::PgPoolSettings {
+                max_connections: 2,
+                acquire_timeout: Duration::from_millis(500),
+            };
+            obleth_store::Store::connect_with(&self.url, pool)
+                .await
+                .expect("connect")
+        }
+    }
+
+    /// A run that ends while Postgres is away is recorded once it is back, and
+    /// its batch goes on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_end_of_a_run_is_recorded_after_an_outage() {
+        let Some(db) = test_db().await else { return };
+        let wire = Wire::to(&db).await;
+        let (bucket, objects) = memory_bucket().await;
+        let batches = Batches::new(wire.store().await, bucket);
+        let (key, model) = (fresh_key(), format!("m-{}", Uuid::new_v4()));
+        let batch = batch_of(&batches, &key, &model, 1).await;
+        let item = claim_one(&batches, &batch).await;
+        let name = result_key(&batch.id, 0, item.run_id);
+        batches.bucket.put(&name, "{}".into()).await.unwrap();
+
+        wire.set(WireMode::Down);
+        let settled = tokio::spawn({
+            let (batches, item) = (batches.clone(), item.clone());
+            async move {
+                let ended = Ended::Succeeded {
+                    status: StatusCode::OK,
+                    bytes: 2,
+                    headers: None,
+                };
+                settle(&batches, &item, ended).await
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(!settled.is_finished(), "still trying");
+        wire.set(WireMode::Open);
+        settled.await.unwrap();
+        let kept = batches.store.batch_result_objects(&batch.id).await.unwrap();
+        assert_eq!(kept.len(), 1);
+        assert!(objects
+            .lock()
+            .unwrap()
+            .contains_key(&format!("/bucket/{name}")));
+        batches.store.advance_batches(&new_file_id).await.unwrap();
+    }
+
+    /// The recording was committed and only its answer lost: the second try
+    /// finds the item finished, by this run, and its answer is kept. One that
+    /// was finished by another run loses its own answer, and no other.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_is_deleted_only_when_another_run_has_the_item() {
+        let Some(db) = test_db().await else { return };
+        let wire = Wire::to(&db).await;
+        let (bucket, objects) = memory_bucket().await;
+        let batches = Batches::new(wire.store().await, bucket);
+        let (key, model) = (fresh_key(), format!("m-{}", Uuid::new_v4()));
+        let batch = batch_of(&batches, &key, &model, 1).await;
+        let names = || {
+            let mut names: Vec<String> = objects.lock().unwrap().keys().cloned().collect();
+            names.retain(|n| n.contains("/results/"));
+            names
+        };
+        let answered = |item: &ClaimedItem| {
+            let (batches, item) = (batches.clone(), item.clone());
+            async move {
+                let name = result_key(&item.batch_id, item.line, item.run_id);
+                batches.bucket.put(&name, "{}".into()).await.unwrap();
+                let ended = Ended::Succeeded {
+                    status: StatusCode::OK,
+                    bytes: 2,
+                    headers: None,
+                };
+                settle(&batches, &item, ended).await;
+                format!("/bucket/{name}")
+            }
+        };
+
+        // Its lease lapsed, and this same gateway took the item again.
+        let lapsed = batches
+            .store
+            .claim_batch_items(&[&batch.id], &batches.cfg.instance, 1, 0)
+            .await
+            .unwrap()
+            .remove(0);
+        batches.store.sweep_batch_leases().await.unwrap();
+        let item = claim_one(&batches, &batch).await;
+        assert_eq!(item.attempts, lapsed.attempts);
+
+        wire.set(WireMode::LoseAnswer);
+        let name = answered(&item).await;
+        assert!(*wire.mode.lock().unwrap() == WireMode::Open, "one was lost");
+        assert_eq!(names(), std::slice::from_ref(&name));
+
+        answered(&lapsed).await;
+        assert_eq!(names(), [name], "the lapsed run's own is gone");
+        let page = output_page(
+            &batches.store,
+            &batches.bucket,
+            &batch.id,
+            BatchOutput::Output,
+            -1,
+        )
+        .await
+        .unwrap()
+        .expect("a line");
+        let v: serde_json::Value = serde_json::from_slice(&page.0).unwrap();
+        assert_eq!(v["response"]["body"], serde_json::json!({}));
+
+        batches.store.advance_batches(&new_file_id).await.unwrap();
+        batches.delete_batch_data(&batch.id).await.unwrap();
+        assert_eq!(names(), Vec::<String>::new());
+    }
+
+    /// A gateway with batches kept in memory, and a runner that claims only
+    /// when told to.
+    struct Running {
+        gw: crate::reasoning::pipeline::Gateway,
+        work: Arc<Work>,
+        _stop: tokio::sync::watch::Sender<bool>,
+    }
+
+    async fn running(settings: BatchSettings) -> Option<Running> {
+        let db = test_db().await?;
+        let gw = crate::reasoning::pipeline::gateway().await?;
+        let store = obleth_store::Store::connect(&db).await.expect("connect");
+        let mut batches = Batches::new(store, memory_bucket().await.0);
+        batches.cfg = Arc::new(BatchConfig {
+            settings,
+            instance: batches.cfg.instance.clone(),
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        Some(Running {
+            work: Arc::new(Work::new(gw.state.clone(), batches, stopped)),
+            gw,
+            _stop: stop,
+        })
+    }
+
+    impl Running {
+        fn batches(&self) -> &Batches {
+            &self.work.batches
+        }
+
+        /// Fill from `list`, and again whenever an item makes room, until
+        /// nothing is under way.
+        async fn fill_until_idle(&self, list: &[Arc<RunnableBatch>]) {
+            for turn in 0..200 {
+                let mut runnable = Runnable {
+                    batches: Some(list.to_vec()),
+                };
+                fill(&self.work, &mut runnable, turn).await.unwrap();
+                while self.work.busy() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+
+        /// Items of a model that could start now.
+        async fn ready(&self, model: &str) -> i64 {
+            let counts = self.batches().store.ready_batch_items_by_model(&[]).await;
+            let counts = counts.unwrap();
+            let of = counts.iter().find(|(m, _)| m == model);
+            of.map_or(0, |(_, n)| *n)
+        }
+
+        async fn end(&self, batches: &[Arc<RunnableBatch>], key: &ResolvedKey) {
+            let store = &self.batches().store;
+            let owner = JobOwner::key(key.tenant_id, key.key_id);
+            for b in batches {
+                store.cancel_batch(&b.id, owner).await.unwrap();
+            }
+            store.advance_batches(&new_file_id).await.unwrap();
+        }
+    }
+
+    /// A key that may not send requests holds its batches back, not each of
+    /// their lines: the runner tries a few, then leaves the key alone, and
+    /// its other lines are not turned into ones to pass over.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_paused_key_is_left_alone_and_its_lines_as_they_are() {
+        let Some(run) = running(BatchSettings::default()).await else {
+            return;
+        };
+        let mut key = fresh_key();
+        key.disabled = true;
+        let model = format!("m-{}", Uuid::new_v4());
+        let batch = batch_of(run.batches(), &key, &model, 100).await;
+        let paused = Some(Arc::new(key.clone()));
+        run.work.owners.insert(key.key_id, paused).await;
+        run.fill_until_idle(std::slice::from_ref(&batch)).await;
+        let left = run.ready(&model).await;
+        assert!(left >= 100 - QUEUE_BUFFER as i64, "{left} of 100");
+
+        // Its lines are no work an autoscaler could help with.
+        let owner: Owner = (model.clone(), key.key_id);
+        assert!(run.batches().holds.held(&owner));
+        let counts = run.batches().ready_items_by_model().await.unwrap();
+        assert!(counts.iter().all(|(m, _)| *m != model));
+
+        // Its time is up, and the key is back: its lines run on.
+        let past = Instant::now() - OWNER_HOLD;
+        run.batches().holds.0.lock().unwrap().insert(owner, past);
+        run.work.owners.insert(key.key_id, None).await;
+        run.fill_until_idle(std::slice::from_ref(&batch)).await;
+        assert_eq!(run.ready(&model).await, 0, "a deleted key's lines fail");
+        run.end(&[batch], &key).await;
+    }
+
+    /// A key over its tokens per minute is left alone for a moment too, and
+    /// its line comes back within the minute.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_key_over_its_budget_is_left_alone_for_a_moment() {
+        let Some(run) = running(BatchSettings::default()).await else {
+            return;
+        };
+        let (_seen, base) = crate::reasoning::pipeline::spawn_upstream().await;
+        let model = format!("m-{}", Uuid::new_v4());
+        run.gw
+            .register(crate::reasoning::pipeline::route(
+                &model,
+                &base,
+                Default::default(),
+            ))
+            .await;
+        // One request drains the bucket; the next are refused.
+        let mut key = fresh_key();
+        key.tokens_per_minute = 1;
+        let batch = batch_of(run.batches(), &key, &model, 100).await;
+        let resolved = Some(Arc::new(key.clone()));
+        run.work.owners.insert(key.key_id, resolved).await;
+        run.fill_until_idle(std::slice::from_ref(&batch)).await;
+        assert!(run.batches().holds.held(&(model.clone(), key.key_id)));
+        let left = run.ready(&model).await;
+        assert!(left >= 100 - 2 * QUEUE_BUFFER as i64, "{left} of 100");
+        let answers = run.batches().store.batch_result_objects(&batch.id).await;
+        assert_eq!(answers.unwrap().len(), 1, "one ran");
+        run.end(&[batch], &key).await;
+    }
+
+    /// An owner whose claims fail is left out, and the others are served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_owners_failing_claim_does_not_stop_the_others() {
+        let Some(run) = running(BatchSettings::default()).await else {
+            return;
+        };
+        let (key, failing) = (fresh_key(), fresh_key());
+        let model = format!("m-{}", Uuid::new_v4());
+        let batch = batch_of(run.batches(), &key, &model, 3).await;
+        run.work.owners.insert(key.key_id, None).await;
+        // Postgres refuses the statement: no text holds a NUL.
+        let broken = Arc::new(RunnableBatch {
+            key_id: failing.key_id,
+            model: model.clone(),
+            ..batch_due("batch\0", Utc::now() + chrono::Duration::hours(1))
+        });
+        run.fill_until_idle(&[broken, batch.clone()]).await;
+        assert_eq!(run.ready(&model).await, 0, "the other key's lines ran");
+        let holds = &run.batches().holds;
+        assert!(holds.held(&(model.clone(), failing.key_id)));
+        assert!(!holds.held(&(model.clone(), key.key_id)));
+        run.end(&[batch], &key).await;
+    }
+
+    /// A claim looks at an owner's batches a few at a time and goes on until
+    /// it finds work, whichever batch has it. Those that had none rest.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_claim_goes_on_to_the_batch_that_has_work() {
+        let Some(run) = running(BatchSettings::default()).await else {
+            return;
+        };
+        let key = fresh_key();
+        let model = format!("m-{}", Uuid::new_v4());
+        run.work.owners.insert(key.key_id, None).await;
+        let mut list = Vec::new();
+        for _ in 0..3 * CLAIM_BATCHES {
+            list.push(batch_of(run.batches(), &key, &model, 1).await);
+        }
+        // All but the last wait out a delay.
+        for b in &list[..3 * CLAIM_BATCHES - 1] {
+            let (store, item) = (&run.batches().store, claim_one(run.batches(), b).await);
+            let me = &run.batches().cfg.instance;
+            assert!(store
+                .retry_batch_item(&item, me, 600.0, "{}", false)
+                .await
+                .unwrap());
+        }
+        assert_eq!(run.ready(&model).await, 1);
+        let mut runnable = Runnable {
+            batches: Some(list.clone()),
+        };
+        fill(&run.work, &mut runnable, 0).await.unwrap();
+        while run.work.busy() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(run.ready(&model).await, 0, "found in one go");
+        let resting = run.work.queues.lock().unwrap().resting.len();
+        assert_eq!(resting, list.len());
+        run.end(&list, &key).await;
+    }
+
+    /// `POST /v1/batches` refuses a batch that would take its key over the
+    /// lines it may have stored, saying what counts and how to make room, and
+    /// one whose input file is being deleted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_over_the_keys_stored_lines_is_refused() {
+        let settings = BatchSettings {
+            max_stored_lines_per_key: 5,
+            ..BatchSettings::default()
+        };
+        let Some(run) = running(settings).await else {
+            return;
+        };
+        let (_seen, base) = crate::reasoning::pipeline::spawn_upstream().await;
+        let model = format!("m-{}", Uuid::new_v4());
+        run.gw
+            .register(crate::reasoning::pipeline::route(
+                &model,
+                &base,
+                Default::default(),
+            ))
+            .await;
+        let key = fresh_key();
+        let mut text = String::new();
+        for i in 0..3 {
+            text += &(line(&format!("c{i}"), &model) + "\n");
+        }
+        let input = stored_input(run.batches(), &key, text).await;
+        let create = || async {
+            let body = serde_json::json!({
+                "input_file_id": input,
+                "endpoint": "/v1/chat/completions",
+                "completion_window": "24h",
+            });
+            let body = Body::from(body.to_string());
+            let resp = create(&run.gw.state, run.batches(), &key, body)
+                .await
+                .unwrap_or_else(|refused| refused);
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            (status, v)
+        };
+        let (status, first) = create().await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["request_counts"]["total"], 3);
+        let (status, refused) = create().await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
+        let said = refused["error"]["message"].as_str().unwrap();
+        for part in ["hold 3 request lines", "has 3;", "is 5.", "DELETE", "24h"] {
+            assert!(said.contains(part), "{part}: {said}");
+        }
+
+        let store = &run.batches().store;
+        let owner = JobOwner::key(key.tenant_id, key.key_id);
+        let id = first["id"].as_str().unwrap();
+        store.cancel_batch(id, owner).await.unwrap();
+        store.advance_batches(&new_file_id).await.unwrap();
+        run.batches().delete_batch_data(id).await.unwrap();
+        assert!(store.claim_batch_file(&input).await.unwrap());
+        let (status, gone) = create().await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{gone}");
     }
 }

@@ -135,6 +135,7 @@ spec:
             - { name: OBLETH_BATCH_MAX_LINES, value: {{ .Values.obleth.batches.maxLines | int64 | quote }} }
             - { name: OBLETH_BATCH_MAX_FILE_BYTES, value: {{ .Values.obleth.batches.maxFileBytes | int64 | quote }} }
             - { name: OBLETH_BATCH_MAX_ACTIVE_PER_KEY, value: {{ .Values.obleth.batches.maxActivePerKey | int64 | quote }} }
+            - { name: OBLETH_BATCH_MAX_STORED_LINES_PER_KEY, value: {{ .Values.obleth.batches.maxStoredLinesPerKey | int64 | quote }} }
             - { name: OBLETH_BATCH_WINDOW_MIN, value: {{ .Values.obleth.batches.windowMin | quote }} }
             - { name: OBLETH_BATCH_WINDOW_MAX, value: {{ .Values.obleth.batches.windowMax | quote }} }
             - { name: OBLETH_BATCH_RETENTION, value: {{ .Values.obleth.batches.retention | default "24h" | quote }} }

@@ -1000,8 +1000,13 @@ pub struct BatchSettings {
     /// Batches one key may have in progress; 0 (the default) sets no limit.
     /// The runner fills a model's free capacity from all of a key's batches
     /// together, so more batches do not run more requests at once. They do
-    /// take room in Postgres: a row per batch and a row per request line.
+    /// take room in Postgres, which `max_stored_lines_per_key` bounds.
     pub max_active_per_key: i64,
+    /// Request lines one key may have stored, over all of its batches not
+    /// deleted yet, finished ones included
+    /// (`OBLETH_BATCH_MAX_STORED_LINES_PER_KEY`); 0 sets no limit. Each is a
+    /// row in the Postgres the gateway keeps its keys and settings in.
+    pub max_stored_lines_per_key: i64,
     /// Shortest and longest completion window a batch may ask for.
     pub window_min: Duration,
     pub window_max: Duration,
@@ -1067,6 +1072,7 @@ impl BatchSettings {
             max_file_bytes: r.parse("OBLETH_BATCH_MAX_FILE_BYTES", 200 * 1024 * 1024),
             max_lines: r.parse("OBLETH_BATCH_MAX_LINES", 50_000),
             max_active_per_key: r.parse("OBLETH_BATCH_MAX_ACTIVE_PER_KEY", 0),
+            max_stored_lines_per_key: r.parse("OBLETH_BATCH_MAX_STORED_LINES_PER_KEY", 2_000_000),
             window_min: window(r, "OBLETH_BATCH_WINDOW_MIN", Duration::from_secs(3600)),
             window_max: window(r, "OBLETH_BATCH_WINDOW_MAX", Duration::from_secs(7 * 86400)),
             max_attempts: r.parse("OBLETH_BATCH_MAX_ATTEMPTS", 2).max(1),
@@ -1419,6 +1425,8 @@ mod tests {
         assert_eq!(c.batches, BatchSettings::default());
         assert_eq!(c.batches.share, DEFAULT_BACKGROUND_SHARE);
         assert!(c.batches.runner);
+        assert_eq!(c.batches.max_active_per_key, 0);
+        assert_eq!(c.batches.max_stored_lines_per_key, 2_000_000);
         assert!(c.jwt_issuers.is_empty());
         // Blank is unset, so a template can pass a variable through empty.
         let blank = config(&[
@@ -1450,6 +1458,7 @@ mod tests {
             ("OBLETH_BACKGROUND_SLOT_TOKENS", "0"),
             ("OBLETH_BATCH_RUNNER", "false"),
             ("OBLETH_BATCH_RETENTION", "72h"),
+            ("OBLETH_BATCH_MAX_STORED_LINES_PER_KEY", "0"),
             ("OBLETH_TRUSTED_PROXIES", "10.0.0.0/8"),
         ])
         .unwrap();
@@ -1475,6 +1484,7 @@ mod tests {
         assert_eq!(c.batches.slot_tokens, 0);
         assert!(!c.batches.runner);
         assert_eq!(c.batches.retention, Duration::from_secs(72 * 3600));
+        assert_eq!(c.batches.max_stored_lines_per_key, 0, "no limit");
         assert!(c.client_address.explicit);
     }
 
@@ -1487,6 +1497,7 @@ mod tests {
             ("OBLETH_REDIS_RESPONSE_TIMEOUT_MS", "fast"),
             ("OBLETH_BATCH_WINDOW_MIN", "10m"),
             ("OBLETH_BATCH_RUNNER", "enabled"),
+            ("OBLETH_BATCH_MAX_STORED_LINES_PER_KEY", "2M"),
             ("OBLETH_TRUSTED_PROXIES", "10.0.0.0/8,proxy.local"),
             ("OBLETH_KEY_PREFIX", "Bad!"),
         ])
@@ -1497,7 +1508,8 @@ mod tests {
         assert_eq!(c.redis_timeouts, RedisTimeouts::default());
         assert_eq!(c.batches.window_min, Duration::from_secs(3600));
         assert!(c.batches.runner);
-        assert_eq!(c.warnings.len(), 8, "{:#?}", c.warnings);
+        assert_eq!(c.batches.max_stored_lines_per_key, 2_000_000);
+        assert_eq!(c.warnings.len(), 9, "{:#?}", c.warnings);
         for name in [
             "OBLETH_GLOBAL_MAX_IN_FLIGHT=\"4k\"",
             "OBLETH_ADMISSION_TIMEOUT_SECS=0",
@@ -1505,6 +1517,7 @@ mod tests {
             "OBLETH_REDIS_RESPONSE_TIMEOUT_MS=\"fast\"",
             "OBLETH_BATCH_WINDOW_MIN=\"10m\"",
             "OBLETH_BATCH_RUNNER=\"enabled\"",
+            "OBLETH_BATCH_MAX_STORED_LINES_PER_KEY=\"2M\"",
             "proxy.local",
             "OBLETH_KEY_PREFIX=\"Bad!\"",
         ] {

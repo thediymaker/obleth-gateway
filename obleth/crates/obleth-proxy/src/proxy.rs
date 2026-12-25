@@ -179,6 +179,13 @@ pub(crate) struct BackgroundShare {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CapacityTimeout;
 
+/// On the refusal of a request by a budget of its own key or tenant that frees
+/// up again: the per-minute tokens, or a term budget held by requests in
+/// flight. The owner's next request would be refused as well. An upstream's
+/// 429 has the same status and says nothing about the owner.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BudgetWait;
+
 /// What an in-process caller (a shim, the batch runner) already knows about
 /// the request it hands to the pipeline, as a request extension. The pipeline
 /// takes each piece from here instead of doing it again, and none of it rides
@@ -1666,7 +1673,11 @@ async fn run_pipeline(
                     },
                 );
             }
-            return error_json(refusal.status, refusal.message);
+            let mut resp = error_json(refusal.status, refusal.message);
+            if refusal.status == StatusCode::TOO_MANY_REQUESTS {
+                resp.extensions_mut().insert(BudgetWait);
+            }
+            return resp;
         }
     };
 

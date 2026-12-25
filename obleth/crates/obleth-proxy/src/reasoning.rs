@@ -356,7 +356,7 @@ mod tests {
 /// datastores (`OBLETH_TEST_DATABASE_URL`, `OBLETH_TEST_REDIS_URL`); skipped
 /// without them.
 #[cfg(test)]
-mod pipeline {
+pub(crate) mod pipeline {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -375,9 +375,9 @@ mod pipeline {
     use super::{REQUESTED_HEADER, SERVED_HEADER};
     use crate::state::AppState;
 
-    type Seen = Arc<Mutex<Vec<Value>>>;
+    pub(crate) type Seen = Arc<Mutex<Vec<Value>>>;
 
-    async fn spawn_upstream() -> (Seen, String) {
+    pub(crate) async fn spawn_upstream() -> (Seen, String) {
         let seen: Seen = Arc::default();
         let app = Router::new()
             .route(
@@ -407,8 +407,8 @@ mod pipeline {
         (seen, format!("http://{addr}/v1"))
     }
 
-    struct Gateway {
-        state: AppState,
+    pub(crate) struct Gateway {
+        pub(crate) state: AppState,
         wal_dir: std::path::PathBuf,
     }
 
@@ -419,7 +419,7 @@ mod pipeline {
     }
 
     impl Gateway {
-        async fn register(&self, route: ResolvedModel) {
+        pub(crate) async fn register(&self, route: ResolvedModel) {
             self.state
                 .model_cache
                 .insert(route.model_name.clone(), Arc::new(route))
@@ -473,6 +473,7 @@ mod pipeline {
                 response_status: Some(i32::from(resp.status().as_u16())),
                 response_bytes: None,
                 attempts: 1,
+                run_id: None,
                 error: None,
                 request_id: None,
                 response_headers: crate::batches::recorded_headers(resp.headers()),
@@ -486,7 +487,7 @@ mod pipeline {
         }
     }
 
-    async fn gateway() -> Option<Gateway> {
+    pub(crate) async fn gateway() -> Option<Gateway> {
         let (Ok(db), Ok(redis_url)) = (
             std::env::var("OBLETH_TEST_DATABASE_URL"),
             std::env::var("OBLETH_TEST_REDIS_URL"),
@@ -628,7 +629,7 @@ mod pipeline {
         assert!(row["total_ms"].as_u64().is_some(), "{row}");
     }
 
-    fn route(name: &str, base: &str, reasoning: ModelReasoning) -> ResolvedModel {
+    pub(crate) fn route(name: &str, base: &str, reasoning: ModelReasoning) -> ResolvedModel {
         let mut r = crate::boons::test_support::test_route();
         r.model_name = name.into();
         r.upstream_model = format!("{name}-upstream");

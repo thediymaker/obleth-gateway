@@ -306,12 +306,17 @@ obleth:
     maxFileBytes: 209715200
     # Batches one key may have in progress; 0 (the default) sets no limit.
     maxActivePerKey: 0
+    # Request lines one key may have stored, over all of its batches not
+    # deleted yet, finished ones included: each is a row in Postgres. A batch
+    # that would go over answers 429. 0 sets no limit.
+    maxStoredLinesPerKey: 2000000
     # completion_window bounds, as <n>h or <n>d.
     windowMin: 1h
     windowMax: 7d
     # How long a batch and its answers are kept after it ends (<n>h or <n>d);
     # also how long an uploaded file waits for a batch. An input file is
-    # deleted as soon as its batch ends.
+    # deleted soon after its batch ends, at the earliest 15 minutes after the
+    # batch was created.
     retention: 24h
     # `key`: files and batches are private to the key that created them;
     # `tenant`: shared by every key of the tenant.
