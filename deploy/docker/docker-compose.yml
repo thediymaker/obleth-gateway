@@ -190,7 +190,8 @@ services:
       # Redis, divided across replicas when Redis is unreachable. No Redis
       # call on the request path with the single gateway this file runs.
       OBLETH_FAIRSHARE_SHARED_SLOTS: ${OBLETH_FAIRSHARE_SHARED_SLOTS:-true}
-      # One order of waiting requests for all replicas. Not finished; leave off.
+      # One order of waiting requests for all replicas, kept in Redis; counts
+      # while every live replica has it on. Costs throughput; off by default.
       OBLETH_FAIRSHARE_SHARED_ORDER: ${OBLETH_FAIRSHARE_SHARED_ORDER:-false}
       OBLETH_FAIRSHARE_REPLICA_AWARE: ${OBLETH_FAIRSHARE_REPLICA_AWARE:-true}
       OBLETH_FAIRSHARE_REPLICA_HEARTBEAT_SECS: ${OBLETH_FAIRSHARE_REPLICA_HEARTBEAT_SECS:-5}

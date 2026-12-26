@@ -29,8 +29,13 @@ obleth:
   # whichever replica claims it first.
   fairshareSharedSlots: true
   # Decide which waiting request goes next over all replicas together, in
-  # Redis, instead of on each replica. Not finished: the replicas do not yet
-  # tell each other that they take part, so it has no effect. Leave it off.
+  # Redis, instead of on each replica, so a tenant's weighted share holds
+  # wherever its requests arrive. Needs fairshareSharedSlots, and counts only
+  # while every live replica has it on and ranks by the same algorithm; until
+  # then, as during a rollout, each replica decides for itself. Off by default
+  # while it costs throughput: a request takes about 1 ms of Redis' time
+  # instead of 0.35 ms, which short requests in large numbers notice. Setting
+  # it back to false is the way out; no request is lost over the rollout.
   fairshareSharedOrder: false
   # When shared slots are off, or Redis is unreachable, divide the limits
   # across the live replicas instead: each enforces ceil(value / replicas),

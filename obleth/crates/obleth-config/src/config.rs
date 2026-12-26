@@ -86,7 +86,10 @@ pub struct Config {
     /// Keep one order of waiting requests for all gateway replicas in Redis,
     /// so that who goes next is decided over all of them and not on each
     /// replica alone. Needs `fairshare_shared_slots`, and every live replica
-    /// to have it on; otherwise it changes nothing.
+    /// to have it on and to rank by the same algorithm. While one does not,
+    /// as during a rollout, each replica decides for itself: turning it off
+    /// anywhere turns it off everywhere. Off by default, since it takes more
+    /// of Redis' time per request.
     pub fairshare_shared_order: bool,
     /// Divide the fairshare limits across the live gateway replicas, counted
     /// from Redis heartbeats, whenever shared slots are off or unavailable:

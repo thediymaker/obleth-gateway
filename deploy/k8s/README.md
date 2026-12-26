@@ -145,6 +145,17 @@ hardened and made redundant):
 >   replicas a freed slot goes to whichever replica claims it first, so a
 >   tenant's weighted share holds only as far as its requests reach the
 >   replicas where others compete with it.
+> - `obleth.fairshareSharedOrder: true` (`OBLETH_FAIRSHARE_SHARED_ORDER`, off
+>   by default) keeps one order of waiting requests for all replicas in Redis
+>   instead, so a tenant's share holds over the whole fleet. It counts while
+>   every live replica has it on and ranks by the same algorithm. During a
+>   rollout that turns it on or off, or from v2.17.0 or earlier, all replicas
+>   decide for themselves until the last pod is replaced; no request is lost.
+>   It takes about three times as much of Redis' time per request, so leave it
+>   off where a pool serves many short requests. A Redis with an `allkeys-*`
+>   eviction policy may evict the order, which all replicas then start again;
+>   `volatile-lru`, as deployed here, does not. The metric
+>   `obleth_fairshare_shared_order` is 1 on a replica that follows it.
 > - If Redis is unreachable, or answers slower than the gateway's Redis
 >   response timeout (`OBLETH_REDIS_RESPONSE_TIMEOUT_MS`, default 250 ms), a
 >   replica falls back to the split below, logs once, and returns to shared
