@@ -168,6 +168,7 @@ fn parse_answer(reply: Value, seeds: bool) -> crate::Result<OrderAnswer> {
         mute_ms: row.next()?,
         more: row.next::<i64>()? == 1,
         now: row.next()?,
+        turn: row.next()?,
         global: row.next()?,
         ..OrderReply::default()
     };

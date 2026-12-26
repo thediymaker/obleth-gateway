@@ -52,7 +52,7 @@ pub(crate) enum Ctl {
         ordered: bool,
     },
     ReportAgain,
-    /// Since when something is on offer, of the cluster's time.
+    /// Something is on offer, of this number if that is known.
     Poke(Option<u64>),
     PokeListening(bool),
     SetModelCaps(HashMap<String, usize>),

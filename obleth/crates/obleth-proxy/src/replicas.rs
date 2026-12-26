@@ -21,7 +21,8 @@
 //! one that ranks by the other algorithm) puts all of them on slot claims:
 //! the next call of the order is refused. Once the last such gateway is gone,
 //! each hears so from its next heartbeat, which until then comes every
-//! [`JOINING`].
+//! [`JOINING`]. A gateway that finds the order more than Redis can do takes no
+//! part for a while either, and says so with a heartbeat at once.
 
 use std::future::Future;
 use std::sync::atomic::Ordering;
@@ -198,7 +199,7 @@ async fn listen_for_pokes(fleet: Fleet, fairshare: FairShare) {
             fairshare.poke();
         }
     };
-    let on_poke = move || poked.poke();
+    let on_poke = move |turn| poked.poke_for(turn);
     fleet
         .redis
         .run_poke_listener(&fleet.keys, &fleet.instance, on_poke, on_listening)

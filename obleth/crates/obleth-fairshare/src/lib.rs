@@ -674,13 +674,13 @@ impl FairShare {
     /// A slot is on offer to this replica in the cluster's order: collect
     /// it.
     pub fn poke(&self) {
-        self.poke_since(None);
+        self.poke_for(None);
     }
 
-    /// [`FairShare::poke`] for a slot on offer since `at_ms` of the cluster's
-    /// time: a call answered since has collected it already.
-    pub fn poke_since(&self, at_ms: Option<u64>) {
-        let _ = self.ctl.send(Ctl::Poke(at_ms));
+    /// [`FairShare::poke`] for the offer of that number, if it is known: an
+    /// answer may show that a call has collected it already.
+    pub fn poke_for(&self, turn: Option<u64>) {
+        let _ = self.ctl.send(Ctl::Poke(turn));
     }
 
     /// Whether this replica hears its pokes. While it does not, as before

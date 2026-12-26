@@ -1070,10 +1070,10 @@ return 0
 //
 // Redis runs the whole text of a script at every call, so what is in it costs
 // time even where it is not used. Most of it is therefore in sections that are
-// defined when the first function of one is needed (`O.section`). And the two
-// usual calls, one request that finds room where nobody waits and one that
-// ends there, take a short way: the same rules worked out for that case, or
-// the long way if there is anything more to see to. `measure_the_scripts` has
+// defined when the first function of one is needed (`O.section`). And the usual
+// case, requests that find room where nobody waits and end there, takes a
+// short way (`calmly`): the same rules worked out for that case, or the long
+// way if there is anything more to see to. `measure_the_scripts` has
 // the times. (Redis functions would keep the text loaded, but need Redis 7 and
 // another right for the user, and are gone after FLUSHALL.)
 //
@@ -1081,6 +1081,9 @@ return 0
 // them to make room or somebody deleted it, the script that finds out fails,
 // but not before it has the order forgotten (`guarded`): every gateway then
 // starts over, where otherwise all would fail from there on.
+//
+// What a gateway has to say goes in one call when it is several things
+// (`ORDER_EXCHANGE`), which costs half as much as one call for each.
 //
 // Who holds how much, held slots and live replicas are in the keys described
 // above, so gateways with and without the order count the same slots. See

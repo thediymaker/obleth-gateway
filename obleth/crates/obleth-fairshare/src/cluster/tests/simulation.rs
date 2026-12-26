@@ -292,7 +292,7 @@ impl Net {
     }
 
     fn poke(&mut self) {
-        for gateway in self.c.take_pokes() {
+        for (gateway, _) in self.c.take_pokes() {
             let g = (0..self.gateways.len()).find(|g| name(*g) == gateway);
             if self.dice.roll(100) >= self.lose_poke {
                 let trip = self.one_way();

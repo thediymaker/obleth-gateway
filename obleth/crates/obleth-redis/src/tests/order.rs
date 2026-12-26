@@ -422,7 +422,8 @@ struct Fleet {
     configs: HashMap<&'static str, OrderConfig>,
     last_id: u64,
     listening: BTreeMap<String, redis::aio::PubSub>,
-    pokes: BTreeMap<String, usize>,
+    /// Those that a gateway which listens has coming, by offer.
+    pokes: BTreeMap<String, Vec<u64>>,
     old_until: u64,
     /// There is room for nearly everyone, so mostly nobody waits.
     quiet: bool,
@@ -533,9 +534,9 @@ impl Fleet {
     }
 
     fn count_pokes(&mut self) {
-        for name in self.both.model.take_pokes() {
+        for (name, turn) in self.both.model.take_pokes() {
             if self.listening.contains_key(&name) {
-                *self.pokes.entry(name).or_default() += 1;
+                self.pokes.entry(name).or_default().push(turn);
             }
         }
     }
@@ -971,10 +972,9 @@ impl Fleet {
 
     /// Stop listening: every poke has come, and none too many.
     async fn heard(&mut self, name: &str, mut pubsub: redis::aio::PubSub) {
-        let due = self.pokes.remove(name).unwrap_or(0);
-        for _ in 0..due {
-            let next = pubsub.on_message().next().await;
-            assert!(next.is_some(), "a poke");
+        for turn in self.pokes.remove(name).unwrap_or_default() {
+            let next = pubsub.on_message().next().await.expect("a poke");
+            assert_eq!(next.get_payload::<String>().unwrap(), turn.to_string());
         }
         let channel = self.both.keys.poke_channel(name);
         pubsub.unsubscribe(channel).await.unwrap();
@@ -1217,7 +1217,7 @@ fn size(name: &str, otherwise: u64) -> u64 {
 /// Random histories, half of the calls with several things to say
 /// (`exchanges`) or none; what they came by.
 async fn histories(exchanges: bool) -> BTreeMap<&'static str, usize> {
-    let seeds = size("ORDER_SEEDS", 24);
+    let seeds = size("ORDER_SEEDS", if exchanges { 8 } else { 24 });
     let calls = size("ORDER_CALLS", 600);
     let first = size("ORDER_FIRST_SEED", 0);
     // 1 to find the call after which the two are no longer the same.
@@ -1310,13 +1310,10 @@ async fn the_scripts_do_what_the_model_does_with_all_in_one_call() {
     }
 }
 
-/// The usual case, for which there is a short way: room, and nobody waits.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn the_scripts_do_what_the_model_does_when_nobody_waits() {
-    if test_store().await.is_none() {
-        return;
-    }
-    let seeds = size("ORDER_SEEDS", 24);
+/// Histories of the usual case, for which there is a short way: room, and
+/// nobody waits. Some of the calls say several things, if `exchanges`.
+async fn quiet_histories(exchanges: bool) {
+    let seeds = size("ORDER_SEEDS", if exchanges { 8 } else { 24 });
     let calls = size("ORDER_CALLS", 600);
     let first = size("ORDER_FIRST_SEED", 0);
     let mut tasks = futures_util::stream::iter(first..first + seeds)
@@ -1325,6 +1322,7 @@ async fn the_scripts_do_what_the_model_does_when_nobody_waits() {
                 let store = test_store().await.unwrap();
                 let mut fleet = Fleet::new(store, seed).await;
                 fleet.quiet = true;
+                fleet.exchanges = exchanges;
                 fleet.pools = vec![fleet.dice.one(&[POOLS[0], "u"])];
                 fleet.new_config(fleet.pools[0]);
                 for call in 0..calls {
@@ -1350,6 +1348,20 @@ async fn the_scripts_do_what_the_model_does_when_nobody_waits() {
     assert!(seen["nobody waits"] as u64 > seeds * calls / 3);
     for what in ["nobody runs", "idle keys", "quiet tenants"] {
         assert!(seen.contains_key(what), "no {what} in the whole run");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_scripts_do_what_the_model_does_when_nobody_waits() {
+    if test_store().await.is_some() {
+        quiet_histories(false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_scripts_do_what_the_model_does_when_nobody_waits_all_in_one_call() {
+    if test_store().await.is_some() {
+        quiet_histories(true).await;
     }
 }
 
@@ -1429,19 +1441,21 @@ async fn call_order(
 }
 
 /// With room and nobody in line neither an arrival nor the end of a request
-/// goes the long way: here that is an error.
+/// goes the long way, nor do several in one call: here that is an error.
 #[tokio::test]
 async fn with_room_the_way_is_short() {
     let Some(store) = test_store().await else {
         return;
     };
-    let short_only = |script: &str| {
-        let (long, error) = ("\nO.define('rules')\n", "\nerror('the long way')\n");
-        assert_eq!(script.matches(long).count(), 1);
+    let short_only = |script: &str, ways: usize| {
+        let (long, error) = (" O.define('rules')\n", " error('the long way')\n");
+        let script = script.replace('\n', "\n ");
+        assert_eq!(script.matches(long).count(), ways);
         redis::Script::new(&script.replace(long, error))
     };
-    let arrive = short_only(scripts::ORDER_ARRIVE);
-    let release = short_only(scripts::ORDER_RELEASE);
+    let arrive = short_only(scripts::ORDER_ARRIVE, 1);
+    let release = short_only(scripts::ORDER_RELEASE, 1);
+    let exchange = short_only(scripts::ORDER_EXCHANGE, 2);
     let mut conn = store.conn.clone();
     for algorithm in [H, W] {
         let mut keys = replica_test_key();
@@ -1460,46 +1474,87 @@ async fn with_room_the_way_is_short() {
         beat.await.unwrap();
         let reply = store.slot_order_reconcile(&keys, &by, &[], false).await;
         reply.unwrap().unwrap();
-        let come = |id: u64, tenant: u128, key: u128| {
+        let arrival = |id: u64, tenant: u128, key: u128| -> Vec<String> {
             let (tenant, key) = (Uuid::from_u128(tenant), Uuid::from_u128(key));
             let row = format!(
                 "m:x 3 3 0 100 100 1 {id} 0 0 7.5 1 g{} 2 {tenant} 3 0 {key} 1 0 ",
                 id % 2
             );
-            let row: Vec<String> = row.split(' ').map(String::from).collect();
+            row.split(' ').map(String::from).collect()
+        };
+        let come = |id: u64, tenant: u128, key: u128| {
+            let row = arrival(id, tenant, key);
             let (arrive, conn, keys) = (&arrive, conn.clone(), &keys);
             async move { call_order(arrive, conn, keys, algorithm, &row).await }
         };
-        // The pool is new, a tenant is new, a key is new, nobody is.
-        let mut running = Vec::new();
-        for (id, tenant, key) in [(2, 1, 1), (3, 2, 2), (4, 1, 3)] {
-            let reply = come(id, tenant, key).await.unwrap();
-            assert_eq!(reply[8], "1", "{reply:?}");
-            running.push(reply[9..23].to_vec());
-        }
-        // One after the other goes, and comes back but at the end.
-        for i in 0..6 {
-            let g = running.remove(0);
+        let ending = |g: &[String]| {
             let row = [
                 &g[1], &g[2], &g[3], &g[4], &g[5], &g[6], &g[7], &g[2], &g[8], &g[3],
             ];
             let mut row: Vec<String> = row.into_iter().cloned().collect();
             row.extend_from_slice(&g[9..14]);
             row.extend("s 40 9 | 1 1 0 0 1".split(' ').map(|x| x.replace('|', "")));
+            row
+        };
+        // The pool is new, a tenant is new, a key is new, nobody is.
+        let mut running = Vec::new();
+        for (id, tenant, key) in [(2, 1, 1), (3, 2, 2), (4, 1, 3)] {
+            let reply = come(id, tenant, key).await.unwrap();
+            assert_eq!(reply[9], "1", "{reply:?}");
+            running.push(reply[10..24].to_vec());
+        }
+        // One after the other goes, and comes back but at the end.
+        for i in 0..6 {
+            let row = ending(&running.remove(0));
             let reply = call_order(&release, conn.clone(), &keys, algorithm, &row).await;
             let reply = reply.unwrap_or_else(|e| panic!("{algorithm:?} {i}: {e}"));
-            assert_eq!(reply[8], "0", "{reply:?}");
+            assert_eq!(reply[9], "0", "{reply:?}");
             if i < 3 {
                 let who = [(1, 1), (2, 2), (1, 3)][i];
                 let reply = come(10 + 2 * i as u64 + who.0 as u64 - 1, who.0, who.1).await;
-                running.push(reply.unwrap()[9..23].to_vec());
+                running.push(reply.unwrap()[10..24].to_vec());
             }
         }
         // The fourth has to wait.
         for id in [2, 4, 6] {
-            come(20 + id, 1, 1).await.unwrap();
+            let reply = come(20 + id, 1, 1).await.unwrap();
+            running.push(reply[10..24].to_vec());
+        }
+        // Some end and as many come, in one call.
+        for (i, n) in [(0, 1), (1, 2), (2, 1)] {
+            let mut row = vec![n.to_string()];
+            for g in running.drain(..n) {
+                row.extend(ending(&g));
+            }
+            row.extend(["0".to_string(), "1".to_string()]);
+            let mut come = arrival(30 + 4 * i, 1, 1);
+            if n == 2 {
+                come[6] = "2".to_string();
+                come.extend_from_slice(&arrival(32 + 4 * i, 1, 1)[7..]);
+            }
+            row.extend(come);
+            let reply = call_order(&exchange, conn.clone(), &keys, algorithm, &row).await;
+            let reply = reply.unwrap_or_else(|e| panic!("{algorithm:?} {i}: {e}"));
+            assert_eq!(reply[9], n.to_string(), "{reply:?}");
+            for g in reply[10..10 + 14 * n].chunks(14) {
+                running.push(g.to_vec());
+            }
         }
         let long = come(28, 1, 1).await.unwrap_err().to_string();
+        assert!(long.contains("the long way"), "{long}");
+        // An error forgets the order, so it begins again.
+        let beat = store.slot_order_heartbeat(&keys, &by.gateway, algorithm, ttl);
+        beat.await.unwrap();
+        let reply = store.slot_order_reconcile(&keys, &by, &[], false).await;
+        reply.unwrap().unwrap();
+        for id in [42, 44, 46] {
+            let reply = come(id, 1, 1).await.unwrap();
+            assert_eq!(reply[9], "1", "{reply:?}");
+        }
+        let mut row: Vec<String> = ["0", "0", "1"].map(String::from).to_vec();
+        row.extend(arrival(50, 1, 1));
+        let long = call_order(&exchange, conn.clone(), &keys, algorithm, &row).await;
+        let long = long.unwrap_err().to_string();
         assert!(long.contains("the long way"), "{long}");
         let all: Vec<String> = conn.keys(format!("{}*", keys.order_prefix)).await.unwrap();
         let _: () = conn.del(all).await.unwrap();

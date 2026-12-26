@@ -24,6 +24,28 @@ enum Ask {
     Poll(Vec<(String, OrderConfig)>, Vec<String>),
     Seed(usize, OrderConfig, OrderSeed),
     Report(Vec<PoolHoldings>, bool),
+    All(OrderExchange),
+}
+
+impl Ask {
+    fn ended(&self) -> &[OrderRelease] {
+        match self {
+            Ask::Release(r) => std::slice::from_ref(r),
+            Ask::All(all) => &all.ended,
+            _ => &[],
+        }
+    }
+
+    fn arrived(&self) -> Vec<u64> {
+        match self {
+            Ask::Arrive(_, _, waiters) => waiters.iter().map(|w| w.id).collect(),
+            Ask::All(all) => {
+                let waiters = all.arrived.iter().flat_map(|a| &a.waiters);
+                waiters.map(|w| w.id).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// What happens to a call on its way.
@@ -196,6 +218,8 @@ struct Chaos {
     seen: BTreeMap<&'static str, usize>,
     /// How often something goes wrong, in 1,000 calls.
     faults: u64,
+    /// How often a gateway says all there is in one call, in percent.
+    at_once: u64,
     /// Gateways that had a call carried out twice since their last report. A
     /// second release frees somebody else's slot, so until then the counts
     /// are not to be trusted.
@@ -205,7 +229,7 @@ struct Chaos {
 }
 
 impl Chaos {
-    async fn new(seed: u64, store: Option<RedisStore>, faults: u64) -> Chaos {
+    async fn new(seed: u64, store: Option<RedisStore>, faults: u64, at_once: u64) -> Chaos {
         let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x55);
         for _ in 0..5 {
             dice.roll(2);
@@ -277,6 +301,7 @@ impl Chaos {
             log: Default::default(),
             seen: BTreeMap::new(),
             faults,
+            at_once,
             miscounted: BTreeSet::new(),
             served: 0,
             calls: 0,
@@ -361,6 +386,7 @@ impl Chaos {
             Ask::Poll(configs, starving) => m.poll(by, now, configs, starving, 700),
             Ask::Seed(p, config, seed) => m.seed(by, now, CHAOS_POOLS[*p], config, seed),
             Ask::Report(holdings, sole) => m.reconcile(by, now, holdings, *sole),
+            Ask::All(all) => m.exchange(by, now, all),
         };
         if let Some(both) = &mut self.redis {
             both.now = now;
@@ -381,6 +407,7 @@ impl Chaos {
                         .await
                 }
                 Ask::Report(holdings, sole) => s.slot_order_reconcile(k, by, holdings, *sole).await,
+                Ask::All(all) => s.slot_order_exchange(k, by, all).await,
             };
             let redis = redis.unwrap_or_else(|e| panic!("{ask:?}: {e}"));
             assert_eq!(format!("{answer:?}"), format!("{redis:?}"), "{ask:?}");
@@ -409,11 +436,12 @@ impl Chaos {
         let known = |name: &String| new.lines.contains_key(name);
         self.miscounted.retain(known);
         let reported = matches!(call, Some((_, Ask::Report(..))));
-        self.check_limits(&old, reported);
+        let ended = call.map_or(&[][..], |(_, ask)| ask.ended());
+        self.check_limits(&old, reported, ended);
         self.check_bills(&old, call, answers);
     }
 
-    fn check_limits(&self, old: &View, reported: bool) {
+    fn check_limits(&self, old: &View, reported: bool, ended: &[OrderRelease]) {
         let new = &self.view;
         if reported || !self.miscounted.is_empty() {
             return;
@@ -445,8 +473,12 @@ impl Chaos {
                 let own = new.total(&format!("n|{pool}"));
                 // One bigger than the room may have the other pool to itself,
                 // and be served in the same call after this one: what counts
-                // is what ran there before it.
-                let before = other.as_ref().map_or(0, |o| old.total(&format!("p|{o}")));
+                // is what ran there before it, without what ended first.
+                let before = other.as_ref().map_or(0, |o| {
+                    let ended = ended.iter().filter(|r| r.pool == *o).map(|r| r.slots);
+                    let ran = old.total(&format!("p|{o}"));
+                    ran.saturating_sub(ended.sum())
+                });
                 let theirs = match &other {
                     Some(o) if theirs != before && requests_in(new, o) == 1 => 0,
                     _ => theirs.min(before),
@@ -507,7 +539,13 @@ impl Chaos {
                 changes.push((bill.clone(), -bill.cost));
             }
         }
-        if let (Some((_, Ask::Release(r))), Some(Ok(_))) = (call, answers.first()) {
+        let ended = match (call, answers.first()) {
+            (Some((_, ask)), Some(Ok(_))) => ask.ended(),
+            _ => &[],
+        };
+        // What time costs, which each that ends changes for the next.
+        let mut prices: BTreeMap<&str, [f64; 2]> = BTreeMap::new();
+        for r in ended {
             let grant = OrderGrant {
                 id: 0,
                 pool: r.pool.clone(),
@@ -524,8 +562,13 @@ impl Chaos {
                     changes.push((bill, cost));
                 }
                 OrderEnd::Settle { held_ms, cost } if held_ms > 0.0 && cost > 0.0 => {
-                    let [c, ms] = new.prices[&r.pool];
-                    let due = held_ms * r.slots as f64 * c / ms;
+                    let price = prices.entry(&r.pool).or_insert_with(|| {
+                        let was = old.prices.get(&r.pool);
+                        was.copied().unwrap_or_default()
+                    });
+                    let ran = held_ms * r.slots as f64;
+                    *price = [price[0] * 0.995 + cost, price[1] * 0.995 + ran];
+                    let due = ran * price[0] / price[1];
                     if here {
                         let more = due - bill.cost;
                         changes.push((bill, more));
@@ -543,6 +586,11 @@ impl Chaos {
                     }
                 }
                 _ => {}
+            }
+        }
+        for (pool, price) in &prices {
+            if new.prices[*pool] != *price {
+                self.fail(&format!("time in {pool} costs {:?}", new.prices[*pool]));
             }
         }
 
@@ -708,10 +756,8 @@ impl Chaos {
         };
         let now = self.now;
         let node = &mut self.nodes[g];
-        if let Ask::Arrive(_, _, waiters) = ask {
-            for w in waiters {
-                node.waiting.get_mut(&w.id).unwrap().line = reply.line;
-            }
+        for id in ask.arrived() {
+            node.waiting.get_mut(&id).unwrap().line = reply.line;
         }
         if let Ask::Report(..) = ask {
             node.doubt = false;
@@ -799,29 +845,67 @@ impl Chaos {
         let Some(pool) = node.waiting.values().find(out).map(|a| a.pool) else {
             return false;
         };
-        let waiters: Vec<OrderWaiter> = node
-            .waiting
+        let waiters = self.out_of_line(g, pool, ORDER_BATCH);
+        let config = self.configs[pool].clone();
+        self.send(g, Ask::Arrive(pool, config, waiters)).await;
+        true
+    }
+
+    /// Those of a pool that are in no line, at most `most`.
+    fn out_of_line(&self, g: usize, pool: usize, most: usize) -> Vec<OrderWaiter> {
+        let node = &self.nodes[g];
+        node.waiting
             .values()
             .filter(|a| a.line != node.line && a.pool == pool)
-            .take(ORDER_BATCH)
+            .take(most)
             .map(|a| {
                 let mut w = a.waiter.clone();
                 w.line = a.line;
                 w.age_ms = self.now.saturating_sub(a.arrived);
                 w
             })
-            .collect();
-        let config = self.configs[pool].clone();
-        self.send(g, Ask::Arrive(pool, config, waiters)).await;
-        true
+            .collect()
     }
 
-    async fn arrive(&mut self, g: usize) {
-        // So that a full pool has a line, not an endless one.
-        if self.nodes[g].waiting.len() > 12 {
-            return self.release(g).await;
+    /// What has ended, who has gone and who has come, all in one call.
+    async fn all_at_once(&mut self, g: usize) {
+        let mut all = OrderExchange::default();
+        for _ in 0..self.dice.roll(5) {
+            all.ended.extend(self.ending(g));
         }
-        let pool = self.dice.roll(5) as usize;
+        let muted = self.now < self.nodes[g].muted_until;
+        if self.dice.percent(20) {
+            let ids: Vec<u64> = self.nodes[g].waiting.keys().copied().collect();
+            for _ in 0..(1 + self.dice.roll(3)).min(ids.len() as u64) {
+                let id = self.dice.one(&ids);
+                if self.nodes[g].waiting.remove(&id).is_some() {
+                    all.gone.push(id);
+                }
+            }
+        }
+        if !muted {
+            let first = self.dice.roll(5) as usize;
+            for i in 0..self.dice.roll(4) as usize {
+                let pool = (first + i) % CHAOS_POOLS.len();
+                if self.nodes[g].waiting.len() < 14 {
+                    self.come(g, pool);
+                }
+                let waiters = self.out_of_line(g, pool, 6);
+                if !waiters.is_empty() {
+                    all.arrived.push(OrderArrivals {
+                        pool: CHAOS_POOLS[pool].into(),
+                        config: self.configs[pool].clone(),
+                        waiters,
+                    });
+                }
+            }
+        }
+        self.saw("all at once");
+        self.send(g, Ask::All(all)).await;
+    }
+
+    /// One to three new requests for `pool`.
+    fn come(&mut self, g: usize, pool: usize) {
         for _ in 0..1 + self.dice.roll(3) {
             let waiter = self.waiter();
             let asked = Asked {
@@ -832,13 +916,29 @@ impl Chaos {
             };
             self.nodes[g].waiting.insert(asked.waiter.id, asked);
         }
+    }
+
+    async fn arrive(&mut self, g: usize) {
+        // So that a full pool has a line, not an endless one.
+        if self.nodes[g].waiting.len() > 12 {
+            return self.release(g).await;
+        }
+        let pool = self.dice.roll(5) as usize;
+        self.come(g, pool);
         self.line_up(g).await;
     }
 
     async fn release(&mut self, g: usize) {
+        if let Some(release) = self.ending(g) {
+            self.send(g, Ask::Release(release)).await;
+        }
+    }
+
+    /// One of those that run ends.
+    fn ending(&mut self, g: usize) -> Option<OrderRelease> {
         let node = &mut self.nodes[g];
         if node.running.is_empty() {
-            return;
+            return None;
         }
         let d = &mut self.dice;
         let r = node
@@ -866,7 +966,7 @@ impl Chaos {
             remember: Duration::from_secs(60),
             max_run: 1 + d.roll(3) as u32,
         });
-        let release = OrderRelease {
+        Some(OrderRelease {
             pool: r.grant.pool,
             tenant: r.grant.tenant,
             key: r.grant.key,
@@ -874,8 +974,7 @@ impl Chaos {
             charged: r.grant.charged,
             end,
             hold,
-        };
-        self.send(g, Ask::Release(release)).await;
+        })
     }
 
     async fn step(&mut self) {
@@ -942,6 +1041,9 @@ impl Chaos {
                 self.report(g).await;
             }
             return;
+        }
+        if self.at_once > 0 && self.dice.percent(self.at_once) {
+            return self.all_at_once(g).await;
         }
         match self.dice.roll(1_000) {
             0..=329 => self.arrive(g).await,
@@ -1151,9 +1253,10 @@ async fn history(
     seed: u64,
     calls: u64,
     faults: u64,
+    at_once: u64,
     store: Option<RedisStore>,
 ) -> BTreeMap<&'static str, usize> {
-    let mut chaos = Chaos::new(seed, store, faults).await;
+    let mut chaos = Chaos::new(seed, store, faults, at_once).await;
     for call in 0..calls {
         chaos.step().await;
         if call % 60 == 59 {
@@ -1196,12 +1299,28 @@ impl Chaos {
     }
 }
 
-async fn histories(seeds: std::ops::Range<u64>, calls: u64, faults: u64, redis: bool) {
+/// With what gateways have to say call by call, and then with most of it at
+/// once. Those with a Redis beside are a quarter as many.
+async fn histories(calls: u64, faults: u64, redis: bool) {
+    let first = size("CHAOS_FIRST_SEED", 0);
+    for (at_once, seeds) in [(0, 24), (50, 8)] {
+        let seeds = size("CHAOS_SEEDS", seeds) / if redis { 4 } else { 1 };
+        some_histories(first..first + seeds, calls, faults, at_once, redis).await;
+    }
+}
+
+async fn some_histories(
+    seeds: std::ops::Range<u64>,
+    calls: u64,
+    faults: u64,
+    at_once: u64,
+    redis: bool,
+) {
     let mut tasks = futures_util::stream::iter(seeds)
         .map(|seed| async move {
             let run = tokio::spawn(async move {
                 let store = if redis { test_store().await } else { None };
-                history(seed, calls, faults, store).await
+                history(seed, calls, faults, at_once, store).await
             });
             (seed, run.await)
         })
@@ -1218,14 +1337,12 @@ async fn histories(seeds: std::ops::Range<u64>, calls: u64, faults: u64, redis: 
 /// No faults, so nothing is excused by one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn nobody_waits_beside_a_free_slot() {
-    let first = size("CHAOS_FIRST_SEED", 0);
-    histories(first..first + size("CHAOS_SEEDS", 24), 600, 0, false).await;
+    histories(600, 0, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn the_books_balance_over_a_network_that_fails() {
-    let first = size("CHAOS_FIRST_SEED", 0);
-    histories(first..first + size("CHAOS_SEEDS", 24), 600, 40, false).await;
+    histories(600, 40, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1233,6 +1350,5 @@ async fn redis_does_the_same_over_a_network_that_fails() {
     if test_store().await.is_none() {
         return;
     }
-    let first = size("CHAOS_FIRST_SEED", 0);
-    histories(first..first + size("CHAOS_SEEDS", 24) / 4, 600, 40, true).await;
+    histories(600, 40, true).await;
 }

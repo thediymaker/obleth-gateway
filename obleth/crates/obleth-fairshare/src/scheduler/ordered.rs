@@ -31,7 +31,7 @@ use crate::cluster::{
     OrderArrivals, OrderExchange, OrderGrant, OrderRefusal, OrderRelease, OrderReply,
 };
 use crate::pool::Run;
-use crate::shared::{OrderBy, OrderCall, OrderError, ORDER_BATCH};
+use crate::shared::{OrderBy, OrderCall, OrderError};
 
 /// While something waits here, offers are asked for this often, in ms, when
 /// no poke came: at a time picked from the range, so that replicas do not
@@ -40,8 +40,10 @@ const POLL_MS: std::ops::Range<u64> = 100..150;
 const POLL_UNHEARD_MS: std::ops::Range<u64> = 20..40;
 /// A call sent so recently has collected the offers too.
 const JUST_CALLED: Duration = Duration::from_millis(75);
-/// Slots given back in one call, as many as one call gives.
-const ENDS_PER_CALL: usize = 8;
+/// Slots given back in one call, and those with what else it says: a call
+/// that gives as many again stays well under 5 ms.
+const ENDS_PER_CALL: usize = 6;
+const SAID_PER_CALL: usize = 12;
 /// After this long a call no longer keeps others from being sent.
 const PATIENCE: Duration = Duration::from_millis(30);
 /// Answers in a row that something is left to do before it is asked less
@@ -86,7 +88,7 @@ enum Asked {
     Turn {
         kinds: Kinds,
         arrived: Vec<(PoolKey, Vec<u64>)>,
-        ended: Vec<(PoolKey, u64)>,
+        ended: Vec<Ended>,
     },
     Report,
     Seed {
@@ -129,11 +131,17 @@ pub(super) struct Finished {
     pub(super) hold: Option<(SlotHold, Instant)>,
 }
 
-/// A slot to be given back with one of the next calls.
-struct Ending {
+/// A request whose slot is given back.
+#[derive(Debug, Clone)]
+struct Ended {
     key: PoolKey,
     /// The number its bill is noted under ([`Pool::note_ended`]).
     id: u64,
+}
+
+/// A slot to be given back with one of the next calls.
+struct Ending {
+    of: Ended,
     release: OrderRelease,
     /// When the step arrived whose slot is to be held.
     arrived: Option<Instant>,
@@ -159,9 +167,12 @@ pub(super) struct OrderCtl {
     /// Pools with somebody to send.
     to_send: Vec<PoolKey>,
     listening: bool,
-    /// Something is on offer here, since this time of the cluster's at the
-    /// latest; `u64::MAX` when that is not known.
+    /// Something is on offer here, of this number; `u64::MAX` when that is not
+    /// known.
     poked: Option<u64>,
+    /// The latest offer an answer to this epoch knew of: all of this gateway
+    /// up to it have been collected.
+    collected: u64,
     /// A call is due, to ask for offers if there is nothing else to say.
     poll: bool,
     /// Answers in a row that something is left to do.
@@ -210,6 +221,7 @@ impl OrderCtl {
             to_send: Vec::new(),
             listening: false,
             poked: None,
+            collected: 0,
             poll: false,
             more: 0,
             next_poll: None,
@@ -483,17 +495,17 @@ impl Scheduler {
         }
         let rest = s.order.rest;
         s.order.rest = (rest * 2).min(first * MAX_REST);
-        s.order.out_until = Some(now + rest);
         s.order.faults = [0; 6];
         self.stats.order.left.fetch_add(1, Ordering::Relaxed);
-        self.stats.order.takes_part.store(false, Ordering::Relaxed);
-        self.stats.order.changed.notify_one();
         tracing::error!(
             error,
             again_in_secs = rest.as_secs(),
             "the shared fairshare order keeps failing; this gateway leaves it and decides who \
              goes next among its own requests"
         );
+        s.order.out_until = Some(now + rest);
+        self.stats.order.takes_part.store(false, Ordering::Relaxed);
+        self.stats.order.changed.notify_one();
         self.back_to_claims();
     }
 
@@ -630,6 +642,8 @@ impl Scheduler {
         s.order.to_end = true;
         s.order.reported = now;
         s.order.line = reply.line;
+        // Not the highest ever: a server that lost everything may count anew.
+        s.order.collected = reply.turn;
         s.order.muted_until = after(now, reply.mute_ms);
         s.order.next_poll = None;
         s.order.more = 0;
@@ -722,9 +736,9 @@ impl Scheduler {
                     }
                     arrivals.extend(ids);
                 }
-                for (pool, id) in ended {
-                    if let Some(pool) = self.pools.get_mut(&pool) {
-                        pool.note_settled(id, reply.now);
+                for of in ended {
+                    if let Some(pool) = self.pools.get_mut(&of.key) {
+                        pool.note_settled(of.id, reply.now);
                     }
                 }
             }
@@ -746,7 +760,8 @@ impl Scheduler {
             // ended since.
             let line = s.order.line;
             // What was on offer before is in this answer.
-            s.order.poked = s.order.poked.filter(|at| *at >= reply.now);
+            s.order.collected = s.order.collected.max(reply.turn);
+            s.order.poked = s.order.poked.filter(|turn| *turn > reply.turn);
             if new || (reply.line != line && !arrivals.is_empty()) {
                 self.line_is(line);
             }
@@ -811,10 +826,13 @@ impl Scheduler {
     fn give_back(&mut self, key: &PoolKey, release: OrderRelease, arrived: Option<Instant>) -> u64 {
         let id = self.next_op_id;
         self.next_op_id += 1;
+        let of = Ended {
+            key: key.clone(),
+            id,
+        };
         if let Some(s) = self.shared.as_mut() {
             s.order.ended.push_back(Ending {
-                key: key.clone(),
-                id,
+                of,
                 release,
                 arrived,
             });
@@ -977,11 +995,11 @@ impl Scheduler {
                 hold.arrived_ago = now.saturating_duration_since(arrived);
             }
             all.ended.push(release);
-            ended.push((ending.key, ending.id));
+            ended.push(ending.of);
             kinds |= RELEASE;
         }
         for pool in self.pools.values_mut() {
-            let left = ORDER_BATCH - all.gone.len();
+            let left = SAID_PER_CALL.saturating_sub(all.ended.len() + all.gone.len());
             let leaving = &mut pool.line.leaving;
             all.gone.extend(leaving.drain(..leaving.len().min(left)));
         }
@@ -989,7 +1007,8 @@ impl Scheduler {
             kinds |= LEAVE;
         }
         let said = all.ended.len() + all.gone.len();
-        let arrived = self.gather_arrivals(ORDER_BATCH.saturating_sub(said), now, &mut all.arrived);
+        let arrived =
+            self.gather_arrivals(SAID_PER_CALL.saturating_sub(said), now, &mut all.arrived);
         if !arrived.is_empty() {
             kinds |= ARRIVE;
         }
@@ -1027,7 +1046,7 @@ impl Scheduler {
         call: OrderCall,
         kinds: Kinds,
         arrived: Vec<(PoolKey, Vec<u64>)>,
-        ended: Vec<(PoolKey, u64)>,
+        ended: Vec<Ended>,
     ) {
         if let Some(s) = self.shared.as_mut() {
             s.order.poked = None;
@@ -1093,14 +1112,18 @@ impl Scheduler {
         arrived
     }
 
-    /// A slot is on offer here, since `at` of the cluster's time.
-    pub(super) fn poked(&mut self, at: Option<u64>) {
+    /// A slot is on offer here, by the number `turn`.
+    pub(super) fn poked(&mut self, turn: Option<u64>) {
         if !self.ordered() || self.quiescing() {
             // The report collects them.
             return;
         }
         if let Some(s) = self.shared.as_mut() {
-            s.order.poked = s.order.poked.max(Some(at.unwrap_or(u64::MAX)));
+            // An answer may overtake the poke.
+            if turn.is_some_and(|turn| turn <= s.order.collected) {
+                return;
+            }
+            s.order.poked = s.order.poked.max(Some(turn.unwrap_or(u64::MAX)));
         }
         self.dispatch_all();
     }

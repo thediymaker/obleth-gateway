@@ -1167,7 +1167,8 @@ impl RedisStore {
     }
 
     /// Run `on_poke` for every poke to `instance`, a gateway that takes part
-    /// in the order: a slot is on offer to it. Reconnects as
+    /// in the order: a slot is on offer to it, by the number given, if the
+    /// message has one. Reconnects as
     /// [`RedisStore::run_invalidation_listener`] does. `on_listening` is told
     /// `true` after every successful subscribe and `false` when that
     /// connection is gone, from when on pokes are missed. Not to be without
@@ -1179,7 +1180,7 @@ impl RedisStore {
         mut on_poke: F,
         mut on_listening: S,
     ) where
-        F: FnMut() + Send,
+        F: FnMut(Option<u64>) + Send,
         S: FnMut(bool) + Send,
     {
         let channel = keys.poke_channel(instance);
@@ -1188,7 +1189,7 @@ impl RedisStore {
             &channel,
             "order poke",
             PUBSUB_BACKOFF_MIN,
-            move |_| on_poke(),
+            move |turn| on_poke(turn.parse().ok()),
             on_change,
         )
         .await

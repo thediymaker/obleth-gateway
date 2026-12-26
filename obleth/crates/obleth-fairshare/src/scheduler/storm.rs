@@ -384,12 +384,12 @@ impl World {
         let (poked, dice, lost) = (fs.clone(), self.dice.clone(), plan.faults);
         fs.set_poke_listening(true);
         self.cluster
-            .join_order_with(&name(g), plan.algorithm, move || {
+            .join_order_with(&name(g), plan.algorithm, move |turn| {
                 if dice.roll(1_000) >= lost {
                     let (poked, late) = (poked.clone(), dice.ms(8));
                     tokio::spawn(async move {
                         tokio::time::sleep(late).await;
-                        poked.poke();
+                        poked.poke_for(Some(turn));
                     });
                 }
             });
@@ -973,7 +973,7 @@ async fn requests_that_gave_up_unsent_are_forgotten() {
     fs.enable_shared_slots(Arc::new(cluster.gateway("gw-0")), config);
     cluster.join_order("gw-0", FairshareAlgorithm::Weighted, &fs);
     cluster.gateway("gw-1");
-    cluster.join_order_with("gw-1", FairshareAlgorithm::Weighted, || {});
+    cluster.join_order_with("gw-1", FairshareAlgorithm::Weighted, |_| {});
     fs.set_fleet(2, true);
     let pool = PoolKey::Background("m".into());
     let request = || AdmitRequest::new(Uuid::from_u128(1), "m".to_string(), 1).model_cap(8);

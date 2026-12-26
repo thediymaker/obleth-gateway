@@ -281,7 +281,7 @@ fn gateway(
     if pokes {
         cluster.join_order(&name, ALGORITHM, &fs);
     } else {
-        cluster.join_order_with(&name, ALGORITHM, || {});
+        cluster.join_order_with(&name, ALGORITHM, |_| {});
     }
     Gateway { fs, network, sent }
 }

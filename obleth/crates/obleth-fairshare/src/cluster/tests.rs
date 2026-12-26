@@ -217,7 +217,7 @@ fn play(seed: u64, gateways: u64) -> Vec<(String, u64)> {
             .into_iter()
             .map(|grant| (g, grant))
             .collect();
-        for poked in c.take_pokes() {
+        for (poked, _) in c.take_pokes() {
             let g = poked[2..].parse().unwrap();
             let answer = c.poll(&by(g), now, &[], &[], 0).unwrap();
             grants.extend(answer.grants.into_iter().map(|grant| (g, grant)));
@@ -365,6 +365,10 @@ impl Scene {
         self.release(g, &back(grant, OrderEnd::Settle { held_ms, cost }))
     }
 
+    fn pokes(&mut self) -> Vec<String> {
+        self.c.take_pokes().into_iter().map(|(g, _)| g).collect()
+    }
+
     fn poll(&mut self, g: &str) -> OrderReply {
         let answer = self.c.poll(&by(g, 1), self.now, &[], &[], 0);
         self.c.check();
@@ -423,13 +427,13 @@ fn a_freed_slot_goes_to_whoever_waits_wherever_that_is() {
     // The tenant that has had nothing goes next, on the other gateway.
     let reply = s.end("a", &first);
     assert!(reply.grants.is_empty());
-    assert_eq!(s.c.take_pokes(), ["b"]);
+    assert_eq!(s.pokes(), ["b"]);
     assert_eq!(s.running(POOL), 1, "the slot on offer counts");
     let second = s.poll("b").grants.remove(0);
     assert_eq!((second.id, second.tenant), (3, id(2)));
     // The next one is on the gateway that ends it: no second trip.
     let reply = s.end("b", &second);
-    assert!(reply.grants.is_empty() && s.c.take_pokes() == ["a"]);
+    assert!(reply.grants.is_empty() && s.pokes() == ["a"]);
     assert_eq!(ids(&s.poll("a")), [2]);
 }
 

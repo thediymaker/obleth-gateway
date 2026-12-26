@@ -11,7 +11,8 @@
 --   tickets             which waiting request a session's held slot is for
 --   pools               the pools that have an order
 --   prices              what a pool's requests cost and how long they run
---   poke:<gw>           the channel that says that something is on offer
+--   poke:<gw>           the channel that says that something is on offer, and
+--                       the number of that offer
 local OFFER_MS, SEEN_MS, STRIKE_MS, MAX_MUTE_MS = 250, 300, 10000, 4000
 local SWEEP, EXPIRED, CEILING_TURNS, ROUNDS, OUTSIDE = 16, 16, 32, 4, 200
 local NOT_LIVE, OLD_GATEWAY, START_OVER = -4, -2, -5
@@ -137,19 +138,24 @@ function O.new_pool(name, limits)
   O.pools[name] = p
   return p
 end
--- Whether nobody waits for this pool, the only one touched, nor is there
--- anything else to see to. Then an arrival with room and the end of a request
--- take a short way. `p`: the pool's record, false for none.
+-- Whether nobody waits for this pool nor is there anything else to see to, but
+-- for what is on offer to the caller. Then an arrival with room and the end of
+-- a request take a short way (`calmly`). `p`: the pool's record, false for none.
 function O.is_calm(name, p)
-  local x, offers = O.shared, O.ORDER .. 'offers:' .. O.caller
-  if p and p.waiting > 0 or sub(name, 1, 2) == 'b:' or x.voided[1] or x.due[1] or x.behind[1]
-    or x.ceiling[1][1] or x.ceiling[2][1] then
+  local x = O.shared
+  if p and (p.waiting > 0 or p.changed_t or p.changed_g) or sub(name, 1, 2) == 'b:' or x.voided[1] or x.due[1]
+    or x.behind[1] or x.ceiling[1][1] or x.ceiling[2][1] then
     return false
   end
   local other = O.sibling(name)
-  if other then return call('EXISTS', offers, O.ORDER .. 'order:' .. other) == 0 end
-  return call('EXISTS', offers) == 0
+  if other and O.pools[other] == nil and call('EXISTS', O.ORDER .. 'order:' .. other) == 0 then
+    O.pools[other] = false
+  end
+  if other and O.pools[other] ~= false then return false end
+  O.define('calmly')
+  return true
 end
+function O.has_offers() return call('EXISTS', O.ORDER .. 'offers:' .. O.caller) == 1 end
 
 -- ---- prices
 
@@ -260,7 +266,9 @@ function O.flush()
   end
   for _, command in ipairs(O.commands or {}) do call(unpack(command)) end
   -- Last, when what they are poked for is there.
-  for gateway in pairs(O.pokes or {}) do call('PUBLISH', O.channel_of(gateway), '') end
+  for gateway, turn in pairs(O.pokes or {}) do
+    call('PUBLISH', O.channel_of(gateway), string.format('%.0f', turn))
+  end
 end
 
 function O.exact(x) return string.format('%.17g', x) end
@@ -272,9 +280,9 @@ function O.answer(seeded, took)
   -- went back since.
   local mute = l and l.muted - now or 0
   if mute < 0 or mute > MAX_MUTE_MS then mute = 0 end
-  local out = { 1, l and l.line or 0, mute, O.more and 1 or 0, now, O.count(O.TOTALS, 'g'),
-    seeded or 0, took and 1 or 0, #O.grants }
-  local n = 9
+  local out = { 1, l and l.line or 0, mute, O.more and 1 or 0, now, O.shared.turns,
+    O.count(O.TOTALS, 'g'), seeded or 0, took and 1 or 0, #O.grants }
+  local n = 10
   for _, g in ipairs(O.grants) do
     local at = g.at
     out[n + 1], out[n + 2], out[n + 3], out[n + 4], out[n + 5] = g.id, g.pool, at.tenant, at.key, g.slots
@@ -478,7 +486,7 @@ O.section('placing', function()
     grant.turn = O.next_number()
     O.hold_until(offer, now + OFFER_MS)
     O.pokes = O.pokes or {}
-    O.pokes[to] = true
+    O.pokes[to] = grant.turn
     O.set_offer(to, id, grant)
   end
   function O.flush_waits()
@@ -676,6 +684,175 @@ O.section('arriving', function()
   end
 end)
 
+-- ---- the short ways, where nobody waits
+
+O.section('calmly', function()
+  local function save(p, r)
+    if not r.saved then
+      r.saved = true
+      p.saved[#p.saved + 1] = r
+    end
+  end
+  -- The short way of one request that finds nobody waiting and room: `meta` and
+  -- `serve_now`, where every level is the clock, nobody is held and no key is in
+  -- line. False, with nothing changed, if there is more to it than that.
+  function O.serve_at_once(a, p, w)
+    local pool, limits = a.pool, a.limits
+    local totals, other = O.TOTALS, O.sibling(pool)
+    local used, room = O.count(totals, 'p|' .. pool), limits[1]
+    if other then room = max(limits[1] - O.count(totals, 'n|' .. other), 0) end
+    local tenant_runs, key_runs = O.count(totals, w.of_tenant), O.count(totals, w.of_key)
+    if O.count(totals, 'g') >= limits[4] or (used + w.slots > room and (used > 0 or room == 0))
+      or (w.tenant_cap ~= 0 and tenant_runs >= w.tenant_cap) or (w.key_cap ~= 0 and key_runs >= w.key_cap) then
+      return false
+    end
+    local w_g, w_t, w_k = max(w.group_weight, 1), max(w.tenant_weight, 1), max(w.key_weight, 1)
+    local g, t, k = p and O.group(p, w.group), p and O.tenant(p, w.tenant), p and O.key_of(p, w.key)
+    if g and g.w ~= w_g or t and (t.w ~= w_t or t.cap ~= w.tenant_cap or t.group ~= w.group)
+      or k and (k.w ~= w_k or k.cap ~= w.key_cap or k.tenant ~= w.tenant)
+      or not t and (k or tenant_runs > 0) or not k and key_runs > 0 then
+      return false
+    end
+    -- Empty groups and idle keys the clocks may pass now.
+    if p and p.empty > (g and g.kind == 'e' and 1 or 0) then return false end
+    local clock, is_idle = t and t.clock or 0, k and k.seat == 'i'
+    local began_k = k and (k.running > 0 and k.v or max(k.v, clock)) or clock
+    if began_k > clock and t.idle > (is_idle and 1 or 0) then return false end
+    -- In the slot that was held for it, or in line already, for another pool.
+    local id, line = O.enc(w.id), string.format('%.0f', O.line_of(O.caller).line)
+    local held = w.hold ~= '' and (O.holds and O.held_until(w.hold) or not O.holds and call('ZSCORE', O.HOLDS, w.hold))
+    if w.line ~= 0 or held
+      or call('ZRANGEBYLEX', O.ORDER .. 'waits:' .. O.caller .. '|' .. line, '[' .. id, '(' .. id .. '\255',
+        'LIMIT', 0, 1)[1] then
+      return false
+    end
+
+    if p then
+      p.cap, p.model_cap, p.floor, p.global_cap, p.global_share = unpack(limits)
+    else
+      p = O.new_pool(pool, limits)
+    end
+    if not g then
+      p.seq = p.seq + 1
+      g = O.as_group(w.group, p.seq, w_g, p.clock_g, false, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, false)
+      p.groups[w.group] = g
+    end
+    local clock_t = O.BY_GROUP and g.clock or p.clock
+    if not t then
+      p.seq, p.tenants_n, g.tenants = p.seq + 1, p.tenants_n + 1, g.tenants + 1
+      t = O.as_tenant(w.tenant, p.seq, w.group, w_t, w.tenant_cap, clock_t, false, 0, 0, 0, 0, 0, 0, false)
+      p.tenants[w.tenant] = t
+    elseif t.quiet then
+      t.quiet, p.quiet_n = false, p.quiet_n - 1
+    end
+    if not k then
+      p.seq, t.keys = p.seq + 1, t.keys + 1
+      k = O.as_key(w.key, p.seq, w.tenant, w_k, w.key_cap, clock, false, 0, 0, false, false)
+      p.keys[w.key] = k
+    elseif is_idle then
+      O.move(p, k, false, 37)
+      k.seat, t.idle = false, t.idle - 1
+    end
+    local began_g = g.running > 0 and g.v or max(g.v, p.clock_g)
+    local began_t = t.running > 0 and t.v or max(t.v, clock_t)
+    g.running, t.running, k.running = g.running + 1, t.running + 1, k.running + 1
+    if g.running == 1 and w_g < p.slot_weight then w_g = p.slot_weight end
+    if t.running == 1 and w_t < g.slot_weight then w_t = g.slot_weight end
+    g.v, t.v, k.v = began_g + w.cost / w_g, began_t + w.cost / w_t, began_k + w.cost / w_k
+    t.clock, p.clock_g = max(t.clock, began_k), max(p.clock_g, began_g)
+    if O.BY_GROUP then g.clock = max(g.clock, began_t) else p.clock = max(p.clock, began_t) end
+    if t.kind ~= 'b' then O.place(p, g, t, 'b', g.scope, w.tenant) end
+    if g.kind ~= 'a' then O.place_g(p, g, 'a') end
+    save(p, g)
+    save(p, t)
+    save(p, k)
+
+    local mine, own = O.HELD .. O.caller, O.fields_of(pool, w.tenant, w.key)
+    O.prefetch(mine, own)
+    for i = 1, #own do
+      local slots = i == 2 and w.slots or 1
+      O.change(mine, own[i], slots)
+      O.change(totals, own[i], slots)
+    end
+    O.grants[#O.grants + 1] = { id = w.id, pool = pool, slots = w.slots, at = {
+      ledger = p.ledger, group = w.group, tenant = w.tenant, key = w.key,
+      seq_g = g.seq, seq_t = t.seq, seq_k = k.seq, w_g = w_g, w_t = w_t, w_k = w_k, cost = w.cost,
+    } }
+    return true
+  end
+  -- The short way of a request that ends where nobody waits: `settle_bill` and
+  -- `recount_one`, where every level is the clock, nobody is held and no key is
+  -- in line. False, with nothing changed, if there is more to it than that,
+  -- or it is the last one there and `may_drop` is false: others may come yet.
+  function O.end_at_once(r, p, bill, may_drop)
+    local pool, id, key, slots, own, at = r.pool, r.id, r.key, r.slots, r.own, r.at
+    local mine = O.HELD .. O.caller
+    local totals, g, t, k = O.TOTALS, O.group(p, at.group), O.tenant(p, id), O.key_of(p, key)
+    if r.hold ~= '' or r.how == 'u' or at.ledger ~= p.ledger or at.tenant ~= id or at.key ~= key
+      or not (g and t and k) or g.seq ~= at.seq_g or t.seq ~= at.seq_t or k.seq ~= at.seq_k
+      or t.group ~= at.group or t.quiet or k.tenant ~= id or k.seat then
+      return false
+    end
+    for i = 1, #own do
+      local n = i == 2 and slots or 1
+      if O.count(mine, own[i]) < n or O.count(totals, own[i]) < n then return false end
+    end
+    local delta = bill and bill - at.cost
+    local v_g, v_t, v_k = g.v, t.v, k.v
+    if bill then v_g, v_t, v_k = v_g + delta / at.w_g, v_t + delta / at.w_t, v_k + delta / at.w_k end
+    local t_runs, k_runs = O.count(totals, own[3]) - 1, O.count(totals, own[4]) - 1
+    local is_idle, is_quiet, clock_t = k_runs == 0 and v_k > t.clock, false, O.BY_GROUP and g.clock or p.clock
+    -- With nothing waiting or running nobody is ahead of anyone.
+    local is_last = O.count(totals, own[2]) == slots
+    if is_last and not may_drop then return false end
+    if is_idle and t.idle >= MAX_IDLE_KEYS and not is_last then return false end
+    if t_runs == 0 and not is_last then
+      is_quiet = v_t > clock_t and (O.BY_GROUP and g or p)[O.BY_GROUP and 'tenants' or 'tenants_n'] > 1
+      if k_runs > 0 or t.idle ~= t.keys - 1 or is_quiet and p.quiet_n >= MAX_QUIET
+        or not is_quiet and t.idle > 0 then
+        return false
+      end
+    end
+
+    for i = 1, #own do
+      local n = i == 2 and slots or 1
+      O.change(mine, own[i], -n)
+      O.change(totals, own[i], -n)
+    end
+    if is_last then
+      O.pools[pool], O.dropped = false, { [pool] = true }
+      O.change(totals, 'wa|' .. pool, -O.count(totals, 'wa|' .. pool))
+      return true
+    end
+    g.running = g.running + t_runs - t.running
+    g.v, t.v, k.v, t.running, k.running = v_g, v_t, v_k, t_runs, k_runs
+    save(p, g)
+    save(p, t)
+    save(p, k)
+    if t_runs == 0 and not is_quiet then
+      t.gone, k.gone, p.tenants[id], p.keys[key] = true, true, false, false
+      p.tenants_n, g.tenants = p.tenants_n - 1, g.tenants - 1
+      O.place(p, g, t, false, g.scope, id)
+      if g.tenants == 0 and g.v <= p.clock_g then
+        O.place_g(p, g, false)
+        g.gone, p.groups[at.group] = true, false
+        return true
+      end
+    else
+      if is_idle then
+        k.seat, t.idle = 'i', t.idle + 1
+        O.move(p, k, 'i' .. id .. O.enc(v_k) .. key, 37)
+      elseif k_runs == 0 then
+        k.gone, p.keys[key], t.keys = true, false, t.keys - 1
+      end
+      if is_quiet then t.quiet, p.quiet_n = true, p.quiet_n + 1 end
+      if is_quiet then O.place(p, g, t, 'q', g.scope, id) end
+    end
+    if g.running == 0 or g.tenants == 0 then O.place_g(p, g, g.running > 0 and 'a' or g.tenants == 0 and 'e') end
+    return true
+  end
+end)
+
 -- ---- what a gateway says: this one ended, that one came
 
 O.section('reading', function()
@@ -794,10 +971,11 @@ O.section('arriving', function()
     if w.hold ~= '' then O.set_ticket(w.hold, ticket) end
     O.put_waiting(here, w.id, waiting)
   end
-  function O.take_in(a)
+  -- From the one at `first` on, if not all.
+  function O.take_in(a, first)
     local p, line = O.make_pool(a.pool, a.limits), O.line_of(O.caller).line
     local here = O.waits_of(O.caller, line)
-    for i = 1, #a.waiters do O.join(p, here, line, a.waiters[i]) end
+    for i = first or 1, #a.waiters do O.join(p, here, line, a.waiters[i]) end
   end
 end)
 

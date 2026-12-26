@@ -142,14 +142,14 @@ pub struct OrderRelease {
     pub hold: Option<SlotHold>,
 }
 
-/// Everything a gateway has to say, in one call: what ended there, whose
-/// callers have gone, and who came. It is taken in that order, each as by a
-/// call of its own ([`ClusterOrder::release`], [`ClusterOrder::leave`],
+/// Everything a gateway has to say, in one call: whose callers have gone,
+/// what ended there, and who came. It is taken in that order, each as by a
+/// call of its own ([`ClusterOrder::leave`], [`ClusterOrder::release`],
 /// [`ClusterOrder::arrive`]), and what has room is served once, at the end.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OrderExchange {
-    pub ended: Vec<OrderRelease>,
     pub gone: Vec<u64>,
+    pub ended: Vec<OrderRelease>,
     /// By pool, each once.
     pub arrived: Vec<OrderArrivals>,
 }
@@ -207,6 +207,9 @@ pub struct OrderReply {
     pub more: bool,
     /// The cluster's time.
     pub now: u64,
+    /// The number of the latest offer. This call has collected all up to it
+    /// that were for the caller, whatever pokes are still on their way.
+    pub turn: u64,
     /// Requests running in all pools together.
     pub global: usize,
     pub grants: Vec<OrderGrant>,
@@ -472,7 +475,7 @@ struct Call {
     now: u64,
     grants: Vec<OrderGrant>,
     /// Gateways with a new offer.
-    pokes: BTreeSet<String>,
+    pokes: BTreeMap<String, u64>,
     /// Pools where something changed that may let another request go.
     touched: Vec<String>,
     /// The pools the reply tells of.
@@ -489,7 +492,7 @@ impl Call {
             gateway: gateway.map(str::to_string),
             now,
             grants: Vec::new(),
-            pokes: BTreeSet::new(),
+            pokes: BTreeMap::new(),
             touched: Vec::new(),
             told: Vec::new(),
             grants_left: GRANTS_PER_CALL,
@@ -554,8 +557,9 @@ pub struct ClusterOrder {
     /// Counts of tenants and keys that gateways changed which claim their
     /// slots still, or again, since an order call last looked.
     outside: BTreeSet<String>,
-    /// Gateways to poke since [`ClusterOrder::take_pokes`].
-    pokes: BTreeSet<String>,
+    /// Gateways to poke since [`ClusterOrder::take_pokes`], and the number of
+    /// their latest offer.
+    pokes: BTreeMap<String, u64>,
     /// Every request that got a slot, in the order that was decided.
     #[cfg(test)]
     served: Vec<(String, u64)>,
@@ -604,10 +608,10 @@ impl ClusterOrder {
     /// All of that in one call, for a gateway that has several things to say.
     pub fn exchange(&mut self, by: &OrderCaller, now: u64, all: &OrderExchange) -> OrderAnswer {
         let mut call = self.begin(by, now)?;
+        self.let_go(by, &all.gone, &mut call);
         for r in &all.ended {
             self.take_back_slot(by, r, &mut call);
         }
-        self.let_go(by, &all.gone, &mut call);
         for a in &all.arrived {
             self.take_in(by, &a.pool, &a.config, &a.waiters, &mut call);
         }
@@ -669,6 +673,7 @@ impl ClusterOrder {
             let global = self.counts.total(GLOBAL_FIELD);
             return Ok(OrderReply {
                 now,
+                turn: self.turns,
                 global,
                 ..OrderReply::default()
             });
@@ -819,8 +824,9 @@ impl ClusterOrder {
         self.counts.reclaim(gateway);
     }
 
-    /// Gateways with an offer they have not been told of. Redis pokes them.
-    pub fn take_pokes(&mut self) -> Vec<String> {
+    /// Gateways with an offer they have not been told of, and its number (see
+    /// [`OrderReply::turn`]). Redis pokes them.
+    pub fn take_pokes(&mut self) -> Vec<(String, u64)> {
         std::mem::take(&mut self.pokes).into_iter().collect()
     }
 
@@ -909,6 +915,7 @@ impl ClusterOrder {
             mute_ms: line.map_or(0, |l| l.mute_ms(call.now)),
             more: call.more,
             now: call.now,
+            turn: self.turns,
             global: self.counts.total(GLOBAL_FIELD),
             pools: call.told.iter().map(|p| self.counts_of(p)).collect(),
             grants: call.grants,
@@ -1188,7 +1195,7 @@ impl ClusterOrder {
         }
         let turn = self.next_turn(call.now);
         self.holds.insert(offer, call.now + OFFER_MS);
-        call.pokes.insert(to.to_string());
+        call.pokes.insert(to.to_string(), turn);
         let offers = self.offers.entry(to.to_string()).or_default();
         offers.insert(grant.id, Offer { turn, grant });
     }

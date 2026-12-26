@@ -542,17 +542,17 @@ struct MemState {
 }
 
 /// Tells a replica that a slot is on offer to it.
-type Poke = Arc<dyn Fn() + Send + Sync>;
+type Poke = Arc<dyn Fn(u64) + Send + Sync>;
 
 /// Tells a replica that a slot of this pool, or of any, came free.
 type Woken = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 impl MemState {
-    /// Who has an offer to collect.
-    fn poked(&mut self) -> Vec<Poke> {
+    /// Who has an offer to collect, and its number.
+    fn poked(&mut self) -> Vec<(Poke, u64)> {
         let pokes = self.order.take_pokes().into_iter();
         pokes
-            .filter_map(|instance| Some(self.members.get(&instance)?.0.clone()))
+            .filter_map(|(instance, turn)| Some((self.members.get(&instance)?.0.clone(), turn)))
             .collect()
     }
 
@@ -674,15 +674,18 @@ impl InMemoryCluster {
     pub fn join_order(&self, instance: &str, algorithm: FairshareAlgorithm, fairshare: &FairShare) {
         fairshare.set_poke_listening(true);
         let fairshare = fairshare.clone();
-        self.join_order_with(instance, algorithm, move || fairshare.poke());
+        self.join_order_with(instance, algorithm, move |turn| {
+            fairshare.poke_for(Some(turn))
+        });
     }
 
-    /// [`InMemoryCluster::join_order`] with `poke` to tell it.
+    /// [`InMemoryCluster::join_order`] with `poke` to tell it of the offer of
+    /// that number.
     pub fn join_order_with(
         &self,
         instance: &str,
         algorithm: FairshareAlgorithm,
-        poke: impl Fn() + Send + Sync + 'static,
+        poke: impl Fn(u64) + Send + Sync + 'static,
     ) {
         let mut s = self.state.lock().unwrap();
         s.order.set_listening(instance, true);
@@ -702,7 +705,7 @@ impl InMemoryCluster {
         s.order.heartbeat(instance, algorithm, now, now);
         let poked = s.poked();
         drop(s);
-        poked.iter().for_each(|poke| poke());
+        poked.iter().for_each(|(poke, turn)| poke(*turn));
     }
 
     /// The heartbeat of an `instance` that takes part in the order no more
@@ -746,7 +749,7 @@ impl InMemoryCluster {
                 let (poked, subs) = (s.poked(), s.subscribers.clone());
                 drop(s);
                 subs.iter().for_each(|woken| woken(None));
-                return poked.iter().for_each(|poke| poke());
+                return poked.iter().for_each(|(poke, turn)| poke(*turn));
             }
             (s.reclaim(instance), s.subscribers.clone())
         };
@@ -1197,7 +1200,7 @@ impl SharedSlots for InMemorySlots {
         let answer = s.order.call(&by, cluster_ms(), &call);
         let poked = s.poked();
         drop(s);
-        poked.iter().for_each(|poke| poke());
+        poked.iter().for_each(|(poke, turn)| poke(*turn));
         Box::pin(async move { Ok(answer) })
     }
 
