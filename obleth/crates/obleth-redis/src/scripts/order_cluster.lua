@@ -1333,21 +1333,47 @@ O.section('seldom', function()
       end
       return false
     end
-    if O.shared.mixed or (O.shared.algorithm and O.shared.algorithm ~= ARGV[5]) then O.wipe(ARGV[5]) end
+    -- Without an algorithm there is no order: pools that are there all the
+    -- same are of one whose record of the lines was lost.
+    if O.shared.mixed or O.shared.algorithm ~= ARGV[5]
+      and (O.shared.algorithm or call('EXISTS', O.ORDER .. 'pools') == 1) then
+      O.wipe(ARGV[5])
+    end
     O.shared.algorithm = ARGV[5]
     return true
+  end
+
+  -- The keys of waiting requests and offers whose lines nobody knows any more,
+  -- by what else names them.
+  function O.unknown_lines(keys, pools)
+    local function add(gateway, line)
+      if line then keys[#keys + 1] = O.ORDER .. 'waits:' .. gateway .. '|' .. line end
+      keys[#keys + 1] = O.ORDER .. 'offers:' .. gateway
+    end
+    for _, pool in ipairs(pools) do
+      for _, m in ipairs(redis.pcall('ZRANGEBYLEX', O.ORDER .. 'index:' .. pool, '[l', '(m')) do
+        -- After the key's id and the place.
+        local line, gateway = string.match(sub(m, 54), '^(%d+)|%d+|(.*)$')
+        if line then add(gateway, line) end
+      end
+    end
+    for _, id in ipairs(call('ZRANGE', O.HOLDS, 0, -1)) do
+      local gateway = string.match(id, '^offer:(.*)|%d+$')
+      if gateway then add(gateway) end
+    end
   end
 
   -- Forget the order: every place, offer and standing, but not who holds what.
   -- Slots on offer are freed when their time is up. Done at once, and whole by
   -- itself, so what follows starts from what it leaves.
   function O.wipe(algorithm)
-    local all = call('HGETALL', O.LINES)
+    local all, is_known = call('HGETALL', O.LINES), call('HEXISTS', O.LINES, '#') == 1
     -- The first write is the one that is refused without memory.
     call('HSET', O.LINES, '#', O.pack_shared())
     local keys = { O.ORDER .. 'pools', O.ORDER .. 'tickets', O.ORDER .. 'outside' }
-    local starving = {}
-    for _, pool in ipairs(call('SMEMBERS', O.ORDER .. 'pools')) do
+    local starving, pools = {}, call('SMEMBERS', O.ORDER .. 'pools')
+    if not is_known then O.unknown_lines(keys, pools) end
+    for _, pool in ipairs(pools) do
       keys[#keys + 1] = O.ORDER .. 'order:' .. pool
       keys[#keys + 1] = O.ORDER .. 'index:' .. pool
       starving[#starving + 1] = 'wa|' .. pool

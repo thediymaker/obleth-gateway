@@ -435,8 +435,46 @@ async fn a_key_that_is_lost_stops_nobody_for_long() {
             turns += 1;
         }
         let left: Vec<String> = conn.keys(format!("{prefix}*")).await.unwrap();
+        // Nobody would ever look at these again.
+        let of_requests = |key: &&String| {
+            let name = &key[prefix.len()..];
+            name.starts_with("waits:") || name.starts_with("offers:")
+        };
+        let forgotten: Vec<&String> = left.iter().filter(of_requests).collect();
+        assert!(forgotten.is_empty(), "without {name}: {forgotten:?}");
         let _: () = conn.del(left).await.unwrap();
     }
+}
+
+/// Without the record of the lines nobody knows which waiting requests and
+/// offers there are, and they are keys of their own. An order that ends then,
+/// here as its gateways go over to another algorithm, takes them along.
+#[tokio::test]
+async fn an_order_whose_lines_are_lost_leaves_nothing_behind() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let mut plant = Plant::new(store.clone()).await;
+    plant.fill().await;
+    let mut conn = store.conn.clone();
+    let prefix = plant.keys.order_prefix.clone();
+    let of_requests = |all: Vec<String>| {
+        let mut names = all.into_iter().map(|k| k[prefix.len()..].to_string());
+        names.any(|name| name.starts_with("waits:") || name.starts_with("offers:"))
+    };
+    let all: Vec<String> = conn.keys(format!("{prefix}*")).await.unwrap();
+    assert!(of_requests(all));
+    let gone: usize = conn.del(&plant.keys.lines).await.unwrap();
+    assert_eq!(gone, 1);
+    plant.beat().await;
+    let ttl = Duration::from_millis(TTL);
+    for g in ["gw0", "gw1"] {
+        let beat = store.slot_order_heartbeat(&plant.keys, g, W, ttl);
+        beat.await.unwrap();
+    }
+    let all: Vec<String> = conn.keys(format!("{prefix}*")).await.unwrap();
+    assert!(!of_requests(all.clone()), "{all:?}");
+    let _: () = conn.del(all).await.unwrap();
 }
 
 /// More pools than one heartbeat looks after.
