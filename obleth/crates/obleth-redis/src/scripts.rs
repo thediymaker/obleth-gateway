@@ -102,11 +102,12 @@ end
 /// give back no more than that. Times are the Redis clock's.
 ///
 /// Returns `{status, remaining_tokens, term_tokens, term_cost_string,
-/// taken_tokens}` where status is 1 (reserved), 0 (per-minute bucket exhausted), -1 (term budget
-/// spent; nothing reserved) or -2 (what is left of the term budget is held by
-/// requests in flight; nothing reserved). `term_tokens`/`term_cost` are the
-/// committed usage observed by the gate, `taken_tokens` what left the
-/// per-minute bucket (0 unless reserved, and without a per-minute limit).
+/// taken_tokens}` where status is 1 (reserved), 0 (per-minute bucket
+/// exhausted), -1 (term budget spent; nothing reserved) or -2 (what is left of
+/// the term budget is held by requests in flight; nothing reserved).
+/// `term_tokens`/`term_cost` are the committed usage observed by the gate,
+/// `taken_tokens` what left the per-minute bucket (0 unless reserved, and
+/// without a per-minute limit).
 pub const RESERVE_WITH_TERM: &str = concat!(
     redis_clock!(),
     term_reservations!(),
