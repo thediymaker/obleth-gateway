@@ -889,6 +889,43 @@ fn background_work_goes_on_when_other_models_leave_room() {
     assert_eq!(ids(&s.end("a", &running[1])), [4]);
 }
 
+/// A heartbeat does not hold the others up for long however many pools and
+/// quiet tenants there are: they take turns.
+#[test]
+fn heartbeats_look_after_the_pools_in_turn() {
+    let mut s = Scene::new(&["a"], 1_000);
+    let quiet = |s: &Scene, n: usize| s.c.pools[&format!("m:{n:03}")].order.quiet.len();
+    // In each pool one runs, and the others are done and ahead of it.
+    let fill = |s: &mut Scene, n: usize, tenants: u64| {
+        let pool = format!("m:{n:03}");
+        for tenant in 0..=tenants {
+            let mut w = s.waiter(tenant);
+            w.group = "g".into();
+            let grant = s.arrive_as("a", &pool, w).grants.remove(0);
+            if tenant > 0 {
+                s.end("a", &grant);
+            }
+        }
+    };
+    s.c.heartbeat("a", H, s.now, 60_000);
+    for n in 0..POOLS_PER_BEAT + 3 {
+        fill(&mut s, n, 1);
+    }
+    s.c.heartbeat("a", H, s.now, 60_000);
+    assert_eq!(s.c.beat_at, format!("m:{:03}", POOLS_PER_BEAT - 1));
+    s.c.heartbeat("a", H, s.now, 60_000);
+    assert_eq!(s.c.beat_at, format!("m:{:03}", POOLS_PER_BEAT - 4));
+    let mut s = Scene::new(&["a"], 1_000);
+    for n in 0..3 {
+        fill(&mut s, n, 300);
+        assert_eq!(quiet(&s, n), 300);
+    }
+    for at in ["m:000", "m:001", "m:002", "m:000"] {
+        s.c.heartbeat("a", H, s.now, 60_000);
+        assert_eq!(s.c.beat_at, at);
+    }
+}
+
 /// A request of several slots waits for all of them, or runs alone.
 #[test]
 fn a_big_background_request_waits_for_its_slots() {

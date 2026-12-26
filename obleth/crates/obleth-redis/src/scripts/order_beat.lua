@@ -20,6 +20,28 @@ local function forget_quiet_tenants(p)
   O.forget_empty_groups(p)
 end
 
+-- The housekeeping of the pools whose turn it is, and a look whether somebody
+-- waits there for nothing.
+local function look_after_pools()
+  local before, turns = {}, {}
+  local names = call('SMEMBERS', O.ORDER .. 'pools')
+  table.sort(names, O.by_bytes)
+  for _, name in ipairs(names) do
+    local list = O.by_bytes(O.shared.beat_at, name) and turns or before
+    list[#list + 1] = name
+  end
+  for _, name in ipairs(before) do turns[#turns + 1] = name end
+  local quiet = 0
+  for i = 1, min(#turns, O.POOLS_PER_BEAT) do
+    local p = O.pool_of(turns[i])
+    quiet = quiet + p.quiet_n
+    if quiet > O.QUIET_PER_BEAT then break end
+    forget_quiet_tenants(p)
+    O.touch(turns[i])
+    O.shared.beat_at = turns[i]
+  end
+end
+
 -- Until when `gateway` is live: 0 for gone.
 function O.beat(gateway, till)
   O.shared = O.unpack_shared(call('HGET', O.LINES, '#'))
@@ -48,12 +70,7 @@ function O.beat(gateway, till)
       end
       O.replace_holdings(name, {}, {})
     end
-    local names = call('SMEMBERS', O.ORDER .. 'pools')
-    table.sort(names, O.by_bytes)
-    for _, name in ipairs(names) do
-      forget_quiet_tenants(O.pool_of(name))
-      O.touch(name)
-    end
+    look_after_pools()
     O.finish()
     local rates = call('HGETALL', O.ORDER .. 'prices')
     for i = 1, #rates, 2 do

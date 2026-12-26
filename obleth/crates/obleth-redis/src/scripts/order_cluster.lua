@@ -12,22 +12,23 @@
 O.OFFER_MS, O.SEEN_MS, O.STRIKE_MS, O.MAX_MUTE_MS = 250, 300, 10000, 4000
 O.GRANTS, O.DROPS, O.SWEEP, O.EXPIRED, O.FORGET_FINISHED = 8, 16, 16, 16, 64
 O.CEILING_TURNS, O.ROUNDS = 32, 4
+O.POOLS_PER_BEAT, O.QUIET_PER_BEAT = 32, 512
 O.RATE_DECAY = 0.995
 O.NOT_LIVE, O.OLD_GATEWAY, O.START_OVER = -4, -2, -5
 
 function O.unpack_shared(s)
   local x = {}
   if s then
-    x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided = unpack_all(s)
+    x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided, x.beat_at = unpack_all(s)
   else
     x.turns, x.ledger, x.mixed, x.algorithm = 0, 0, false, false
-    x.due, x.ceiling, x.behind, x.voided = {}, { {}, {} }, {}, {}
+    x.due, x.ceiling, x.behind, x.voided, x.beat_at = {}, { {}, {} }, {}, {}, ''
   end
   return x
 end
 function O.pack_shared()
   return pack(O.shared.turns, O.shared.ledger, O.shared.mixed, O.shared.algorithm, O.shared.due,
-    O.shared.ceiling, O.shared.behind, O.shared.voided)
+    O.shared.ceiling, O.shared.behind, O.shared.voided, O.shared.beat_at)
 end
 
 O.lines = {}

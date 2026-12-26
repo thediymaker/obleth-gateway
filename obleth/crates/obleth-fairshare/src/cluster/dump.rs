@@ -71,7 +71,7 @@ impl ClusterOrder {
         let behind = behind.map(|(pool, below)| format!("{pool}<{below}"));
         say(format!(
             "shared turns={} ledger={} mixed={} due={} interactive={} background={} behind={} \
-             voided={}",
+             beat={} voided={}",
             self.turns,
             self.last_ledger,
             self.mixed,
@@ -79,6 +79,7 @@ impl ClusterOrder {
             listed(&self.at_ceiling[0]),
             listed(&self.at_ceiling[1]),
             listed(&behind.collect::<Vec<_>>()),
+            self.beat_at,
             self.voided
                 .iter()
                 .map(|(gateway, line)| format!("{gateway}|{line},"))

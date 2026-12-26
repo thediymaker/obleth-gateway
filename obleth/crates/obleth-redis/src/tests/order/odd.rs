@@ -179,3 +179,78 @@ async fn odd_names_and_numbers_come_out_alike() {
     let mut runs = futures_util::stream::iter(runs).buffer_unordered(4);
     while runs.next().await.is_some() {}
 }
+
+/// More pools than one heartbeat looks after.
+#[tokio::test]
+async fn heartbeats_go_around_among_the_pools_alike() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let mut odd = Odd::new(store, 0).await;
+    let (by, tenants) = (odd.by(0), 60);
+    let config = OrderConfig {
+        cap: 1_000,
+        model_cap: 1_000,
+        floor: 0,
+        global_cap: 10_000,
+        global_share: 10_000,
+    };
+    // One runs in each pool, and in some many others are done and ahead of it.
+    for n in 0..45 {
+        let pool = format!("m:{n}");
+        let tenants = if n % 3 == 0 { tenants } else { 2 };
+        let waiters: Vec<OrderWaiter> = (0..tenants)
+            .map(|tenant| OrderWaiter {
+                id: 1_000 * n + tenant,
+                line: 0,
+                age_ms: 0,
+                cost: 10.0,
+                slots: 1,
+                group: "g".into(),
+                group_weight: 1,
+                tenant: Uuid::from_u128(u128::from(tenant)),
+                tenant_weight: 1,
+                tenant_cap: 0,
+                key: Uuid::from_u128(1 << 70 | u128::from(tenant)),
+                key_weight: 1,
+                key_cap: 0,
+                hold: None,
+            })
+            .collect();
+        let mut grants = Vec::new();
+        for some in waiters.chunks(ORDER_BATCH) {
+            let reply = odd.both.arrive(&by, &pool, &config, some).await.unwrap();
+            grants.extend(reply.grants);
+            for _ in 0..some.len() / 8 {
+                let reply = odd.both.poll(&by, &[], &[]).await.unwrap();
+                grants.extend(reply.grants);
+            }
+        }
+        for grant in grants.drain(1..) {
+            let release = OrderRelease {
+                pool: grant.pool,
+                tenant: grant.tenant,
+                key: grant.key,
+                slots: 1,
+                charged: grant.charged,
+                end: OrderEnd::Settle {
+                    held_ms: 1.0,
+                    cost: 10.0,
+                },
+                hold: None,
+            };
+            odd.both.release(&by, &release).await.unwrap();
+        }
+    }
+    let mut looked_at = BTreeSet::new();
+    for _ in 0..6 {
+        odd.both.now += 1;
+        odd.both.heartbeat(ODD_GATEWAYS[0]).await;
+        let kept = odd.both.compare().await;
+        let shared = kept.iter().find(|line| line.starts_with("shared")).unwrap();
+        let at = shared.split(' ').find(|word| word.starts_with("beat="));
+        looked_at.insert(at.unwrap().to_string());
+    }
+    assert!(looked_at.len() > 2, "{looked_at:?}");
+    odd.both.drop_keys().await;
+}

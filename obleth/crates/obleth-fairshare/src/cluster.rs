@@ -75,6 +75,10 @@ const ROUNDS: usize = 4;
 const RATE_DECAY: f64 = 0.995;
 /// How long the rate of a pool nobody uses is kept.
 const PRICE_TTL_MS: u64 = 600_000;
+/// Pools one heartbeat looks after, and with how many quiet tenants together;
+/// the next heartbeat goes on with the next.
+const POOLS_PER_BEAT: usize = 32;
+const QUIET_PER_BEAT: usize = 512;
 
 /// Who calls.
 #[derive(Debug, Clone, PartialEq)]
@@ -520,6 +524,8 @@ pub struct ClusterOrder {
     /// requests running than this, and no interactive pool at the ceiling,
     /// each has room again.
     behind_others: Vec<(String, usize)>,
+    /// The last pool a heartbeat looked after.
+    beat_at: String,
     /// Pools left to serve when a call had done its share.
     due: Vec<String>,
     prices: HashMap<String, Price>,
@@ -1760,10 +1766,7 @@ impl ClusterOrder {
                 self.replace_holdings(&gone, Vec::new(), &mut call);
                 self.forget_gateway(&gone);
             }
-            for (pool, p) in &mut self.pools {
-                p.order.forget_quiet_tenants();
-                call.touch(pool);
-            }
+            self.look_after_pools(&mut call);
             self.end(call);
             let pools = &self.pools;
             self.prices
@@ -1771,6 +1774,27 @@ impl ClusterOrder {
         }
         let live = self.live(now);
         OrderLive { live, ordered }
+    }
+
+    /// The housekeeping of the pools whose turn it is, and a look whether
+    /// somebody waits there for nothing.
+    fn look_after_pools(&mut self, call: &mut Call) {
+        let (before, after): (Vec<&String>, Vec<&String>) =
+            self.pools.keys().partition(|pool| **pool <= self.beat_at);
+        let turns = after.into_iter().chain(before).take(POOLS_PER_BEAT);
+        let turns: Vec<String> = turns.cloned().collect();
+        let mut quiet = 0;
+        for pool in turns {
+            let p = self.pools.get_mut(&pool).expect("it was listed");
+            quiet += p.order.quiet.len();
+            // The first always fits (`MAX_QUIET_TENANTS`).
+            if quiet > QUIET_PER_BEAT {
+                break;
+            }
+            p.order.forget_quiet_tenants();
+            call.touch(&pool);
+            self.beat_at = pool;
+        }
     }
 
     fn forget_gateway(&mut self, gateway: &str) {
@@ -1820,6 +1844,7 @@ impl ClusterOrder {
         self.hold_tickets.clear();
         self.at_ceiling = Default::default();
         self.behind_others.clear();
+        self.beat_at.clear();
         self.due.clear();
         self.pokes.clear();
     }

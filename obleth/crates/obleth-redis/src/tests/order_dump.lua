@@ -71,7 +71,8 @@ local behind = {}
 for i, b in ipairs(O.shared.behind) do behind[i] = b[1] .. string.format('<%.0f', b[2]) end
 say('shared turns=' .. string.format('%.0f ledger=%.0f', O.shared.turns, O.shared.ledger) .. ' mixed='
   .. tostring(O.shared.mixed) .. ' due=' .. listed(O.shared.due) .. ' interactive=' .. listed(O.shared.ceiling[1])
-  .. ' background=' .. listed(O.shared.ceiling[2]) .. ' behind=' .. listed(behind) .. ' voided=' .. voided)
+  .. ' background=' .. listed(O.shared.ceiling[2]) .. ' behind=' .. listed(behind) .. ' beat='
+  .. O.shared.beat_at .. ' voided=' .. voided)
 for _, field in ipairs(call('HKEYS', O.LINES)) do
   if field ~= '#' then
     local l = O.line_of(sub(field, 2))
