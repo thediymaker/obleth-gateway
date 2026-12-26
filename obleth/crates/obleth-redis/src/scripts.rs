@@ -1032,7 +1032,7 @@ return 0
 // writes with, the order of one pool, the frame of a call, and the script.
 // They do step by step what `obleth_fairshare::cluster::ClusterOrder` does in
 // memory, whose text explains the rules; a test compares the two call by
-// call. No gateway calls them yet.
+// call. Gateways call them while all that are live do.
 //
 // A script keeps what it changes to itself until it is done, then writes it
 // all. So one that fails on the way (an argument that makes no sense, a key

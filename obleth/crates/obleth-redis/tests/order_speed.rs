@@ -120,7 +120,7 @@ impl Fleet {
                     let (s, k, n) = (store.clone(), keys.clone(), name.clone());
                     if ordered {
                         fleet.tasks.push(tokio::spawn(async move {
-                            let heard = move |_| listening.set_poke_listening(true);
+                            let heard = move |hears| listening.set_poke_listening(hears);
                             s.run_poke_listener(&k, &n, poke, heard).await;
                         }));
                     }

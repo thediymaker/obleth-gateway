@@ -240,10 +240,19 @@ fn slot_error(e: RedisError) -> SlotError {
     SlotError(e.to_string())
 }
 
-/// Whether a script of the order failed or Redis did not get to run it. A
-/// Redis that is loading, full, read-only or busy says so in the script's
-/// error too.
 fn order_error(e: RedisError) -> OrderError {
+    let text = e.to_string();
+    if failed_in_script(&e) {
+        OrderError::Script(text)
+    } else {
+        OrderError::Backend(text)
+    }
+}
+
+/// Whether a script itself failed, or answered what makes no sense, and not
+/// the Redis that was to run it. A Redis that is loading, full, read-only or
+/// busy says so in the script's error too.
+pub fn failed_in_script(e: &RedisError) -> bool {
     const NOT_NOW: [&str; 8] = [
         "OOM",
         "BUSY",
@@ -255,8 +264,7 @@ fn order_error(e: RedisError) -> OrderError {
         "max number of clients",
     ];
     use redis::ErrorKind::{ExtensionError, ParseError, ResponseError, TypeError};
-    let text = e.to_string();
-    let ran = match &e {
+    let ran = match e {
         RedisError::Redis(e) => match e.kind() {
             ResponseError | TypeError | ParseError => true,
             ExtensionError => e.code() == Some("WRONGTYPE"),
@@ -264,11 +272,8 @@ fn order_error(e: RedisError) -> OrderError {
         },
         RedisError::Serde(_) => true,
     };
-    if ran && !NOT_NOW.iter().any(|sign| text.contains(sign)) {
-        OrderError::Script(text)
-    } else {
-        OrderError::Backend(text)
-    }
+    let text = e.to_string();
+    ran && !NOT_NOW.iter().any(|sign| text.contains(sign))
 }
 
 impl RedisStore {
