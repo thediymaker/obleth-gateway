@@ -7,8 +7,8 @@ use std::time::Duration;
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{
     GroupUsage, KeyUsage, OrderAnswer, OrderCaller, OrderConfig, OrderCounts, OrderEnd,
-    OrderExchange, OrderGrant, OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderUsage,
-    OrderWaiter, TenantUsage,
+    OrderExchange, OrderGrant, OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderTally,
+    OrderUsage, OrderWaiter, TenantUsage,
 };
 use obleth_fairshare::{Charged, OrderSeed, PoolHoldings};
 use redis::{FromRedisValue, ScriptInvocation, Value};
@@ -136,6 +136,20 @@ impl Row {
         Ok(redis::from_redis_value(&item)?)
     }
 
+    /// Whole µs, the last thing in a reply.
+    fn script_us(&mut self) -> crate::Result<u64> {
+        self.next()
+    }
+
+    fn tally(&mut self) -> crate::Result<OrderTally> {
+        Ok(OrderTally {
+            taken: self.next()?,
+            lapsed: self.next()?,
+            refunded: self.next()?,
+            voided: self.next()?,
+        })
+    }
+
     fn id(&mut self) -> crate::Result<Uuid> {
         Uuid::parse_str(&self.next::<String>()?).map_err(|_| unexpected())
     }
@@ -205,17 +219,32 @@ fn parse_answer(reply: Value, seeds: bool) -> crate::Result<OrderAnswer> {
             holds: row.next()?,
         })
     })?;
+    reply.tally = row.tally()?;
+    reply.script_us = row.script_us()?;
     Ok(Ok(reply))
 }
 
-fn parse_usage(reply: Value) -> crate::Result<OrderUsage> {
+fn parse_usage(pool: &str, reply: Value) -> crate::Result<OrderUsage> {
     let mut row = Row::of(reply)?;
+    let (now, ledger) = (row.next()?, row.next()?);
+    let (group_clock, clock) = (row.next()?, row.next()?);
+    let rate = [row.next()?, row.next()?];
+    let (slots, requests) = (row.next()?, row.next()?);
     Ok(OrderUsage {
-        now: row.next()?,
-        ledger: row.next()?,
-        group_clock: row.next()?,
-        clock: row.next()?,
-        rate: [row.next()?, row.next()?],
+        now,
+        ledger,
+        group_clock,
+        clock,
+        rate,
+        requests,
+        counts: OrderCounts {
+            pool: pool.to_string(),
+            slots,
+            waiting: row.next()?,
+            waiting_keys: row.next()?,
+            hold_ms: row.next()?,
+            holds: row.next()?,
+        },
         groups: row.list(|row| {
             Ok(GroupUsage {
                 name: row.next()?,
@@ -422,7 +451,7 @@ impl RedisStore {
             }
         }
         let mut conn = self.conn.clone();
-        parse_usage(c.invoke_async(&mut conn).await?)
+        parse_usage(pool, c.invoke_async(&mut conn).await?)
     }
 
     /// [`RedisStore::replica_heartbeat`] of a gateway that takes part in the
@@ -437,10 +466,12 @@ impl RedisStore {
         let mut c = call(crate::order_heartbeat_script(), keys, algorithm, gateway, 0);
         c.arg(&keys.channel).arg(ttl.as_millis().max(1) as u64);
         let mut conn = self.conn.clone();
-        let (live, ordered): (usize, i64) = c.invoke_async(&mut conn).await?;
+        let mut row = Row::of(c.invoke_async(&mut conn).await?)?;
         Ok(OrderLive {
-            live,
-            ordered: ordered == 1,
+            live: row.next()?,
+            ordered: row.next::<i64>()? == 1,
+            tally: row.tally()?,
+            script_us: row.script_us()?,
         })
     }
 

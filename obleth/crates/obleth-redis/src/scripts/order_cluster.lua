@@ -301,6 +301,7 @@ function O.answer(seeded, took)
     out[n + 5], out[n + 6] = O.exact(r[3]), O.exact(r[4])
     n = n + 6
   end
+  out[n + 1], out[n + 2], out[n + 3], out[n + 4] = O.taken, O.lapsed, O.refunded, O.voided
   return out
 end
 
@@ -1055,6 +1056,7 @@ O.section('seldom', function()
     local line = O.line_of(O.caller).line
     for i = 1, #ids do
       if O.offers_of(O.caller)[ids[i]] then
+        O.refunded = O.refunded + 1
         O.take_back(O.caller, ids[i])
       else
         local pool = O.drop_place(O.caller, line, ids[i])
@@ -1139,6 +1141,7 @@ O.section('seldom', function()
   function O.void(gateway, lapsed)
     local l, line = O.line_of(gateway), O.next_number()
     if l then
+      if lapsed or gateway ~= O.caller then O.voided = O.voided + 1 end
       O.shared.voided[#O.shared.voided + 1] = { gateway, l.line }
       l.line = line
       if lapsed then
@@ -1149,7 +1152,9 @@ O.section('seldom', function()
     else
       O.lines[gateway] = { epoch = 0, line = line, seen = 0, strikes = 0, struck = 0, muted = 0 }
     end
-    for _, g in ipairs(O.offers_in_turn(gateway)) do O.take_back(gateway, g.id) end
+    local offers = O.offers_in_turn(gateway)
+    if lapsed then O.lapsed = O.lapsed + #offers else O.refunded = O.refunded + #offers end
+    for i = 1, #offers do O.take_back(gateway, offers[i].id) end
   end
   -- Free a slot held for a session.
   function O.free_hold(id)
@@ -1198,6 +1203,7 @@ O.section('seldom', function()
   function O.collect()
     local list = O.offers_in_turn(O.caller)
     if #list == 0 then return end
+    O.taken = O.taken + #list
     for _, g in ipairs(list) do
       local id = O.offer_id(O.caller, g.id)
       O.set_offer(O.caller, g.id, nil)
@@ -1423,10 +1429,14 @@ end)
 -- is not what it should be. The order would never recover from that, so it is
 -- forgotten, from what is stored and not from what this call made of it.
 -- Errors of Redis and of the caller's are tables. xpcall, since Redis' own
--- pcall makes text of them.
+-- pcall makes text of them. How long it took, in µs, is the last thing in
+-- every reply that is a list.
 function O.guarded(script)
   local ok, result = xpcall(script, function(e) return e end)
-  if ok then return result end
+  if ok then
+    if type(result) == 'table' then result[#result + 1] = floor((os.clock() - started) * 1000000) end
+    return result
+  end
   if type(result) == 'string' and ARGV[6] ~= '' then
     local read, shared = pcall(O.unpack_shared, call('HGET', O.LINES, '#'))
     O.shared = read and shared or O.unpack_shared(false)

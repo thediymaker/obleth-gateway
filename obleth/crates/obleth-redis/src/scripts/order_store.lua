@@ -11,7 +11,7 @@
 -- Functions, and what a call keeps, are fields of one table: Lua finds each
 -- outer variable of each function by walking the list of all of them, at
 -- every call of a script, which took longer than most scripts do now.
-local call = redis.call
+local started, call = os.clock(), redis.call
 local floor, ceil, max, min = math.floor, math.ceil, math.max, math.min
 local byte, char, sub, format = string.byte, string.char, string.sub, string.format
 local pack, unpack_all = cmsgpack.pack, cmsgpack.unpack
@@ -32,6 +32,9 @@ local O = {
   -- something is left to do.
   caller = false, shared = false, lines = {}, grants = {}, touched = {}, told = {},
   grants_left = 8, drops_left = 16, more = false,
+  -- What became of offers and lines, for the metrics (`OrderTally`): offers
+  -- taken, lapsed and refunded, and lines voided.
+  taken = 0, lapsed = 0, refunded = 0, voided = 0,
   -- How many gateways are live and how many of them take part.
   live = 0, ordering = 0,
   -- Whether gateways that claim have changed counts (see `count_again`).

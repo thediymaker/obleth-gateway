@@ -101,7 +101,7 @@ impl Fleet {
                 !still.await?
             }
         };
-        let OrderLive { live, ordered } = match part {
+        let OrderLive { live, ordered, .. } = match part {
             true => self.beat_in_order(algorithm).await?,
             false => self.beat_beside_order().await?,
         };
@@ -146,6 +146,7 @@ impl Fleet {
         Ok(OrderLive {
             live: self.beat_without_order().await?,
             ordered: false,
+            ..OrderLive::default()
         })
     }
 

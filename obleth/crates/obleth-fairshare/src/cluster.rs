@@ -185,7 +185,7 @@ pub struct OrderGrant {
 }
 
 /// A pool after a call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct OrderCounts {
     pub pool: String,
     pub slots: usize,
@@ -195,6 +195,22 @@ pub struct OrderCounts {
     /// both fading with each that ends.
     pub hold_ms: f64,
     pub holds: f64,
+}
+
+/// What became of offers and lines in one call, whoever's they were. For the
+/// metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OrderTally {
+    /// Offers their gateway has collected.
+    pub taken: u64,
+    /// Offers taken back because their gateway let one of them run out.
+    pub lapsed: u64,
+    /// Offers taken back for another reason: their caller has gone, or their
+    /// gateway starts over or is not there any more.
+    pub refunded: u64,
+    /// Lines ended by others than their gateway: it let an offer lapse, could
+    /// not be reached, or is not live any more.
+    pub voided: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -217,6 +233,9 @@ pub struct OrderReply {
     pub pools: Vec<OrderCounts>,
     /// A seed's answer: the pool's ledger, and whether it took the seed.
     pub seeded: Option<(u64, bool)>,
+    pub tally: OrderTally,
+    /// How long the backend worked on it, in µs, if it says.
+    pub script_us: u64,
 }
 
 /// Why nothing was done.
@@ -233,17 +252,25 @@ pub enum OrderRefusal {
 pub type OrderAnswer = Result<OrderReply, OrderRefusal>;
 
 /// The answer to a heartbeat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OrderLive {
     pub live: usize,
     /// Every live gateway takes part in the order.
     pub ordered: bool,
+    pub tally: OrderTally,
+    /// As [`OrderReply::script_us`].
+    pub script_us: u64,
 }
 
 /// What a pool's order knows, for a page or to go on without the cluster.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OrderUsage {
     pub now: u64,
+    /// The pool as a whole. Held slots and those on offer count as taken.
+    pub counts: OrderCounts,
+    /// The requests in its slots: as many, but for background work, of which
+    /// one may take several.
+    pub requests: usize,
     pub ledger: u64,
     pub group_clock: f64,
     /// The weighted algorithm's one clock of tenants.
@@ -253,6 +280,19 @@ pub struct OrderUsage {
     pub groups: Vec<GroupUsage>,
     pub tenants: Vec<TenantUsage>,
     pub keys: Vec<KeyUsage>,
+}
+
+impl OrderUsage {
+    /// The answer for more tenants and keys of the same pool.
+    pub(crate) fn add(&mut self, more: OrderUsage) {
+        for g in more.groups {
+            if !self.groups.iter().any(|known| known.name == g.name) {
+                self.groups.push(g);
+            }
+        }
+        self.tenants.extend(more.tenants);
+        self.keys.extend(more.keys);
+    }
 }
 
 /// `standing` times `weight` is the service a group, tenant or key counts as
@@ -484,6 +524,7 @@ struct Call {
     drops_left: usize,
     more: bool,
     seeded: Option<(u64, bool)>,
+    tally: OrderTally,
 }
 
 impl Call {
@@ -499,6 +540,7 @@ impl Call {
             drops_left: DROPS_PER_CALL,
             more: false,
             seeded: None,
+            tally: OrderTally::default(),
         }
     }
 
@@ -675,6 +717,7 @@ impl ClusterOrder {
                 now,
                 turn: self.turns,
                 global,
+                tally: call.tally,
                 ..OrderReply::default()
             });
         }
@@ -718,8 +761,14 @@ impl ClusterOrder {
     /// keys. Changes nothing.
     pub fn usage(&self, now: u64, pool: &str, tenants: &[Uuid], keys: &[Uuid]) -> OrderUsage {
         let price = self.prices.get(pool).cloned().unwrap_or_default();
+        let requests = match is_background(pool) {
+            true => requests_field(pool),
+            false => pool_field(pool),
+        };
         let mut usage = OrderUsage {
             now,
+            counts: self.counts_of(pool),
+            requests: self.counts.total(&requests),
             rate: [price.cost, price.slot_ms],
             ..OrderUsage::default()
         };
@@ -920,6 +969,8 @@ impl ClusterOrder {
             pools: call.told.iter().map(|p| self.counts_of(p)).collect(),
             grants: call.grants,
             seeded: call.seeded,
+            tally: call.tally,
+            script_us: 0,
         }
     }
 
@@ -943,6 +994,7 @@ impl ClusterOrder {
         }
         let mut offers: Vec<Offer> = offers.into_values().collect();
         offers.sort_by_key(|o| o.turn);
+        call.tally.taken += offers.len() as u64;
         for offer in offers {
             let id = offer_id(gateway, offer.grant.id);
             self.holds.remove(&id);
@@ -985,6 +1037,7 @@ impl ClusterOrder {
         let line = self.lines[&by.gateway].line;
         for id in ids {
             if self.offered(&by.gateway, *id) {
+                call.tally.refunded += 1;
                 self.take_back(&by.gateway, *id, call);
             } else {
                 self.drop_place(&by.gateway, line, *id, Some(call));
@@ -1428,6 +1481,9 @@ impl ClusterOrder {
         };
         match self.lines.get_mut(gateway) {
             Some(line) => {
+                if lapsed || !call.is_by(gateway) {
+                    call.tally.voided += 1;
+                }
                 self.voided.push_back((gateway.to_string(), line.line));
                 line.line = turn;
                 if lapsed {
@@ -1448,6 +1504,10 @@ impl ClusterOrder {
         let offers = self.offers.get(gateway).into_iter().flatten();
         let mut offers: Vec<(u64, u64)> = offers.map(|(id, o)| (o.turn, *id)).collect();
         offers.sort();
+        *match lapsed {
+            true => &mut call.tally.lapsed,
+            false => &mut call.tally.refunded,
+        } += offers.len() as u64;
         for (_, id) in offers {
             self.take_back(gateway, id, call);
         }
@@ -1921,6 +1981,7 @@ impl ClusterOrder {
         let known = |gateway: &String| self.replicas.contains_key(gateway);
         self.mixed |= !self.lines.keys().all(known);
         let ordered = self.all_take_part(algorithm, now);
+        let mut tally = OrderTally::default();
         if !ordered {
             self.old_beat(now);
         } else {
@@ -1935,13 +1996,18 @@ impl ClusterOrder {
                 self.forget_gateway(&gone);
             }
             self.look_after_pools(&mut call);
-            self.end(call);
+            tally = self.end(call).tally;
             let pools = &self.pools;
             self.prices
                 .retain(|pool, p| pools.contains_key(pool) || p.at + PRICE_TTL_MS > now);
         }
         let live = self.live(now);
-        OrderLive { live, ordered }
+        OrderLive {
+            live,
+            ordered,
+            tally,
+            script_us: 0,
+        }
     }
 
     /// The housekeeping of the pools whose turn it is, and a look whether

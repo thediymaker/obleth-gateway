@@ -2,7 +2,14 @@ local pool, ids, keys = O.args('t'), {}, {}
 for i = 1, O.args('n') do ids[i] = O.args('t') end
 for i = 1, O.args('n') do keys[i] = O.args('t') end
 local r, p = O.price_of(pool), O.pool_of(pool)
-if not p then return { now, 0, '0', '0', O.exact(r[1]), O.exact(r[2]), 0, 0, 0 } end
+local slots = O.count(O.TOTALS, 'p|' .. pool)
+local out = { now, p and p.ledger or 0, O.exact(p and p.clock_g or 0), O.exact(p and p.clock or 0),
+  O.exact(r[1]), O.exact(r[2]), slots, O.is_background(pool) and O.count(O.TOTALS, 'n|' .. pool) or slots,
+  p and p.waiting or 0, p and p.waiting_keys or 0, O.exact(r[3]), O.exact(r[4]) }
+if not p then
+  for i = 1, 3 do out[#out + 1] = 0 end
+  return out
+end
 -- By what the order was made by, which may not be what the caller goes by now:
 -- the first call that changes anything then starts another.
 O.BY_GROUP = (O.unpack_shared(call('HGET', O.LINES, '#')).algorithm or ARGV[5]) == 'h'
@@ -29,7 +36,6 @@ for _, id in ipairs(keys) do
     own[#own + 1] = { id, k.tenant, k.w, standing(k, O.tenant(p, k.tenant).clock), k.waiting, k.running }
   end
 end
-local out = { now, p.ledger, O.exact(p.clock_g), O.exact(p.clock), O.exact(r[1]), O.exact(r[2]) }
 for _, list in ipairs({ groups, tenants, own }) do
   out[#out + 1] = #list
   for _, row in ipairs(list) do

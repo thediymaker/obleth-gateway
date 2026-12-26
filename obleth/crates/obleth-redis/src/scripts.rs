@@ -1096,7 +1096,8 @@ return 0
 // `scripts/order_store.lua`). A refused call returns only a code: -4 the
 // gateway is not live, -2 a live gateway takes no part in the order, -5 the
 // gateway has to report what it runs first. The others return 1 and the reply
-// (`answer` in `scripts/order_cluster.lua`).
+// (`answer` in `scripts/order_cluster.lua`). Last comes how long the script
+// took, in µs.
 // ---------------------------------------------------------------------------
 
 macro_rules! order_script {
@@ -1129,8 +1130,8 @@ pub const ORDER_SEED: &str = order_script!("seed");
 /// What a pool's order knows. Read only.
 pub const ORDER_USAGE: &str = order_script!("usage");
 /// `REPLICA_HEARTBEAT` for a gateway that takes part in the order. While one
-/// that does not is live it does the same as that. Returns the live count and
-/// whether all take part.
+/// that does not is live it does the same as that. Returns the live count,
+/// whether all take part, and what became of offers and lines.
 pub const ORDER_HEARTBEAT: &str = order_script!("beat", "heartbeat");
 /// `REPLICA_DEREGISTER` for a gateway that takes part. KEYS[8] is its view.
 pub const ORDER_DEREGISTER: &str = order_script!("beat", "deregister");

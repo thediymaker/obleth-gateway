@@ -9,7 +9,7 @@ use futures_util::StreamExt;
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{
     OrderAnswer, OrderArrivals, OrderCaller, OrderConfig, OrderEnd, OrderExchange, OrderGrant,
-    OrderRefusal, OrderRelease, OrderWaiter,
+    OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderUsage, OrderWaiter,
 };
 use obleth_fairshare::{
     ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold, SlotRelease,
@@ -80,12 +80,42 @@ struct Both {
     ordered_by: FairshareAlgorithm,
 }
 
+/// An answer without the time Redis took for it, which the model knows
+/// nothing of.
+trait Untimed: Sized {
+    fn untimed(self) -> Self {
+        self
+    }
+}
+
+impl Untimed for () {}
+impl Untimed for OrderUsage {}
+
+impl Untimed for OrderAnswer {
+    fn untimed(self) -> Self {
+        self.map(|reply| OrderReply {
+            script_us: 0,
+            ..reply
+        })
+    }
+}
+
+impl Untimed for OrderLive {
+    fn untimed(self) -> Self {
+        OrderLive {
+            script_us: 0,
+            ..self
+        }
+    }
+}
+
 /// Both sides' answers to one call, which have to be the same.
 macro_rules! both {
     ($both:ident, $what:expr, $model:expr, $redis:expr) => {{
         $both.set_clock().await;
         let model = $model;
         let redis = $redis.await.unwrap_or_else(|e| panic!("{}: {e}", $what));
+        let redis = redis.untimed();
         assert_eq!(format!("{model:?}"), format!("{redis:?}"), "{}", $what);
         model
     }};
@@ -1478,7 +1508,9 @@ async fn with_room_the_way_is_short() {
         let beat = store.slot_order_heartbeat(&keys, &by.gateway, algorithm, ttl);
         beat.await.unwrap();
         let reply = store.slot_order_reconcile(&keys, &by, &[], false).await;
-        reply.unwrap().unwrap();
+        // Redis says how long it worked on it.
+        let took = reply.unwrap().unwrap().script_us;
+        assert!((1..1_000_000).contains(&took), "{took} us");
         let arrival = |id: u64, tenant: u128, key: u128| -> Vec<String> {
             let (tenant, key) = (Uuid::from_u128(tenant), Uuid::from_u128(key));
             let row = format!(

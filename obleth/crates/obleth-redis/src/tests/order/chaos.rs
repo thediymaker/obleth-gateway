@@ -370,7 +370,7 @@ impl Chaos {
             let ttl = Duration::from_millis(TTL);
             let store = both.store.clone();
             let beat = store.slot_order_heartbeat(&both.keys, name, self.algorithm, ttl);
-            assert_eq!(live, beat.await.unwrap());
+            assert_eq!(live, beat.await.unwrap().untimed());
         }
         self.look(None, &[]);
     }
@@ -409,7 +409,7 @@ impl Chaos {
                 Ask::Report(holdings, sole) => s.slot_order_reconcile(k, by, holdings, *sole).await,
                 Ask::All(all) => s.slot_order_exchange(k, by, all).await,
             };
-            let redis = redis.unwrap_or_else(|e| panic!("{ask:?}: {e}"));
+            let redis = redis.unwrap_or_else(|e| panic!("{ask:?}: {e}")).untimed();
             assert_eq!(format!("{answer:?}"), format!("{redis:?}"), "{ask:?}");
         }
         self.note(format!("   -> {answer:?}"));
