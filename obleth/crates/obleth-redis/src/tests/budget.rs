@@ -1363,3 +1363,128 @@ return math.floor(tokens)
     fields.sort();
     assert_eq!(fields, ["tokens", "ts"]);
 }
+
+/// Any mix of requests, in any order, neither makes tokens nor loses them.
+/// What a bucket holds is never more than its limit and the refill so far
+/// leave after all that was taken and used, so no order of requests gets more
+/// than the limit; and never less than what was taken and used explains, so
+/// nobody waits for tokens nobody had. Then the same with the limit changed
+/// while requests run. In the end an estimate of any size is admitted after
+/// two minutes.
+#[tokio::test]
+async fn a_random_run_neither_makes_nor_loses_tokens() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    #[derive(PartialEq, Debug, Clone, Copy)]
+    enum Mode {
+        /// Requests use no more than was taken for them: nothing is forgiven.
+        WithinTheirEstimate,
+        AnyUse,
+        LimitChanges,
+    }
+    let mut conn = store.conn.clone();
+    for mode in [Mode::WithinTheirEstimate, Mode::AnyUse, Mode::LimitChanges] {
+        for seed in 1..=8u64 {
+            let mut state = seed;
+            let mut below = |n: u64| {
+                // splitmix64
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) % n) as i64
+            };
+            let tenant = Uuid::new_v4();
+            let key = RedisStore::budget_key(&tenant);
+            let started = std::time::Instant::now();
+            // Milliseconds skipped, by moving the bucket's time stamp back.
+            let mut skipped = 0i64;
+            let mut limit = 1_000i64;
+            // Requests in flight: the limit they run under, what they took.
+            let mut running: Vec<(i64, i64)> = Vec::new();
+            let mut used_in_all = 0i64;
+            for step in 0..200 {
+                let at = format!("{mode:?}, seed {seed}, step {step}");
+                let left = match below(10) {
+                    0..=3 => {
+                        let estimate = [below(100), below(1_000), below(9_000)][below(3) as usize];
+                        let outcome = store
+                            .reserve_with_term(&tenant, limit, limit, estimate as u32, None, 0.0)
+                            .await
+                            .unwrap();
+                        match outcome {
+                            ReserveOutcome::Reserved { remaining, taken } => {
+                                assert_eq!(taken, estimate.min(2 * limit), "{at}");
+                                running.push((limit, taken));
+                                remaining
+                            }
+                            ReserveOutcome::RateLimited { remaining } => {
+                                assert!(remaining < estimate.min(limit), "{at}: {outcome:?}");
+                                remaining
+                            }
+                            other => panic!("{at}: {other:?}"),
+                        }
+                    }
+                    4..=6 if !running.is_empty() => {
+                        let one = below(running.len() as u64) as usize;
+                        let (its_limit, taken) = running.swap_remove(one);
+                        let used = match mode {
+                            Mode::WithinTheirEstimate => below(taken as u64 + 1),
+                            _ => [0, below(500), below(20_000)][below(3) as usize],
+                        };
+                        used_in_all += used;
+                        store
+                            .settle_bucket(&tenant, its_limit, its_limit, taken, used as u32)
+                            .await
+                            .unwrap()
+                    }
+                    7 if mode == Mode::LimitChanges => {
+                        limit = [100, 1_000, 5_000][below(3) as usize];
+                        continue;
+                    }
+                    8 if below(10) == 0 => {
+                        // Untouched for ten minutes, the bucket is gone.
+                        skipped += 600_000;
+                        let _: () = conn.del(&key).await.unwrap();
+                        continue;
+                    }
+                    _ => {
+                        let ms = below(30_000);
+                        if conn.exists(&key).await.unwrap() {
+                            skipped += ms;
+                            let _: () = conn.hincr(&key, "ts", -ms).await.unwrap();
+                        }
+                        continue;
+                    }
+                };
+                if mode == Mode::LimitChanges {
+                    assert!((-5_000..=5_000).contains(&left), "{at}: {left}");
+                    continue;
+                }
+                assert!((-limit..=limit).contains(&left), "{at}: {left}");
+                let taken: i64 = running.iter().map(|(_, taken)| taken).sum();
+                let explained = limit - taken - used_in_all;
+                assert!(left >= explained - 1, "{at}: {left} of {explained}");
+                if mode == Mode::WithinTheirEstimate {
+                    let elapsed = skipped + started.elapsed().as_millis() as i64 + 1;
+                    let refill = elapsed * limit / 60_000 + 1;
+                    assert!(left <= explained + refill, "{at}: {left}");
+                }
+            }
+            for (its_limit, taken) in running {
+                store
+                    .settle_bucket(&tenant, its_limit, its_limit, taken, 20_000)
+                    .await
+                    .unwrap();
+            }
+            let reserve = || store.reserve_with_term(&tenant, limit, limit, 9_000, None, 0.0);
+            reserve().await.unwrap();
+            let _: () = conn.hincr(&key, "ts", -120_000).await.unwrap();
+            let outcome = reserve().await.unwrap();
+            assert!(
+                matches!(outcome, ReserveOutcome::Reserved { .. }),
+                "{mode:?}, seed {seed}: {outcome:?} two minutes later"
+            );
+        }
+    }
+}

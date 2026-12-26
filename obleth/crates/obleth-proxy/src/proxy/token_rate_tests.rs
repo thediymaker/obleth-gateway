@@ -184,7 +184,6 @@ impl Run {
 /// a large `max_tokens` switched the limit off and all of these were admitted.
 #[tokio::test]
 async fn a_large_max_tokens_does_not_switch_the_limit_off() {
-    let long_input = "word ".repeat(8_000);
     let mut stream = large_chat();
     stream["stream"] = json!(true);
     let bodies = [
@@ -193,7 +192,8 @@ async fn a_large_max_tokens_does_not_switch_the_limit_off() {
         (
             "/v1/embeddings",
             "embedding",
-            json!({"model": "m", "input": long_input}),
+            // An embedding's input is not in the estimate; `max_tokens` is.
+            json!({"model": "m", "input": "hi", "max_tokens": 131_072}),
         ),
     ];
     for (uri, model_type, body) in bodies {
