@@ -339,7 +339,7 @@ impl PoolAcc {
         }
         self.in_flight = usage.requests;
         self.slots = usage.counts.slots;
-        self.queued = usage.counts.waiting + self.unlined.queued;
+        self.queued = waiting(usage.counts.waiting, self.unlined.queued, self.queued);
         let anyone_runs = usage.requests > 0;
 
         let groups: HashMap<&str, _> = usage.groups.iter().map(|g| (&*g.name, g)).collect();
@@ -350,7 +350,8 @@ impl PoolAcc {
             let standing = match known.get(id) {
                 Some(u) => {
                     (t.group, t.weight) = (u.group.clone(), u.weight);
-                    (t.in_flight, t.queued) = (u.running, u.waiting + unlined);
+                    t.queued = waiting(u.waiting, unlined, t.queued);
+                    t.in_flight = u.running;
                     u.standing
                 }
                 None => {
@@ -377,12 +378,12 @@ impl PoolAcc {
             let unlined = self.unlined.groups.get(name).copied().unwrap_or(0);
             let others = unknown.get(name).copied().unwrap_or(0);
             let weight = g.weight.unwrap_or(crate::DEFAULT_GROUP_WEIGHT);
-            (g.in_flight, g.queued) = (others, unlined);
+            let known = groups.get(&**name);
+            g.in_flight = others + known.map_or(0, |u| u.running);
+            g.queued = waiting(known.map_or(0, |u| u.waiting), unlined, g.queued);
             g.served = usage.group_clock * weight as f64;
-            if let Some(u) = groups.get(&**name) {
+            if let Some(u) = known {
                 g.weight = Some(u.weight);
-                g.in_flight += u.running;
-                g.queued += u.waiting;
                 g.served = u.standing * u.weight as f64;
             }
         }
@@ -392,7 +393,8 @@ impl PoolAcc {
             let standing = match of_keys.get(id) {
                 Some(u) => {
                     (k.tenant, k.weight) = (u.tenant, u.weight);
-                    (k.in_flight, k.queued) = (u.running, u.waiting + unlined);
+                    k.queued = waiting(u.waiting, unlined, k.queued);
+                    k.in_flight = u.running;
                     u.standing
                 }
                 None => {
@@ -410,6 +412,14 @@ impl PoolAcc {
         self.groups.retain(|_, g| g.in_flight + g.queued > 0);
         self.keys.retain(|_, k| k.in_flight + k.queued > 0);
     }
+}
+
+/// How many wait: `lined` in the order's line and `unlined` beside it. The
+/// second is as old as the view that says so, and most of them have been lined
+/// up since; counted twice, the sum goes over `seen`, all that the views had
+/// waiting.
+fn waiting(lined: usize, unlined: usize, seen: usize) -> usize {
+    (lined + unlined).min(lined.max(seen))
 }
 
 /// The order of a pool's tenant and key rows, in a replica's snapshot and a
@@ -944,6 +954,19 @@ mod tests {
         }
     }
 
+    /// What a view had beside the line stands in it soon after.
+    #[test]
+    fn nobody_is_counted_in_the_line_and_beside_it() {
+        // Seven waited, three of them not lined up: still so, or lined up by
+        // now, or most of them served since, or more have come.
+        assert_eq!(waiting(4, 3, 7), 7);
+        assert_eq!(waiting(7, 3, 7), 7);
+        assert_eq!(waiting(1, 3, 7), 4);
+        assert_eq!(waiting(9, 3, 7), 9);
+        // The view is older than the line.
+        assert_eq!(waiting(5, 0, 0), 5);
+    }
+
     /// An order knows nothing of a tenant that has had requests running since
     /// before it began, and none waiting: it is shown with what its gateway
     /// says, at the clock.
@@ -953,7 +976,7 @@ mod tests {
         let ids = [1, 2, 3, 4].map(Uuid::from_u128);
         let [known, unknown, key, other_key] = ids;
         let pool = |t, k, in_flight, queued| single("m", 8, t, k, in_flight, queued);
-        let mut here = pool(known, key, 1, 3);
+        let mut here = pool(known, key, 1, 7);
         let group = here.pools[0].groups[0].name.clone();
         here.pools[0].unlined = Some(Unlined {
             queued: 2,
