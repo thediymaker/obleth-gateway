@@ -382,6 +382,10 @@ impl World {
     fn start(seed: u64) -> World {
         let dice = Dice::new(seed);
         let plan = Plan::new(&dice).strained(seed);
+        World::of(dice, plan)
+    }
+
+    fn of(dice: Dice, plan: Plan) -> World {
         let n = plan.gateways;
         let world = World {
             began: Instant::now(),
@@ -1070,4 +1074,70 @@ async fn requests_that_gave_up_unsent_are_forgotten() {
     assert!(n <= ORDER_BATCH + 1, "{left:?}");
     waits.abort();
     drop(runs);
+}
+
+/// The backend is too slow for so many short requests: the order is left, and
+/// tried again less and less often while nothing changes. Once there are few
+/// it comes back and stays.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_stays_too_much_is_tried_less_and_less_often() {
+    let dice = Dice::new(1);
+    let plan = Plan {
+        gateways: 3,
+        caps: [24, 5],
+        ceiling: 1_000,
+        trip: 1,
+        faults: 0,
+        leave: 0,
+        capped: false,
+        sessions: false,
+        background: false,
+        mixed: false,
+        wild: false,
+        callers: 90,
+        load: Duration::from_secs(300),
+        busy: 3_000,
+        ..Plan::new(&dice)
+    };
+    let world = World::of(dice, plan);
+    let mut others = tokio::task::JoinSet::new();
+    for g in 0..3 {
+        others.spawn(world.clone().beats(g));
+    }
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    let left = || -> u64 {
+        let one = |fs: &FairShare| fs.stats().order.overloaded.load(Ordering::Relaxed);
+        world.gateways.iter().map(one).sum()
+    };
+    let all_on = || {
+        let on = |fs: &FairShare| fs.stats().order.on.load(Ordering::Relaxed);
+        world.gateways.iter().all(on)
+    };
+    let people = world.people();
+    let load = |callers: usize, secs: u64| {
+        let until = Instant::now() + Duration::from_secs(secs);
+        let mut set = tokio::task::JoinSet::new();
+        for n in 0..callers {
+            let person = people[n % people.len()].clone();
+            set.spawn(world.clone().caller(person, until));
+        }
+        set
+    };
+    let mut times = Vec::new();
+    for _ in 0..3 {
+        let before = left();
+        load(world.plan.callers, 100).join_all().await;
+        times.push(left() - before);
+    }
+    // Every time as soon as at first it would be 36 or so.
+    assert!((1..=26).contains(&times[2]), "{times:?}");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(all_on());
+    let before = left();
+    load(6, 30).join_all().await;
+    assert!(all_on());
+    assert_eq!(left(), before);
+    let problems = &world.books.lock().unwrap().problems;
+    assert!(problems.is_empty(), "{problems:?}");
+    others.abort_all();
 }
