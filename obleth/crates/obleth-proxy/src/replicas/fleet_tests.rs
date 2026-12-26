@@ -336,9 +336,11 @@ impl World {
                     if sessions {
                         ask = ask.session(format!("{tenant}/{caller}"));
                     }
-                    world
-                        .request(&gateway, tenant, ask, ms(8 + request as u64 % 8))
-                        .await;
+                    // Every caller at another point of the round: a tenant whose
+                    // callers all run long at once has more slot time than
+                    // what it is billed for says.
+                    let run = ms(8 + (caller + request) as u64 % 8);
+                    world.request(&gateway, tenant, ask, run).await;
                     gateway.inside.fetch_sub(1, SeqCst);
                 }
             });
@@ -386,7 +388,8 @@ impl World {
         self.served.fetch_add(1, Relaxed);
     }
 
-    /// How the slot time of `time` was split, in percent.
+    /// How the slot time of `time` was split, in percent. Longer on a slow
+    /// machine: what is running is not to count for much.
     async fn shares(&self, tenants: &[Uuid], time: Duration) -> Vec<f64> {
         let read = || -> Vec<f64> {
             let used = self.used.read().unwrap();
@@ -395,8 +398,10 @@ impl World {
                 .map(|t| used[t].load(Relaxed) as f64)
                 .collect()
         };
-        let before = read();
+        let (before, served) = (read(), self.served.load(Relaxed));
         tokio::time::sleep(time).await;
+        let enough = || self.served.load(Relaxed) >= served + 30 * CAP;
+        until("enough is served to tell the shares", enough).await;
         let used: Vec<f64> = read().iter().zip(before).map(|(a, b)| a - b).collect();
         let all: f64 = used.iter().sum();
         used.iter().map(|u| 100.0 * u / all).collect()
@@ -627,10 +632,17 @@ async fn slots_of_a_dead_gateway_come_back() {
         until("its heartbeat runs out", gone).await;
         let took = died.elapsed();
         assert!(took < TTL + INTERVAL * 3, "{took:?}");
+        // One that stayed taken would never run anybody again.
         world.most();
+        let mut most = 0;
+        let all_back = || {
+            most = most.max(world.most());
+            most >= CAP - 1
+        };
+        until("its slots are in use", all_back).await;
         tokio::time::sleep(ms(1000)).await;
-        let most = world.most();
-        assert!((CAP - 1..=CAP).contains(&most), "{most} slots of {CAP}");
+        let most = most.max(world.most());
+        assert!(most <= CAP, "{most} slots of {CAP}");
         world.end("one died").await;
     }
 }
