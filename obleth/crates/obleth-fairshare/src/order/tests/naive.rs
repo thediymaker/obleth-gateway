@@ -12,6 +12,8 @@ struct NGroup {
     weight: i64,
     v: f64,
     clock: f64,
+    /// What a slot stands for among its tenants, as of the last pick.
+    slot_weight: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -40,17 +42,81 @@ struct NKey {
     waiting: Vec<Place>,
 }
 
+#[derive(Clone)]
 pub(super) struct Naive {
     algorithm: FairshareAlgorithm,
     divisor: usize,
     seq: u64,
     group_clock: f64,
+    /// What a slot stands for among the groups, as of the last pick.
+    group_slot_weight: f64,
     /// The weighted algorithm's one clock for tenants.
     clock: f64,
     groups: Vec<NGroup>,
     tenants: Vec<NTenant>,
     keys: Vec<NKey>,
     blocked: Vec<Uuid>,
+}
+
+/// One of those `slots` are split among: the slots it is sure of, its part
+/// rounded up, and what a slot stands for.
+#[derive(Clone, Copy)]
+struct Part {
+    sure: usize,
+    at_most: usize,
+    slot_weight: f64,
+}
+
+/// By weight, one slot at least, or nothing for anyone with fewer slots than
+/// contenders.
+fn split(slots: usize, weights: &[i64]) -> Vec<Part> {
+    let none = Part {
+        sure: 0,
+        at_most: 0,
+        slot_weight: 0.0,
+    };
+    if slots < weights.len() {
+        return vec![none; weights.len()];
+    }
+    // Set aside whoever is due less than one of the slots left, until nobody
+    // is. Each has one.
+    let mut small = vec![false; weights.len()];
+    let (left, total) = loop {
+        let left = (slots - small.iter().filter(|s| **s).count()) as f64;
+        let of = |i: usize| if small[i] { 0 } else { weights[i] };
+        let total = (0..weights.len()).map(of).sum::<i64>() as f64;
+        let due_less = |i: usize| left * (weights[i] as f64) < total;
+        let more = (0..weights.len()).filter(|&i| !small[i] && due_less(i));
+        let more: Vec<usize> = more.collect();
+        if more.is_empty() {
+            break (left, total);
+        }
+        for i in more {
+            small[i] = true;
+        }
+    };
+    let part = |i: usize| {
+        let part = if small[i] {
+            1.0
+        } else {
+            left * weights[i] as f64 / total
+        };
+        Part {
+            sure: part.floor() as usize,
+            at_most: part.ceil() as usize,
+            slot_weight: total / left,
+        }
+    };
+    (0..weights.len()).map(part).collect()
+}
+
+/// The weight a bill is divided by. `running` counts the request billed.
+fn billed_weight(weight: i64, running: usize, slot_weight: f64) -> f64 {
+    if running == 1 {
+        slot_weight.max(weight as f64)
+    } else {
+        weight as f64
+    }
 }
 
 fn lowest(standings: impl Iterator<Item = f64>) -> Option<f64> {
@@ -64,6 +130,7 @@ impl Naive {
             divisor: 1,
             seq: 0,
             group_clock: 0.0,
+            group_slot_weight: 0.0,
             clock: 0.0,
             groups: Vec::new(),
             tenants: Vec::new(),
@@ -195,6 +262,7 @@ impl Naive {
                 weight: m.group_weight,
                 v,
                 clock: 0.0,
+                slot_weight: 0.0,
             });
         }
         if let Some(t) = self.tenants.iter_mut().find(|t| t.id == m.tenant) {
@@ -321,13 +389,13 @@ impl Naive {
         let tenant = self.owner(key);
         self.k(key).waiting.retain(|p| *p != place);
         self.occupy(tenant, key, claim);
-        self.charge(tenant, key, cost)
+        self.charge(tenant, key, cost, true)
     }
 
     pub(super) fn serve_now(&mut self, tenant: Uuid, key: Uuid, cost: f64) -> Charged {
         self.raise_absent(tenant, key, true);
         self.occupy(tenant, key, false);
-        self.charge(tenant, key, cost)
+        self.charge(tenant, key, cost, false)
     }
 
     pub(super) fn serve_held(
@@ -340,7 +408,7 @@ impl Naive {
         if let Some(place) = place {
             self.k(key).waiting.retain(|p| *p != place);
         }
-        self.charge(tenant, key, cost)
+        self.charge(tenant, key, cost, false)
     }
 
     fn occupy(&mut self, tenant: Uuid, key: Uuid, claim: bool) {
@@ -361,16 +429,40 @@ impl Naive {
         k.out -= usize::from(claim);
     }
 
-    fn charge(&mut self, tenant: Uuid, key: Uuid, cost: f64) -> Charged {
+    fn charge(&mut self, tenant: Uuid, key: Uuid, cost: f64, picked: bool) -> Charged {
         let (name, owner) = (self.group_of(tenant), self.owner(key));
         let (g, t, k) = (
             self.g(&name).clone(),
             self.t(tenant).clone(),
             self.k(key).clone(),
         );
-        self.g(&name).v += cost / g.weight as f64;
-        self.t(tenant).v += cost / t.weight as f64;
-        self.k(key).v += cost / k.weight as f64;
+        let weights = [
+            billed_weight(g.weight, self.group_running(&name), self.group_slot_weight),
+            billed_weight(t.weight, t.running, g.slot_weight),
+            k.weight as f64,
+        ];
+        self.g(&name).v += cost / weights[0];
+        self.t(tenant).v += cost / weights[1];
+        self.k(key).v += cost / weights[2];
+
+        // Nobody who waits stays further behind where this one began than
+        // eight of its requests.
+        if picked && self.algorithm == FairshareAlgorithm::Hierarchical {
+            let names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
+            for other in names {
+                if self.group_waiting(&other) > 0 {
+                    let least = g.v - 8.0 * cost / weights[0];
+                    self.g(&other).v = self.g(&other).v.max(least);
+                }
+            }
+            let ids: Vec<Uuid> = self.members(&name).map(|t| t.id).collect();
+            for other in ids {
+                if self.waiting(other) > 0 {
+                    let least = t.v - 8.0 * cost / weights[1];
+                    self.t(other).v = self.t(other).v.max(least);
+                }
+            }
+        }
 
         // Each clock moves to the lowest waiting one, or to where this one
         // began, and takes the held along.
@@ -425,7 +517,7 @@ impl Naive {
             group: (name.as_str().into(), g.seq),
             tenant: (tenant, t.seq),
             key: (key, k.seq),
-            weights: [g.weight as f64, t.weight as f64, k.weight as f64],
+            weights,
             cost,
         }
     }
@@ -591,48 +683,69 @@ impl Naive {
             && self.keys_of(t.id).any(|k| self.key_can(k))
     }
 
-    pub(super) fn pick(&self, effective: usize) -> Option<(Uuid, Uuid)> {
+    pub(super) fn pick(&mut self, effective: usize) -> Option<(Uuid, Uuid)> {
         let effective = effective.max(1);
         let mut line: Vec<&NTenant> = self.tenants.iter().collect();
         line.sort_by_key(|t| (Standing(t.v), t.seq));
         let first = |of: &dyn Fn(&NTenant) -> bool| {
             line.iter().copied().find(|t| self.tenant_can(t) && of(t))
         };
+        let mut slot_weights = None;
         let tenant = match self.algorithm {
             FairshareAlgorithm::Weighted => first(&|_| true)?,
             FairshareAlgorithm::Hierarchical => {
-                let active = |t: &NTenant| t.running > 0 || self.waiting(t.id) > 0;
+                let active = |t: &&NTenant| t.running > 0 || self.waiting(t.id) > 0;
                 let mut groups: Vec<&NGroup> = self
                     .groups
                     .iter()
-                    .filter(|g| self.members(&g.name).any(active))
+                    .filter(|g| self.members(&g.name).any(|t| active(&t)))
                     .collect();
                 groups.sort_by_key(|g| (Standing(g.v), g.seq));
-                let weights: Vec<(String, i64)> =
-                    groups.iter().map(|g| (g.name.clone(), g.weight)).collect();
-                let caps = slot_caps(effective, &weights);
-                let within = groups
+                let weights: Vec<i64> = groups.iter().map(|g| g.weight).collect();
+                let parts = split(effective, &weights);
+                // First whoever is below the slots it is sure of, then
+                // whoever is below its part rounded up, then anyone.
+                let can = |g: &NGroup| first(&|t| t.group == g.name).is_some();
+                let running = |i: usize| self.group_running(&groups[i].name);
+                let find = |of: &dyn Fn(usize) -> bool| {
+                    (0..groups.len()).find(|&i| can(groups[i]) && of(i))
+                };
+                let i = find(&|i| running(i) < parts[i].sure)
+                    .or_else(|| find(&|i| running(i) < parts[i].at_most))
+                    .or_else(|| find(&|_| true))?;
+                // The same among its tenants, for the slots the group is sure
+                // of.
+                let (name, sure) = (&groups[i].name, parts[i].sure);
+                let members: Vec<&NTenant> = line
                     .iter()
-                    .filter(|g| self.group_running(&g.name) < caps[&g.name])
-                    .find_map(|g| {
-                        let weights: Vec<(Uuid, i64)> = line
-                            .iter()
-                            .filter(|t| t.group == g.name && active(t))
-                            .map(|t| (t.id, t.weight))
-                            .collect();
-                        let caps = slot_caps(caps[&g.name], &weights);
-                        first(&|t| t.group == g.name && t.running < caps[&t.id])
-                    });
-                // Nobody is within its part: lend the slot.
-                let lend = || groups.iter().find_map(|g| first(&|t| t.group == g.name));
-                within.or_else(lend)?
+                    .copied()
+                    .filter(|t| t.group == *name)
+                    .filter(active)
+                    .collect();
+                let weights: Vec<i64> = members.iter().map(|t| t.weight).collect();
+                let split = split(sure, &weights);
+                let find = |of: &dyn Fn(usize) -> bool| {
+                    (0..members.len()).find(|&j| self.tenant_can(members[j]) && of(j))
+                };
+                let j = find(&|j| members[j].running < split[j].sure)
+                    .or_else(|| {
+                        find(&|j| running(i) < sure && members[j].running < split[j].at_most)
+                    })
+                    .or_else(|| find(&|_| true))?;
+                slot_weights = Some((name.clone(), parts[i].slot_weight, split[j].slot_weight));
+                members[j]
             }
         };
         let key = self
             .keys_of(tenant.id)
             .filter(|k| self.key_can(k))
             .min_by_key(|k| (Standing(k.v), k.waiting.iter().min().copied(), k.id))?;
-        Some((tenant.id, key.id))
+        let next = (tenant.id, key.id);
+        if let Some((group, among_groups, among_tenants)) = slot_weights {
+            self.group_slot_weight = among_groups;
+            self.g(&group).slot_weight = among_tenants;
+        }
+        Some(next)
     }
 
     /// Everything there is to know, in one order.

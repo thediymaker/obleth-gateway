@@ -121,17 +121,15 @@ pub fn pool_shares(
     shares
 }
 
-/// The slots each group may fill of `max` while the others wait: its part by
-/// weight, or all of them when there are fewer slots than groups.
+/// Each group's part of `max` slots in whole numbers, for a page: rounded by
+/// largest remainder, or all of them when there are fewer slots than groups.
+/// The scheduler splits by [`Parts`], which lets a remainder go around.
 pub fn group_slot_caps(max: usize, groups: &[(String, i64)]) -> HashMap<String, usize> {
     slot_caps(max, groups)
 }
 
-/// What each of `items`, furthest behind first, may hold of `max` slots while
-/// the others wait. With a slot for everyone that is [`weighted_caps`], a
-/// remainder going to the one furthest behind. With fewer, there is no cap:
-/// some would get none, always the same ones as long as everyone waits, so
-/// standing alone decides.
+/// [`group_slot_caps`] for any items, furthest behind first: of two with
+/// equal remainders the first has the slot.
 pub(crate) fn slot_caps<K>(max: usize, items: &[(K, i64)]) -> HashMap<K, usize>
 where
     K: Clone + Eq + Hash,
@@ -140,6 +138,91 @@ where
         return items.iter().map(|(k, _)| (k.clone(), max)).collect();
     }
     weighted_caps(max, items)
+}
+
+/// How a number of slots is split by weight among contenders while all of
+/// them wait. Whoever is due less than one slot has one; the others share the
+/// rest. With fewer slots than contenders nobody has a part.
+///
+/// Whole numbers in doubles, and one multiplication and division at a time,
+/// so that a script of the shared backend comes to the same answers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Parts {
+    /// The slots left for those due one or more, and their weights together.
+    left: f64,
+    total: f64,
+}
+
+impl Parts {
+    pub(crate) fn of(slots: usize, weights: &[i64]) -> Parts {
+        if weights.is_empty() || slots < weights.len() {
+            return Parts {
+                left: 0.0,
+                total: 0.0,
+            };
+        }
+        let mut parts = Parts {
+            left: slots as f64,
+            total: weights.iter().map(|w| *w as f64).sum(),
+        };
+        // Each slot given out for sure leaves less for the others, which may
+        // take the next one below a slot. At least one stays above, so there
+        // are fewer rounds than contenders.
+        loop {
+            let mut next = Parts {
+                left: slots as f64,
+                total: 0.0,
+            };
+            for weight in weights {
+                if parts.below_one(*weight) {
+                    next.left -= 1.0;
+                } else {
+                    next.total += *weight as f64;
+                }
+            }
+            if next.left >= parts.left {
+                return parts;
+            }
+            parts = next;
+        }
+    }
+
+    fn below_one(&self, weight: i64) -> bool {
+        self.left * (weight as f64) < self.total
+    }
+
+    /// The slots one of `weight` is sure of: the whole ones of its part, and
+    /// one at least.
+    pub(crate) fn sure(&self, weight: i64) -> usize {
+        if self.below_one(weight) {
+            1
+        } else if self.left == 0.0 {
+            0
+        } else {
+            (self.left * weight as f64 / self.total).floor() as usize
+        }
+    }
+
+    /// Its part rounded up: what it may have before anyone goes beyond theirs.
+    pub(crate) fn at_most(&self, weight: i64) -> usize {
+        if self.below_one(weight) {
+            1
+        } else if self.left == 0.0 {
+            0
+        } else {
+            (self.left * weight as f64 / self.total).ceil() as usize
+        }
+    }
+
+    /// The weight one slot stands for. Whoever weighs less has its slot only
+    /// because everyone is sure of one. 0 without parts.
+    pub(crate) fn weight_of_a_slot(&self) -> f64 {
+        if self.left == 0.0 {
+            0.0
+        } else {
+            self.total / self.left
+        }
+    }
 }
 
 /// Split `max` integer slots across weighted items using largest-remainder
@@ -435,7 +518,7 @@ mod tests {
         }
     }
 
-    /// So the scheduler splits by [`slot_caps`]: below that, nobody has a cap.
+    /// So a page is given [`slot_caps`]: below that, nobody has a cap.
     #[test]
     fn slot_caps_hold_nobody_back_with_fewer_slots_than_contenders() {
         for (max, n) in [(1usize, 2usize), (2, 3), (2, 5)] {
@@ -449,6 +532,54 @@ mod tests {
         assert_eq!(slot_caps(2, &items), weighted_caps(2, &items));
         assert_eq!(slot_caps(3, &items)["behind"], 2);
         assert_eq!(slot_caps(3, &items)["ahead"], 1);
+    }
+
+    /// Whole slots for sure, the next one if it is their turn. Whoever is due
+    /// less than one has one, and the others split the rest, which can take
+    /// the next one below a slot.
+    #[test]
+    fn parts_split_by_weight_with_one_slot_for_everyone() {
+        let split = |slots: usize, weights: &[i64]| {
+            let parts = Parts::of(slots, weights);
+            let of = |w: &i64| (parts.sure(*w), parts.at_most(*w));
+            weights.iter().map(of).collect::<Vec<_>>()
+        };
+        assert_eq!(split(3, &[5, 4]), [(1, 2), (1, 2)]);
+        assert_eq!(split(8, &[3, 1]), [(6, 6), (2, 2)]);
+        assert_eq!(split(8, &[500, 50]), [(7, 7), (1, 1)]);
+        assert_eq!(split(8, &[500, 50, 100]), [(5, 6), (1, 1), (1, 2)]);
+        assert_eq!(split(4, &[100, 90, 1]), [(1, 2), (1, 2), (1, 1)]);
+        // 24 is due 1.1 of 7 at first, and less than one of the 5 that are
+        // left once the two small ones have theirs.
+        assert_eq!(split(7, &[1, 1, 24, 130]), [(1, 1), (1, 1), (1, 1), (4, 4)]);
+        assert_eq!(split(2, &[1, 1, 1]), [(0, 0), (0, 0), (0, 0)]);
+        assert_eq!(split(5, &[]), []);
+    }
+
+    /// Everyone's sure slots fit, and with the odd ones none is left over.
+    #[test]
+    fn parts_never_promise_more_than_there_is() {
+        let mut seed = 7u64;
+        let mut roll = |sides: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % sides
+        };
+        for _ in 0..2_000 {
+            let top = [3, 100, 5_000][roll(3) as usize];
+            let weights: Vec<i64> = (0..1 + roll(9)).map(|_| 1 + roll(top) as i64).collect();
+            let slots = weights.len() + roll(30) as usize;
+            let parts = Parts::of(slots, &weights);
+            let sum = |of: fn(&Parts, i64) -> usize| {
+                weights.iter().map(|w| of(&parts, *w)).sum::<usize>()
+            };
+            assert!(sum(Parts::sure) <= slots, "{weights:?} on {slots}");
+            assert!(sum(Parts::at_most) >= slots, "{weights:?} on {slots}");
+            for w in &weights {
+                assert!(parts.sure(*w) >= 1, "{weights:?} on {slots}");
+                let slot = parts.weight_of_a_slot();
+                assert_eq!((*w as f64) < slot, parts.below_one(*w));
+            }
+        }
     }
 
     /// Paying for the min-one raises must not take a slot back from an item

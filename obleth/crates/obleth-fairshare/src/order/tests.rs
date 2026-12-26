@@ -159,8 +159,31 @@ struct Running {
     claim: Option<Place>,
 }
 
-/// One random history, the same calls on both versions. Gives the picks made.
-fn compare(seed: u64) -> usize {
+/// How often a random history came upon the rules that are rare.
+#[derive(Debug, Default)]
+struct Seen {
+    picks: usize,
+    /// Bills at what a slot stands for instead of the own weight.
+    slot_weights: usize,
+    /// Grants to one whose turn it was not by standing.
+    out_of_turn: usize,
+    /// Of those, the ones that took credit from somebody.
+    credit_cut: usize,
+}
+
+/// Everyone who waits, by the scope they compete in.
+fn waiting_standings(order: &PoolOrder, group: &GroupId) -> (Vec<f64>, Vec<f64>) {
+    let groups = order.groups.values().filter(|g| g.waiting > 0);
+    let tenants = order.tenants.values();
+    let tenants = tenants.filter(|t| t.waiting > 0 && t.group == *group);
+    (
+        groups.map(|g| g.v).collect(),
+        tenants.map(|t| t.v).collect(),
+    )
+}
+
+/// One random history, the same calls on both versions.
+fn compare(seed: u64, seen: &mut Seen) {
     let mut dice = Dice(seed * 7_919 + 1);
     let algorithm = match seed % 2 {
         0 => FairshareAlgorithm::Weighted,
@@ -168,15 +191,19 @@ fn compare(seed: u64) -> usize {
     };
     let mut order = PoolOrder::new(7, algorithm, 1);
     let mut naive = naive::Naive::new(algorithm);
-    let slots = [1, 2, 3, 8][dice.roll(4) as usize];
+    let slots = [1, 2, 3, 5, 8, 12][dice.roll(6) as usize];
     let (groups, tenants) = (1 + dice.roll(5), 1 + dice.roll(8));
     let mut waiting: Vec<(Uuid, Place)> = Vec::new();
     let mut running: Vec<Running> = Vec::new();
-    let mut picks = 0;
     let mut home: Vec<u64> = (0..tenants).map(|t| t % groups).collect();
     let mut cap: Vec<usize> = (0..tenants).map(|t| usize::from(t % 3 == 1)).collect();
     let mut weight: Vec<i64> = (0..tenants)
         .map(|t| [100, 100, 37][t as usize % 3])
+        .collect();
+    let group_weight: Vec<i64> = (0..groups)
+        .map(|g| {
+            [100 + 50 * g as i64, [10, 100, 1000][dice.roll(3) as usize]][seed as usize / 2 % 2]
+        })
         .collect();
     for step in 0..400u64 {
         let says = |what: &str| format!("seed {seed}, step {step}: {what}");
@@ -188,6 +215,7 @@ fn compare(seed: u64) -> usize {
                     0 => home[t as usize] = dice.roll(groups),
                     1 => cap[t as usize] = dice.roll(3) as usize,
                     2 => weight[t as usize] = 1 + dice.roll(300) as i64,
+                    3 => weight[t as usize] = 1_000,
                     _ => {}
                 }
                 // Now and then a key comes with another tenant's request.
@@ -199,7 +227,7 @@ fn compare(seed: u64) -> usize {
                 let k = dice.roll(3);
                 let member = Member {
                     group: &format!("g{}", home[t as usize]),
-                    group_weight: 100 + 50 * home[t as usize] as i64,
+                    group_weight: group_weight[home[t as usize] as usize],
                     tenant: id(1 + t),
                     tenant_weight: weight[t as usize],
                     tenant_cap: cap[t as usize],
@@ -230,12 +258,21 @@ fn compare(seed: u64) -> usize {
                 }
             }
             9..=13 if running.len() < slots => {
+                // Another pool may ask first, with another size.
+                let other = 1 + dice.roll(8) as usize;
+                assert_eq!(order.peek(other), naive.clone().pick(other));
+                // A shared ceiling can leave less than the pool has.
+                let slots = slots - dice.roll(3).min(slots as u64 - 1) as usize;
                 let picked = order.pick(slots);
                 assert_eq!(picked, naive.pick(slots), "{}", says("pick"));
                 let Some((tenant, key)) = picked else {
                     continue;
                 };
-                picks += 1;
+                seen.picks += 1;
+                let t = &order.tenants[&tenant];
+                let began = [order.groups[&t.group].v, t.v];
+                let own = [order.groups[&t.group].weight, t.weight];
+                let (groups, tenants) = waiting_standings(&order, &t.group);
                 let place = *order.keys[&key].waiting.first().unwrap();
                 waiting.retain(|w| *w != (key, place));
                 let claim = dice.roll(2) == 0;
@@ -246,6 +283,20 @@ fn compare(seed: u64) -> usize {
                     "{}",
                     says("bill")
                 );
+                if algorithm == FairshareAlgorithm::Hierarchical {
+                    // Whoever waits may be ahead in credit by so much only.
+                    let after = waiting_standings(&order, &bill.group.0);
+                    for (i, (before, after)) in
+                        [(groups, after.0), (tenants, after.1)].iter().enumerate()
+                    {
+                        let least = began[i] - CREDIT * cost / bill.weights[i];
+                        let says = says("credit");
+                        assert!(after.iter().all(|v| *v >= least), "{says}: {after:?}");
+                        seen.slot_weights += usize::from(bill.weights[i] > own[i] as f64);
+                        seen.out_of_turn += usize::from(before.iter().any(|v| *v < began[i]));
+                        seen.credit_cut += usize::from(before.iter().any(|v| *v < least));
+                    }
+                }
                 let claim = claim.then_some(place);
                 running.push(Running {
                     tenant,
@@ -328,13 +379,35 @@ fn compare(seed: u64) -> usize {
         let (only, missing) = (differs(&indexed, &plain), differs(&plain, &indexed));
         assert_eq!(only, missing, "{}", says("indexed and plain"));
     }
-    picks
 }
 
 #[test]
 fn a_version_without_indexes_agrees_after_every_call() {
-    let picks: usize = (0..60).map(compare).sum();
-    assert!(picks > 1_000, "the histories were too quiet: {picks} picks");
+    let seeds = std::env::var("ORDER_SEEDS").map_or(120, |n| n.parse().unwrap());
+    let seen = std::thread::scope(|threads| {
+        let histories: Vec<_> = (0..4)
+            .map(|first| {
+                threads.spawn(move || {
+                    let mut seen = Seen::default();
+                    (first..seeds)
+                        .step_by(4)
+                        .for_each(|s| compare(s, &mut seen));
+                    seen
+                })
+            })
+            .collect();
+        let seen = histories.into_iter().map(|h| h.join().unwrap());
+        seen.reduce(|a, b| Seen {
+            picks: a.picks + b.picks,
+            slot_weights: a.slot_weights + b.slot_weights,
+            out_of_turn: a.out_of_turn + b.out_of_turn,
+            credit_cut: a.credit_cut + b.credit_cut,
+        })
+        .unwrap()
+    });
+    println!("{seen:?}");
+    assert!(seen.picks > 1_000, "the histories were too quiet: {seen:?}");
+    assert!(seen.slot_weights > 50 && seen.out_of_turn > 100 && seen.credit_cut > 20);
 }
 
 // ---- rule by rule -----------------------------------------------------------
@@ -582,6 +655,343 @@ fn a_part_nobody_uses_is_lent() {
     let served: Vec<Uuid> = (0..4).map(|_| line.serve_one(4, false).0).collect();
     assert_eq!(times(&served, 11), 3);
     assert_eq!(times(&served, 21), 1);
+}
+
+// ---- parts ------------------------------------------------------------------
+
+/// Contenders that always have requests waiting, each its own group or all of
+/// them tenants of one, on a pool whose requests end in the order they began
+/// and cost 100 each.
+struct Crowd {
+    order: PoolOrder,
+    weights: Vec<i64>,
+    as_groups: bool,
+    running: std::collections::VecDeque<(usize, Charged)>,
+    next: u64,
+}
+
+impl Crowd {
+    fn new(weights: &[i64], as_groups: bool) -> Self {
+        let mut crowd = Crowd {
+            order: PoolOrder::new(7, FairshareAlgorithm::Hierarchical, 1),
+            weights: Vec::new(),
+            as_groups,
+            running: Default::default(),
+            next: 0,
+        };
+        crowd.join(weights);
+        crowd
+    }
+
+    fn join(&mut self, weights: &[i64]) {
+        for weight in weights {
+            self.weights.push(*weight);
+            for _ in 0..3 {
+                self.queue(self.weights.len() - 1);
+            }
+        }
+    }
+
+    fn queue(&mut self, who: usize) {
+        let weight = self.weights[who];
+        let (group, group_weight, tenant_weight) = if self.as_groups {
+            (format!("g{who}"), weight, 1)
+        } else {
+            ("one".into(), 1, weight)
+        };
+        self.order.meta(&Member {
+            group: &group,
+            group_weight,
+            tenant: id(who as u64),
+            tenant_weight,
+            tenant_cap: 0,
+            key: id(100 + who as u64),
+            key_weight: 1,
+            key_cap: 0,
+            end_user: None,
+        });
+        self.next += 1;
+        let place = Place {
+            arrival: self.next,
+            id: self.next,
+        };
+        self.order.enqueue(id(100 + who as u64), place);
+    }
+
+    /// Fill the pool of `slots`; whom each went to.
+    fn fill(&mut self, slots: usize) -> Vec<usize> {
+        let mut served = Vec::new();
+        while self.running.len() < slots {
+            let (tenant, key) = self.order.pick(slots).expect("all wait");
+            let place = *self.order.keys[&key].waiting.first().unwrap();
+            let bill = self.order.serve(key, place, 100.0, false);
+            let who = tenant.as_u128() as usize;
+            self.running.push_back((who, bill));
+            self.queue(who);
+            served.push(who);
+        }
+        served
+    }
+
+    fn end_one(&mut self) {
+        let (who, _) = self.running.pop_front().expect("one runs");
+        self.order.release(id(who as u64), id(100 + who as u64));
+    }
+
+    /// The next `n` grants on `slots`, one for each request that ends.
+    fn grants(&mut self, slots: usize, n: usize) -> Vec<usize> {
+        let mut served = self.fill(slots);
+        while served.len() < n {
+            self.end_one();
+            served.extend(self.fill(slots));
+        }
+        served
+    }
+
+    /// How many grants others had, at most, between two of `who` in `served`.
+    fn longest_without(served: &[usize], who: usize) -> usize {
+        let gaps = served.split(|w| *w == who).map(<[usize]>::len);
+        gaps.max().unwrap()
+    }
+}
+
+/// Shares in thousandths.
+fn shares(served: &[usize], of: usize) -> Vec<usize> {
+    let count = |who| served.iter().filter(|w| **w == who).count();
+    (0..of)
+        .map(|w| (count(w) * 1_000 + served.len() / 2) / served.len())
+        .collect()
+}
+
+/// A part need not be a whole number of slots: what is left over goes
+/// around, by weight. Rounded once and for all it was 667 to 333 for 5:4 on
+/// three slots, 500 to 500 for 3:2 on four, and 500, 250, 250 for the third.
+#[test]
+fn shares_follow_the_weights_when_parts_are_not_whole_slots() {
+    for as_groups in [true, false] {
+        for (weights, slots, fair) in [
+            (vec![5, 4], 3, vec![556, 444]),
+            (vec![3, 2], 4, vec![600, 400]),
+            // One has a slot for sure, and the others split three.
+            (vec![100, 90, 1], 4, vec![395, 355, 250]),
+            (vec![500, 50, 100], 8, vec![729, 125, 146]),
+            (vec![500, 50, 100], 32, vec![769, 77, 154]),
+            (vec![1, 1, 1], 5, vec![333, 333, 333]),
+        ] {
+            let served = Crowd::new(&weights, as_groups).grants(slots, 6_000);
+            let had = shares(&served, weights.len());
+            for (had, fair) in had.iter().zip(&fair) {
+                let says = format!("{weights:?} on {slots}, groups {as_groups}: {had} of {fair}");
+                assert!(had.abs_diff(*fair) <= 2, "{says}");
+            }
+        }
+    }
+}
+
+/// However little one weighs, one slot is its own for as long as there is
+/// one for everyone.
+#[test]
+fn everyone_keeps_a_slot_whatever_it_weighs() {
+    for as_groups in [true, false] {
+        for (weights, slots) in [(vec![1_000, 1], 8), (vec![1_000, 300, 1, 1], 5)] {
+            let mut crowd = Crowd::new(&weights, as_groups);
+            crowd.fill(slots);
+            for _ in 0..2_000 {
+                let small = crowd
+                    .running
+                    .iter()
+                    .filter(|(who, _)| *who == weights.len() - 1);
+                assert_eq!(small.count(), 1, "{weights:?} on {slots}");
+                crowd.end_one();
+                crowd.fill(slots);
+            }
+        }
+    }
+}
+
+/// The bound that matters: when there are suddenly fewer slots than
+/// contenders, the lead somebody had from its part does not shut it out.
+/// It waits for about one of its own requests' worth, however long the parts
+/// applied before. With parts in whole slots, 5:4 on three slots was not
+/// served for 30% of the time before, 900 grants after 3,000.
+#[test]
+fn nobody_is_shut_out_for_what_parts_gave_it_before() {
+    let cases: [(&[i64], usize, usize, &[i64]); 7] = [
+        (&[5, 4], 3, 1, &[]),
+        (&[500, 50], 8, 1, &[]),
+        (&[1_000, 1], 8, 1, &[]),
+        (&[100, 100, 100, 37], 5, 2, &[]),
+        (&[500, 400], 3, 3, &[100, 100]),
+        (&[100, 100, 100, 37], 4, 4, &[100, 100]),
+        (&[1_000, 10], 8, 8, &[100; 7]),
+    ];
+    for as_groups in [true, false] {
+        for (weights, slots, then, late) in cases {
+            for before in [50, 3_000] {
+                let mut crowd = Crowd::new(weights, as_groups);
+                crowd.grants(slots, before);
+                while !crowd.running.is_empty() {
+                    crowd.end_one();
+                }
+                crowd.join(late);
+                let total: i64 = crowd.weights.iter().sum();
+                let served = crowd.grants(then, 1_500);
+                for (who, weight) in crowd.weights.iter().enumerate() {
+                    // What the others are due for one of its requests, and
+                    // a request of each on top.
+                    let own_turn = ((total - weight) / weight) as usize;
+                    let most = own_turn + crowd.weights.len() + slots;
+                    let gap = Crowd::longest_without(&served, who);
+                    assert!(
+                        gap <= most.min(1_500),
+                        "{who} of {weights:?} on {slots}, then {then} and {late:?}, \
+                         groups {as_groups}: {gap} grants without it after {before}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The same when the pool's room changes all the time, as under a ceiling
+/// shared with other models. Parts of the larger pool then give one a turn
+/// after each time the smaller one held it back, always the same one, and
+/// only [`CREDIT`] keeps that from adding up: its lead is worth nine requests
+/// at most, the one it was given included, whatever happened before.
+/// Without it the first case waits for 250 grants after 1,000 rounds and
+/// for 1,000 after 4,000.
+#[test]
+fn a_pool_that_keeps_changing_shuts_nobody_out_either() {
+    /// The room and the requests that end, round by round.
+    type Rounds = &'static [(usize, usize)];
+    let cases: [(&[i64], Rounds); 5] = [
+        (&[100, 200], &[(5, 2), (2, 2)]),
+        (&[200, 50], &[(5, 1), (4, 2), (1, 1), (3, 1)]),
+        (&[10, 50, 100], &[(6, 1), (1, 2), (3, 2)]),
+        (&[100, 200, 200, 1_000], &[(1, 1), (4, 2), (6, 2), (2, 1)]),
+        (
+            &[50, 100, 200, 200, 200],
+            &[(8, 1), (4, 1), (6, 2), (7, 1), (8, 1)],
+        ),
+    ];
+    for as_groups in [true, false] {
+        for (weights, rounds) in cases {
+            for before in [300, 3_000] {
+                let mut crowd = Crowd::new(weights, as_groups);
+                for (room, ends) in rounds.iter().cycle().take(before) {
+                    crowd.fill(*room);
+                    (0..*ends).for_each(|_| crowd.end_one());
+                }
+                while !crowd.running.is_empty() {
+                    crowd.end_one();
+                }
+                let served = crowd.grants(1, 1_500);
+                let total: i64 = weights.iter().sum();
+                for (who, weight) in weights.iter().enumerate() {
+                    let own_turn = (total - weight) as usize / *weight as usize;
+                    let most = (CREDIT as usize + 1) * own_turn + 2 * weights.len();
+                    let gap = Crowd::longest_without(&served, who);
+                    let says = format!("{who} of {weights:?}, groups {as_groups}");
+                    assert!(gap <= most, "{says}: {gap} grants after {before} rounds");
+                }
+            }
+        }
+    }
+}
+
+/// One whose requests run on and on, and have not been billed for it yet,
+/// stands low all the time. It has its part rounded up and no more.
+#[test]
+fn requests_that_never_end_take_no_more_than_a_part_rounded_up() {
+    for as_groups in [true, false] {
+        let mut crowd = Crowd::new(&[1; 10], as_groups);
+        crowd.fill(19);
+        for _ in 0..500 {
+            // Everyone's requests end but those of the first.
+            let at = crowd.running.iter().position(|(who, _)| *who != 0).unwrap();
+            let (who, bill) = crowd.running.remove(at).unwrap();
+            crowd.order.settle(&bill, 100.0);
+            crowd.order.release(id(who as u64), id(100 + who as u64));
+            crowd.fill(19);
+            let first = crowd.running.iter().filter(|(who, _)| *who == 0).count();
+            assert!(first <= 2, "{first} slots, groups {as_groups}");
+        }
+    }
+}
+
+/// The tenants of a group split the slots it is sure of. One it has now and
+/// then beyond those does not take the small one's slot, nor give anyone a
+/// lead: group a is due 6.67 of ten here.
+#[test]
+fn an_odd_slot_of_a_group_goes_around_among_its_tenants() {
+    let mut line = Line::by_group();
+    let who = [
+        ("a", 1, 11, 300),
+        ("a", 2, 21, 50),
+        ("a", 3, 31, 1_000),
+        ("b", 4, 41, 100),
+    ];
+    let queue = |line: &mut Line, (group, tenant, key, weight): (&'static str, u64, u64, i64)| {
+        line.order.meta(&Member {
+            group,
+            group_weight: if group == "a" { 200 } else { 100 },
+            tenant: id(tenant),
+            tenant_weight: weight,
+            tenant_cap: 0,
+            key: id(key),
+            key_weight: 1,
+            key_cap: 0,
+            end_user: None,
+        });
+        line.next += 1;
+        let (arrival, id_) = (line.next, line.next);
+        line.order.enqueue(id(key), Place { arrival, id: id_ });
+    };
+    for one in who {
+        (0..3).for_each(|_| queue(&mut line, one));
+    }
+    let mut served = Vec::new();
+    for turn in 0..12_000 {
+        if turn >= 10 {
+            let key: Uuid = served[turn - 10];
+            line.order.release(Uuid::from_u128(key.as_u128() / 10), key);
+        }
+        let (key, _) = line.serve_one(10, false);
+        let one = who.iter().find(|w| id(w.2) == key).unwrap();
+        queue(&mut line, *one);
+        served.push(key);
+    }
+    let share = |key: u64| times(&served, key) as f64 / 12_000.0;
+    // The small one has a slot, and the other two 300 to 1,000 of the rest.
+    let rest = 0.6667 - 0.1;
+    for (key, fair) in [(21, 0.1), (11, rest * 0.2308), (31, rest * 0.7692)] {
+        let had = share(key);
+        assert!((had - fair).abs() < 0.012, "{key}: {had:.4} of {fair:.4}");
+    }
+}
+
+/// A slot somebody has only because everyone is sure of one costs it what a
+/// slot costs the others, and its own weight counts from the second one on.
+#[test]
+fn a_slot_for_sure_is_billed_at_what_a_slot_stands_for() {
+    let mut crowd = Crowd::new(&[700, 1], true);
+    crowd.fill(8);
+    let bill = |crowd: &Crowd, of: usize| {
+        let mut bills = crowd.running.iter().filter(|(who, _)| *who == of);
+        bills.next().unwrap().1.weights[0]
+    };
+    assert_eq!((bill(&crowd, 0), bill(&crowd, 1)), (700.0, 100.0));
+    // With one slot for the two of them nobody is sure of any.
+    while !crowd.running.is_empty() {
+        crowd.end_one();
+    }
+    while crowd.running.iter().all(|(who, _)| *who != 1) {
+        if !crowd.running.is_empty() {
+            crowd.end_one();
+        }
+        crowd.fill(1);
+    }
+    assert_eq!(bill(&crowd, 1), 1.0);
 }
 
 /// The clock can sit ahead of everyone who waits, once a bill is settled
@@ -833,7 +1243,7 @@ fn a_key_moving_inside_a_group_does_not_raise_the_group() {
     let bill = line.end(1, 11);
     line.order.settle(&bill, -5_000.0);
     for _ in 0..9 {
-        line.order.charge(id(3), id(31), 100.0);
+        line.order.charge(id(3), id(31), 100.0, false);
     }
     let behind = line.order.groups["a"].v;
     assert!(behind < line.order.group_clock);

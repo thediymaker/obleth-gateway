@@ -35,6 +35,26 @@
 //! backend does not count for that, since a refusal can undo the claim's
 //! bill but not a raise.
 //!
+//! # Parts
+//! Under the hierarchical algorithm standing alone would let requests that
+//! run long fill the pool before they are billed for it. So the pool's slots
+//! are split among the groups that wait or run, by weight ([`Parts`]), and a
+//! group's among its tenants. Whoever runs less than the whole slots of its
+//! part goes first, then whoever runs less than its part rounded up, then
+//! anyone: a slot nobody within a part wants is lent. The lowest standing
+//! decides within each step, so what is left over when a part is not a whole
+//! number goes around, and shares follow the weights over time.
+//!
+//! Everyone is sure of one slot, even one whose weight is worth less. Such a
+//! slot is billed at the weight a slot stands for, as the others' are, or its
+//! holder would run up a debt for as long as it has the slot, called in when
+//! there are fewer slots than contenders and standing alone decides.
+//!
+//! Parts still let one be served before another that stands lower, and as
+//! the pool grows and shrinks those turns can add up. So nobody keeps more
+//! credit over one served by its part than [`CREDIT`] of its requests: that
+//! is also how long, at most, the one served can be kept waiting for it.
+//!
 //! # Forgetting
 //! A key or tenant with nothing waiting or running is forgotten once it is
 //! at or below the level, where it would start again anyway. One above it
@@ -49,7 +69,7 @@ use std::sync::Arc;
 use obleth_config::FairshareAlgorithm;
 use uuid::Uuid;
 
-use crate::algorithm::slot_caps;
+use crate::algorithm::{slot_caps, Parts};
 use crate::{replica_share, EndUser};
 
 /// Most idle keys kept per tenant for the lead they have over its key
@@ -67,6 +87,12 @@ const QUIET_TENANT_EVICT_BATCH: usize = MAX_QUIET_TENANTS / 8;
 /// Idle keys a grant forgets at most, so that no grant is slow because many
 /// caught up at once.
 const FORGET_PER_GRANT: usize = 16;
+
+/// How far below one that is served by its part another that waits may stand,
+/// in requests of the one served. Few enough that nobody is shut out for
+/// long over turns the parts gave it, and enough that long and short
+/// requests taking turns do not reach it.
+const CREDIT: f64 = 8.0;
 
 pub(crate) type GroupId = Arc<str>;
 
@@ -124,9 +150,18 @@ pub(crate) struct Charged {
     pub(crate) group: (GroupId, u64),
     pub(crate) tenant: (Uuid, u64),
     pub(crate) key: (Uuid, u64),
-    /// The group's, tenant's and key's weights then.
+    /// The group's, tenant's and key's weights then, or what the slot stood
+    /// for ([`billed_weight`]).
     pub(crate) weights: [f64; 3],
     pub(crate) cost: f64,
+}
+
+/// Who is served next, and what a slot stands for among the groups and among
+/// the tenants of that group.
+struct Next {
+    tenant: Uuid,
+    key: Uuid,
+    slot_weights: Option<[f64; 2]>,
 }
 
 /// The tenants that compete with each other.
@@ -136,6 +171,9 @@ pub(crate) struct Scope {
     /// The lowest standing among those waiting and not held, as of the last
     /// [`PoolOrder::scan`].
     low: Option<f64>,
+    /// The weight one of its slots stands for, as of the last grant by parts
+    /// ([`Parts::weight_of_a_slot`]).
+    slot_weight: f64,
     /// Quiet tenants kept for their lead, by standing.
     quiet: BTreeSet<(Standing, Uuid)>,
 }
@@ -148,6 +186,18 @@ impl Scope {
 
 fn level(clock: f64, low: Option<f64>) -> f64 {
     low.map_or(clock, |low| low.min(clock))
+}
+
+/// The weight a request of one with `running` requests, this one among them,
+/// is billed at: its own, or what its slot stands for when it has that only
+/// because everyone is sure of one.
+fn billed_weight(weight: i64, running: usize, slot_weight: f64) -> f64 {
+    let weight = weight as f64;
+    if running == 1 && weight < slot_weight {
+        slot_weight
+    } else {
+        weight
+    }
 }
 
 /// Whoever waits but is held gains no credit meanwhile: as its clock moves,
@@ -275,6 +325,8 @@ pub(crate) struct PoolOrder {
     all: Scope,
     group_clock: f64,
     group_low: Option<f64>,
+    /// [`Scope::slot_weight`], for the groups.
+    group_slot_weight: f64,
     pub(crate) groups: HashMap<GroupId, Group>,
     /// Every tenant but the quiet ones, which each grant would otherwise
     /// walk past.
@@ -299,6 +351,7 @@ impl PoolOrder {
             all: Scope::default(),
             group_clock: 0.0,
             group_low: None,
+            group_slot_weight: 0.0,
             groups: HashMap::new(),
             tenants: HashMap::new(),
             quiet: HashMap::new(),
@@ -623,7 +676,7 @@ impl PoolOrder {
         let tenant = self.keys[&key].tenant;
         self.remove(key, place);
         self.occupy(tenant, key, claim);
-        self.charge(tenant, key, cost)
+        self.charge(tenant, key, cost, true)
     }
 
     /// Serve a request that never waited, in a slot of `tenant`. Whoever has
@@ -649,7 +702,7 @@ impl PoolOrder {
             self.raise_key(key);
         }
         self.occupy(tenant, key, false);
-        self.charge(tenant, key, cost)
+        self.charge(tenant, key, cost, false)
     }
 
     /// Serve a request in a slot of `tenant` and `key` that was held for it:
@@ -665,7 +718,7 @@ impl PoolOrder {
         if let Some(place) = place {
             self.remove(key, place);
         }
-        self.charge(tenant, key, cost)
+        self.charge(tenant, key, cost, false)
     }
 
     fn occupy(&mut self, tenant: Uuid, key: Uuid, claim: bool) {
@@ -684,13 +737,16 @@ impl PoolOrder {
     }
 
     /// Bill `cost` to `key`, `tenant` and its group, and move their clocks.
+    /// `picked`: it was this one's turn ([`PoolOrder::pick`]), so what the
+    /// others are ahead of it in credit is bounded ([`CREDIT`]). One served
+    /// in a slot held for it took nobody's turn by its part.
     ///
     /// The clocks are not held back by requests still running. That keeps
     /// one that arrives from being credited with time before it came, at a
     /// cost to one that sends one request at a time next to a backlogged
     /// one: it comes back level each time, and gets about one request for
     /// each of the other's, whatever its weight or request size.
-    fn charge(&mut self, tenant: Uuid, key: Uuid, cost: f64) -> Charged {
+    fn charge(&mut self, tenant: Uuid, key: Uuid, cost: f64, picked: bool) -> Charged {
         self.lift(key);
         let group = self.tenants[&tenant].group.clone();
         self.catch_up_held(&group, tenant, key);
@@ -701,7 +757,11 @@ impl PoolOrder {
             group: (group, g.seq),
             tenant: (tenant, t.seq),
             key: (key, k.seq),
-            weights: [g.weight as f64, t.weight as f64, k.weight as f64],
+            weights: [
+                billed_weight(g.weight, g.running, self.group_slot_weight),
+                billed_weight(t.weight, t.running, g.scope.slot_weight),
+                k.weight as f64,
+            ],
             cost,
         };
         let (group_began, tenant_began, key_began) = (g.v, t.v, k.v);
@@ -711,6 +771,17 @@ impl PoolOrder {
         g.v += cost / charged.weights[0];
         self.tenant_mut(&tenant).v += cost / charged.weights[1];
         self.key_mut(&key).v += cost / charged.weights[2];
+        if picked && self.algorithm == FairshareAlgorithm::Hierarchical {
+            let least = group_began - CREDIT * cost / charged.weights[0];
+            for g in self.groups.values_mut().filter(|g| g.waiting > 0) {
+                g.v = g.v.max(least);
+            }
+            let least = tenant_began - CREDIT * cost / charged.weights[1];
+            let waiting = |t: &&mut Tenant| t.waiting > 0 && t.group == *group;
+            for t in self.tenants.values_mut().filter(waiting) {
+                t.v = t.v.max(least);
+            }
+        }
         self.put(key);
         self.seat(key);
 
@@ -929,71 +1000,102 @@ impl PoolOrder {
             && self.next_key(t).is_some()
     }
 
-    /// The tenant and key whose request goes next, were there `effective`
-    /// slots to fill: the caps of groups, and of tenants in a group, are
-    /// their part of them. They bind only while someone within a cap waits;
-    /// otherwise the slot is lent.
+    /// The tenant and key whose request goes next, with `effective` slots to
+    /// fill. [`PoolOrder::serve`] follows, unless its caller has gone.
     pub(crate) fn pick(&mut self, effective: usize) -> Option<(Uuid, Uuid)> {
+        let next = self.next(effective)?;
+        if let Some([groups, tenants]) = next.slot_weights {
+            self.group_slot_weight = groups;
+            let group = self.tenants[&next.tenant].group.clone();
+            self.group_mut(&group).scope.slot_weight = tenants;
+        }
+        Some((next.tenant, next.key))
+    }
+
+    /// Whom [`PoolOrder::pick`] would give, for a caller that only asks.
+    pub(crate) fn peek(&mut self, effective: usize) -> Option<(Uuid, Uuid)> {
+        let next = self.next(effective)?;
+        Some((next.tenant, next.key))
+    }
+
+    fn next(&mut self, effective: usize) -> Option<Next> {
         if self.waiting == 0 {
             return None;
         }
         self.scan();
-        let tenant = match self.algorithm {
-            FairshareAlgorithm::Weighted => self
-                .tenants
-                .iter()
-                .filter(|(id, t)| self.can_be_served(id, t))
-                .min_by_key(|(_, t)| (Standing(t.v), t.seq))
-                .map(|(id, _)| *id),
-            FairshareAlgorithm::Hierarchical => self.pick_by_group(effective.max(1)),
-        }?;
+        let (tenant, slot_weights) = match self.algorithm {
+            FairshareAlgorithm::Weighted => {
+                let open = |(id, t): &(&Uuid, &Tenant)| self.can_be_served(id, t);
+                let open = self.tenants.iter().filter(open);
+                let (id, _) = open.min_by_key(|(_, t)| (Standing(t.v), t.seq))?;
+                (*id, None)
+            }
+            FairshareAlgorithm::Hierarchical => {
+                let (id, slot_weights) = self.next_by_parts(effective.max(1))?;
+                (id, Some(slot_weights))
+            }
+        };
         let key = self.next_key(&self.tenants[&tenant])?;
-        Some((tenant, key))
+        Some(Next {
+            tenant,
+            key,
+            slot_weights,
+        })
     }
 
-    fn pick_by_group(&self, effective: usize) -> Option<Uuid> {
-        let groups = self.active_groups();
-        let caps = slot_caps(effective, &weighted(&groups, |g| g.weight));
-        let lowest = |of: &[(Uuid, &Tenant)], may: &dyn Fn(&Uuid, &Tenant) -> bool| {
-            of.iter()
-                .filter(|(id, t)| may(id, t))
-                .min_by_key(|(_, t)| (Standing(t.v), t.seq))
-                .map(|(id, _)| *id)
+    /// The tenant to serve, and what a slot stands for among the groups and
+    /// in its group. See the module's text on parts.
+    fn next_by_parts(&self, effective: usize) -> Option<(Uuid, [f64; 2])> {
+        // 0 within the whole slots of its part, 1 within the odd one, 2 on
+        // what others leave.
+        let step = |parts: &Parts, running: usize, weight: i64| {
+            u8::from(running >= parts.sure(weight)) + u8::from(running >= parts.at_most(weight))
         };
-        let mut lend_to = None;
-        for (name, group) in groups.iter().filter(|(_, g)| g.waiting > 0) {
-            let cap = caps[name];
-            if group.running >= cap && lend_to.is_some() {
-                continue;
-            }
-            let mut members: Vec<(Uuid, &Tenant)> = self
+        let active = |g: &&Group| g.waiting > 0 || g.running > 0;
+        let weights = self.groups.values().filter(active).map(|g| g.weight);
+        let parts = Parts::of(effective, &weights.collect::<Vec<_>>());
+        let mut line: Vec<(u8, Standing, u64, &GroupId)> = self
+            .groups
+            .iter()
+            .filter(|(_, g)| g.waiting > 0)
+            .map(|(name, g)| {
+                (
+                    step(&parts, g.running, g.weight),
+                    Standing(g.v),
+                    g.seq,
+                    name,
+                )
+            })
+            .collect();
+        line.sort();
+        for (_, _, _, name) in line {
+            let g = &self.groups[name];
+            let members: Vec<(&Uuid, &Tenant)> = self
                 .tenants
                 .iter()
                 .filter(|(_, t)| Arc::ptr_eq(&t.group, name) && t.is_active())
-                .map(|(id, t)| (*id, t))
                 .collect();
-            let Some(first) = lowest(&members, &|id, t| self.can_be_served(id, t)) else {
-                continue;
-            };
-            lend_to.get_or_insert(first);
-            if group.running >= cap {
-                continue;
-            }
-            if cap < members.len() {
-                // Nobody has a cap below the group's (see `slot_caps`), and
-                // the group is under that.
-                return Some(first);
-            }
-            members.sort_by_key(|(_, t)| (Standing(t.v), t.seq));
-            let caps = slot_caps(cap, &weighted(&members, |t| t.weight));
-            let next = lowest(&members, &|id, t| {
-                t.running < caps[id] && self.can_be_served(id, t)
-            });
-            if next.is_some() {
-                return next;
+            let sure = parts.sure(g.weight);
+            let weights: Vec<i64> = members.iter().map(|(_, t)| t.weight).collect();
+            let split = Parts::of(sure, &weights);
+            // Slots a group has beyond its sure ones come and go, so its
+            // tenants' odd ones are counted from those only.
+            let odd = u8::from(g.running >= sure);
+            let next = members
+                .iter()
+                .filter(|(id, t)| self.can_be_served(id, t))
+                .min_by_key(|(_, t)| {
+                    let step = match step(&split, t.running, t.weight) {
+                        1 => 1 + odd,
+                        step => step,
+                    };
+                    (step, Standing(t.v), t.seq)
+                });
+            if let Some((id, _)) = next {
+                return Some((**id, [parts.weight_of_a_slot(), split.weight_of_a_slot()]));
             }
         }
-        lend_to
+        None
     }
 
     /// The groups with a request waiting or running, next first.
@@ -1008,7 +1110,8 @@ impl PoolOrder {
         groups
     }
 
-    /// Each active group's part of `effective` slots.
+    /// Each active group's part of `effective` slots, rounded: what a page
+    /// shows, and up to where a request is served without a look at the line.
     pub(crate) fn group_caps(&self, effective: usize) -> HashMap<GroupId, usize> {
         slot_caps(effective, &weighted(&self.active_groups(), |g| g.weight))
     }

@@ -457,7 +457,7 @@ impl Pool {
     /// slots free: what a background pool waits to fit within its floor.
     /// `None` with nothing queued.
     pub(crate) fn next_slots(&mut self, room: usize) -> Option<usize> {
-        let (tenant, key) = self.order.pick(room)?;
+        let (tenant, key) = self.order.peek(room)?;
         let queue = &self.queues[&tenant].keys[&key];
         let at = self.affinity.pick(
             queue
