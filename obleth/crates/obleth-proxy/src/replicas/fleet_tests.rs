@@ -652,6 +652,33 @@ async fn slots_of_a_dead_gateway_come_back() {
     }
 }
 
+/// Redis loses everything while a gateway runs long requests and nothing else:
+/// no call of its order is refused, so only its heartbeat finds out. The next
+/// one puts its slots back, long before the regular report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slots_of_a_quiet_gateway_are_counted_again() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let world = World::new(&url, &[On; 2]).await;
+    world.ordered("the order begins").await;
+    let long = {
+        let open = world.open.read().unwrap()[0].clone();
+        let ask = || AdmitRequest::new(Uuid::new_v4(), MODEL, 1).model_cap(CAP);
+        [open.fs.admit(ask()).await, open.fs.admit(ask()).await]
+    };
+    assert_eq!(world.slots().await["g"], 2);
+    // Just after a report, so that the next is far.
+    world.forget().await;
+    let forgot = Instant::now();
+    while world.slots().await.get("g") != Some(&2) {
+        assert!(forgot.elapsed() < INTERVAL * 5, "{:?}", world.slots().await);
+        tokio::time::sleep(ms(10)).await;
+    }
+    drop(long);
+    world.end("a quiet gateway").await;
+}
+
 /// The order's scripts fail, all of them and for as long as something is wrong
 /// in Redis: the gateways are live all the same, and go on with claims.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

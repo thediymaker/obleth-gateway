@@ -272,6 +272,7 @@ impl Heard {
             beat
         });
         let ordered = result.as_ref().is_ok_and(|beat| beat.ordered);
+        let forgotten = result.as_ref().is_ok_and(|beat| beat.lapsed);
         let answered = result.is_ok();
         let changed = self.tracker.observe(result.map(|beat| beat.live));
         if let Some(replicas) = changed {
@@ -283,6 +284,9 @@ impl Heard {
         // Every time: a call of the order may have told it otherwise since.
         if answered {
             fairshare.set_fleet(self.tracker.count(), ordered);
+        }
+        if forgotten {
+            fairshare.report_again();
         }
     }
 }
