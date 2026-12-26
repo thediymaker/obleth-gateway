@@ -4,7 +4,7 @@
 //! [`ClusterOrder`] is the shared state with one method per script of the
 //! Redis backend, which does the same step by step; the two are compared
 //! call by call against a real Redis. Time is an argument, in ms, and
-//! nothing depends on a map's iteration order. No gateway asks it yet.
+//! nothing depends on a map's iteration order.
 //!
 //! # How a slot is given
 //! Every waiting request has a place in its pool's [`PoolOrder`]. Whatever

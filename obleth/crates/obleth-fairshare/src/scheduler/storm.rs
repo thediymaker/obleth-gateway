@@ -489,7 +489,10 @@ impl World {
     /// What goes wrong beside single calls.
     async fn events(self) {
         let plan = self.plan.clone();
-        while plan.mixed || plan.wild {
+        if !plan.mixed && !plan.wild {
+            return;
+        }
+        loop {
             tokio::time::sleep(Duration::from_millis(200) + self.dice.ms(2_000)).await;
             let wild = plan.wild && (!plan.mixed || self.dice.percent(70));
             let pause = Duration::from_millis(50) + self.dice.ms(1_500);
