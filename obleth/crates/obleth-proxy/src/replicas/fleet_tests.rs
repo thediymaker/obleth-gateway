@@ -203,13 +203,17 @@ async fn old_heart(
     config: SharedSlotsConfig,
 ) -> Heart {
     let old = OldGateway::connect(url, keys, id).await;
+    // It did both at once. Should its report overtake the heartbeat, it is
+    // refused, and the gateway uses its split for a second, beside the slots
+    // the others hold; which is not what is tested here.
+    let live = old.heartbeat(TTL).await.expect("a heartbeat");
     fs.enable_shared_slots(Arc::new(old.clone()), config);
     let (store, keys, woken) = (connect(url).await, keys.clone(), fs.clone());
     tokio::spawn(async move {
         let wake = move |pool: String| woken.wake(&pool);
         store.run_slot_release_listener(&keys, wake, |_| {}).await;
     });
-    fs.set_replicas(old.heartbeat(TTL).await.expect("a heartbeat"));
+    fs.set_replicas(live);
     let (beats, fs) = (old.clone(), fs.clone());
     let task = tokio::spawn(async move {
         loop {
@@ -253,6 +257,8 @@ struct World {
     used: RwLock<BTreeMap<Uuid, AtomicUsize>>,
     /// Requests that were neither served nor on a gateway that died.
     lost: Mutex<Vec<String>>,
+    /// How things stood when more ran than there are slots.
+    over: Mutex<Vec<String>>,
 }
 
 impl World {
@@ -281,6 +287,7 @@ impl World {
             served: AtomicUsize::new(0),
             used: RwLock::default(),
             lost: Mutex::default(),
+            over: Mutex::default(),
         });
         for kind in gateways {
             world.add(*kind).await;
@@ -359,7 +366,15 @@ impl World {
         let waited = began.elapsed().as_millis() as usize;
         self.longest_wait_ms.fetch_max(waited, Relaxed);
         let running = self.running.fetch_add(1, SeqCst) + 1;
-        self.most.fetch_max(running, SeqCst);
+        if self.most.fetch_max(running, SeqCst).max(CAP) < running {
+            let how = |g: &Arc<Gateway>| {
+                let (mode, here) = (g.stats.mode(), g.stats.in_flight.load(Relaxed));
+                format!("{} {:?} {mode:?} {} {here}", g.name, g.kind, g.in_order())
+            };
+            let all: Vec<String> = self.open.read().unwrap().iter().map(how).collect();
+            let over = format!("{running} by one on {}; {}", on.name, all.join(", "));
+            self.over.lock().unwrap().push(over);
+        }
         let began = Instant::now();
         tokio::time::sleep(run).await;
         let us = began.elapsed().as_micros() as usize;
@@ -486,8 +501,8 @@ async fn replace(from: Kind, to: Kind) {
     world.ordered_as(from).await;
     let [a, b, agent] = [(); 3].map(|_| Uuid::new_v4());
     world.load(a, 24, any, false);
-    world.load(b, 12, any, false);
-    world.load(agent, 6, any, true);
+    world.load(b, 18, any, false);
+    world.load(agent, 18, any, true);
     for (turn, kind) in [(1, to), (2, from)] {
         for _ in 0..3 {
             world.add(kind).await;
@@ -499,7 +514,11 @@ async fn replace(from: Kind, to: Kind) {
         }
         world.ordered_as(kind).await;
         let most = world.most();
-        assert!(most <= CAP, "{what}, turn {turn}: {most} slots of {CAP}");
+        let over = world.over.lock().unwrap().join("; ");
+        assert!(
+            most <= CAP,
+            "{what}, turn {turn}: {most} slots of {CAP}: {over}"
+        );
         assert!(most >= CAP - 1, "{what}, turn {turn}: only {most} of {CAP}");
         // With one order everybody has a third, wherever they ask.
         if kind.orders() {
@@ -548,7 +567,7 @@ async fn one_gateway_without_the_order_keeps_all_out_of_it() {
         let world = World::new(&url, &[other, On, On]).await;
         let [a, b] = [(); 2].map(|_| Uuid::new_v4());
         world.load(a, 30, not_last, false);
-        world.load(b, 12, last, false);
+        world.load(b, 18, last, false);
         tokio::time::sleep(ms(500)).await;
         world.most();
         for _ in 0..200 {
