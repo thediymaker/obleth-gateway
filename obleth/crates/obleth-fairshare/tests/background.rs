@@ -2,6 +2,8 @@
 //! traffic, served only when no interactive request waits and only up to a
 //! share of the pool and of the global ceiling.
 
+mod common;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -347,15 +349,13 @@ fn config() -> SharedSlotsConfig {
 }
 
 fn gateways(cluster: &InMemoryCluster, n: usize, ceiling: usize) -> Vec<FairShare> {
-    (0..n)
-        .map(|i| {
-            let fs = local(ceiling);
-            fs.enable_shared_slots(Arc::new(cluster.gateway(&format!("gw-{i}"))), config());
-            fs.set_replicas(n);
-            cluster.subscribe(&fs);
-            fs
-        })
-        .collect()
+    common::fleet(
+        cluster,
+        n,
+        ceiling,
+        FairshareAlgorithm::Hierarchical,
+        &config(),
+    )
 }
 
 async fn wait_for_shared(fs: &FairShare) {

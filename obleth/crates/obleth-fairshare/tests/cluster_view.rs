@@ -1,6 +1,8 @@
 //! The cluster-wide view: each gateway publishes its scheduler state through
 //! the shared backend, and any gateway's cluster snapshot merges them all.
 
+mod common;
+
 use std::ops::AsyncFnMut;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -28,22 +30,7 @@ fn config() -> SharedSlotsConfig {
 }
 
 fn gateways(cluster: &InMemoryCluster, n: usize, config: SharedSlotsConfig) -> Vec<FairShare> {
-    (0..n)
-        .map(|i| {
-            let fs = FairShare::start(
-                Arc::new(StaticCapacity::new(4096)),
-                FairshareAlgorithm::Hierarchical,
-                32,
-            );
-            fs.enable_shared_slots(
-                Arc::new(cluster.gateway(&format!("gw-{i}"))),
-                config.clone(),
-            );
-            fs.set_replicas(n);
-            cluster.subscribe(&fs);
-            fs
-        })
-        .collect()
+    common::fleet(cluster, n, 4096, FairshareAlgorithm::Hierarchical, &config)
 }
 
 async fn wait_until<T>(what: &str, mut probe: impl AsyncFnMut() -> Option<T>) -> T {

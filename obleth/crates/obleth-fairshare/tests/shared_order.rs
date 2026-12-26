@@ -37,9 +37,11 @@ use std::time::{Duration, Instant};
 
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::{
-    AdmitRequest, FairShare, InMemoryCluster, SharedSlotsConfig, StaticCapacity,
+    AdmitRequest, FairShare, InMemoryCluster, SharedSlotsConfig, SlotMode, StaticCapacity,
 };
 use uuid::Uuid;
+
+mod common;
 
 /// `loops` callers of one tenant on one gateway, each sending its next
 /// request when the last one ends.
@@ -68,29 +70,36 @@ fn callers(gateway: usize, tenant: Uuid, loops: usize) -> Callers {
 
 const HOLD: Duration = Duration::from_millis(20);
 
-async fn fleet(gateways: usize) -> Vec<FairShare> {
-    let cluster = InMemoryCluster::new();
-    let fleet: Vec<FairShare> = (0..gateways)
-        .map(|i| {
-            let fs = FairShare::start(
-                Arc::new(StaticCapacity::new(4096)),
-                FairshareAlgorithm::Hierarchical,
-                32,
-            );
-            if gateways > 1 {
-                fs.enable_shared_slots(
-                    Arc::new(cluster.gateway(&format!("gw-{i}"))),
-                    SharedSlotsConfig::default(),
-                );
-                fs.set_replicas(gateways);
-                cluster.subscribe(&fs);
-            }
-            fs
-        })
-        .collect();
-    if gateways > 1 {
-        // Time to reconcile and enter shared mode.
-        tokio::time::sleep(Duration::from_millis(300)).await;
+/// Who decides who goes next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deciding {
+    /// The only gateway.
+    One,
+    /// Each of three, among its own requests.
+    Each,
+    /// One order for the three of them.
+    Together,
+}
+
+async fn fleet(who: Deciding) -> Vec<FairShare> {
+    let n = if who == Deciding::One { 1 } else { 3 };
+    let config = SharedSlotsConfig {
+        shared_order: who == Deciding::Together,
+        ..SharedSlotsConfig::default()
+    };
+    let algorithm = FairshareAlgorithm::Hierarchical;
+    if who == Deciding::One {
+        let alone = FairShare::start(Arc::new(StaticCapacity::new(4096)), algorithm, 32);
+        return vec![alone];
+    }
+    let fleet = common::fleet(&InMemoryCluster::new(), n, 4096, algorithm, &config);
+    for fs in &fleet {
+        let stats = fs.stats();
+        while stats.mode() != SlotMode::Shared
+            || stats.order.on.load(Ordering::Relaxed) != config.shared_order
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
     fleet
 }
@@ -239,8 +248,8 @@ const LIGHT: Scenario = Scenario {
 
 /// Run `scenario` for `secs`: A's share in percent, and the part of the
 /// pool's slot time that was used.
-async fn share_of_a(scenario: &Scenario, gateways: usize, secs: u64) -> (f64, f64) {
-    let fleet = fleet(gateways).await;
+async fn share_of_a(scenario: &Scenario, who: Deciding, secs: u64) -> (f64, f64) {
+    let fleet = fleet(who).await;
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let stop = Arc::new(AtomicBool::new(false));
     let got: Vec<(Uuid, Arc<Got>)> = (scenario.callers)(a, b)
@@ -266,7 +275,7 @@ async fn share_of_a(scenario: &Scenario, gateways: usize, secs: u64) -> (f64, f6
     let share = 100.0 * sum(a) / total;
     let used = 100.0 * total / (secs as f64 * 1000.0 * CAP as f64);
     println!(
-        "{} | gateways {gateways} | A {share:.0}% B {:.0}% | used {used:.0}% | waits A {:.0} ms, B {:.0} ms",
+        "{} | {who:?} | A {share:.0}% B {:.0}% | used {used:.0}% | waits A {:.0} ms, B {:.0} ms",
         scenario.name,
         100.0 - share,
         wait(a),
@@ -281,7 +290,7 @@ macro_rules! one_gateway_shares {
     ($($test:ident: $scenario:expr,)*) => {$(
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn $test() {
-            let (share, used) = share_of_a(&$scenario, 1, 2).await;
+            let (share, used) = share_of_a(&$scenario, Deciding::One, 2).await;
             assert!(
                 (share - $scenario.fair).abs() <= 4.0,
                 "A had {share:.1}%, fair is {}%",
@@ -319,8 +328,8 @@ async fn measure_shares() {
         OVERBILLED_LIGHT,
         LIGHT,
     ] {
-        for gateways in [1, 3] {
-            share_of_a(&scenario, gateways, 6).await;
+        for who in [Deciding::One, Deciding::Each, Deciding::Together] {
+            share_of_a(&scenario, who, 6).await;
         }
     }
 }
@@ -333,7 +342,7 @@ const BUSY: [&str; 4] = ["y1", "y2", "y3", "y4"];
 /// percent: even is 20.
 async fn late_group(lead: Duration, burst: bool, windows: &[Duration]) -> Vec<f64> {
     const POOL: usize = 2;
-    let fleet = fleet(1).await;
+    let fleet = fleet(Deciding::One).await;
     let of = |tenant: Uuid, group: &'static str, loops: usize| Callers {
         group,
         ..callers(0, tenant, loops)
@@ -408,7 +417,7 @@ async fn a_group_gets_its_part_after_a_burst() {
 /// slot time while there are two, and in the second after the others came.
 async fn odd_slots(as_groups: bool) -> (Vec<f64>, Vec<f64>) {
     const POOL: usize = 3;
-    let fleet = fleet(1).await;
+    let fleet = fleet(Deciding::One).await;
     let stop = Arc::new(AtomicBool::new(false));
     let begin = |group: &'static str, weight: i64| {
         let mut callers = callers(0, Uuid::new_v4(), 10);
