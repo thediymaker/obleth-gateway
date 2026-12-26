@@ -155,7 +155,7 @@ use time::{unix_ms, Instant};
 
 /// Tenants and keys the cluster's order is asked for in one call. Redis does
 /// nothing else meanwhile.
-const USAGE_IDS: usize = 400;
+const USAGE_IDS: usize = 100;
 
 /// Pool size for a model that has no explicit `max_in_flight`.
 pub const DEFAULT_MODEL_MAX_IN_FLIGHT: usize = 32;

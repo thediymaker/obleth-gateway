@@ -2264,6 +2264,61 @@ async fn exchanges(
     us
 }
 
+/// What one look at a pool costs Redis, with as many tenants and as many keys
+/// as one call asks for (a gateway asks for 100 of both together at most), all waiting.
+#[tokio::test]
+#[ignore = "a measurement, some seconds; changes the slow log of the whole Redis"]
+async fn measure_a_look() {
+    let url = std::env::var("OBLETH_TEST_OWN_REDIS_URL").expect("OBLETH_TEST_OWN_REDIS_URL");
+    let store = connect_for_tests(&url).await.unwrap();
+    let client = redis::Client::open(url).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    for (name, value) in [("slowlog-log-slower-than", 0), ("slowlog-max-len", 100_000)] {
+        let mut cmd = redis::cmd("CONFIG");
+        cmd.arg("SET").arg(name).arg(value);
+        let _: () = cmd.query_async(&mut conn).await.unwrap();
+    }
+    let config = OrderConfig {
+        cap: 8,
+        model_cap: 8,
+        global_cap: 64,
+        global_share: 64,
+        floor: 0,
+    };
+    for n in [5, 50, 200] {
+        let keys = replica_test_key();
+        let by = OrderCaller {
+            gateway: "a".into(),
+            algorithm: H,
+            epoch: 1,
+        };
+        let ttl = Duration::from_secs(600);
+        let beat = store.slot_order_heartbeat(&keys, &by.gateway, H, ttl);
+        beat.await.unwrap();
+        let reply = store.slot_order_reconcile(&keys, &by, &[], false).await;
+        reply.unwrap().unwrap();
+        let mut dice = Dice(n);
+        let all: Vec<_> = (0..n)
+            .map(|t| measured(t + 1, u128::from(t) + 1, &mut dice))
+            .collect();
+        for some in all.chunks(ORDER_BATCH) {
+            let reply = store.slot_order_arrive(&keys, &by, "m:x", &config, some);
+            reply.await.unwrap().unwrap();
+        }
+        let tenants: Vec<_> = all.iter().map(|w| w.tenant).collect();
+        let of_keys: Vec<_> = all.iter().map(|w| w.key).collect();
+        slow_log(&mut conn).await;
+        for _ in 0..100 {
+            let found = store.slot_order_usage(&keys, H, "m:x", &tenants, &of_keys);
+            assert_eq!(found.await.unwrap().tenants.len(), tenants.len());
+        }
+        let mut times = [("look", slow_log(&mut conn).await)];
+        println!("{n} tenants and keys:{}", percentiles(&mut times));
+        let left: Vec<String> = conn.keys(format!("{}*", keys.order_prefix)).await.unwrap();
+        let _: () = conn.del(left).await.unwrap();
+    }
+}
+
 fn dice_at(step: usize, len: usize) -> usize {
     step * 7 % len
 }

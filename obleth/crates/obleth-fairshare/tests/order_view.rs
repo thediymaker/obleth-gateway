@@ -180,6 +180,53 @@ async fn the_queue_is_the_clusters() {
     }
 }
 
+/// The order is asked for some tenants and keys at a time; all are shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_tenants_are_all_shown() {
+    let cluster = InMemoryCluster::new();
+    let gws = common::fleet(&cluster, 2, 64, Hierarchical, &config(true));
+    for fs in &gws {
+        until(true, async || fs.stats().order.on.load(Relaxed)).await;
+    }
+    let ask = |tenant: u128| {
+        let request = AdmitRequest::new(Uuid::from_u128(tenant), "m", 1);
+        request.key(Uuid::from_u128(tenant), 1).model_cap(1)
+    };
+    let running = gws[0].admit(ask(1)).await.unwrap();
+    let waiting: Vec<_> = (1..=230)
+        .map(|tenant| {
+            let (fs, ask) = (gws[tenant as usize % 2].clone(), ask(tenant));
+            tokio::spawn(async move { fs.admit(ask).await })
+        })
+        .collect();
+    for fs in &gws {
+        until((true, 230, 230, 230, 1), async || {
+            let Ok(cluster) = fs.cluster_snapshot().await else {
+                return (false, 0, 0, 0, 0);
+            };
+            let Some(pool) = cluster.pools.first() else {
+                return (false, 0, 0, 0, 0);
+            };
+            let (mut queued, mut in_flight) = (0, 0);
+            for t in &pool.tenants {
+                (queued, in_flight) = (queued + t.queued, in_flight + t.in_flight);
+            }
+            (
+                cluster.ordered,
+                pool.tenants.len(),
+                pool.queued,
+                queued,
+                in_flight,
+            )
+        })
+        .await;
+    }
+    for task in waiting {
+        task.abort();
+    }
+    drop(running);
+}
+
 /// Background work that its model's servers have no room for is not in the
 /// cluster's line. It waits all the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
