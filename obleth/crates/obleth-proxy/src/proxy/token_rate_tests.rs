@@ -9,6 +9,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::*;
 use crate::reasoning::pipeline::{gateway, route, Gateway};
@@ -27,10 +28,14 @@ struct Upstream {
     hang: AtomicBool,
     /// Delete this Redis key when a request arrives.
     delete: std::sync::Mutex<Option<String>>,
+    /// Redis runs what it is sent, but its answers wait, until a request
+    /// arrives here (see [`slow_redis`]).
+    redis_stalls: Arc<AtomicBool>,
 }
 
 async fn answer(State(up): State<Arc<Upstream>>, Json(body): Json<Value>) -> Response<Body> {
     up.seen.fetch_add(1, Ordering::SeqCst);
+    up.redis_stalls.store(false, Ordering::SeqCst);
     let delete = up.delete.lock().unwrap().take();
     if let Some(key) = delete {
         let _: () = redis::cmd("DEL")
@@ -301,6 +306,66 @@ async fn a_request_admitted_without_a_reservation_gives_nothing_back() {
     let (status, text) = run.post("/v1/chat/completions", &large_chat()).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     run.assert_bucket(LIMIT - 300).await;
+}
+
+/// A Redis store behind a relay that holds its answers back while `stalls`.
+async fn slow_redis(stalls: Arc<AtomicBool>) -> obleth_redis::RedisStore {
+    let url = std::env::var("OBLETH_TEST_REDIS_URL").expect("checked by `gateway`");
+    let info = url.strip_prefix("redis://").expect("a redis:// URL");
+    let (auth, address) = match info.rsplit_once('@') {
+        Some((auth, address)) => (format!("{auth}@"), address.to_owned()),
+        None => (String::new(), info.to_owned()),
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let outbound = tokio::net::TcpStream::connect(&address).await.unwrap();
+            let (mut from_gateway, mut to_gateway) = inbound.into_split();
+            let (mut from_redis, mut to_redis) = outbound.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_gateway, &mut to_redis).await });
+            let stalls = stalls.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(n @ 1..) = from_redis.read(&mut buf).await {
+                    while stalls.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    if to_gateway.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    obleth_redis::RedisStore::connect(&format!("redis://{auth}127.0.0.1:{port}"))
+        .await
+        .expect("connect through the relay")
+}
+
+/// Failing open, a reservation Redis made but answered too late is given back
+/// like any other: a slow Redis does not leave a tenant in debt.
+#[tokio::test]
+async fn a_reservation_answered_too_late_is_given_back() {
+    let Some(mut run) = run(300).await else {
+        return;
+    };
+    run.gw.state.fail_open = true;
+    run.gw.state.redis = slow_redis(run.up.redis_stalls.clone()).await;
+    let mut small = large_chat();
+    small["max_tokens"] = json!(500);
+    for body in [small, large_chat()] {
+        // From a full bucket each time.
+        let _: () = redis::cmd("DEL")
+            .arg(format!("obleth:budget:{}", run.tenant))
+            .query_async(&mut raw_redis().await)
+            .await
+            .unwrap();
+        run.up.redis_stalls.store(true, Ordering::SeqCst);
+        let (status, text) = run.post("/v1/chat/completions", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        run.assert_bucket(LIMIT - 300).await;
+    }
 }
 
 /// An answer from the response cache reserves nothing and settles nothing.

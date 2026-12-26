@@ -142,6 +142,14 @@ pub enum RedisError {
     Serde(#[from] serde_json::Error),
 }
 
+impl RedisError {
+    /// No answer came in time. Redis may have run the command all the same,
+    /// unlike after an error it answered with or a connection it refused.
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::Redis(e) if e.is_timeout())
+    }
+}
+
 type Result<T> = std::result::Result<T, RedisError>;
 
 /// Caps for the cumulative term-budget gate of

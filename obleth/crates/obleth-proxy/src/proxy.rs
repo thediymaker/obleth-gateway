@@ -3287,8 +3287,9 @@ pub(crate) async fn reserve_budget(
     // takes ownership of it.
     let mut key_hold: Option<PendingTermHold> = None;
     let mut tenant_term_held = false;
-    // What the per-minute bucket gave. 0 on the fail-open path: settlement
-    // then gives nothing back, and charges what the request used.
+    // What the per-minute bucket gave. 0 when Redis failed and the gateway
+    // fails open: settlement then gives nothing back, and charges what the
+    // request used.
     let mut bucket_taken = 0;
     if let Some(gate) = key_term_gate {
         match state
@@ -3447,6 +3448,12 @@ pub(crate) async fn reserve_budget(
                     });
                 }
                 tracing::warn!(error = %e, "budget reserve failed; failing open");
+                // A slow Redis most likely took the estimate and answered too
+                // late. Left out of the bucket, it would lock a tenant within
+                // its limit out for up to two minutes after the slowdown.
+                if e.timed_out() {
+                    bucket_taken = i64::from(est.total()).min(capacity.saturating_mul(2));
+                }
                 state.metrics.record_unchecked_admission("tenant");
                 state.alerts.issue(
                     "redis_budget_reserve_failed_open",
