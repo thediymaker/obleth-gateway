@@ -4,9 +4,13 @@
 //! Per-tenant breakdowns live in ClickHouse, not Prometheus, to avoid a label
 //! explosion across thousands of tenants.
 
+use std::sync::atomic::AtomicU64;
+
+use obleth_fairshare::{OrderKind, OrderStats};
+use prometheus::core::Collector;
 use prometheus::{
-    Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
-    TextEncoder,
+    Counter, CounterVec, Histogram, HistogramOpts, IntCounter, IntCounterVec, IntGauge,
+    IntGaugeVec, Opts, Registry, TextEncoder,
 };
 
 pub struct Metrics {
@@ -23,8 +27,7 @@ pub struct Metrics {
     fairshare_cluster_in_flight: IntGauge,
     fairshare_held: IntGauge,
     fairshare_affinity: IntCounterVec,
-    fairshare_shared_order: IntGauge,
-    fairshare_order_events: IntCounterVec,
+    shared_order: SharedOrder,
     capacity_discovery_models: IntGaugeVec,
     capacity_discovery_servers: IntGaugeVec,
     background_backlog: IntGaugeVec,
@@ -43,6 +46,150 @@ pub struct Metrics {
     auto_routes: IntCounterVec,
     unchecked_admissions: IntCounterVec,
     budget_commits: IntCounterVec,
+}
+
+/// The shared order of waiting requests as this replica uses it. Every label
+/// is one of a small fixed set.
+struct SharedOrder {
+    on: IntGauge,
+    listening: IntGauge,
+    events: IntCounterVec,
+    offers: IntCounterVec,
+    voided: IntCounter,
+    calls: IntCounterVec,
+    script_seconds: CounterVec,
+    muted_seconds: Counter,
+}
+
+impl SharedOrder {
+    fn registered(registry: &Registry) -> Self {
+        let opts = |name: &str, help: &str| {
+            Opts::new(format!("obleth_fairshare_shared_order{name}"), help)
+        };
+        let this = SharedOrder {
+            on: IntGauge::with_opts(opts(
+                "",
+                "1 while one order of waiting requests for all gateway replicas decides who goes \
+                 next here, 0 while this replica decides by its own queues",
+            ))
+            .unwrap(),
+            listening: IntGauge::with_opts(opts(
+                "_listening",
+                "1 while this replica hears when the shared order has a slot on offer for it, 0 \
+                 while it has to ask for them, or the order is switched off",
+            ))
+            .unwrap(),
+            events: IntCounterVec::new(
+                opts(
+                    "_events_total",
+                    "What the shared order of waiting requests did on this replica: left (calls \
+                     kept failing in the order itself and this replica went back to its own \
+                     queues), overloaded (requests were so short and so many that slots stood \
+                     empty for it, and this replica went back to its own queues until there are \
+                     fewer), restarted (it was unsure whether a call was applied and reported \
+                     afresh) or returned (a slot for a request that had gone was given back)",
+                ),
+                &["event"],
+            )
+            .unwrap(),
+            offers: IntCounterVec::new(
+                opts(
+                    "_offers_total",
+                    "Slots put on offer to another replica than the one whose call freed them, by \
+                     what became of them: taken, lapsed (not collected in time and given to \
+                     someone else) or refunded (taken back since the request or the replica had \
+                     gone). Counted by the replica whose call found it, so add up all replicas",
+                ),
+                &["event"],
+            )
+            .unwrap(),
+            voided: IntCounter::with_opts(opts(
+                "_lines_voided_total",
+                "Times a replica lost the places of all its waiting requests in the shared order, \
+                 and lined them up again: it did not collect a slot in time, could not be \
+                 reached or had stopped. Counted by the replica whose call found it",
+            ))
+            .unwrap(),
+            calls: IntCounterVec::new(
+                opts(
+                    "_calls_total",
+                    "Calls of this replica to the shared order, by what they are for: turn \
+                     (requests that arrived, ended or were given up), poll (only slots on offer, \
+                     or changed limits), report (what runs here), seed (who is ahead) or \
+                     heartbeat",
+                ),
+                &["call"],
+            )
+            .unwrap(),
+            script_seconds: CounterVec::new(
+                opts(
+                    "_script_seconds_total",
+                    "Time Redis worked on the calls in obleth_fairshare_shared_order_calls_total \
+                     that it answered, during which it does nothing else",
+                ),
+                &["call"],
+            )
+            .unwrap(),
+            muted_seconds: Counter::with_opts(opts(
+                "_muted_seconds_total",
+                "Time this replica was told to wait before it lines up its requests in the shared \
+                 order again, after it had let slots on offer lapse",
+            ))
+            .unwrap(),
+        };
+        let all: [Box<dyn Collector>; 8] = [
+            Box::new(this.on.clone()),
+            Box::new(this.listening.clone()),
+            Box::new(this.events.clone()),
+            Box::new(this.offers.clone()),
+            Box::new(this.voided.clone()),
+            Box::new(this.calls.clone()),
+            Box::new(this.script_seconds.clone()),
+            Box::new(this.muted_seconds.clone()),
+        ];
+        for metric in all {
+            registry.register(metric).unwrap();
+        }
+        this
+    }
+
+    /// Take over the scheduler's figures; the totals only ever grow.
+    fn set(&self, order: &OrderStats) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.on.set(i64::from(order.on.load(Relaxed)));
+        self.listening.set(i64::from(order.listening.load(Relaxed)));
+        let up_to = |counter: &IntCounter, total: &AtomicU64| {
+            counter.inc_by(total.load(Relaxed).saturating_sub(counter.get()));
+        };
+        let up_to_seconds = |counter: &Counter, total: f64| {
+            counter.inc_by((total - counter.get()).max(0.0));
+        };
+        for (event, total) in [
+            ("left", &order.left),
+            ("overloaded", &order.overloaded),
+            ("restarted", &order.restarts),
+            ("returned", &order.returned),
+        ] {
+            up_to(&self.events.with_label_values(&[event]), total);
+        }
+        for (event, total) in [
+            ("taken", &order.taken),
+            ("lapsed", &order.lapsed),
+            ("refunded", &order.refunded),
+        ] {
+            up_to(&self.offers.with_label_values(&[event]), total);
+        }
+        up_to(&self.voided, &order.voided);
+        for kind in OrderKind::ALL {
+            let call = kind.as_str();
+            let (calls, us) = (&order.calls[kind as usize], &order.script_us[kind as usize]);
+            up_to(&self.calls.with_label_values(&[call]), calls);
+            let seconds = us.load(Relaxed) as f64 / 1e6;
+            up_to_seconds(&self.script_seconds.with_label_values(&[call]), seconds);
+        }
+        let muted = order.muted_ms.load(Relaxed) as f64 / 1e3;
+        up_to_seconds(&self.muted_seconds, muted);
+    }
 }
 
 impl Metrics {
@@ -130,26 +277,7 @@ impl Metrics {
             &["event"],
         )
         .unwrap();
-        let fairshare_shared_order = IntGauge::with_opts(Opts::new(
-            "obleth_fairshare_shared_order",
-            "1 while one order of waiting requests for all gateway replicas decides who goes \
-             next here, 0 while this replica decides by its own queues",
-        ))
-        .unwrap();
-        // Labelled by event only (a fixed set of four).
-        let fairshare_order_events = IntCounterVec::new(
-            Opts::new(
-                "obleth_fairshare_shared_order_events_total",
-                "What the shared order of waiting requests did on this replica: left (calls kept \
-                 failing in the order itself and this replica went back to its own queues), \
-                 overloaded (requests were so short and so many that slots stood empty for it, \
-                 and this replica went back to its own queues until there are fewer), \
-                 restarted (it was unsure whether a call was applied and reported afresh) or \
-                 returned (a slot for a request that had gone was given back)",
-            ),
-            &["event"],
-        )
-        .unwrap();
+        let shared_order = SharedOrder::registered(&registry);
         // Labelled by state only (a fixed set of three), not by model, in
         // keeping with the low-cardinality rule above; per-model detail is in
         // the Management API's capacity discovery view.
@@ -301,12 +429,6 @@ impl Metrics {
             .register(Box::new(fairshare_affinity.clone()))
             .unwrap();
         registry
-            .register(Box::new(fairshare_shared_order.clone()))
-            .unwrap();
-        registry
-            .register(Box::new(fairshare_order_events.clone()))
-            .unwrap();
-        registry
             .register(Box::new(capacity_discovery_models.clone()))
             .unwrap();
         registry
@@ -377,8 +499,7 @@ impl Metrics {
             fairshare_cluster_in_flight,
             fairshare_held,
             fairshare_affinity,
-            fairshare_shared_order,
-            fairshare_order_events,
+            shared_order,
             capacity_discovery_models,
             capacity_discovery_servers,
             background_backlog,
@@ -544,20 +665,8 @@ impl Metrics {
 
     /// Mirror how this replica gets on with the shared order of waiting
     /// requests; the totals only ever grow.
-    pub fn set_shared_order(&self, order: &obleth_fairshare::OrderStats) {
-        use std::sync::atomic::Ordering;
-        self.fairshare_shared_order
-            .set(i64::from(order.on.load(Ordering::Relaxed)));
-        for (event, total) in [
-            ("left", &order.left),
-            ("overloaded", &order.overloaded),
-            ("restarted", &order.restarts),
-            ("returned", &order.returned),
-        ] {
-            let counter = self.fairshare_order_events.with_label_values(&[event]);
-            let total = total.load(Ordering::Relaxed);
-            counter.inc_by(total.saturating_sub(counter.get()));
-        }
+    pub fn set_shared_order(&self, order: &OrderStats) {
+        self.shared_order.set(order);
     }
 
     pub fn set_capacity_discovery_models(&self, state: &str, count: i64) {
@@ -760,6 +869,43 @@ mod tests {
         assert!(text.contains(&format!("{events}{{event=\"restarted\"}} 3")));
         assert!(text.contains(&format!("{events}{{event=\"returned\"}} 0")));
         assert!(text.contains(&format!("{events}{{event=\"overloaded\"}} 4")));
+    }
+
+    #[test]
+    fn shared_order_calls_and_offers_render() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let m = Metrics::new();
+        let order = OrderStats::default();
+        order.listening.store(true, Relaxed);
+        order.taken.store(5, Relaxed);
+        order.lapsed.store(2, Relaxed);
+        order.refunded.store(1, Relaxed);
+        order.voided.store(3, Relaxed);
+        order.muted_ms.store(1_500, Relaxed);
+        order.calls[OrderKind::Turn as usize].store(40, Relaxed);
+        order.script_us[OrderKind::Turn as usize].store(12_500, Relaxed);
+        order.calls[OrderKind::Heartbeat as usize].store(4, Relaxed);
+        // Totals are taken over, not added up at every scrape.
+        m.set_shared_order(&order);
+        m.set_shared_order(&order);
+        let text = m.encode();
+        for line in [
+            "_listening 1",
+            "_offers_total{event=\"taken\"} 5",
+            "_offers_total{event=\"lapsed\"} 2",
+            "_offers_total{event=\"refunded\"} 1",
+            "_lines_voided_total 3",
+            "_muted_seconds_total 1.5",
+            "_calls_total{call=\"turn\"} 40",
+            "_calls_total{call=\"poll\"} 0",
+            "_calls_total{call=\"report\"} 0",
+            "_calls_total{call=\"seed\"} 0",
+            "_calls_total{call=\"heartbeat\"} 4",
+            "_script_seconds_total{call=\"turn\"} 0.0125",
+        ] {
+            let line = format!("\nobleth_fairshare_shared_order{line}\n");
+            assert!(text.contains(&line), "{line}");
+        }
     }
 
     #[test]
