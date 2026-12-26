@@ -29,11 +29,14 @@ pub struct OrderStats {
     /// [`SharedSlotsConfig::shared_order`], nor for a while after calls kept
     /// failing in the order itself.
     pub takes_part: AtomicBool,
-    /// Told when that changes: until the heartbeat says so, the replicas in
-    /// the order get every slot that comes free, and this one none.
+    /// Told when that changes, and when the order stops deciding here: the
+    /// next heartbeat should not wait for its turn. While some replicas are
+    /// in the order and one is not, they get every slot that comes free.
     pub changed: tokio::sync::Notify,
     /// The order decides who goes next here.
     pub on: AtomicBool,
+    /// It hears when a slot is on offer to it ([`FairShare::poke`]).
+    pub listening: AtomicBool,
     /// Times it left because calls kept failing in the order itself.
     pub left: AtomicU64,
     /// Times it was unsure whether a call was applied, and started over.

@@ -632,6 +632,9 @@ impl Scheduler {
         if !was_on {
             return;
         }
+        // The next heartbeat finds out what comes next: all that keeps this
+        // replica out may be that Redis forgot it.
+        self.stats.order.changed.notify_one();
         tracing::info!("the shared fairshare order no longer decides who goes next here");
         for pool in self.pools.values_mut() {
             pool.adopt_copy();

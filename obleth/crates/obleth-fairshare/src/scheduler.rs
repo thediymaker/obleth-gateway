@@ -610,6 +610,10 @@ impl Scheduler {
                 self.publish_stats();
             }
             Ctl::PokeListening(listening) => {
+                self.stats
+                    .order
+                    .listening
+                    .store(listening, Ordering::Relaxed);
                 if let Some(s) = self.shared.as_mut() {
                     s.order.listens(listening);
                 }
