@@ -64,6 +64,7 @@ impl Fleet {
             drop: None,
         };
         let memory = InMemoryCluster::new();
+        let mut beats = Vec::new();
         let keys = SlotKeys::with_prefix(&format!("obleth:test:{}", Uuid::new_v4()));
         let url = std::env::var("OBLETH_TEST_REDIS_URL").unwrap_or_default();
         for i in 0..GATEWAYS {
@@ -124,24 +125,35 @@ impl Fleet {
                         }));
                     }
                     let (s, k, n) = (store.clone(), keys.clone(), name.clone());
+                    let (heard, stats) = (fs.clone(), fs.stats());
                     let beat = move || {
                         let (s, k, n) = (s.clone(), k.clone(), n.clone());
+                        let part = ordered && stats.order.takes_part.load(Ordering::Relaxed);
                         async move {
-                            if ordered {
+                            if part {
                                 let beat = s.slot_order_heartbeat(&k, &n, ALGORITHM, TTL);
-                                beat.await.map(|_| ())
-                            } else {
-                                s.replica_heartbeat_in(&k, &n, TTL).await.map(|_| ())
+                                return beat.await.map(|live| (live.live, live.ordered));
                             }
+                            if ordered {
+                                s.slot_order_step_out(&k, &n).await?;
+                            }
+                            let live = s.replica_heartbeat_in(&k, &n, TTL).await?;
+                            Ok((live, false))
                         }
                     };
-                    beat().await.expect("a heartbeat");
-                    fleet.tasks.push(tokio::spawn(async move {
+                    beat().await.map(|_| ()).expect("a heartbeat");
+                    let stats = fs.stats();
+                    beats.push(async move {
                         loop {
-                            tokio::time::sleep(TTL / 3).await;
-                            let _ = beat().await;
+                            match beat().await {
+                                Ok((live, ordered)) => heard.set_fleet(live, ordered),
+                                Err(e) => println!("  no heartbeat: {e}"),
+                            }
+                            // Those who leave the order say so at once.
+                            let changed = stats.order.changed.notified();
+                            let _ = tokio::time::timeout(TTL / 3, changed).await;
                         }
-                    }));
+                    });
                     fleet.drop = Some((store, keys.clone()));
                 }
             }
@@ -149,8 +161,14 @@ impl Fleet {
             fleet.gateways.push(fs);
             fleet.calls.push(network);
         }
-        for fs in &fleet.gateways {
-            fs.set_fleet(GATEWAYS, ordered);
+        for beat in beats {
+            // Everybody is there: each hears of all.
+            fleet.tasks.push(tokio::spawn(beat));
+        }
+        if matches!(on, Backend::Memory) {
+            for fs in &fleet.gateways {
+                fs.set_fleet(GATEWAYS, ordered);
+            }
         }
         for fs in &fleet.gateways {
             let stats = fs.stats();
@@ -219,6 +237,8 @@ struct Got {
     busy: f64,
     /// The largest share of a tenant over the smallest.
     spread: f64,
+    /// Whether everybody was still in the order, or out of it, at the end.
+    stayed: bool,
 }
 
 async fn run(on: Backend, trip: Duration, load: Load, ordered: bool) -> Got {
@@ -268,6 +288,8 @@ async fn run(on: Backend, trip: Duration, load: Load, ordered: bool) -> Got {
     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
     counting.store(false, Ordering::Relaxed);
     let took = began.elapsed().as_secs_f64();
+    let on_still = |fs: &FairShare| fs.stats().order.on.load(Ordering::Relaxed) == ordered;
+    let stayed = fleet.gateways.iter().all(on_still);
     let (sent, busy) = (calls() - before, scripts(on).await - busy);
     stop.store(true, Ordering::Relaxed);
     for caller in callers {
@@ -288,6 +310,7 @@ async fn run(on: Backend, trip: Duration, load: Load, ordered: bool) -> Got {
         longest: waits.last().copied().unwrap_or_default(),
         calls: sent as f64 / waits.len().max(1) as f64,
         busy: 100.0 * busy / took,
+        stayed,
         spread: each.iter().copied().fold(0.0, f64::max) / min.max(1e-9),
     }
 }
@@ -328,7 +351,7 @@ async fn compare(loads: &[Load]) {
                 let used: Vec<String> = got.iter().map(|g| format!("{:.1}", g.used)).collect();
                 println!(
                     "  {place:20} {who} | used {:5.1}% ({}) | {:7.0}/s | wait {:6.1} ms, \
-                     longest {:6.0} | calls per request {:.2} | Redis busy {:3.0}% | most/least {:.2}",
+                     longest {:6.0} | calls per request {:.2} | Redis busy {:3.0}% | most/least {:.2}{}",
                     median(got, |g| g.used),
                     used.join(" "),
                     median(got, |g| g.per_sec),
@@ -337,6 +360,7 @@ async fn compare(loads: &[Load]) {
                     median(got, |g| g.calls),
                     median(got, |g| g.busy),
                     median(got, |g| g.spread),
+                    if got.iter().all(|g| g.stayed) { "" } else { " | LEFT" },
                 );
             }
         }
@@ -395,6 +419,61 @@ async fn share_of_a(fleet: &[FairShare], callers: &[Callers]) -> [f64; 2] {
     stop.store(true, Ordering::Relaxed);
     let [a, b] = [0, 1].map(|who| slot_us[who].load(Ordering::Relaxed) as f64 / 1e6);
     [100.0 * a / (a + b), 100.0 * (a + b) / (secs * CAP as f64)]
+}
+
+/// Three gateways with one order over a real Redis: even shares, also after
+/// Redis has lost everything, and no slot left in the end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fleet_shares_one_order_over_redis() {
+    let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+        eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let fleet = Fleet::start(Backend::Redis, Duration::ZERO, true).await;
+    let keys = fleet.drop.as_ref().expect("on Redis").1.clone();
+    let client = redis::Client::open(url).expect("a Redis URL");
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let callers = [
+        (0, 0, 30, 1, 1000),
+        (1, 0, 30, 1, 1000),
+        (2, 1, 12, 1, 1000),
+    ];
+    let [before, _] = share_of_a(&fleet.gateways, &callers).await;
+
+    let all = format!("{}*", keys.order_prefix);
+    let names = redis::cmd("KEYS").arg(all).query_async(&mut conn).await;
+    let names: Vec<String> = names.unwrap();
+    assert!(names.len() > 3, "{names:?}");
+    let _: i64 = redis::cmd("DEL")
+        .arg(names)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let on = |fs: &FairShare| fs.stats().order.on.load(Ordering::Relaxed);
+    let since = Instant::now();
+    let [after, _] = share_of_a(&fleet.gateways, &callers).await;
+    while !fleet.gateways.iter().all(on) {
+        assert!(since.elapsed() < TTL * 3, "the order did not come back");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let [again, _] = share_of_a(&fleet.gateways, &callers).await;
+    for share in [before, again] {
+        assert!((share - 50.0).abs() <= 4.0, "{share:.1}% instead of 50%");
+    }
+    println!("A {before:.1}%, Redis emptied {after:.1}%, {again:.1}%");
+
+    let left = Instant::now();
+    loop {
+        let mut counts = redis::cmd("HVALS");
+        counts.arg(&keys.totals);
+        let counts: Vec<i64> = counts.query_async(&mut conn).await.unwrap();
+        if counts.iter().all(|n| *n == 0) {
+            break;
+        }
+        assert!(left.elapsed() < TTL * 2, "slots left: {counts:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    fleet.stop().await;
 }
 
 /// The scenarios of `shared_order.rs` over a real Redis.

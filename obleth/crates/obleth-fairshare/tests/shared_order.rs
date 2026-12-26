@@ -2,8 +2,10 @@
 //! #112). Callers hold their slots for 20 ms of real time and send the next
 //! request at once; a share is a share of the slot time handed out.
 //!
-//! The one-gateway shares are asserted. What three gateways give today is
-//! recorded below, and printed by the ignored tests:
+//! The one-gateway shares are asserted, and so is that three gateways with
+//! one order (`together_*`) are within 2 points of them. What three gateways
+//! give that decide each for itself is recorded below, and printed by the
+//! ignored tests:
 //!
 //! ```text
 //! cargo test -p obleth-fairshare --test shared_order -- --ignored --nocapture --test-threads=4
@@ -24,6 +26,11 @@
 //! h  A 120, B 1 that bills 20 times too much   92/8   97%       92/8   88%
 //! i  A 120, B 1                                92/8   97%       92/8   88%
 //! ```
+//!
+//! With one order, all in memory, share of A on one gateway, on three that
+//! decide each for itself and on three with one order: a 50, 17, 50; b 50,
+//! 51, 50; c 75, 34, 75; d 92, 92, 92; e 93, 94, 92; f 50, 67, 50; g 50, 50,
+//! 50; h 92, 92, 93; i 92, 93, 93.
 //!
 //! Five equal groups on a pool of two, the fifth joining after 2 or 10 s
 //! (an even share is 20%): while groups had no clock and a cap applied with

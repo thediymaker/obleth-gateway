@@ -1,13 +1,14 @@
 //! Cluster-wide admission slots shared by every gateway replica.
 //!
-//! Each replica keeps its own fair queue and decides locally which waiter goes
-//! next. With shared slots on, a waiter the local scheduler picks is admitted
-//! only once a [`SharedSlots`] backend (Redis in the gateway) has atomically
-//! taken a slot for it against the cluster-wide counters: the model's pool,
-//! the global ceiling, and the tenant's and key's caps in that pool. The caps
-//! passed are the configured values, never divided by the replica count, so
-//! one replica can use a model's whole pool while the others are idle and the
-//! fleet as a whole still never exceeds it.
+//! Unless the replicas share one order (below), each keeps its own fair
+//! queue and decides locally which waiter goes next. With shared slots on, a
+//! waiter the local scheduler picks is admitted only once a [`SharedSlots`]
+//! backend (Redis in the gateway) has atomically taken a slot for it against
+//! the cluster-wide counters: the model's pool, the global ceiling, and the
+//! tenant's and key's caps in that pool. The caps passed are the configured
+//! values, never divided by the replica count, so one replica can use a
+//! model's whole pool while the others are idle and the fleet as a whole
+//! still never exceeds it.
 //!
 //! The backend tracks what each replica holds, so a crashed replica's slots
 //! can be reclaimed once its heartbeat expires, and each replica periodically
@@ -16,10 +17,13 @@
 //! the per-replica split (`ceil(configured / replicas)`) until a reconcile
 //! succeeds again.
 //!
-//! Ordering is fair within a replica. Across replicas a freed slot goes to
-//! whichever replica acquires it first; releases wake the others promptly
-//! (see [`crate::FairShare::wake`]) and a short jittered retry covers a lost
-//! wakeup.
+//! Without a shared order, ordering is fair within a replica. Across
+//! replicas a freed slot goes to whichever replica acquires it first;
+//! releases wake the others promptly (see [`crate::FairShare::wake`]) and a
+//! short jittered retry covers a lost wakeup. With one
+//! ([`SharedSlots::order`]) no replica claims a slot: the backend keeps
+//! everyone waiting in one order and gives the slots out itself (see
+//! [`crate::cluster`]).
 //!
 //! With session affinity, a finished step's slot can be held for the
 //! session's next step ([`SharedSlots::hold`]). A hold leaves its replica's
@@ -668,11 +672,13 @@ impl InMemoryCluster {
         poked.iter().for_each(|poke| poke());
     }
 
-    /// `instance` leaves the order and stays live, as when its heartbeat
-    /// stops naming it as one that takes part; [`InMemoryCluster::revive`]
-    /// takes it back.
+    /// The heartbeat of an `instance` that takes part in the order no more
+    /// and stays live; [`InMemoryCluster::revive`] takes it back.
     pub fn step_out(&self, instance: &str) {
-        self.state.lock().unwrap().order.step_out(instance);
+        let mut s = self.state.lock().unwrap();
+        s.order.step_out(instance);
+        let now = cluster_ms();
+        s.order.old_heartbeat(instance, now, now);
     }
 
     /// Make every call fail (a backend outage) or succeed again.

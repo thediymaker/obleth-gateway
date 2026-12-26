@@ -33,9 +33,13 @@
 //! - **local**: one live replica (or no division configured) enforces the
 //!   configured values itself, with no backend call on the request path.
 //!
-//! Weights are ratios and are never divided, and fairness (which waiter goes
-//! next) is always decided per replica. [`FairShare::snapshot`] is this
-//! replica's own state; in shared mode [`FairShare::cluster_snapshot`] merges
+//! Weights are ratios and are never divided. Which waiter goes next is
+//! decided per replica, among its own, unless the replicas share one order
+//! of waiting requests ([`SharedSlotsConfig::shared_order`], off by
+//! default): in shared mode, while all of them take part
+//! ([`FairShare::set_fleet`]), each sends its waiting requests to the
+//! backend, which gives every slot that comes free to the next of them all
+//! (see [`cluster`]). [`FairShare::snapshot`] is this replica's own state; in shared mode [`FairShare::cluster_snapshot`] merges
 //! every live replica's (see [`view`]). A resize never touches in-flight
 //! requests: shrinking just stops admitting until occupancy falls under the
 //! new size, growing dispatches waiters straight away.
