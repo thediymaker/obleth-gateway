@@ -6,8 +6,9 @@ use std::time::Duration;
 
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{
-    GroupUsage, KeyUsage, OrderAnswer, OrderCaller, OrderConfig, OrderCounts, OrderEnd, OrderGrant,
-    OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderUsage, OrderWaiter, TenantUsage,
+    GroupUsage, KeyUsage, OrderAnswer, OrderCaller, OrderConfig, OrderCounts, OrderEnd,
+    OrderExchange, OrderGrant, OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderUsage,
+    OrderWaiter, TenantUsage,
 };
 use obleth_fairshare::{Charged, OrderSeed, PoolHoldings};
 use redis::{FromRedisValue, ScriptInvocation, Value};
@@ -55,6 +56,68 @@ fn add_config(call: &mut ScriptInvocation<'_>, c: &OrderConfig) {
         .arg(c.floor)
         .arg(c.global_cap)
         .arg(c.global_share);
+}
+
+/// As `O.read_arrived` of the scripts reads them.
+fn add_arrivals(
+    c: &mut ScriptInvocation<'_>,
+    pool: &str,
+    config: &OrderConfig,
+    waiters: &[OrderWaiter],
+) {
+    c.arg(pool);
+    add_config(c, config);
+    c.arg(waiters.len());
+    for w in waiters {
+        c.arg(w.id)
+            .arg(w.line)
+            .arg(w.age_ms)
+            .arg(w.cost)
+            .arg(w.slots)
+            .arg(&w.group)
+            .arg(w.group_weight)
+            .arg(w.tenant.to_string())
+            .arg(w.tenant_weight)
+            .arg(w.tenant_cap)
+            .arg(w.key.to_string())
+            .arg(w.key_weight)
+            .arg(w.key_cap)
+            .arg(w.hold.as_deref().unwrap_or(""));
+    }
+}
+
+/// As `O.read_ended` of the scripts reads it.
+fn add_ended(c: &mut ScriptInvocation<'_>, r: &OrderRelease) {
+    let at = &r.charged;
+    c.arg(&r.pool)
+        .arg(r.tenant.to_string())
+        .arg(r.key.to_string())
+        .arg(r.slots)
+        .arg(at.ledger)
+        .arg(&*at.group.0)
+        .arg(at.group.1)
+        .arg(at.tenant.0.to_string())
+        .arg(at.tenant.1)
+        .arg(at.key.0.to_string())
+        .arg(at.key.1)
+        .arg(&at.weights[..])
+        .arg(at.cost);
+    let (how, held_ms, cost) = match r.end {
+        OrderEnd::Settle { held_ms, cost } => ("s", held_ms, cost),
+        OrderEnd::Pardon { held_ms } => ("p", held_ms, 0.0),
+        OrderEnd::Undo => ("u", 0.0, 0.0),
+    };
+    c.arg(how).arg(held_ms).arg(cost);
+    match &r.hold {
+        Some(hold) => c
+            .arg(&hold.id)
+            .arg(hold.ttl.as_millis().max(1) as u64)
+            .arg(hold.remember.as_millis().max(1) as u64)
+            .arg(hold.arrived_ago.as_millis() as u64)
+            .arg(hold.max_held)
+            .arg(hold.max_run),
+        None => c.arg("").arg(&[1, 1, 0, 0, 1][..]),
+    };
 }
 
 /// A flat reply, read from the front.
@@ -208,25 +271,7 @@ impl RedisStore {
     ) -> crate::Result<OrderAnswer> {
         let script = crate::order_arrive_script();
         let mut c = call(script, keys, by.algorithm, &by.gateway, by.epoch);
-        c.arg(pool);
-        add_config(&mut c, config);
-        c.arg(waiters.len());
-        for w in waiters {
-            c.arg(w.id)
-                .arg(w.line)
-                .arg(w.age_ms)
-                .arg(w.cost)
-                .arg(w.slots)
-                .arg(&w.group)
-                .arg(w.group_weight)
-                .arg(w.tenant.to_string())
-                .arg(w.tenant_weight)
-                .arg(w.tenant_cap)
-                .arg(w.key.to_string())
-                .arg(w.key_weight)
-                .arg(w.key_cap)
-                .arg(w.hold.as_deref().unwrap_or(""));
-        }
+        add_arrivals(&mut c, pool, config, waiters);
         self.order_answer(c, false).await
     }
 
@@ -239,36 +284,7 @@ impl RedisStore {
     ) -> crate::Result<OrderAnswer> {
         let script = crate::order_release_script();
         let mut c = call(script, keys, by.algorithm, &by.gateway, by.epoch);
-        let at = &r.charged;
-        c.arg(&r.pool)
-            .arg(r.tenant.to_string())
-            .arg(r.key.to_string())
-            .arg(r.slots)
-            .arg(at.ledger)
-            .arg(&*at.group.0)
-            .arg(at.group.1)
-            .arg(at.tenant.0.to_string())
-            .arg(at.tenant.1)
-            .arg(at.key.0.to_string())
-            .arg(at.key.1)
-            .arg(&at.weights[..])
-            .arg(at.cost);
-        let (how, held_ms, cost) = match r.end {
-            OrderEnd::Settle { held_ms, cost } => ("s", held_ms, cost),
-            OrderEnd::Pardon { held_ms } => ("p", held_ms, 0.0),
-            OrderEnd::Undo => ("u", 0.0, 0.0),
-        };
-        c.arg(how).arg(held_ms).arg(cost);
-        match &r.hold {
-            Some(hold) => c
-                .arg(&hold.id)
-                .arg(hold.ttl.as_millis().max(1) as u64)
-                .arg(hold.remember.as_millis().max(1) as u64)
-                .arg(hold.arrived_ago.as_millis() as u64)
-                .arg(hold.max_held)
-                .arg(hold.max_run),
-            None => c.arg("").arg(&[1, 1, 0, 0, 1][..]),
-        };
+        add_ended(&mut c, r);
         self.order_answer(c, false).await
     }
 
@@ -283,6 +299,29 @@ impl RedisStore {
         let script = crate::order_leave_script();
         let mut c = call(script, keys, by.algorithm, &by.gateway, by.epoch);
         c.arg(ids.len()).arg(ids);
+        self.order_answer(c, false).await
+    }
+
+    /// All a gateway has to say: at most
+    /// [`ORDER_BATCH`](crate::ORDER_BATCH) of each kind in one call, and
+    /// better fewer together.
+    pub async fn slot_order_exchange(
+        &self,
+        keys: &SlotKeys,
+        by: &OrderCaller,
+        all: &OrderExchange,
+    ) -> crate::Result<OrderAnswer> {
+        let script = crate::order_exchange_script();
+        let mut c = call(script, keys, by.algorithm, &by.gateway, by.epoch);
+        c.arg(all.ended.len());
+        for r in &all.ended {
+            add_ended(&mut c, r);
+        }
+        c.arg(all.gone.len()).arg(&all.gone[..]);
+        c.arg(all.arrived.len());
+        for a in &all.arrived {
+            add_arrivals(&mut c, &a.pool, &a.config, &a.waiters);
+        }
         self.order_answer(c, false).await
     }
 

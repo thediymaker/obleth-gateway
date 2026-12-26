@@ -1,24 +1,12 @@
-local pool, cap, model_cap, floor_, global_cap, global_share, n = O.args('tnnnnnn')
-local limits, waiters = { cap, model_cap, floor_, global_cap, global_share }, {}
-local fields, running = {}, { 'g', 'p|' .. pool }
-for i = 1, n do
-  local w = {}
-  w.id, w.line, w.age, w.cost, w.slots, w.group, w.group_weight, w.tenant, w.tenant_weight, w.tenant_cap,
-    w.key, w.key_weight, w.key_cap, w.hold = O.args('nnnnntntnntnnt')
-  w.of_tenant, w.of_key = 't|' .. pool .. '|' .. w.tenant, 'k|' .. pool .. '|' .. w.key
-  waiters[i] = w
-  O.push_new(fields, 'g' .. w.group)
-  O.push_new(fields, 't' .. w.tenant)
-  O.push_new(fields, 'k' .. w.key)
-  O.push_new(running, w.of_tenant)
-  O.push_new(running, w.of_key)
-end
+local a = O.read_arrived()
 local refused = O.begin()
 if refused then return { refused } end
 local calm = not O.touched[1]
+local pool, limits, waiters = a.pool, a.limits, a.waiters
+local cap, global_cap = limits[1], limits[4]
 O.touch(pool)
-O.prefetch(O.TOTALS, O.with_sibling(pool, running))
-local p = O.pool_of(pool, fields)
+O.prefetch(O.TOTALS, O.with_sibling(pool, a.running))
+local p = O.pool_of(pool, a.records)
 
 -- The short way of one request that finds nobody waiting and room: `meta` and
 -- `serve_now`, where every level is the clock, nobody is held and no key is in
@@ -104,7 +92,7 @@ local function serve_at_once(w)
   O.told[1] = pool
   return true
 end
-if n == 1 and calm and O.is_calm(pool, p) and serve_at_once(waiters[1]) then
+if #waiters == 1 and calm and O.is_calm(pool, p) and serve_at_once(waiters[1]) then
   local out = O.answer()
   O.flush()
   return out
@@ -113,55 +101,7 @@ end
 O.define('rules')
 O.define('placing')
 O.define('arriving')
-p = O.make_pool(pool, limits)
-local line = O.line_of(O.caller).line
-local here = O.waits_of(O.caller, line)
-
--- It waits in an old line still, and keeps its place under the new one.
-local function join_again(w, ticket)
-  local waiting = O.take_waiting(O.waits_of(O.caller, w.line), w.id)
-  local at = O.pool_of(waiting.pool)
-  local first_part = 'l' .. waiting.key .. O.place_of(waiting)
-  local queue = O.part(at.index, 'l' .. waiting.key)
-  O.take_out(queue, first_part .. O.ticket_text(O.caller, w.line, w.id))
-  O.put_in(queue, first_part .. ticket)
-  if waiting.hold ~= '' then O.set_ticket(waiting.hold, ticket) end
-  O.put_waiting(here, w.id, waiting)
-end
-local function join(w)
-  if O.offers_of(O.caller)[w.id] or O.waiting_at(here, w.id) then return end
-  if w.line ~= 0 and O.waiting_at(O.waits_of(O.caller, w.line), w.id) then
-    return join_again(w, O.ticket_text(O.caller, line, w.id))
-  end
-
-  local tenant_runs, key_runs = O.count(O.TOTALS, w.of_tenant), O.count(O.TOTALS, w.of_key)
-  local t, k = O.meta(p, w)
-  -- The slot held for its session never stopped counting.
-  if w.hold ~= '' then O.define('holding') end
-  if w.hold ~= '' and w.slots == 1 and O.held_until(w.hold)
-    and O.count(O.HOLD .. w.hold, w.of_tenant) > 0 and O.count(O.HOLD .. w.hold, w.of_key) > 0 then
-    local at = O.charge(p, t, k, w.cost, false)
-    O.hold_until(w.hold, false)
-    O.unlist_hold(pool, w.hold)
-    O.hand_out(O.caller, w.id, pool, 1, at, O.HOLD .. w.hold)
-    return
-  end
-  if p.waiting == 0 and O.count(O.TOTALS, 'g') < p.global_cap
-    and (w.tenant_cap == 0 or tenant_runs < w.tenant_cap)
-    and (w.key_cap == 0 or key_runs < w.key_cap) and O.fits(w.slots, O.room_of(p)) then
-    O.hand_out(O.caller, w.id, pool, w.slots, O.serve_now(p, t, k, w.cost))
-    return
-  end
-
-  p.arrivals = p.arrivals + 1
-  local waiting = { pool = pool, key = w.key, arrival = max(now - w.age, 0), turn = p.arrivals,
-    cost = w.cost, slots = w.slots, hold = w.hold }
-  local ticket = O.ticket_text(O.caller, line, w.id)
-  O.enqueue(p, k, O.place_of(waiting), ticket)
-  if w.hold ~= '' then O.set_ticket(w.hold, ticket) end
-  O.put_waiting(here, w.id, waiting)
-end
-for i = 1, n do join(waiters[i]) end
+O.take_in(a)
 O.finish()
 local out = O.answer()
 O.flush()

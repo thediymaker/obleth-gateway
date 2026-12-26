@@ -142,6 +142,26 @@ pub struct OrderRelease {
     pub hold: Option<SlotHold>,
 }
 
+/// Everything a gateway has to say, in one call: what ended there, whose
+/// callers have gone, and who came. It is taken in that order, each as by a
+/// call of its own ([`ClusterOrder::release`], [`ClusterOrder::leave`],
+/// [`ClusterOrder::arrive`]), and what has room is served once, at the end.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderExchange {
+    pub ended: Vec<OrderRelease>,
+    pub gone: Vec<u64>,
+    /// By pool, each once.
+    pub arrived: Vec<OrderArrivals>,
+}
+
+/// Requests of one pool that join the line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderArrivals {
+    pub pool: String,
+    pub config: OrderConfig,
+    pub waiters: Vec<OrderWaiter>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OrderEnd {
     /// Billed for the time it held its slots. `cost` is the estimate of the
@@ -563,38 +583,33 @@ impl ClusterOrder {
         waiters: &[OrderWaiter],
     ) -> OrderAnswer {
         let mut call = self.begin(by, now)?;
-        call.touch(pool);
-        self.pool_mut(pool, by.algorithm, now).config = config.clone();
-        for w in waiters {
-            self.join(&by.gateway, w, pool, &mut call);
-        }
+        self.take_in(by, pool, config, waiters, &mut call);
         Ok(self.end(call))
     }
 
     /// A request ended, or a grant found nobody.
     pub fn release(&mut self, by: &OrderCaller, now: u64, r: &OrderRelease) -> OrderAnswer {
         let mut call = self.begin(by, now)?;
-        call.touch(&r.pool);
-        self.settle(r, now);
-        if !self.pass_on(&by.gateway, r, &mut call) {
-            for (field, n) in taken(&r.pool, &r.tenant, &r.key, r.slots) {
-                self.counts.free(&by.gateway, &field, n);
-            }
-            self.recount(&r.pool, &[r.tenant], &[r.key]);
-        }
+        self.take_back_slot(by, r, &mut call);
         Ok(self.end(call))
     }
 
     /// The callers of these requests have gone.
     pub fn leave(&mut self, by: &OrderCaller, now: u64, ids: &[u64]) -> OrderAnswer {
         let mut call = self.begin(by, now)?;
-        let line = self.lines[&by.gateway].line;
-        for id in ids {
-            if self.offered(&by.gateway, *id) {
-                self.take_back(&by.gateway, *id, &mut call);
-            } else {
-                self.drop_place(&by.gateway, line, *id, Some(&mut call));
-            }
+        self.let_go(by, ids, &mut call);
+        Ok(self.end(call))
+    }
+
+    /// All of that in one call, for a gateway that has several things to say.
+    pub fn exchange(&mut self, by: &OrderCaller, now: u64, all: &OrderExchange) -> OrderAnswer {
+        let mut call = self.begin(by, now)?;
+        for r in &all.ended {
+            self.take_back_slot(by, r, &mut call);
+        }
+        self.let_go(by, &all.gone, &mut call);
+        for a in &all.arrived {
+            self.take_in(by, &a.pool, &a.config, &a.waiters, &mut call);
         }
         Ok(self.end(call))
     }
@@ -929,6 +944,45 @@ impl ClusterOrder {
         }
         let line = self.lines.get_mut(gateway).expect("it has called");
         line.strikes = 0;
+    }
+
+    // ---- what a gateway has to say -------------------------------------------
+
+    fn take_in(
+        &mut self,
+        by: &OrderCaller,
+        pool: &str,
+        config: &OrderConfig,
+        waiters: &[OrderWaiter],
+        call: &mut Call,
+    ) {
+        call.touch(pool);
+        self.pool_mut(pool, by.algorithm, call.now).config = config.clone();
+        for w in waiters {
+            self.join(&by.gateway, w, pool, call);
+        }
+    }
+
+    fn take_back_slot(&mut self, by: &OrderCaller, r: &OrderRelease, call: &mut Call) {
+        call.touch(&r.pool);
+        self.settle(r, call.now);
+        if !self.pass_on(&by.gateway, r, call) {
+            for (field, n) in taken(&r.pool, &r.tenant, &r.key, r.slots) {
+                self.counts.free(&by.gateway, &field, n);
+            }
+            self.recount(&r.pool, &[r.tenant], &[r.key]);
+        }
+    }
+
+    fn let_go(&mut self, by: &OrderCaller, ids: &[u64], call: &mut Call) {
+        let line = self.lines[&by.gateway].line;
+        for id in ids {
+            if self.offered(&by.gateway, *id) {
+                self.take_back(&by.gateway, *id, call);
+            } else {
+                self.drop_place(&by.gateway, line, *id, Some(call));
+            }
+        }
     }
 
     // ---- joining the line ---------------------------------------------------

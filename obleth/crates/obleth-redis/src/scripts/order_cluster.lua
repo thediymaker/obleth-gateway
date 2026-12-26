@@ -250,7 +250,7 @@ function O.flush()
   if O.holds then O.flush_holds() end
   if O.waits then O.flush_waits() end
   if O.offers_changed then O.flush_offers() end
-  if O.priced then call('HSET', O.ORDER .. 'prices', O.priced, pack(unpack(O.prices[O.priced]))) end
+  for pool in pairs(O.priced or {}) do call('HSET', O.ORDER .. 'prices', pool, pack(unpack(O.prices[pool]))) end
   for _, p in pairs(O.pools) do
     if p then O.flush_pool(p) end
   end
@@ -673,6 +673,216 @@ O.section('arriving', function()
       return p
     end
     return O.new_pool(name, limits)
+  end
+end)
+
+-- ---- what a gateway says: this one ended, that one came
+
+O.section('reading', function()
+  -- A request that ended, from the next arguments. `how`: 's' settle, 'p'
+  -- pardon, 'u' undo. `at`: what it was charged.
+  function O.read_ended()
+    local r, at = {}, {}
+    r.pool, r.id, r.key, r.slots = O.args('tttn')
+    at.ledger, at.group, at.seq_g, at.tenant, at.seq_t, at.key, at.seq_k, at.w_g, at.w_t, at.w_k,
+      at.cost = O.args('ntntntnnnnn')
+    r.how, r.held_ms, r.cost, r.hold, r.ttl, r.remember, r.arrived_ago, r.max_held, r.max_run =
+      O.args('tnntnnnnn')
+    r.at, r.own = at, O.fields_of(r.pool, r.id, r.key)
+    return r
+  end
+  -- Requests of one pool that came. `records` and `running`: what of the
+  -- pool's and of the counts is needed for them.
+  function O.read_arrived()
+    local a, limits, waiters, n = {}, {}, {}, 0
+    a.pool, limits[1], limits[2], limits[3], limits[4], limits[5], n = O.args('tnnnnnn')
+    local fields, running = {}, { 'g', 'p|' .. a.pool }
+    for i = 1, n do
+      local w = {}
+      w.id, w.line, w.age, w.cost, w.slots, w.group, w.group_weight, w.tenant, w.tenant_weight, w.tenant_cap,
+        w.key, w.key_weight, w.key_cap, w.hold = O.args('nnnnntntnntnnt')
+      w.of_tenant, w.of_key = 't|' .. a.pool .. '|' .. w.tenant, 'k|' .. a.pool .. '|' .. w.key
+      waiters[i] = w
+      O.push_new(fields, 'g' .. w.group)
+      O.push_new(fields, 't' .. w.tenant)
+      O.push_new(fields, 'k' .. w.key)
+      O.push_new(running, w.of_tenant)
+      O.push_new(running, w.of_key)
+    end
+    a.limits, a.waiters, a.records, a.running = limits, waiters, fields, running
+    return a
+  end
+end)
+
+O.section('ending', function()
+  local RATE_DECAY = 0.995
+  -- What it is billed; nil for what it was charged, or nothing.
+  function O.price(r)
+    if r.how == 'u' then return end
+    local rate = O.price_of(r.pool)
+    O.priced = O.priced or {}
+    O.priced[r.pool] = true
+    rate[5] = now
+    rate[3] = rate[3] * RATE_DECAY + r.held_ms
+    rate[4] = rate[4] * RATE_DECAY + 1
+    local ms = r.held_ms * r.slots
+    if r.how ~= 's' or not (r.cost > 0 and ms > 0) then return end
+    rate[1] = rate[1] * RATE_DECAY + r.cost
+    rate[2] = rate[2] * RATE_DECAY + ms
+    return ms * rate[1] / rate[2]
+  end
+  -- A request ended: settle its bill and free its slot, or pass it on.
+  function O.end_one(r, bill)
+    local p, at = O.pool_of(r.pool), r.at
+    if r.how == 'u' then
+      if p then O.settle_bill(p, at, -at.cost) end
+    elseif bill and p and not O.settle_bill(p, at, bill - at.cost) then
+      O.bill_now(p, r.id, r.key, bill)
+    end
+    if r.hold ~= '' and r.slots == 1 then
+      O.define('holding')
+      if O.pass_on(p, r) then return end
+    end
+    O.pass(O.HELD .. O.caller, false, r.own, r.slots)
+    if p then O.recount_one(p, r.id, r.key) end
+  end
+end)
+
+O.section('arriving', function()
+  -- It waits in an old line still, and keeps its place under the new one.
+  function O.join_again(here, w, ticket)
+    local waiting = O.take_waiting(O.waits_of(O.caller, w.line), w.id)
+    local at = O.pool_of(waiting.pool)
+    local first_part = 'l' .. waiting.key .. O.place_of(waiting)
+    local queue = O.part(at.index, 'l' .. waiting.key)
+    O.take_out(queue, first_part .. O.ticket_text(O.caller, w.line, w.id))
+    O.put_in(queue, first_part .. ticket)
+    if waiting.hold ~= '' then O.set_ticket(waiting.hold, ticket) end
+    O.put_waiting(here, w.id, waiting)
+  end
+  function O.join(p, here, line, w)
+    local pool = p.name
+    if O.offers_of(O.caller)[w.id] or O.waiting_at(here, w.id) then return end
+    if w.line ~= 0 and O.waiting_at(O.waits_of(O.caller, w.line), w.id) then
+      return O.join_again(here, w, O.ticket_text(O.caller, line, w.id))
+    end
+
+    local tenant_runs, key_runs = O.count(O.TOTALS, w.of_tenant), O.count(O.TOTALS, w.of_key)
+    local t, k = O.meta(p, w)
+    -- The slot held for its session never stopped counting.
+    if w.hold ~= '' then O.define('holding') end
+    if w.hold ~= '' and w.slots == 1 and O.held_until(w.hold)
+      and O.count(O.HOLD .. w.hold, w.of_tenant) > 0 and O.count(O.HOLD .. w.hold, w.of_key) > 0 then
+      local at = O.charge(p, t, k, w.cost, false)
+      O.hold_until(w.hold, false)
+      O.unlist_hold(pool, w.hold)
+      O.hand_out(O.caller, w.id, pool, 1, at, O.HOLD .. w.hold)
+      return
+    end
+    if p.waiting == 0 and O.count(O.TOTALS, 'g') < p.global_cap
+      and (w.tenant_cap == 0 or tenant_runs < w.tenant_cap)
+      and (w.key_cap == 0 or key_runs < w.key_cap) and O.fits(w.slots, O.room_of(p)) then
+      O.hand_out(O.caller, w.id, pool, w.slots, O.serve_now(p, t, k, w.cost))
+      return
+    end
+
+    p.arrivals = p.arrivals + 1
+    local waiting = { pool = pool, key = w.key, arrival = max(now - w.age, 0), turn = p.arrivals,
+      cost = w.cost, slots = w.slots, hold = w.hold }
+    local ticket = O.ticket_text(O.caller, line, w.id)
+    O.enqueue(p, k, O.place_of(waiting), ticket)
+    if w.hold ~= '' then O.set_ticket(w.hold, ticket) end
+    O.put_waiting(here, w.id, waiting)
+  end
+  function O.take_in(a)
+    local p, line = O.make_pool(a.pool, a.limits), O.line_of(O.caller).line
+    local here = O.waits_of(O.caller, line)
+    for i = 1, #a.waiters do O.join(p, here, line, a.waiters[i]) end
+  end
+end)
+
+O.section('holding', function()
+  local FORGET_FINISHED = 64
+  -- When sessions' last steps finished, where this call has changed that:
+  -- false for forgotten.
+  O.finished, O.finished_n = {}, 0
+  -- The session's next step waits already: it goes on in this slot.
+  function O.pass_to_next(p, r)
+    local ticket = O.ticket_of(r.hold)
+    if not ticket then return false end
+    local gateway, line, n = O.ticket_parts(ticket)
+    local l = O.line_of(gateway)
+    if not l or l.line ~= line then return false end
+    local of = O.waits_of(gateway, line)
+    local w = O.waiting_at(of, n)
+    if not w or w.pool ~= r.pool or w.key ~= r.key or w.slots ~= 1 then return false end
+    if gateway ~= O.caller and not O.reachable(gateway) then return false end
+    local k = O.key_of(p, r.key)
+    if k.tenant ~= r.id then return false end
+    O.take_waiting(of, n)
+    O.forget_ticket(w.hold, ticket)
+    O.hand_out(gateway, n, r.pool, 1, O.serve(p, k, O.place_of(w), ticket, w.cost, true), O.HELD .. O.caller)
+    return true
+  end
+  -- Keep the slot of a session's finished step for the next one: give it to
+  -- that one if it waits already, else hold it.
+  function O.pass_on(p, r)
+    local pool, own, hold_id, mine = r.pool, r.own, r.hold, O.HELD .. O.caller
+    local since = max(now - r.remember, 0)
+    local old, finished = {}, O.finished[hold_id]
+    for _, id in ipairs(call('ZRANGEBYSCORE', O.RECENT, '-inf', since, 'LIMIT', 0,
+      FORGET_FINISHED + O.finished_n)) do
+      if O.finished[id] == nil and #old < FORGET_FINISHED then old[#old + 1] = id end
+    end
+    if finished == nil then finished = tonumber(call('ZSCORE', O.RECENT, hold_id)) end
+    if #old > 0 then
+      O.later('ZREM', O.RECENT, unpack(old))
+      O.prefetch(O.CHAIN, old)
+      for i = 1, #old do
+        O.set_count(O.CHAIN, old[i], 0)
+        O.finished[old[i]] = false
+        if old[i] == hold_id then finished = nil end
+      end
+    end
+    O.later('ZADD', O.RECENT, now, hold_id)
+    O.finished[hold_id] = now
+    O.finished_n = O.finished_n + #old + 1
+    if finished and finished <= since then finished = nil end
+    local chained = finished and max(now - r.arrived_ago, 0) <= finished + r.ttl
+    local run = finished and O.count(O.CHAIN, hold_id) or 0
+    local waited = (p and p.waiting > 0) or O.shared.ceiling[1][1] or O.shared.ceiling[2][1]
+    local starving = O.count(O.TOTALS, 'wa|' .. pool)
+    if starving <= now then O.set_count(O.TOTALS, 'wa|' .. pool, 0) end
+    local held = 'h|' .. pool
+    local can = chained and starving <= now and (not waited or run < max(r.max_run, 1))
+      and O.count(O.TOTALS, held) < r.max_held and not O.held_until(hold_id)
+    for i = 1, #own do can = can and O.count(mine, own[i]) > 0 end
+    if not can then
+      O.set_count(O.CHAIN, hold_id, 0)
+      return false
+    end
+    O.set_count(O.CHAIN, hold_id, waited and run + 1 or 0)
+    if O.pass_to_next(p, r) then return true end
+    O.pass(mine, O.HOLD .. hold_id, own, 1)
+    O.add(O.HOLD .. hold_id, held, 1)
+    O.hold_until(hold_id, now + r.ttl)
+    O.later('ZADD', O.HOLDS .. ':' .. pool, now + r.ttl, hold_id)
+    return true
+  end
+end)
+
+O.section('seldom', function()
+  -- The callers of these waiting requests have gone.
+  function O.let_go(ids)
+    local line = O.line_of(O.caller).line
+    for i = 1, #ids do
+      if O.offers_of(O.caller)[ids[i]] then
+        O.take_back(O.caller, ids[i])
+      else
+        local pool = O.drop_place(O.caller, line, ids[i])
+        if pool then O.touch(pool) end
+      end
+    end
   end
 end)
 

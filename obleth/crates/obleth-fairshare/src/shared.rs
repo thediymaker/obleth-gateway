@@ -48,7 +48,8 @@ use obleth_config::FairshareAlgorithm;
 use uuid::Uuid;
 
 use crate::cluster::{
-    ClusterOrder, OrderAnswer, OrderCaller, OrderConfig, OrderRelease, OrderUsage, OrderWaiter,
+    ClusterOrder, OrderAnswer, OrderCaller, OrderConfig, OrderExchange, OrderRelease, OrderUsage,
+    OrderWaiter,
 };
 use crate::order::OrderSeed;
 use crate::view::{PeerView, PeerViews, ReplicaView};
@@ -242,6 +243,8 @@ pub enum OrderCall {
     },
     Release(Box<OrderRelease>),
     Leave(Vec<u64>),
+    /// The three above together.
+    Exchange(Box<OrderExchange>),
     Poll {
         configs: Vec<(String, OrderConfig)>,
         starving: Vec<String>,
@@ -1192,6 +1195,7 @@ impl ClusterOrder {
             } => self.arrive(by, now, pool, config, waiters),
             OrderCall::Release(r) => self.release(by, now, r),
             OrderCall::Leave(ids) => self.leave(by, now, ids),
+            OrderCall::Exchange(all) => self.exchange(by, now, all),
             OrderCall::Poll {
                 configs,
                 starving,

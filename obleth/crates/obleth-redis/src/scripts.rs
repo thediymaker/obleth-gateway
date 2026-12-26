@@ -1115,6 +1115,8 @@ pub const ORDER_ARRIVE: &str = order_script!("arrive");
 pub const ORDER_RELEASE: &str = order_script!("release");
 /// The callers of waiting requests have gone.
 pub const ORDER_LEAVE: &str = order_script!("leave");
+/// What ended, who has gone and who came, in one call.
+pub const ORDER_EXCHANGE: &str = order_script!("exchange");
 /// Collect what is on offer.
 pub const ORDER_POLL: &str = order_script!("poll");
 /// A gateway starts over: it holds what it reports, and nothing of it waits.

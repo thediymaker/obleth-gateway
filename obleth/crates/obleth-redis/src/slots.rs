@@ -620,6 +620,7 @@ impl SharedSlots for RedisSlots {
                 }
                 OrderCall::Release(r) => store.slot_order_release(keys, &by, r).await,
                 OrderCall::Leave(ids) => store.slot_order_leave(keys, &by, ids).await,
+                OrderCall::Exchange(all) => store.slot_order_exchange(keys, &by, all).await,
                 OrderCall::Poll {
                     configs,
                     starving,

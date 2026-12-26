@@ -48,6 +48,7 @@ cached_script!(slot_release_script, scripts::SLOT_RELEASE);
 cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
 cached_script!(order_arrive_script, scripts::ORDER_ARRIVE);
+cached_script!(order_exchange_script, scripts::ORDER_EXCHANGE);
 cached_script!(order_release_script, scripts::ORDER_RELEASE);
 cached_script!(order_leave_script, scripts::ORDER_LEAVE);
 cached_script!(order_poll_script, scripts::ORDER_POLL);

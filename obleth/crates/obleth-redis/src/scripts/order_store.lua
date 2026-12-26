@@ -36,7 +36,7 @@ local O = {
   live = 0, ordering = 0,
   -- Whether gateways that claim have changed counts (see `count_again`).
   outside = false,
-  -- Prices by pool, and the pool whose price has changed.
+  -- Prices by pool, and the pools whose price has changed.
   prices = {}, priced = false,
   -- What few calls need is false until its section makes a table of it: a
   -- table takes as long as a function.
@@ -49,7 +49,7 @@ local O = {
 -- are in sections, each defined when the first of them is used: `indexing`,
 -- the `rules` of an order somebody waits in, `serving` those, `placing` a
 -- request in a slot or in line, `holding` slots for sessions, a request
--- `ending`, one `arriving`, and what is `seldom` needed. A script that knows
+-- `ending`, one `arriving`, `reading` what is said of them, and what is `seldom` needed. A script that knows
 -- it needs one says so, or those before it are defined as well. A field of `O`
 -- that is read must not be nil: Lua looks for it in all sections then.
 local sections = {}
@@ -67,7 +67,7 @@ function O.define(name)
     section()
   end
 end
-O.SECTIONS = { 'indexing', 'rules', 'serving', 'placing', 'holding', 'ending', 'arriving', 'seldom' }
+O.SECTIONS = { 'indexing', 'rules', 'serving', 'placing', 'holding', 'ending', 'arriving', 'reading', 'seldom' }
 setmetatable(O, { __index = function(_, field)
   for _, name in ipairs(O.SECTIONS) do
     O.define(name)

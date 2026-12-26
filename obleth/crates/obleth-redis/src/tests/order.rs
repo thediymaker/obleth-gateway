@@ -8,8 +8,8 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{
-    OrderAnswer, OrderCaller, OrderConfig, OrderEnd, OrderGrant, OrderRefusal, OrderRelease,
-    OrderWaiter,
+    OrderAnswer, OrderArrivals, OrderCaller, OrderConfig, OrderEnd, OrderExchange, OrderGrant,
+    OrderRefusal, OrderRelease, OrderWaiter,
 };
 use obleth_fairshare::{
     ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold, SlotRelease,
@@ -152,6 +152,15 @@ impl Both {
             format!("release {by:?} {r:?}"),
             self.model.release(by, self.now, r),
             self.store.slot_order_release(&self.keys, by, r)
+        )
+    }
+
+    async fn exchange(&mut self, by: &OrderCaller, all: &OrderExchange) -> OrderAnswer {
+        both!(
+            self,
+            format!("exchange {by:?} {all:?}"),
+            self.model.exchange(by, self.now, all),
+            self.store.slot_order_exchange(&self.keys, by, all)
         )
     }
 
@@ -417,6 +426,8 @@ struct Fleet {
     old_until: u64,
     /// There is room for nearly everyone, so mostly nobody waits.
     quiet: bool,
+    /// Half of the calls say several things at once.
+    exchanges: bool,
     ended: Option<(usize, OrderRelease)>,
     /// Slots that gateways have claimed without the order.
     claimed: Vec<(String, &'static str, [Uuid; 2], usize)>,
@@ -467,6 +478,7 @@ impl Fleet {
             pokes: BTreeMap::new(),
             old_until: 0,
             quiet: false,
+            exchanges: false,
             ended: None,
             claimed: Vec::new(),
             seen: BTreeMap::new(),
@@ -643,9 +655,9 @@ impl Fleet {
         }
     }
 
-    async fn arrive(&mut self, g: usize) {
+    /// Requests for `pool` at gateway `g`.
+    fn arrivals(&mut self, g: usize, pool: &'static str) -> Vec<OrderWaiter> {
         let line = self.gateways[g].line;
-        let pool = self.dice.one(&self.pools);
         let now = self.both.now;
         // Those of an old line again, else new ones.
         let old = self.gateways[g].waiting.iter();
@@ -670,8 +682,18 @@ impl Fleet {
         if self.dice.percent(3) {
             self.new_config(pool);
         }
-        let (by, config) = (self.by(g), self.configs[pool].clone());
-        let answer = self.both.arrive(&by, pool, &config, &waiters).await;
+        waiters
+    }
+
+    /// They have been sent, with this answer.
+    fn sent(
+        &mut self,
+        g: usize,
+        pool: &'static str,
+        waiters: Vec<OrderWaiter>,
+        answer: &OrderAnswer,
+    ) {
+        let now = self.both.now;
         for w in waiters {
             let known = self.gateways[g].waiting.get(&w.id).map(|a| a.arrived);
             let mut waiter = w.clone();
@@ -683,13 +705,22 @@ impl Fleet {
             };
             self.gateways[g].waiting.insert(w.id, asked);
         }
+    }
+
+    async fn arrive(&mut self, g: usize) {
+        let pool = self.dice.one(&self.pools);
+        let waiters = self.arrivals(g, pool);
+        let (by, config) = (self.by(g), self.configs[pool].clone());
+        let answer = self.both.arrive(&by, pool, &config, &waiters).await;
+        self.sent(g, pool, waiters, &answer);
         self.after(g, answer).await;
     }
 
-    async fn release(&mut self, g: usize) {
+    /// One that runs at gateway `g` ends.
+    fn ending(&mut self, g: usize) -> Option<OrderRelease> {
         let running = &mut self.gateways[g].running;
         if running.is_empty() {
-            return;
+            return None;
         }
         let r = running.swap_remove(self.dice.roll(running.len() as u64) as usize);
         let d = &mut self.dice;
@@ -710,8 +741,7 @@ impl Fleet {
             remember: Duration::from_millis(d.one(&[1_000, 60_000, 60_000])),
             max_run: 1 + d.roll(3) as u32,
         });
-        let next = hold.clone();
-        let release = OrderRelease {
+        Some(OrderRelease {
             pool: r.grant.pool,
             tenant: r.grant.tenant,
             key: r.grant.key,
@@ -719,7 +749,14 @@ impl Fleet {
             charged: r.grant.charged,
             end,
             hold,
+        })
+    }
+
+    async fn release(&mut self, g: usize) {
+        let Some(release) = self.ending(g) else {
+            return;
         };
+        let next = release.hold.clone();
         let by = self.by(g);
         let answer = self.both.release(&by, &release).await;
         self.ended = Some((g, release.clone()));
@@ -770,13 +807,71 @@ impl Fleet {
         self.after(g, answer).await;
     }
 
-    async fn leave(&mut self, g: usize) {
+    /// Some that wait at gateway `g` and give up.
+    fn leaving(&mut self, g: usize) -> Vec<u64> {
         let ids: Vec<u64> = self.gateways[g].waiting.keys().copied().collect();
         let some = 1 + self.dice.roll(3);
-        let mut gone: Vec<u64> = Vec::new();
-        for _ in 0..some.min(ids.len() as u64) {
-            gone.push(self.dice.one(&ids));
+        let some = some.min(ids.len() as u64);
+        (0..some).map(|_| self.dice.one(&ids)).collect()
+    }
+
+    /// Several things at once, of any kind and for any pools.
+    async fn exchange(&mut self, g: usize) {
+        let mut all = OrderExchange::default();
+        for _ in 0..self.dice.roll(6) {
+            all.ended.extend(self.ending(g));
         }
+        if self.dice.percent(20) {
+            all.gone = self.leaving(g);
+        }
+        let mut pools = Vec::new();
+        for _ in 0..self.dice.roll(3) {
+            let pool = self.dice.one(&self.pools);
+            if pools.contains(&pool) {
+                continue;
+            }
+            pools.push(pool);
+            let mut waiters = self.arrivals(g, pool);
+            // Some are the next steps of what has just ended.
+            for w in &mut waiters {
+                let ended = all
+                    .ended
+                    .iter()
+                    .find(|r| r.key == w.key && r.hold.is_some());
+                if let Some(hold) = ended.and_then(|r| r.hold.as_ref()) {
+                    (w.hold, w.slots) = (Some(hold.id.clone()), 1);
+                }
+            }
+            all.arrived.push(OrderArrivals {
+                pool: pool.into(),
+                config: self.configs[pool].clone(),
+                waiters,
+            });
+        }
+        let kinds = [all.ended.len(), all.gone.len(), all.arrived.len()];
+        if kinds.iter().filter(|n| **n > 0).count() > 1 {
+            self.saw("several kinds");
+        }
+        if all.ended.len() > 1 {
+            self.saw("several ended");
+        }
+        let held = all.ended.iter().filter(|r| r.hold.is_some()).count();
+        if held > 1 {
+            self.saw("several sessions");
+        }
+        let by = self.by(g);
+        let answer = self.both.exchange(&by, &all).await;
+        for id in &all.gone {
+            self.gateways[g].waiting.remove(id);
+        }
+        for (pool, a) in pools.into_iter().zip(all.arrived) {
+            self.sent(g, pool, a.waiters, &answer);
+        }
+        self.after(g, answer).await;
+    }
+
+    async fn leave(&mut self, g: usize) {
+        let gone = self.leaving(g);
         let by = self.by(g);
         let answer = self.both.leave(&by, &gone).await;
         for id in gone {
@@ -943,6 +1038,9 @@ impl Fleet {
             }
             return;
         }
+        if self.exchanges && self.dice.percent(50) {
+            return self.exchange(g).await;
+        }
         match self.dice.roll(1_020) {
             1_000.. => self.claim(g).await,
             0..=379 => self.arrive(g).await,
@@ -1009,6 +1107,9 @@ impl Fleet {
         }
         if !self.gateways[g].waiting.is_empty() && self.dice.percent(60) {
             return self.leave(g).await;
+        }
+        if self.exchanges && self.dice.percent(50) {
+            return self.exchange(g).await;
         }
         match self.dice.roll(100) {
             0..=2 => {
@@ -1113,11 +1214,9 @@ fn size(name: &str, otherwise: u64) -> u64 {
     set.unwrap_or(otherwise)
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
-async fn the_scripts_do_what_the_model_does() {
-    if test_store().await.is_none() {
-        return;
-    }
+/// Random histories, half of the calls with several things to say
+/// (`exchanges`) or none; what they came by.
+async fn histories(exchanges: bool) -> BTreeMap<&'static str, usize> {
     let seeds = size("ORDER_SEEDS", 24);
     let calls = size("ORDER_CALLS", 600);
     let first = size("ORDER_FIRST_SEED", 0);
@@ -1129,6 +1228,7 @@ async fn the_scripts_do_what_the_model_does() {
                 // Each its own connection.
                 let store = test_store().await.unwrap();
                 let mut fleet = Fleet::new(store, seed).await;
+                fleet.exchanges = exchanges;
                 for call in 0..calls {
                     fleet.step().await;
                     if call % every == every - 1 {
@@ -1148,6 +1248,15 @@ async fn the_scripts_do_what_the_model_does() {
             *seen.entry(what).or_default() += n;
         }
     }
+    seen
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_scripts_do_what_the_model_does() {
+    if test_store().await.is_none() {
+        return;
+    }
+    let seen = histories(false).await;
     println!("{seen:?}");
     for what in [
         "again",
@@ -1170,6 +1279,32 @@ async fn the_scripts_do_what_the_model_does() {
         "several grants",
         "starving",
         "tickets",
+    ] {
+        assert!(seen.contains_key(what), "no {what} in the whole run");
+    }
+}
+
+/// The same with what ended, who has gone and who came in one call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_scripts_do_what_the_model_does_with_all_in_one_call() {
+    if test_store().await.is_none() {
+        return;
+    }
+    let seen = histories(true).await;
+    println!("{seen:?}");
+    for what in [
+        "at the ceiling",
+        "background at the ceiling",
+        "claimed",
+        "holds",
+        "offers",
+        "old gateway",
+        "quiet tenants",
+        "several ended",
+        "several grants",
+        "several kinds",
+        "several sessions",
+        "starving",
     ] {
         assert!(seen.contains_key(what), "no {what} in the whole run");
     }
@@ -1938,6 +2073,107 @@ async fn measure_the_scripts() {
         let line = format!("{n:>5} {cap:>5} {algorithm:?}:");
         println!("{line}{}", percentiles(&mut times));
     }
+}
+
+/// What each more of a kind adds to one call: three gateways, everyone waits,
+/// and each calls in turn with `n` that ended and as many that came, so two of
+/// three slots go to another gateway. Per call, and per request.
+#[tokio::test]
+#[ignore = "a measurement; changes the slow log of the whole Redis"]
+async fn measure_an_exchange() {
+    let url = std::env::var("OBLETH_TEST_OWN_REDIS_URL").expect("OBLETH_TEST_OWN_REDIS_URL");
+    let store = connect_for_tests(&url).await.unwrap();
+    let client = redis::Client::open(url).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    for (name, value) in [("slowlog-log-slower-than", 0), ("slowlog-max-len", 100_000)] {
+        let mut cmd = redis::cmd("CONFIG");
+        cmd.arg("SET").arg(name).arg(value);
+        let _: () = cmd.query_async(&mut conn).await.unwrap();
+    }
+    for (tenants, cap) in [(4, 64), (20, 64), (20, 256), (200, 64), (200, 256)] {
+        for n in [1, 2, 4, 8] {
+            let mut us = exchanges(&store, &mut conn, tenants, cap, n).await;
+            us.sort();
+            let [p50, p99, max] = [us[us.len() / 2], us[us.len() * 99 / 100], us[us.len() - 1]];
+            println!(
+                "{tenants:>4} tenants, {cap:>4} slots, {n} each: {p50:>5} {p99:>5} {max:>5} us, {:>4} a request",
+                p50 / n as u64
+            );
+        }
+    }
+}
+
+async fn exchanges(
+    store: &RedisStore,
+    conn: &mut redis::aio::MultiplexedConnection,
+    tenants: u64,
+    cap: usize,
+    n: usize,
+) -> Vec<u64> {
+    let keys = replica_test_key();
+    let ttl = Duration::from_secs(600);
+    let by = ["gw-a", "GW-b", "gw_B"].map(|gateway| OrderCaller {
+        gateway: gateway.into(),
+        algorithm: H,
+        epoch: 1,
+    });
+    for by in &by {
+        let beat = store.slot_order_heartbeat(&keys, &by.gateway, H, ttl);
+        beat.await.unwrap();
+        let reply = store.slot_order_reconcile(&keys, by, &[], false).await;
+        reply.unwrap().unwrap();
+    }
+    let config = OrderConfig {
+        cap,
+        model_cap: cap,
+        global_cap: 10_000,
+        global_share: 10_000,
+        floor: 0,
+    };
+    let (mut dice, mut id) = (Dice(tenants), 0);
+    let mut waiters = |n: usize| -> Vec<OrderWaiter> {
+        let mut one = || {
+            id += 1;
+            measured(id, u128::from(dice.roll(tenants)) + 1, &mut dice)
+        };
+        (0..n).map(|_| one()).collect()
+    };
+    let mut running: [Vec<OrderGrant>; 3] = Default::default();
+    for step in 0..(3 * cap / ORDER_BATCH).max(3 * 2 * tenants as usize / ORDER_BATCH) {
+        let g = step % 3;
+        let some = waiters(ORDER_BATCH);
+        let reply = store.slot_order_arrive(&keys, &by[g], "m:x", &config, &some);
+        running[g].extend(reply.await.unwrap().unwrap().grants);
+    }
+    let mut us = Vec::new();
+    for step in 0..600 {
+        let g = step % 3;
+        let mut all = OrderExchange::default();
+        for _ in 0..n.min(running[g].len()) {
+            let at = dice_at(step, running[g].len());
+            all.ended.push(settled(running[g].swap_remove(at)));
+        }
+        let full = all.ended.len() == n;
+        all.arrived.push(OrderArrivals {
+            pool: "m:x".into(),
+            config: config.clone(),
+            waiters: waiters(all.ended.len()),
+        });
+        slow_log(conn).await;
+        let reply = store.slot_order_exchange(&keys, &by[g], &all).await;
+        running[g].extend(reply.unwrap().unwrap().grants);
+        let took = slow_log(conn).await;
+        if full {
+            us.extend(took);
+        }
+    }
+    let all: Vec<String> = conn.keys(format!("{}*", keys.order_prefix)).await.unwrap();
+    let _: () = conn.del(all).await.unwrap();
+    us
+}
+
+fn dice_at(step: usize, len: usize) -> usize {
+    step * 7 % len
 }
 
 fn percentiles(times: &mut [(&'static str, Vec<u64>)]) -> String {
