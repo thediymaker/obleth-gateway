@@ -501,6 +501,10 @@ impl Scheduler {
         };
         let by_clock = unix_ms() + ahead;
         s.order.epoch = by_clock.max(s.order.epoch + 1).min(MAX_EPOCH);
+        // An answer to a poll from before no longer counts, so do not wait
+        // for it with the next one.
+        s.order.polling = false;
+        s.order.poll_again = false;
         let call = OrderCall::Reconcile {
             holdings: holdings.into_values().collect(),
             sole: !multi,

@@ -540,6 +540,50 @@ async fn nobody_waits_for_a_lost_poke() {
     }
 }
 
+/// The regular report overtakes the answer to a poll, which then no longer
+/// counts: the gateway goes on asking for offers all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_during_a_poll_does_not_end_the_polls() {
+    let config = SharedSlotsConfig {
+        // A report every 12 of them, and with somebody waiting every 60,
+        // which would make up for the polls.
+        reconcile_interval: ms(50),
+        ..config()
+    };
+    let world = World::apart(2, ms(0), config);
+    world.fleet(2);
+    world.all_on().await;
+    let quiet = &world.gateways[1];
+    let late = |call: &OrderCall| match is(call, "poll") {
+        true => Fate::AnsweredLate(ms(200)),
+        false => Fate::Fine,
+    };
+    quiet.network.rule(late);
+    let reports = || {
+        let sent = quiet.sent.lock().unwrap();
+        sent.iter().filter(|(_, c)| is(c, "reconcile")).count()
+    };
+    let before = reports();
+    until("it reported during a poll", || {
+        quiet.fs.poke();
+        reports() > before + 1
+    })
+    .await;
+    quiet.network.no_rule();
+    tokio::time::sleep(ms(250)).await;
+
+    let request = || AdmitRequest::new(Uuid::new_v4(), MODEL, 1).model_cap(1);
+    let slot = world.admit(0, request()).await;
+    let caller = world.caller(1);
+    let waiting = tokio::spawn(async move { caller.admit(request()).await.is_some() });
+    tokio::time::sleep(ms(50)).await;
+    assert!(!waiting.is_finished());
+    drop(slot);
+    let served = tokio::time::timeout(ms(1000), waiting).await;
+    assert!(served.expect("it asks for its offer").unwrap());
+    world.drained("a report during a poll", 1).await;
+}
+
 /// Whatever a gateway of that name sent before, its successor is heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn epochs_rise_over_a_restart() {
