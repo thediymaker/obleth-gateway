@@ -11,6 +11,12 @@ fn bits(x: f64) -> String {
     format!("{:016x}", (x + 0.0).to_bits())
 }
 
+/// Names as they are: a script that is to print the same cannot escape them.
+fn listed(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+    format!("[{}]", quoted.join(", "))
+}
+
 impl ClusterOrder {
     /// One line for each thing it knows, sorted. Not part of the interface.
     #[doc(hidden)]
@@ -61,14 +67,18 @@ impl ClusterOrder {
             let [a, b, c, d] = [p.cost, p.slot_ms, p.hold_ms, p.holds].map(bits);
             say(format!("price {pool} {a} {b} {c} {d} {}", p.at));
         }
+        let behind = self.behind_others.iter();
+        let behind = behind.map(|(pool, below)| format!("{pool}<{below}"));
         say(format!(
-            "shared turns={} ledger={} mixed={} due={:?} interactive={:?} background={:?} voided={}",
+            "shared turns={} ledger={} mixed={} due={} interactive={} background={} behind={} \
+             voided={}",
             self.turns,
             self.last_ledger,
             self.mixed,
-            self.due,
-            self.at_ceiling[0],
-            self.at_ceiling[1],
+            listed(&self.due),
+            listed(&self.at_ceiling[0]),
+            listed(&self.at_ceiling[1]),
+            listed(&behind.collect::<Vec<_>>()),
             self.voided
                 .iter()
                 .map(|(gateway, line)| format!("{gateway}|{line},"))

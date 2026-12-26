@@ -18,6 +18,9 @@ use obleth_fairshare::{
 use crate::test_util::{replica_test_key, test_store};
 use crate::*;
 
+mod chaos;
+mod odd;
+
 const H: FairshareAlgorithm = FairshareAlgorithm::Hierarchical;
 const W: FairshareAlgorithm = FairshareAlgorithm::Weighted;
 const TTL: u64 = 15_000;
@@ -265,6 +268,23 @@ impl Both {
     /// Everything kept on both sides is the same, and in Redis every index
     /// and count is what the records say. Returns what is kept.
     async fn compare(&self) -> BTreeSet<String> {
+        let redis = self.dumped(self.ordered_by).await;
+        let model = self.model.dump(self.now);
+        if model != redis {
+            let only = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
+                a.difference(b).cloned().collect::<Vec<_>>().join("\n  ")
+            };
+            panic!(
+                "only in the model:\n  {}\nonly in Redis:\n  {}",
+                only(&model, &redis),
+                only(&redis, &model)
+            );
+        }
+        model
+    }
+
+    /// What Redis keeps, as [`ClusterOrder::dump`] says it.
+    async fn dumped(&self, ordered_by: FairshareAlgorithm) -> BTreeSet<String> {
         self.set_clock().await;
         // A long one, so without the store's timeout.
         let url = std::env::var("OBLETH_TEST_REDIS_URL").unwrap();
@@ -284,25 +304,13 @@ impl Both {
             .arg(&keys.held_prefix)
             .arg(&keys.hold_prefix)
             .arg(&keys.test_clock)
-            .arg(if self.ordered_by == H { "h" } else { "w" })
+            .arg(if ordered_by == H { "h" } else { "w" })
             .arg("")
             .arg(0)
             .invoke_async(&mut conn)
             .await
             .unwrap();
-        let redis: BTreeSet<String> = left.into_iter().collect();
-        let model = self.model.dump(self.now);
-        if model != redis {
-            let only = |a: &BTreeSet<String>, b: &BTreeSet<String>| {
-                a.difference(b).cloned().collect::<Vec<_>>().join("\n  ")
-            };
-            panic!(
-                "only in the model:\n  {}\nonly in Redis:\n  {}",
-                only(&model, &redis),
-                only(&redis, &model)
-            );
-        }
-        model
+        left.into_iter().collect()
     }
 
     async fn drop_keys(&self) {

@@ -368,6 +368,18 @@ struct Line {
     until: u64,
 }
 
+impl Line {
+    /// How long the gateway is asked to wait. No longer than it ever is, or
+    /// the clock went back since.
+    fn mute_ms(&self, now: u64) -> u64 {
+        let left = self.until.saturating_sub(now);
+        if left > MAX_MUTE_MS {
+            return 0;
+        }
+        left
+    }
+}
+
 /// A request's place as its gateway knows it: its line and its own number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Ticket {
@@ -484,7 +496,7 @@ pub struct ClusterOrder {
     /// A gateway that takes no part was seen since the last wipe.
     mixed: bool,
     lines: HashMap<String, Line>,
-    /// Counts lines and offers, and never starts again.
+    /// The last number given to a line or an offer.
     turns: u64,
     last_ledger: u64,
     pools: BTreeMap<String, PoolState>,
@@ -504,6 +516,10 @@ pub struct ClusterOrder {
     /// Pools held back only by the global ceiling, in turn: interactive
     /// ones, which go first, and background ones.
     at_ceiling: [Vec<String>; 2],
+    /// Background pools that wait for work elsewhere to end: with fewer
+    /// requests running than this, and no interactive pool at the ceiling,
+    /// each has room again.
+    behind_others: Vec<(String, usize)>,
     /// Pools left to serve when a call had done its share.
     due: Vec<String>,
     prices: HashMap<String, Price>,
@@ -823,6 +839,7 @@ impl ClusterOrder {
             self.collect(&gateway, &mut call);
         }
         for _ in 0..ROUNDS {
+            self.touch_those_behind(&mut call);
             let left_over = !self.due.is_empty() || self.next_at_ceiling().is_some();
             if call.touched.is_empty() && !left_over {
                 break;
@@ -841,7 +858,7 @@ impl ClusterOrder {
         let line = call.gateway.as_ref().map(|g| &self.lines[g]);
         OrderReply {
             line: line.map_or(0, |l| l.line),
-            mute_ms: line.map_or(0, |l| l.until.saturating_sub(call.now)),
+            mute_ms: line.map_or(0, |l| l.mute_ms(call.now)),
             more: call.more,
             now: call.now,
             global: self.counts.total(GLOBAL_FIELD),
@@ -1082,11 +1099,10 @@ impl ClusterOrder {
             call.grants.push(grant);
             return;
         }
-        self.turns += 1;
+        let turn = self.next_turn(call.now);
         self.holds.insert(offer, call.now + OFFER_MS);
         call.pokes.insert(to.to_string());
         let offers = self.offers.entry(to.to_string()).or_default();
-        let turn = self.turns;
         offers.insert(grant.id, Offer { turn, grant });
     }
 
@@ -1279,6 +1295,14 @@ impl ClusterOrder {
 
     // ---- lines and offers ---------------------------------------------------
 
+    /// A number for a new line or offer, higher than all before. By the clock,
+    /// so that a backend that lost everything does not name a line like one
+    /// some gateway still believes its requests to stand in.
+    fn next_turn(&mut self, now: u64) -> u64 {
+        self.turns = (now * 1_000).max(self.turns + 1);
+        self.turns
+    }
+
     fn stands(&self, t: &Ticket) -> bool {
         self.lines.get(&t.gateway).is_some_and(|l| l.line == t.line)
     }
@@ -1299,10 +1323,10 @@ impl ClusterOrder {
     /// it left an offer lying, so it is asked to wait before it lines up
     /// again, longer each time.
     fn void(&mut self, gateway: &str, lapsed: bool, call: &mut Call) {
-        self.turns += 1;
+        let turn = self.next_turn(call.now);
         let new = Line {
             epoch: 0,
-            line: self.turns,
+            line: turn,
             seen: 0,
             strikes: 0,
             struck: 0,
@@ -1311,7 +1335,7 @@ impl ClusterOrder {
         match self.lines.get_mut(gateway) {
             Some(line) => {
                 self.voided.push_back((gateway.to_string(), line.line));
-                line.line = self.turns;
+                line.line = turn;
                 if lapsed {
                     let again = line.strikes > 0 && call.now <= line.struck + STRIKE_MS;
                     line.strikes = if again { line.strikes + 1 } else { 1 };
@@ -1485,6 +1509,44 @@ impl ClusterOrder {
         }
     }
 
+    /// Whether other models' work is what keeps the background pool `pool`
+    /// from its next slot. Nothing that ends there touches the pool, so it is
+    /// noted when to look again.
+    fn note_if_behind(&mut self, pool: &str) {
+        let Some(other) = sibling(pool).filter(|_| is_background(pool)) else {
+            return;
+        };
+        if self.waits(&other) {
+            return;
+        }
+        let config = &self.pools[pool].config;
+        let (share, cap) = (config.global_share, config.cap);
+        let running = self.counts.total(GLOBAL_FIELD);
+        let below = if self.at_ceiling[0].is_empty() {
+            let used = self.counts.total(&pool_field(pool));
+            let room = cap.saturating_sub(self.counts.total(&pool_field(&other)));
+            if used + share.saturating_sub(running) >= room {
+                return;
+            }
+            share.min(running)
+        } else {
+            share
+        };
+        self.behind_others.push((pool.to_string(), below));
+    }
+
+    fn touch_those_behind(&mut self, call: &mut Call) {
+        if !self.at_ceiling[0].is_empty() {
+            return;
+        }
+        let running = self.counts.total(GLOBAL_FIELD);
+        for (pool, below) in &self.behind_others {
+            if running < *below {
+                call.touch(pool);
+            }
+        }
+    }
+
     /// Serve the pools something was freed in, and those left over.
     fn serve_touched(&mut self, call: &mut Call) {
         let mut todo: Vec<String> = Vec::new();
@@ -1559,6 +1621,7 @@ impl ClusterOrder {
     /// them. How many got a slot.
     fn serve(&mut self, pool: &str, most: usize, call: &mut Call) -> usize {
         let mut served = 0;
+        self.behind_others.retain(|(p, _)| p != pool);
         while self.waits(pool) {
             if served == most {
                 return served;
@@ -1576,6 +1639,7 @@ impl ClusterOrder {
             }
             let room = self.room(pool);
             if !room.fits(1) {
+                self.note_if_behind(pool);
                 return served;
             }
             let p = self.pools.get_mut(pool).expect("someone waits");
@@ -1593,6 +1657,11 @@ impl ClusterOrder {
                 }
                 call.drops_left -= 1;
                 self.drop_place(&ticket.gateway, ticket.line, ticket.id, None);
+                // Interactive work left a slot free for this one.
+                if let Some(other) = sibling(pool).filter(|o| is_background(pool) && self.waits(o))
+                {
+                    call.touch(&other);
+                }
                 continue;
             }
             if !call.is_by(&ticket.gateway) && !self.reachable(&ticket.gateway, call.now) {
@@ -1603,6 +1672,7 @@ impl ClusterOrder {
             let line = (ticket.gateway.clone(), ticket.line);
             // It waits for all its slots rather than let smaller ones past.
             if !room.fits(self.waits[&line][&ticket.id].slots) {
+                self.note_if_behind(pool);
                 return served;
             }
             let w = self
@@ -1731,6 +1801,7 @@ impl ClusterOrder {
         if !self.waits(pool) && self.counts.total(&pool_field(pool)) == 0 {
             self.pools.remove(pool);
             self.starving.remove(pool);
+            self.behind_others.retain(|(p, _)| p != pool);
         }
     }
 
@@ -1748,6 +1819,7 @@ impl ClusterOrder {
         self.offers.clear();
         self.hold_tickets.clear();
         self.at_ceiling = Default::default();
+        self.behind_others.clear();
         self.due.clear();
         self.pokes.clear();
     }

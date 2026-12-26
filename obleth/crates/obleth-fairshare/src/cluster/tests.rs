@@ -483,6 +483,36 @@ fn a_gateway_that_lets_offers_lapse_waits_longer_each_time() {
 }
 
 #[test]
+fn a_clock_that_goes_back_keeps_nobody_waiting() {
+    let mut s = Scene::new(&["a", "b"], 1);
+    s.now += 30_000;
+    for _ in 0..2 {
+        let running = s.arrive("a", 1).grants.remove(0);
+        s.arrive("b", 2);
+        s.end("a", &running);
+        s.now += OFFER_MS;
+        s.poll("a");
+    }
+    assert_eq!(s.poll("b").mute_ms, 500);
+    s.now -= 20_000;
+    assert_eq!(s.poll("b").mute_ms, 0);
+}
+
+/// Or its requests would seem to stand in the line that is gone.
+#[test]
+fn a_backend_that_lost_everything_names_no_line_as_before() {
+    let mut s = Scene::new(&["a"], 1);
+    let first = s.arrive("a", 1).grants.remove(0);
+    let before = s.arrive("a", 1).line;
+    s.now += 1;
+    s.c = ClusterOrder::default();
+    s.c.heartbeat("a", H, s.now, 60_000);
+    let after = s.report("a", 2, &[holding(1, 1)]).unwrap().line;
+    assert!(after > before, "{after} after {before}");
+    drop(first);
+}
+
+#[test]
 fn a_gateway_nobody_can_reach_is_passed_over_and_one_that_polls_is_not() {
     for (silent_for, served) in [(SEEN_MS, true), (SEEN_MS + 1, false)] {
         let mut s = Scene::new(&["a", "b"], 1);
@@ -827,6 +857,36 @@ fn background_work_yields_but_for_its_floor() {
     // Nor does an interactive one take the last slot from its floor.
     s.end("a", &one);
     assert_eq!((s.running(POOL), s.running(batch)), (3, 1));
+}
+
+/// The slot kept for the floor goes to interactive work in the same call
+/// when the background request that was to have it turns out to be gone.
+#[test]
+fn a_floor_is_not_kept_for_a_gateway_that_is_gone() {
+    let mut s = Scene::new(&["a", "b"], 1);
+    s.c.set_listening("b", false);
+    let first = s.arrive("a", 1).grants.remove(0);
+    s.arrive("a", 1);
+    let w = s.waiter(9);
+    s.arrive_as("b", "b:m", w);
+    s.now += SEEN_MS + 1;
+    assert_eq!(ids(&s.end("a", &first)), [2]);
+}
+
+/// Work of other models holds background work back; when it ends, the call
+/// that ends it serves who waited for that.
+#[test]
+fn background_work_goes_on_when_other_models_leave_room() {
+    let mut s = Scene::new(&["a"], 4);
+    (s.config.global_share, s.config.floor) = (2, 0);
+    let mut running = Vec::new();
+    for pool in ["m:x", "m:y", "b:m", "b:m"] {
+        let w = s.waiter(1);
+        running.extend(s.arrive_as("a", pool, w).grants);
+    }
+    assert_eq!(running.len(), 2);
+    assert_eq!(ids(&s.end("a", &running[0])), [3]);
+    assert_eq!(ids(&s.end("a", &running[1])), [4]);
 }
 
 /// A request of several slots waits for all of them, or runs alone.

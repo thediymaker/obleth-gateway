@@ -18,16 +18,16 @@ O.NOT_LIVE, O.OLD_GATEWAY, O.START_OVER = -4, -2, -5
 function O.unpack_shared(s)
   local x = {}
   if s then
-    x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.voided = unpack_all(s)
+    x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided = unpack_all(s)
   else
     x.turns, x.ledger, x.mixed, x.algorithm = 0, 0, false, false
-    x.due, x.ceiling, x.voided = {}, { {}, {} }, {}
+    x.due, x.ceiling, x.behind, x.voided = {}, { {}, {} }, {}, {}
   end
   return x
 end
 function O.pack_shared()
   return pack(O.shared.turns, O.shared.ledger, O.shared.mixed, O.shared.algorithm, O.shared.due,
-    O.shared.ceiling, O.shared.voided)
+    O.shared.ceiling, O.shared.behind, O.shared.voided)
 end
 
 O.lines = {}
@@ -221,6 +221,13 @@ function O.set_offer(gateway, id, grant)
   O.offers_changed[gateway][id] = true
 end
 function O.by_turn(a, b) return a.turn < b.turn end
+-- For a new line or offer, higher than all before. By the clock, so that a
+-- server that lost everything does not name a line like one some gateway
+-- still believes its requests to stand in.
+function O.next_number()
+  O.shared.turns = max(O.now_us, O.shared.turns + 1)
+  return O.shared.turns
+end
 function O.offers_in_turn(gateway)
   local list = {}
   for _, g in pairs(O.offers_of(gateway)) do list[#list + 1] = g end
@@ -254,8 +261,7 @@ function O.hand_out(to, id, pool, slots, at, counted)
     O.grants[#O.grants + 1] = grant
     return
   end
-  O.shared.turns = O.shared.turns + 1
-  grant.turn = O.shared.turns
+  grant.turn = O.next_number()
   O.hold_until(offer, now + O.OFFER_MS)
   O.pokes[to] = true
   O.set_offer(to, id, grant)
@@ -281,18 +287,17 @@ end
 -- Nothing `gateway` has in line or on offer counts any more. `lapsed`: it
 -- left an offer lying.
 function O.void(gateway, lapsed)
-  O.shared.turns = O.shared.turns + 1
-  local l = O.line_of(gateway)
+  local l, line = O.line_of(gateway), O.next_number()
   if l then
     O.shared.voided[#O.shared.voided + 1] = { gateway, l.line }
-    l.line = O.shared.turns
+    l.line = line
     if lapsed then
       l.strikes = (l.strikes > 0 and now <= l.struck + O.STRIKE_MS) and l.strikes + 1 or 1
       l.struck = now
       l.muted = now + (l.strikes == 1 and 0 or min(125 * 2 ^ min(l.strikes, 6), O.MAX_MUTE_MS))
     end
   else
-    O.lines[gateway] = { epoch = 0, line = O.shared.turns, seen = 0, strikes = 0, struck = 0, muted = 0 }
+    O.lines[gateway] = { epoch = 0, line = line, seen = 0, strikes = 0, struck = 0, muted = 0 }
   end
   for _, g in ipairs(O.offers_in_turn(gateway)) do O.take_back(gateway, g.id) end
 end
@@ -440,10 +445,40 @@ function O.leave_for_later(pool)
   O.more = true
 end
 
+-- Whether other models' work is what keeps the background pool from its next
+-- slot. Nothing that ends there touches the pool, so it is noted when to look
+-- again: with fewer than so many requests running, and no interactive pool at
+-- the ceiling.
+function O.note_if_behind(p)
+  local pool = p.name
+  if not O.is_background(pool) then return end
+  local other, running, below = O.sibling(pool), O.count(O.TOTALS, 'g'), p.global_share
+  if O.waits_in(other) then return end
+  if not O.shared.ceiling[1][1] then
+    local room = max(p.cap - O.count(O.TOTALS, 'p|' .. other), 0)
+    if O.count(O.TOTALS, 'p|' .. pool) + max(below - running, 0) >= room then return end
+    below = min(below, running)
+  end
+  O.shared.behind[#O.shared.behind + 1] = { pool, below }
+end
+function O.no_longer_behind(pool)
+  for i = #O.shared.behind, 1, -1 do
+    if O.shared.behind[i][1] == pool then table.remove(O.shared.behind, i) end
+  end
+end
+function O.touch_those_behind()
+  if not O.shared.behind[1] or O.shared.ceiling[1][1] then return end
+  local running = O.count(O.TOTALS, 'g')
+  for _, b in ipairs(O.shared.behind) do
+    if running < b[2] then O.touch(b[1]) end
+  end
+end
+
 -- Serve who is next while there is room, at most `most` of them (nil: no
 -- end). How many got a slot.
 function O.serve_pool(pool, most)
   local served, p = 0, O.pool_of(pool)
+  O.no_longer_behind(pool)
   while p and p.waiting > 0 do
     if served == most then return served end
     if O.grants_left == 0 then
@@ -456,7 +491,10 @@ function O.serve_pool(pool, most)
       return served
     end
     local room, alone, used = O.room_of(p)
-    if not O.fits(1, room, alone, used) then return served end
+    if not O.fits(1, room, alone, used) then
+      O.note_if_behind(p)
+      return served
+    end
     local k = O.pick(p, min(room, used + p.global_cap - running))
     if not k then return served end
     local place, ticket = O.head(p, k)
@@ -469,13 +507,19 @@ function O.serve_pool(pool, most)
       end
       O.drops_left = O.drops_left - 1
       O.drop_place(gateway, line, id)
+      -- Interactive work left a slot free for this one.
+      local other = O.is_background(pool) and O.sibling(pool)
+      if other and O.waits_in(other) then O.touch(other) end
     elseif gateway ~= O.caller and not O.reachable(gateway) then
       O.grants_left = O.grants_left - 1
       O.void(gateway, false)
     else
       local of = O.waits_of(gateway, line)
       -- It waits for all its slots rather than let smaller ones past.
-      if not O.fits(O.waiting_at(of, id).slots, room, alone, used) then return served end
+      if not O.fits(O.waiting_at(of, id).slots, room, alone, used) then
+        O.note_if_behind(p)
+        return served
+      end
       local w = O.take_waiting(of, id)
       O.forget_ticket(w.hold, ticket)
       O.hand_out(gateway, id, pool, w.slots, O.serve(p, k, place, ticket, w.cost))
@@ -493,6 +537,7 @@ function O.drop_if_idle(pool)
     O.pools[pool] = false
     O.dropped[pool] = true
     O.set_count(O.TOTALS, 'wa|' .. pool, 0)
+    O.no_longer_behind(pool)
   end
 end
 
@@ -662,6 +707,7 @@ function O.finish()
   O.sweep()
   if O.caller then O.collect() end
   for _ = 1, O.ROUNDS do
+    O.touch_those_behind()
     if #O.touched == 0 and #O.shared.due == 0 and not O.next_at_ceiling() then break end
     O.serve_touched()
     if #O.touched == 0 then break end
@@ -825,12 +871,19 @@ function O.flush()
   for gateway in pairs(O.pokes) do call('PUBLISH', O.channel_of(gateway), '') end
 end
 
+-- How long the gateway is asked to wait. No longer than it ever is, or the
+-- clock went back since.
+function O.mute_of(line)
+  local left = line.muted - now
+  return left > 0 and left <= O.MAX_MUTE_MS and left or 0
+end
+
 function O.exact(x) return string.format('%.17g', x) end
 -- The reply: numbers and text in a row, each list after its length. `seeded`
 -- and `took` are a seed's answer.
 function O.answer(seeded, took)
   local l = O.caller and O.line_of(O.caller)
-  local out = { 1, l and l.line or 0, l and max(l.muted - now, 0) or 0, O.more and 1 or 0, now,
+  local out = { 1, l and l.line or 0, l and O.mute_of(l) or 0, O.more and 1 or 0, now,
     O.count(O.TOTALS, 'g'), seeded or 0, took and 1 or 0, #O.grants }
   local function tell(...)
     for _, x in ipairs({ ... }) do out[#out + 1] = x end

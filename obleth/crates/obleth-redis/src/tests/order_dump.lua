@@ -67,14 +67,16 @@ local function listed(names)
 end
 local voided = ''
 for _, line in ipairs(O.shared.voided) do voided = voided .. line[1] .. string.format('|%.0f,', line[2]) end
-say(string.format('shared turns=%.0f ledger=%.0f mixed=%s due=%s interactive=%s background=%s voided=%s',
-  O.shared.turns, O.shared.ledger, tostring(O.shared.mixed), listed(O.shared.due), listed(O.shared.ceiling[1]),
-  listed(O.shared.ceiling[2]), voided))
+local behind = {}
+for i, b in ipairs(O.shared.behind) do behind[i] = b[1] .. string.format('<%.0f', b[2]) end
+say('shared turns=' .. string.format('%.0f ledger=%.0f', O.shared.turns, O.shared.ledger) .. ' mixed='
+  .. tostring(O.shared.mixed) .. ' due=' .. listed(O.shared.due) .. ' interactive=' .. listed(O.shared.ceiling[1])
+  .. ' background=' .. listed(O.shared.ceiling[2]) .. ' behind=' .. listed(behind) .. ' voided=' .. voided)
 for _, field in ipairs(call('HKEYS', O.LINES)) do
   if field ~= '#' then
     local l = O.line_of(sub(field, 2))
-    say(string.format('line %s epoch=%.0f line=%.0f seen=%.0f strikes=%.0f struck=%.0f until=%.0f',
-      sub(field, 2), l.epoch, l.line, l.seen, l.strikes, l.struck, l.muted))
+    say('line', sub(field, 2), string.format('epoch=%.0f line=%.0f seen=%.0f strikes=%.0f struck=%.0f until=%.0f',
+      l.epoch, l.line, l.seen, l.strikes, l.struck, l.muted))
   end
 end
 
@@ -112,8 +114,8 @@ local function dump_pool(pool)
     say('BAD: no record of', pool)
     return
   end
-  say(string.format('pool %s ledger=%.0f seq=%.0f arrivals=%.0f seeded=%s clocks=%s,%s slot=%s '
-    .. 'waiting=%.0f keys=%.0f limits=%.0f,%.0f,%.0f,%.0f,%.0f', pool, p.ledger, p.seq, p.arrivals,
+  say('pool', pool, string.format('ledger=%.0f seq=%.0f arrivals=%.0f seeded=%s clocks=%s,%s slot=%s '
+    .. 'waiting=%.0f keys=%.0f limits=%.0f,%.0f,%.0f,%.0f,%.0f', p.ledger, p.seq, p.arrivals,
     tostring(p.seeded), bits(p.clock_g), bits(p.clock), bits(p.slot_weight), p.waiting,
     p.waiting_keys, p.cap, p.model_cap, p.floor, p.global_cap, p.global_share))
   local expected, sums = {}, {}
