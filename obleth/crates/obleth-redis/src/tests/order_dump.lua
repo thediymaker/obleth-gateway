@@ -125,6 +125,27 @@ local function dump_pool(pool)
     local counted = sums[of .. '.' .. name] or 0
     if counted ~= n then say('BAD: count', pool, of, name, 'is', n, 'and not', counted) end
   end
+  -- The counts by weight, and by weight and running, that parts are worked
+  -- out from.
+  local by_weight, by_step = {}, {}
+  local function count_in(owner, r, active, open)
+    if not O.BY_GROUP then return end
+    by_weight[owner] = by_weight[owner] or {}
+    by_step[owner] = by_step[owner] or {}
+    local w = bits(r.w)
+    if active then by_weight[owner][w] = (by_weight[owner][w] or 0) + 1 end
+    w = w .. '/' .. bits(r.running)
+    if open then by_step[owner][w] = (by_step[owner][w] or 0) + 1 end
+  end
+  local function check_tally(of, list, size, counted)
+    counted = counted or {}
+    for i = 1, #list, size do
+      local w = bits(list[i]) .. (size == 3 and '/' .. bits(list[i + 1]) or '')
+      if counted[w] ~= list[i + size - 1] then say('BAD: tally', pool, of, w, list[i + size - 1], counted[w]) end
+      counted[w] = nil
+    end
+    for w, n in pairs(counted) do say('BAD: tally', pool, of, w, 'nothing and not', n) end
+  end
   local fields = call('HKEYS', p.key)
   for i = 1, #fields, 1000 do
     local found = call('HMGET', p.key, unpack(fields, i, min(i + 999, #fields)))
@@ -176,7 +197,11 @@ local function dump_pool(pool)
     sum('g' .. g.name, 'held_n', kind == 't' and 1 or 0)
     sum('pool', 'tenants_n', 1)
     sum('pool', 'quiet_n', t.quiet and 1 or 0)
+    count_in(g, t, kind and kind ~= 'q', kind == 'T')
     if t.at then expected[t.at] = true end
+    if O.BY_GROUP and kind == 'T' then
+      expected['p' .. O.scope(g) .. struct_pack('>dd', t.w, t.running) .. O.enc(t.at_v) .. O.enc(t.seq) .. t.id] = true
+    end
     O.catch_up(t, O.BY_GROUP and g.clock or p.clock)
     say('tenant', pool, t.id, t.seq, t.group, t.w, t.cap, bits(t.v), bits(t.clock), t.waiting,
       t.running, t.keys, t.idle, t.quiet)
@@ -192,7 +217,13 @@ local function dump_pool(pool)
     sum('pool', 'open', right == 'G' and 1 or 0)
     sum('pool', 'held_n', right == 'g' and 1 or 0)
     sum('pool', 'empty', right == 'e' and 1 or 0)
+    check_tally(g.name, g.weights, 2, by_weight[g])
+    check_tally(g.name, g.steps, 3, by_step[g])
+    count_in(p, g, right and right ~= 'e', right == 'G')
     if g.at then expected[g.at] = true end
+    if O.BY_GROUP and right == 'G' then
+      expected['P' .. struct_pack('>dd', g.w, g.running) .. O.enc(g.at_v) .. O.enc(g.seq) .. g.name] = true
+    end
     O.catch_up(g, p.clock_g)
     say('group', pool, g.name, g.seq, g.w, bits(g.v), bits(g.clock), bits(g.slot_weight), g.waiting,
       g.running, g.tenants)
@@ -201,6 +232,8 @@ local function dump_pool(pool)
     'quiet_n' }) do
     check('pool', name, p[name])
   end
+  check_tally('pool', p.weights, 2, by_weight[p])
+  check_tally('pool', p.steps, 3, by_step[p])
   for _, m in ipairs(call('ZRANGE', p.index, 0, -1)) do
     if not expected[m] then say('BAD: place', pool, readable(m)) end
     expected[m] = nil

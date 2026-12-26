@@ -7,10 +7,12 @@
 -- `g<name>`, `t<id>` and `k<id>` its groups, tenants and keys.
 -- `index:<pool>` is a sorted set of all their places, told apart by the
 -- first byte (standing and turn as bytes that sort like the numbers):
---   G g a e  groups with one that can go, with all held, only running, empty
---   T t b q  tenants likewise, by scope; quiet ones kept for their lead
---   r i      a tenant's keys that wait and can go, and idle ones
---   l        a key's waiting requests, oldest first
+--   G g e  groups with a tenant that can go, with all held, empty
+--   T t q  tenants that can go, that are held, and quiet ones, by scope
+--   P p    the ones in G and T again, with weight and running before standing
+--   r i    a tenant's keys that wait and can go, and idle ones
+--   l      a key's waiting requests, oldest first
+-- What has only running requests has no place (kinds `a` and `b`).
 O.pools = {}
 O.CREDIT, O.FORGET_PER_GRANT = 8, 16
 O.MAX_IDLE_KEYS, O.MAX_QUIET, O.EVICT = 512, 512, 64
@@ -33,7 +35,7 @@ function O.pool_of(name, fields)
   }
   p.ledger, p.seq, p.arrivals, p.seeded, p.clock_g, p.clock, p.slot_weight,
     p.waiting, p.waiting_keys, p.active, p.open, p.held_n, p.empty, p.tenants_n,
-    p.quiet_n = unpack_all(found[1])
+    p.quiet_n, p.weights, p.steps = unpack_all(found[1])
   p.cap, p.model_cap, p.floor, p.global_cap, p.global_share = unpack_all(found[2])
   for i = 1, #(fields or {}) do p.raw[fields[i]] = found[i + 2] end
   O.pools[name] = p
@@ -89,6 +91,12 @@ function O.touch_t(p, t)
   O.save(p, t)
 end
 
+-- What a record was put where it is for. `busy`: the kind of one that only
+-- runs.
+function O.as_stored(r, busy)
+  r.kind = r.at and sub(r.at, 1, 1) or r.running > 0 and busy
+  r.at_v, r.at_w, r.at_running = r.v, r.w, r.running
+end
 function O.group(p, name)
   local g = p.groups[name]
   if g == nil then
@@ -97,8 +105,8 @@ function O.group(p, name)
     if s then
       g = { field = 'g' .. name, name = name }
       g.seq, g.w, g.v, g.held, g.clock, g.slot_weight, g.waiting, g.running,
-        g.tenants, g.active, g.open, g.held_n, g.at = unpack_all(s)
-      g.kind, g.at_v = g.at and sub(g.at, 1, 1), g.v
+        g.tenants, g.active, g.open, g.held_n, g.weights, g.steps, g.at = unpack_all(s)
+      O.as_stored(g, 'a')
     end
     p.groups[name] = g
   end
@@ -113,7 +121,7 @@ function O.tenant(p, id)
       t = { field = 't' .. id, id = id }
       t.seq, t.group, t.w, t.cap, t.v, t.held, t.clock, t.waiting, t.running,
         t.keys, t.idle, t.ready, t.at = unpack_all(s)
-      t.kind, t.at_v = t.at and sub(t.at, 1, 1), t.v
+      O.as_stored(t, 'b')
       t.quiet = t.kind == 'q'
     end
     p.tenants[id] = t
@@ -139,13 +147,14 @@ end
 -- ---- indexes
 
 -- How long the prefix of a part is, by its first byte.
-O.WIDTH = { G = 1, g = 1, a = 1, e = 1, T = 9, t = 9, b = 9, q = 9, r = 37, i = 37 }
+O.WIDTH = { G = 1, g = 1, e = 1, P = 17, T = 9, t = 9, q = 9, p = 25, r = 37, i = 37 }
+function O.part_of(p, member) return O.part(p.index, sub(member, 1, O.WIDTH[sub(member, 1, 1)])) end
 -- `to`: the member it is to have, or false.
 function O.move(p, r, to)
   local at = r.at
   if at == to then return end
-  if at then O.take_out(O.part(p.index, sub(at, 1, O.WIDTH[sub(at, 1, 1)])), at) end
-  if to then O.put_in(O.part(p.index, sub(to, 1, O.WIDTH[sub(to, 1, 1)])), to) end
+  if at then O.take_out(O.part_of(p, at), at) end
+  if to then O.put_in(O.part_of(p, to), to) end
   r.at = to
 end
 -- The tenants of a group that compete with each other, as bytes; under the
@@ -154,42 +163,83 @@ function O.scope(g)
   if not g.scope then g.scope = O.BY_GROUP and O.enc(g.seq) or O.ONE_SCOPE end
   return g.scope
 end
-O.IS_ACTIVE = { G = true, g = true, a = true, T = true, t = true, b = true }
--- `r` changed from one kind to another: count it among `owner`'s.
-function O.recount_kinds(owner, was, kind)
-  if was == 'T' or was == 'G' then owner.open = owner.open - 1 end
-  if was == 't' or was == 'g' then owner.held_n = owner.held_n - 1 end
-  if kind == 'T' or kind == 'G' then owner.open = owner.open + 1 end
-  if kind == 't' or kind == 'g' then owner.held_n = owner.held_n + 1 end
-  if O.IS_ACTIVE[was] ~= O.IS_ACTIVE[kind] then
-    owner.active = owner.active + (O.IS_ACTIVE[kind] and 1 or -1)
-    owner.list = nil
-  end
-end
 
+-- What parts are worked out from, without a look at everyone: `weights` has
+-- how many active ones there are of each weight, `steps` how many can go of
+-- each weight with so many running. Both are lists of these numbers in a row,
+-- in no order; `n` more of that kind, and none left at 0.
+function O.tally(list, n, w, running)
+  local size = running and 3 or 2
+  for i = 1, #list, size do
+    if list[i] == w and (not running or list[i + 1] == running) then
+      local at, last = i + size - 1, #list
+      list[at] = list[at] + n
+      if list[at] == 0 then
+        for j = size, 1, -1 do
+          list[i + j - 1] = list[last - size + j]
+          list[last - size + j] = nil
+        end
+      end
+      return
+    end
+  end
+  list[#list + 1] = w
+  if running then list[#list + 1] = running end
+  list[#list + 1] = n
+end
+O.IS_ACTIVE = { G = true, g = true, a = true, T = true, t = true, b = true }
+-- `r` was of one kind, weight and standing and is of another now: put it
+-- where that is, and count it so among `owner`'s. `scope` and `name`: what
+-- its places have before and after the standing. Whether a count changed.
+function O.place(p, owner, r, kind, open, by_step, scope, name)
+  local was, w, running = r.kind, r.w, r.running
+  local was_active, is_active = O.IS_ACTIVE[was], O.IS_ACTIVE[kind]
+  local other = was ~= kind or is_active and (r.at_w ~= w or r.at_running ~= running)
+  if not other and r.at_v == r.v then return false end
+  if was == open and O.BY_GROUP then
+    local m = by_step .. scope .. struct_pack('>dd', r.at_w, r.at_running) .. O.enc(r.at_v)
+      .. O.enc(r.seq) .. name
+    O.take_out(O.part_of(p, m), m)
+  end
+  if O.WIDTH[kind] then
+    local standing = O.enc(r.v) .. O.enc(r.seq) .. name
+    O.move(p, r, kind .. scope .. standing)
+    if kind == open and O.BY_GROUP then
+      local m = by_step .. scope .. struct_pack('>dd', w, running) .. standing
+      O.put_in(O.part_of(p, m), m)
+    end
+  else
+    O.move(p, r, false)
+  end
+  if other then
+    if O.BY_GROUP then
+      if was_active then O.tally(owner.weights, -1, r.at_w) end
+      if is_active then O.tally(owner.weights, 1, w) end
+      if was == open then O.tally(owner.steps, -1, r.at_w, r.at_running) end
+      if kind == open then O.tally(owner.steps, 1, w, running) end
+    end
+    if was_active then owner.active = owner.active - 1 end
+    if is_active then owner.active = owner.active + 1 end
+    if was == open then owner.open = owner.open - 1 end
+    if kind == open then owner.open = owner.open + 1 end
+    if was == 't' or was == 'g' then owner.held_n = owner.held_n - 1 end
+    if kind == 't' or kind == 'g' then owner.held_n = owner.held_n + 1 end
+  end
+  r.kind, r.at_v, r.at_w, r.at_running = kind, r.v, w, running
+  return other
+end
 function O.place_t(p, t, g, kind)
   local was = t.kind
-  if was ~= kind or t.at_v ~= t.v then
-    O.move(p, t, kind and kind .. O.scope(g) .. O.enc(t.v) .. O.enc(t.seq) .. t.id)
-    t.at_v = t.v
-  end
-  if was ~= kind then
-    O.recount_kinds(g, was, kind)
-    t.kind = kind
-    O.touch_g(p, g)
+  if O.place(p, g, t, kind, 'T', 'p', O.scope(g), t.id) then
+    if was ~= kind then O.touch_g(p, g) else O.save(p, g) end
   end
 end
 function O.place_g(p, g, kind)
   local was = g.kind
-  if was ~= kind or g.at_v ~= g.v then
-    O.move(p, g, kind and kind .. O.enc(g.v) .. O.enc(g.seq) .. g.name)
-    g.at_v = g.v
-  end
+  O.place(p, p, g, kind, 'G', 'P', '', g.name)
   if was ~= kind then
-    O.recount_kinds(p, was, kind)
     if was == 'e' then p.empty = p.empty - 1 end
     if kind == 'e' then p.empty = p.empty + 1 end
-    g.kind = kind
   end
 end
 function O.clock_of(p, g) return O.BY_GROUP and g.clock or p.clock end
@@ -516,8 +566,7 @@ function O.meta_g(p, name, w)
   if g then
     if g.w ~= w then
       g.w = w
-      O.save(p, g)
-      p.split = nil
+      O.touch_g(p, g)
     end
     return g
   end
@@ -525,7 +574,7 @@ function O.meta_g(p, name, w)
   g = {
     field = 'g' .. name, name = name, w = w, v = O.level_g(p), held = false, clock = 0,
     slot_weight = 0, waiting = 0, running = 0, tenants = 0, active = 0, open = 0, held_n = 0,
-    kind = false, at = false,
+    weights = {}, steps = {}, kind = false, at = false,
   }
   g.seq = O.next_turn(p)
   p.groups[name] = g
@@ -620,7 +669,6 @@ function O.meta(p, m)
     if t.w ~= w or t.cap ~= m.tenant_cap then
       t.w, t.cap = w, m.tenant_cap
       O.touch_t(p, t)
-      O.group(p, t.group).split = nil
     end
     if t.group ~= g.name then O.regroup(p, t, g) end
   else
@@ -812,75 +860,55 @@ end
 
 -- ---- who goes next
 
--- `slots` split among `rs` by weight: what is left for those due one slot or
--- more, and their weights together; 0 and 0 without parts.
-function O.parts_of(slots, rs)
-  if #rs == 0 or slots < #rs then return 0, 0 end
-  local left, total = slots, 0
-  for i = 1, #rs do total = total + rs[i].w end
+-- `slots` split by weight among `owner`'s active ones: what is left for those
+-- due one slot or more, and their weights together; 0 and 0 without parts.
+function O.parts_of(slots, owner)
+  if owner.active == 0 or slots < owner.active then return 0, 0 end
+  local weights, left, total = owner.weights, slots, 0
+  for i = 1, #weights, 2 do total = total + weights[i] * weights[i + 1] end
   while true do
     local next_left, next_total = slots, 0
-    for i = 1, #rs do
-      local w = rs[i].w
-      if left * w < total then next_left = next_left - 1 else next_total = next_total + w end
+    for i = 1, #weights, 2 do
+      local w, n = weights[i], weights[i + 1]
+      if left * w < total then next_left = next_left - n else next_total = next_total + w * n end
     end
     if next_left >= left then return left, total end
     left, total = next_left, next_total
   end
 end
--- Give each its part of `slots`: `sure` of so many, `at_most` so many with
--- the odd one. `owner` keeps who they are, and for how many slots it was.
-function O.split(owner, slots, rs)
-  if owner.list == rs and owner.split == slots then return end
-  local left, total = O.parts_of(slots, rs)
-  for i = 1, #rs do
-    local r = rs[i]
-    if left * r.w < total then
-      r.sure, r.at_most = 1, 1
-    elseif left == 0 then
-      r.sure, r.at_most = 0, 0
-    else
-      local part = left * r.w / total
-      r.sure, r.at_most = floor(part), ceil(part)
-    end
-  end
-  owner.list, owner.split = rs, slots
-  owner.weight_of_a_slot = left == 0 and 0 or total / left
+-- The part of one of weight `w`: `sure` of so many slots, `at_most` so many
+-- with the odd one.
+function O.part_for(w, left, total)
+  if left * w < total then return 1, 1 end
+  if left == 0 then return 0, 0 end
+  local part = left * w / total
+  return floor(part), ceil(part)
 end
--- The active ones among `owner`'s, whose kinds are `open`, `held` and `busy`
--- and whose names start at `i`.
-function O.active_of(p, owner, open, held, busy, scope, i, letter, of)
-  if owner.list then return owner.list end
-  local fields, out = {}, {}
-  local function read(kind, n)
-    if n == 0 then return end
-    for _, m in ipairs(O.members(O.part(p.index, kind .. scope))) do
-      fields[#fields + 1] = letter .. sub(m, i)
+-- The weight one slot stands for, 0 without parts.
+function O.slot_weight(left, total) return left == 0 and 0 or total / left end
+-- Of `owner`'s that can go the one that goes first: within the whole slots of
+-- its part before within the odd one (`odd` false: that does not count),
+-- before beyond; then by standing and turn. `open` and `by_step` are its
+-- parts of the index, whose members have a name from `i` on.
+function O.first_by_part(p, owner, left, total, odd, open, by_step, scope, i, of)
+  local function step(w, running)
+    local sure, at_most = O.part_for(w, left, total)
+    return running < sure and 0 or (odd and running < at_most) and 1 or 2
+  end
+  local steps, least = owner.steps, 3
+  for j = 1, #steps, 3 do least = min(least, step(steps[j], steps[j + 1])) end
+  -- The lowest of all, if it is as early as any.
+  local best = of(p, sub(O.first(O.part(p.index, open .. scope)), i))
+  if step(best.w, best.running) == least then return best end
+  best = nil
+  for j = 1, #steps, 3 do
+    if step(steps[j], steps[j + 1]) == least then
+      local prefix = by_step .. scope .. struct_pack('>dd', steps[j], steps[j + 1])
+      local m = O.first(O.part(p.index, prefix))
+      if not best or O.before(m, best, i) then best = m end
     end
   end
-  read(open, owner.open)
-  read(held, owner.held_n)
-  read(busy, owner.active - owner.open - owner.held_n)
-  O.fetch(p, fields)
-  for j = 1, #fields do out[j] = of(p, sub(fields[j], 2)) end
-  return out
-end
--- Of those of one kind the one that goes first: within the whole slots of its
--- part before within the odd one (`odd` false: that does not count), before
--- beyond; then by standing and turn.
-function O.first_by_part(rs, kind, odd)
-  local best, step
-  for i = 1, #rs do
-    local r = rs[i]
-    if r.kind == kind then
-      local running = r.running
-      local s = running < r.sure and 0 or (odd and running < r.at_most) and 1 or 2
-      if not best or s < step or (s == step and (r.v < best.v or (r.v == best.v and r.seq < best.seq))) then
-        best, step = r, s
-      end
-    end
-  end
-  return best
+  return of(p, sub(best, i + 16))
 end
 -- The key that goes next with `slots` to fill, and what a slot stands for
 -- among the groups and in its tenant's group; nil for none.
@@ -895,18 +923,16 @@ function O.next_of(p, slots)
     if slots < p.active then
       g = O.group(p, sub(O.first(O.part(p.index, 'G')), 18))
     else
-      local rs = O.active_of(p, p, 'G', 'g', 'a', '', 18, 'g', O.group)
-      O.split(p, slots, rs)
-      g = O.first_by_part(rs, 'G', true)
-      sure, weight_g = g.sure, p.weight_of_a_slot
+      local left, total = O.parts_of(slots, p)
+      g = O.first_by_part(p, p, left, total, true, 'G', 'P', '', 18, O.group)
+      sure, weight_g = O.part_for(g.w, left, total), O.slot_weight(left, total)
     end
     if sure >= g.active then
-      local rs = O.active_of(p, g, 'T', 't', 'b', O.scope(g), 26, 't', O.tenant)
-      O.split(g, sure, rs)
+      local left, total = O.parts_of(sure, g)
       -- Slots beyond the sure ones come and go, so the odd ones are counted
       -- from those only.
-      t = O.first_by_part(rs, 'T', g.running < sure)
-      weight_t = g.weight_of_a_slot
+      t = O.first_by_part(p, g, left, total, g.running < sure, 'T', 'p', O.scope(g), 26, O.tenant)
+      weight_t = O.slot_weight(left, total)
     end
   end
   if not t then

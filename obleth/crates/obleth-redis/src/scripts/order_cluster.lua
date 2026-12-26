@@ -755,7 +755,7 @@ end
 O.record_of = {
   g = function(p, r)
     return p.groups[r.name], pack(r.seq, r.w, r.v, r.held, r.clock, r.slot_weight, r.waiting,
-      r.running, r.tenants, r.active, r.open, r.held_n, r.at)
+      r.running, r.tenants, r.active, r.open, r.held_n, r.weights, r.steps, r.at)
   end,
   t = function(p, r)
     return p.tenants[r.id], pack(r.seq, r.group, r.w, r.cap, r.v, r.held, r.clock, r.waiting,
@@ -771,7 +771,8 @@ function O.flush_pool(p)
   local set, del = {}, {}
   if p.new then call('SADD', O.ORDER .. 'pools', p.name) end
   local own = pack(p.ledger, p.seq, p.arrivals, p.seeded, p.clock_g, p.clock, p.slot_weight,
-    p.waiting, p.waiting_keys, p.active, p.open, p.held_n, p.empty, p.tenants_n, p.quiet_n)
+    p.waiting, p.waiting_keys, p.active, p.open, p.held_n, p.empty, p.tenants_n, p.quiet_n,
+    p.weights, p.steps)
   if own ~= p.stored then set = { '#', own } end
   local limits = pack(p.cap, p.model_cap, p.floor, p.global_cap, p.global_share)
   if limits ~= p.limits then
@@ -938,7 +939,7 @@ function O.make_pool(name, limits, fields)
       groups = {}, tenants = {}, keys = {}, saved = {}, changed_t = {}, changed_g = {}, new = true,
       ledger = O.shared.ledger, seq = 0, arrivals = 0, seeded = false, clock_g = 0, clock = 0,
       slot_weight = 0, waiting = 0, waiting_keys = 0, active = 0, open = 0, held_n = 0, empty = 0,
-      tenants_n = 0, quiet_n = 0,
+      tenants_n = 0, quiet_n = 0, weights = {}, steps = {},
     }
     O.pools[name] = p
   end
