@@ -3220,8 +3220,8 @@ async fn run_pipeline(
 
 /// What an admitted request holds against its budgets, for settlement: the
 /// per-minute capacity it reserved under and the tokens it took from that
-/// bucket (0 when the reservation could not be made), the term periods it reserved in,
-/// and which of those reservations settlement must reconcile.
+/// bucket (0 when the reservation could not be made), the term periods it
+/// reserved in, and which of those reservations settlement must reconcile.
 pub(crate) struct Reserved {
     pub(crate) capacity: i64,
     pub(crate) taken: i64,
