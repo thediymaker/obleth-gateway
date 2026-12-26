@@ -28,6 +28,10 @@ obleth:
   # next) is decided on each replica; across replicas a freed slot goes to
   # whichever replica claims it first.
   fairshareSharedSlots: true
+  # Decide which waiting request goes next over all replicas together, in
+  # Redis, instead of on each replica. Not finished: the replicas do not yet
+  # tell each other that they take part, so it has no effect. Leave it off.
+  fairshareSharedOrder: false
   # When shared slots are off, or Redis is unreachable, divide the limits
   # across the live replicas instead: each enforces ceil(value / replicas),
   # which rounds the fleet up to one slot per replica over a limit and keeps
