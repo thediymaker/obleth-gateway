@@ -768,6 +768,12 @@ impl ClusterOrder {
         self.beat(algorithm, now);
     }
 
+    /// `gateway` stays live and takes no part any more. The others hear of it
+    /// with their next call.
+    pub fn step_out(&mut self, gateway: &str) {
+        self.ordering.remove(gateway);
+    }
+
     /// The heartbeat of a gateway that takes no part. It knows nothing of
     /// the order: slots of the dead, and those held too long, are freed and
     /// nobody is served.

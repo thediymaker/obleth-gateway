@@ -404,6 +404,18 @@ impl RedisStore {
         })
     }
 
+    /// `gateway` stays live and takes no part in the order any more; from
+    /// now on it calls [`RedisStore::replica_heartbeat`]. The others hear of
+    /// it with their next call.
+    pub async fn slot_order_step_out(&self, keys: &SlotKeys, gateway: &str) -> crate::Result<()> {
+        // One name for each algorithm.
+        let names = ["h", "w"].map(|by| format!("{by}|{gateway}"));
+        let mut step_out = redis::cmd("ZREM");
+        step_out.arg(&keys.ordering).arg(&names[..]);
+        let _: i64 = step_out.query_async(&mut self.conn.clone()).await?;
+        Ok(())
+    }
+
     /// [`RedisStore::replica_deregister`] of a gateway that takes part.
     pub async fn slot_order_deregister(
         &self,
