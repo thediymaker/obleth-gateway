@@ -1578,12 +1578,33 @@ export interface FairshareLiveView {
   state_age_ms?: number | null;
   /** Shared mode in replica scope: why the other gateways are missing. */
   scope_reason?: string | null;
+  /** Which order the waiting requests of all gateways are served in. Absent
+   *  from older gateways, each of which serves its own queue. */
+  shared_order?: SharedOrderView;
   /** The answering gateway's own in-flight requests, whatever the scope. */
   replica_in_flight?: number;
   /** The answering gateway's own queued requests, whatever the scope. */
   replica_queued?: number;
   keys?: KeyFairshareView[];
   pools?: ModelPoolView[];
+}
+
+/**
+ * Whether one order decides for all gateways who goes next (`on`,
+ * OBLETH_FAIRSHARE_SHARED_ORDER), or each serves its own queue: the switch is
+ * `off`, the gateway is `alone`, the order is `starting`, is `waiting` for
+ * gateways that take no part, was left since Redis cannot keep up
+ * (`overloaded`) or since its calls fail (`failing`), or Redis does not answer
+ * (`unavailable`).
+ */
+export type SharedOrderState = "off" | "alone" | "on" | "starting" | "waiting" | "overloaded" | "failing" | "unavailable";
+
+export interface SharedOrderView {
+  state: SharedOrderState;
+  /** `waiting`: how many live gateways take no part; 0 otherwise. */
+  waiting_for: number;
+  /** The figures were read from the order, so every gateway gives the same. */
+  figures: boolean;
 }
 
 export type FairshareScope = "cluster" | "replica";

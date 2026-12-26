@@ -13,6 +13,7 @@ import {
   groupShares,
   keyRowLabel,
   limitsNote,
+  orderNote,
   pendingWeights,
   heldAtCap,
   poolTenantRows,
@@ -41,6 +42,7 @@ export {
   fetchHistory,
   limitDivisor,
   limitsNote,
+  orderNote,
   replicaShare,
   scopedView,
   slotModeBadge,
@@ -119,6 +121,7 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
   ];
   const modeBadge = raw ? slotModeBadge(raw) : "";
   const note = raw ? limitsNote(raw) : "";
+  const order = raw ? orderNote(raw) : "";
 
   return (
     <div className="mx-auto flex max-w-[1600px] flex-col gap-5">
@@ -130,6 +133,7 @@ export function FairshareDashboard({ tenantNames, initialPool = "all" }: { tenan
             {!scoped && <HowItDecides />}
           </div>
           <StatusLine view={view} raw={raw} pool={poolRow} inPool={inPool} loading={loading} poolCount={pools.length} />
+          {order && !loading && <p className="text-xs text-muted-foreground" data-testid="shared-order">{order}</p>}
           <ReadNotice query={live} what="the scheduler state" />
         </div>
         <div className="flex flex-wrap items-center gap-2">
