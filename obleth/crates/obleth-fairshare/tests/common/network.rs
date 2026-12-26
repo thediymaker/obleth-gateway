@@ -98,6 +98,8 @@ pub enum Fate {
     ScriptFails,
     /// Nothing gets there.
     Lost,
+    /// It is applied, and the answer says that something is left to do.
+    More,
 }
 
 type Rule = Box<dyn FnMut(&OrderCall) -> Fate + Send>;
@@ -247,6 +249,16 @@ impl SharedSlots for Network {
                     Err(OrderError::Script("attempt to index a nil value".into()))
                 }
                 Fate::Lost => std::future::pending().await,
+                Fate::More => {
+                    let answer = ask.order(by, call).await;
+                    this.way().await;
+                    answer.map(|answer| {
+                        answer.map(|mut reply| {
+                            reply.more = true;
+                            reply
+                        })
+                    })
+                }
             }
         })
     }

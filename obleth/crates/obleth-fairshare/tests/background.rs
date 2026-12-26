@@ -2,7 +2,7 @@
 //! traffic, served only when no interactive request waits and only up to a
 //! share of the pool and of the global ceiling.
 
-mod common;
+pub mod common;
 
 use std::collections::HashMap;
 use std::sync::Arc;
