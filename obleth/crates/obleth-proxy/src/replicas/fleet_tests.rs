@@ -460,6 +460,18 @@ impl World {
         self.most.swap(self.running.load(SeqCst), SeqCst)
     }
 
+    /// The same once all slots, or all but one, were in use at once: with more
+    /// of them lost that never happens again, however slow the machine is.
+    async fn most_when_full(&self, what: &str) -> usize {
+        let mut most = 0;
+        let full = || {
+            most = most.max(self.most());
+            most >= CAP - 1
+        };
+        until(&format!("{what}: all slots are in use"), full).await;
+        most
+    }
+
     /// The counts of slots in Redis that are not zero.
     async fn slots(&self) -> BTreeMap<String, i64> {
         let mut all = redis::cmd("HGETALL");
@@ -519,13 +531,12 @@ async fn replace(from: Kind, to: Kind) {
             tokio::time::sleep(ms(300)).await;
         }
         world.ordered_as(kind).await;
-        let most = world.most();
+        let most = world.most_when_full(&format!("{what}, turn {turn}")).await;
         let over = world.over.lock().unwrap().join("; ");
         assert!(
             most <= CAP,
             "{what}, turn {turn}: {most} slots of {CAP}: {over}"
         );
-        assert!(most >= CAP - 1, "{what}, turn {turn}: only {most} of {CAP}");
         // With one order everybody has a third, wherever they ask.
         if kind.orders() {
             for share in world.shares(&[a, b, agent], ms(1500)).await {
@@ -632,14 +643,8 @@ async fn slots_of_a_dead_gateway_come_back() {
         until("its heartbeat runs out", gone).await;
         let took = died.elapsed();
         assert!(took < TTL + INTERVAL * 3, "{took:?}");
-        // One that stayed taken would never run anybody again.
         world.most();
-        let mut most = 0;
-        let all_back = || {
-            most = most.max(world.most());
-            most >= CAP - 1
-        };
-        until("its slots are in use", all_back).await;
+        let most = world.most_when_full("one died").await;
         tokio::time::sleep(ms(1000)).await;
         let most = most.max(world.most());
         assert!(most <= CAP, "{most} slots of {CAP}");
