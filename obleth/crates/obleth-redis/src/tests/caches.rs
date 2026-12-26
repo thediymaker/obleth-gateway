@@ -25,7 +25,7 @@ async fn resolved_key_cache_roundtrip() {
         return;
     };
     let _serial = RESOLVER_TEST_LOCK.lock().await;
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let hash = format!("test-{}", Uuid::new_v4());
     let key = ResolvedKey {
         key_id: Uuid::new_v4(),
@@ -78,7 +78,7 @@ async fn compress_store_roundtrip_and_miss() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
     let hash = format!("h-{}", Uuid::new_v4());
 
@@ -123,7 +123,7 @@ async fn a_strike_lists_its_model_until_the_record_expires() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let (lasting, brief) = (
         format!("m-{}", Uuid::new_v4().simple()),
         format!("m-{}", Uuid::new_v4().simple()),
@@ -157,7 +157,7 @@ async fn compacted_forms_round_trip_per_tenant() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let (tenant, other) = (Uuid::new_v4(), Uuid::new_v4());
     let ids: Vec<String> = (0..3).map(|n| format!("v1:0.5:h{n}")).collect();
     assert_eq!(
@@ -192,7 +192,7 @@ async fn compress_store_is_scoped_to_the_tenant() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let (owner, other) = (Uuid::new_v4(), Uuid::new_v4());
     let hash = format!("h-{}", Uuid::new_v4());
     store
@@ -218,7 +218,7 @@ async fn an_image_description_is_kept_for_its_tenant_only() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let (owner, other) = (Uuid::new_v4(), Uuid::new_v4());
     let hash = format!("h-{}", Uuid::new_v4());
     assert!(store.vision_get(&owner, &hash).await.unwrap().is_none());
@@ -246,7 +246,7 @@ async fn zero_ttl_never_writes() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
     let hash = format!("h-{}", Uuid::new_v4());
     store
@@ -281,7 +281,7 @@ async fn query_vector_roundtrip_and_miss() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let hash = format!("q-{}", Uuid::new_v4());
 
     // Miss before write.
@@ -301,7 +301,7 @@ async fn query_vector_misaligned_bytes_is_a_miss() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let hash = format!("q-bad-{}", Uuid::new_v4());
     let redis_key = RedisStore::query_vector_key(&hash);
     let mut conn = store.conn.clone();

@@ -378,7 +378,7 @@ fn compare(seed: u64, seen: &mut Seen) {
 
 #[test]
 fn a_version_without_indexes_agrees_after_every_call() {
-    let seeds = std::env::var("ORDER_SEEDS").map_or(120, |n| n.parse().unwrap());
+    let seeds = std::env::var("OBLETH_TEST_ORDER_SEEDS").map_or(120, |n| n.parse().unwrap());
     let seen = std::thread::scope(|threads| {
         let histories: Vec<_> = (0..4)
             .map(|first| {

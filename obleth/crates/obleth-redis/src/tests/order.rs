@@ -15,7 +15,7 @@ use obleth_fairshare::{
     ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold,
 };
 
-use crate::test_util::{replica_test_key, test_store};
+use crate::test_util::{connect_for_tests, replica_test_key, test_store};
 use crate::*;
 
 mod chaos;
@@ -956,9 +956,12 @@ impl Fleet {
     }
 }
 
-/// From the environment, for a longer run than CI's.
+/// From the environment (`OBLETH_TEST_` and the name), for a longer run than
+/// CI's.
 fn size(name: &str, otherwise: u64) -> u64 {
-    let set = std::env::var(name).ok().and_then(|n| n.parse().ok());
+    let set = std::env::var(format!("OBLETH_TEST_{name}"))
+        .ok()
+        .and_then(|n| n.parse().ok());
     set.unwrap_or(otherwise)
 }
 
@@ -1447,12 +1450,12 @@ async fn a_script_that_fails_has_changed_nothing() {
     let _: () = conn.del(left.keys().collect::<Vec<_>>()).await.unwrap();
 }
 
-/// With a Redis of its own, in `ORDER_OWN_REDIS_URL`: no memory left.
+/// With a Redis of its own, in `OBLETH_TEST_OWN_REDIS_URL`: no memory left.
 #[tokio::test]
 #[ignore = "changes the memory limit of the whole Redis"]
 async fn without_memory_nothing_is_changed() {
-    let url = std::env::var("ORDER_OWN_REDIS_URL").expect("ORDER_OWN_REDIS_URL");
-    let store = RedisStore::connect(&url).await.unwrap();
+    let url = std::env::var("OBLETH_TEST_OWN_REDIS_URL").expect("OBLETH_TEST_OWN_REDIS_URL");
+    let store = connect_for_tests(&url).await.unwrap();
     let scene = Scene::new(store.clone()).await;
     let before = scene.everything().await;
     let mut conn = store.conn.clone();
@@ -1481,8 +1484,8 @@ async fn without_memory_nothing_is_changed() {
 #[tokio::test]
 #[ignore = "a measurement, about a minute; changes the slow log of the whole Redis"]
 async fn measure_the_scripts() {
-    let url = std::env::var("ORDER_OWN_REDIS_URL").expect("ORDER_OWN_REDIS_URL");
-    let store = RedisStore::connect(&url).await.unwrap();
+    let url = std::env::var("OBLETH_TEST_OWN_REDIS_URL").expect("OBLETH_TEST_OWN_REDIS_URL");
+    let store = connect_for_tests(&url).await.unwrap();
     let client = redis::Client::open(url).unwrap();
     let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     for (name, value) in [("slowlog-log-slower-than", 0), ("slowlog-max-len", 100_000)] {

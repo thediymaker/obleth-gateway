@@ -8,12 +8,23 @@ use crate::*;
 /// from a test running alongside would be pruned, or counted as stale.
 pub(crate) static RESOLVER_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Tests wait longer for Redis than a gateway does: many run at once against
+/// one Redis, and a busy machine must not fail them by the response timeout.
+pub(crate) async fn connect_for_tests(url: &str) -> Result<RedisStore> {
+    let patience = std::time::Duration::from_secs(20);
+    let timeouts = RedisTimeouts {
+        response: patience,
+        connect: patience,
+    };
+    RedisStore::connect_with(url, timeouts).await
+}
+
 pub(crate) async fn test_store() -> Option<RedisStore> {
     let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return None;
     };
-    Some(RedisStore::connect(&url).await.expect("connect"))
+    Some(connect_for_tests(&url).await.expect("connect"))
 }
 
 pub(crate) fn replica_test_key() -> SlotKeys {

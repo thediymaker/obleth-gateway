@@ -233,10 +233,10 @@ pub(super) fn back(grant: &OrderGrant, end: OrderEnd) -> OrderRelease {
     }
 }
 
-/// Run `history` for the seeds up to `most` (`CLUSTER_SEEDS` for more), on a
+/// Run `history` for the seeds up to `most` (`OBLETH_TEST_CLUSTER_SEEDS` for more), on a
 /// few threads.
 pub(super) fn all_seeds<T: Send>(most: u64, history: impl Fn(u64) -> T + Sync) -> Vec<T> {
-    let most = std::env::var("CLUSTER_SEEDS").map_or(most, |n| n.parse().unwrap());
+    let most = std::env::var("OBLETH_TEST_CLUSTER_SEEDS").map_or(most, |n| n.parse().unwrap());
     let history = &history;
     std::thread::scope(|threads| {
         let runs: Vec<_> = (0..8)

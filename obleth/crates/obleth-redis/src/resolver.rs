@@ -336,6 +336,7 @@ impl RedisStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::connect_for_tests;
 
     #[test]
     fn invalidations_keep_their_wire_format() {
@@ -389,7 +390,7 @@ mod tests {
             return;
         };
         let _serial = crate::test_util::RESOLVER_TEST_LOCK.lock().await;
-        let store = RedisStore::connect(&url).await.expect("connect");
+        let store = connect_for_tests(&url).await.expect("connect");
         let tag = uuid::Uuid::new_v4();
         let [edited, removed, readded, untouched] =
             ["edited", "removed", "readded", "untouched"].map(|n| format!("fence-{n}-{tag}"));
@@ -494,7 +495,7 @@ mod tests {
             return;
         };
         let _serial = crate::test_util::RESOLVER_TEST_LOCK.lock().await;
-        let store = RedisStore::connect(&url).await.expect("connect");
+        let store = connect_for_tests(&url).await.expect("connect");
         let mut conn = store.conn.clone();
         let [current, legacy_only] =
             ["current", "legacy"].map(|n| format!("stale-{n}-{}", uuid::Uuid::new_v4()));
@@ -533,7 +534,7 @@ mod tests {
             return;
         };
         let _serial = crate::test_util::RESOLVER_TEST_LOCK.lock().await;
-        let store = RedisStore::connect(&url).await.expect("connect");
+        let store = connect_for_tests(&url).await.expect("connect");
         let tag = uuid::Uuid::new_v4();
         let entries: Vec<(String, serde_json::Value)> = (0..10_000)
             .map(|i| (format!("bulk-{tag}-{i}"), serde_json::json!({ "n": i })))
