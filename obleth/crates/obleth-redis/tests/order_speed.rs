@@ -749,7 +749,7 @@ async fn hand_over() {
     }
     println!("  {}: {line}", last.1);
     let left = fleet.gateways.iter();
-    let left = left.map(|fs| fs.stats().order.left.load(Ordering::Relaxed));
+    let left = left.map(|fs| fs.stats().order.overloaded.load(Ordering::Relaxed));
     println!(
         "  o: the order decides, c: claims, S: split limits. Left {:?} times, at most {} of {CAP} slots",
         left.collect::<Vec<_>>(),

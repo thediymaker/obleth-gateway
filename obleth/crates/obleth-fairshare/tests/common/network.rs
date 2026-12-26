@@ -104,6 +104,11 @@ pub enum Fate {
 
 type Rule = Box<dyn FnMut(&OrderCall) -> Fate + Send>;
 
+/// A backend that runs one call of the order after the other, each taking so
+/// long for every request it names.
+#[derive(Clone)]
+pub struct Lane(pub Arc<tokio::sync::Mutex<()>>, pub Duration);
+
 /// What was sent, in the order it was: the epoch and the call.
 pub type Sent = Arc<Mutex<Vec<(u64, OrderCall)>>>;
 
@@ -116,6 +121,7 @@ pub struct Network {
     trip: Arc<AtomicU64>,
     rule: Arc<Mutex<Option<Rule>>>,
     sent: Option<Sent>,
+    lane: Arc<Mutex<Option<Lane>>>,
     /// Calls of the order.
     pub calls: Arc<AtomicUsize>,
     others: Arc<AtomicUsize>,
@@ -130,6 +136,7 @@ impl Network {
             trip: Arc::new(AtomicU64::new(round_trip.as_micros() as u64 / 2)),
             rule: Arc::default(),
             sent: None,
+            lane: Arc::default(),
             calls: Arc::default(),
             others: Arc::default(),
         }
@@ -145,6 +152,12 @@ impl Network {
     /// Decide what becomes of each call of the order from now on.
     pub fn rule(&self, rule: impl FnMut(&OrderCall) -> Fate + Send + 'static) {
         *self.rule.lock().unwrap() = Some(Box::new(rule));
+    }
+
+    /// Calls of the order go one after the other with those of all networks
+    /// that share `lane`.
+    pub fn queue_in(&self, lane: &Lane) {
+        *self.lane.lock().unwrap() = Some(lane.clone());
     }
 
     pub fn no_rule(&self) {
@@ -212,8 +225,14 @@ impl SharedSlots for Network {
         };
         let this = self.clone();
         let failed = |text: &str| OrderError::Backend(text.into());
+        let lane = this.lane.lock().unwrap().clone();
         Box::pin(async move {
             this.way().await;
+            if let Some(Lane(lane, each)) = lane {
+                let named = call.ended().len() + call.arrived().len();
+                let _turn = lane.lock().await;
+                this.clock.sleep(each * named.max(1) as u32).await;
+            }
             let ask = this.backend.clone();
             match fate {
                 Fate::Fine => {

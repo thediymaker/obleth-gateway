@@ -8,6 +8,7 @@ use crate::shared::OrderError;
 mod ordered;
 #[cfg(test)]
 mod storm;
+mod strain;
 
 /// Messages taken in together at most before the cluster's order is told.
 const MAX_UNSAID: usize = 64;
@@ -520,6 +521,7 @@ impl Scheduler {
                 run,
             } => {
                 let mut run = self.pools.get_mut(&pool_key).and_then(|p| p.end_run(run));
+                self.count_ended();
                 // The pool's order may have started over since.
                 let charged = charged.map(|c| run.as_ref().map_or(c, |run| run.charged.clone()));
                 let mut bill = None;

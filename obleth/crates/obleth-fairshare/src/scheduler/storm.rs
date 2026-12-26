@@ -838,7 +838,10 @@ impl World {
                 .iter()
                 .filter(|cost| !books.settled.contains_key(&u64::from(**cost)))
                 .collect();
-            if self.plan.is_clean() && !not.is_empty() {
+            // On claims for a while nobody bills in the order.
+            let overloaded = |fs: &FairShare| fs.stats().order.overloaded.load(Ordering::Relaxed);
+            let left = self.gateways.iter().any(|fs| overloaded(fs) > 0);
+            if self.plan.is_clean() && !left && !not.is_empty() {
                 wrong.push(format!(
                     "{} of {} not billed: {not:?}",
                     not.len(),
@@ -890,6 +893,7 @@ fn one(seed: u64) -> (String, Vec<String>, BTreeMap<&'static str, usize>) {
             ("served", books.served.len()),
             ("gave up", books.gave_up),
             ("left the order", total(|o| &o.left)),
+            ("more than it could do", total(|o| &o.overloaded)),
             ("started over", total(|o| &o.restarts)),
             ("returned", total(|o| &o.returned)),
         ] {

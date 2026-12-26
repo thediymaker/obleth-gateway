@@ -21,11 +21,20 @@
 //! counts it. When starting over does not help, limits are enforced per
 //! replica as in any outage of the backend.
 //!
+//! # When it is too much
+//! The order costs the backend more than claims do. When slots stand empty
+//! because calls queue (see [`strain`](super::strain)), this replica leaves
+//! the order, says so with its next heartbeat, and the others follow with
+//! their next call. It comes back once requests end here half as often as
+//! then, and tries in any case after some time, in case it was the backend
+//! that was slow: later each time that repeats.
+//!
 //! # In and out
 //! The replica takes part while more than one replica is live and all of
 //! them do ([`FairShare::set_fleet`]). Into and out of it leads a report of
 //! what runs here, during which nothing is admitted, as into shared mode.
 
+use super::strain::Strain;
 use super::*;
 use crate::cluster::{
     OrderArrivals, OrderExchange, OrderGrant, OrderRefusal, OrderRelease, OrderReply,
@@ -65,6 +74,11 @@ const OUTAGES_WITHIN: Duration = Duration::from_secs(60);
 /// that repeats.
 const MAX_FAULTS: u32 = 3;
 const MAX_REST: u32 = 16;
+/// Out because it was more than the backend could do, a replica looks sooner
+/// by this factor whether that has changed: whether requests end this much
+/// less often here. After as many such looks it comes back whatever they say.
+const OVERLOAD_REST: u32 = 6;
+const LESS: f64 = 0.5;
 /// How often the cluster's standings are read, to go on from without it.
 const COPY_EVERY: Duration = Duration::from_secs(1);
 /// Pools read at once.
@@ -137,6 +151,11 @@ struct Ended {
     key: PoolKey,
     /// The number its bill is noted under ([`Pool::note_ended`]).
     id: u64,
+    /// When it ended.
+    at: Instant,
+    /// How long it held its slots, in ms; 0 if nothing ran.
+    ran: f64,
+    slots: usize,
 }
 
 /// A slot to be given back with one of the next calls.
@@ -145,6 +164,17 @@ struct Ending {
     release: OrderRelease,
     /// When the step arrived whose slot is to be held.
     arrived: Option<Instant>,
+}
+
+/// Out of the order because it was more than the backend could do.
+struct Overload {
+    /// How many requests ended here in a second then.
+    rate: f64,
+    /// When that was last looked at, and how many had ended by then.
+    looked: Instant,
+    ended: u64,
+    /// When to try again, however many there are.
+    at_latest: Instant,
 }
 
 /// The scheduler's side of the cluster's order.
@@ -195,6 +225,13 @@ pub(super) struct OrderCtl {
     /// next time.
     out_until: Option<Instant>,
     rest: Duration,
+    /// Whether it is more than the backend can do, why this replica is out if
+    /// it was, and for how long that takes it out next time.
+    strain: Strain,
+    overload: Option<Overload>,
+    overload_rest: Duration,
+    /// Requests that ended here, in the order or not.
+    ran: u64,
     /// Since when the order decides, and when what runs was last reported.
     on_since: Instant,
     reported: Instant,
@@ -234,6 +271,10 @@ impl OrderCtl {
             faults: [0; 6],
             out_until: None,
             rest: config.order_rest,
+            strain: Strain::new(now),
+            overload: None,
+            overload_rest: config.order_rest / OVERLOAD_REST,
+            ran: 0,
             on_since: now,
             reported: now,
             to_end: false,
@@ -369,6 +410,7 @@ impl Scheduler {
         };
         let kinds = call.asked.kinds();
         if result.is_ok() {
+            s.order.strain.answered(call.sent.elapsed());
             for faults in s.order.faults_of(kinds) {
                 *faults = 0;
             }
@@ -503,10 +545,59 @@ impl Scheduler {
             "the shared fairshare order keeps failing; this gateway leaves it and decides who \
              goes next among its own requests"
         );
-        s.order.out_until = Some(now + rest);
+        self.stay_out(rest, None);
+    }
+
+    /// Every call is answered, but slots wait for them for too long: claims
+    /// cost the backend less. Its heartbeat says so at once, and all others
+    /// follow with their next call.
+    fn leave_overloaded(&mut self, now: Instant, rate: f64) {
+        let Some(s) = self.shared.as_mut() else {
+            return;
+        };
+        let first = s.config.order_rest / OVERLOAD_REST;
+        if now - s.order.on_since > first * 10 {
+            s.order.overload_rest = first;
+        }
+        let rest = s.order.overload_rest;
+        s.order.overload_rest = (rest * 2).min(first * MAX_REST);
+        let ended = s.order.ran;
+        self.stats.order.overloaded.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            requests_per_sec = rate.round(),
+            look_again_in_secs = rest.as_secs(),
+            back_in_secs_at_most = rest.as_secs() * u64::from(OVERLOAD_REST),
+            "requests are too short and too many for the shared fairshare order: slots stand \
+             empty while the backend works it out; the gateways decide who goes next among \
+             their own requests until there are fewer"
+        );
+        let looked = now;
+        self.stay_out(
+            rest,
+            Some(Overload {
+                rate,
+                looked,
+                ended,
+                at_latest: now + rest * OVERLOAD_REST,
+            }),
+        );
+    }
+
+    /// Take no part for `rest`, or until what overloads the backend is less.
+    fn stay_out(&mut self, rest: Duration, overload: Option<Overload>) {
+        if let Some(s) = self.shared.as_mut() {
+            s.order.out_until = Some(Instant::now() + rest);
+            s.order.overload = overload;
+        }
         self.stats.order.takes_part.store(false, Ordering::Relaxed);
         self.stats.order.changed.notify_one();
         self.back_to_claims();
+    }
+
+    pub(super) fn count_ended(&mut self) {
+        if let Some(s) = self.shared.as_mut() {
+            s.order.ran += 1;
+        }
     }
 
     /// A replica without the order is live.
@@ -635,6 +726,7 @@ impl Scheduler {
         let entering = !s.order.on;
         if entering {
             s.order.on_since = now;
+            s.order.strain = Strain::new(now);
             tracing::info!("the shared fairshare order decides who goes next");
         }
         let seed = entering || std::mem::take(&mut s.order.seed);
@@ -736,9 +828,19 @@ impl Scheduler {
                     }
                     arrivals.extend(ids);
                 }
-                for of in ended {
-                    if let Some(pool) = self.pools.get_mut(&of.key) {
-                        pool.note_settled(of.id, reply.now);
+                for Ended {
+                    key,
+                    id,
+                    at,
+                    ran,
+                    slots,
+                } in ended
+                {
+                    if let Some(pool) = self.pools.get_mut(&key) {
+                        pool.note_settled(id, reply.now);
+                    }
+                    if let Some(s) = self.shared.as_mut().filter(|_| ran > 0.0) {
+                        s.order.strain.given_back(ran, slots, at.elapsed());
                     }
                 }
             }
@@ -829,6 +931,12 @@ impl Scheduler {
         let of = Ended {
             key: key.clone(),
             id,
+            at: Instant::now(),
+            ran: match release.end {
+                OrderEnd::Settle { held_ms, .. } | OrderEnd::Pardon { held_ms } => held_ms,
+                OrderEnd::Undo => 0.0,
+            },
+            slots: release.slots,
         };
         if let Some(s) = self.shared.as_mut() {
             s.order.ended.push_back(Ending {
@@ -948,6 +1056,17 @@ impl Scheduler {
             }
         }
         while self.may_call(now) && self.send_turn(now) {}
+        let held_up = !self.may_call(now);
+        let Some(s) = self.shared.as_mut() else {
+            return;
+        };
+        let held_up = held_up && s.order.has_news();
+        s.order.strain.holds_up(now, held_up);
+        let may_leave = s.config.order_yields;
+        if let Some(rate) = s.order.strain.too_much(now).filter(|_| may_leave) {
+            self.leave_overloaded(now, rate);
+            self.maybe_start_reconcile();
+        }
     }
 
     /// Whether another call may be under way beside those that are.
@@ -1193,6 +1312,9 @@ impl Scheduler {
         let Some(s) = self.shared.as_mut() else {
             return;
         };
+        if s.order.out_until.is_some_and(|t| t <= now) && s.order.still_too_much(now) {
+            s.order.out_until = Some(now + s.config.order_rest / OVERLOAD_REST);
+        }
         if s.order.out_until.is_some_and(|t| t <= now) {
             s.order.out_until = None;
             self.stats.order.takes_part.store(true, Ordering::Relaxed);
@@ -1350,7 +1472,19 @@ impl OrderCtl {
 
     /// How long a call may take before others no longer wait for it.
     fn patience(&self) -> Duration {
-        PATIENCE
+        PATIENCE.max(self.strain.usual() * 4)
+    }
+
+    /// Out of the order as it was too much for the backend: whether it would
+    /// be so again, going by how many requests have ended since the last look.
+    fn still_too_much(&mut self, now: Instant) -> bool {
+        let Some(over) = self.overload.as_mut() else {
+            return false;
+        };
+        let took = now.saturating_duration_since(over.looked).as_secs_f64();
+        let rate = (self.ran - over.ended) as f64 / took.max(0.001);
+        (over.looked, over.ended) = (now, self.ran);
+        now < over.at_latest && rate > over.rate * LESS
     }
 
     /// Whether there is something to say, apart from who leaves the line.

@@ -27,7 +27,7 @@ pub struct Stats {
 pub struct OrderStats {
     /// It wants to take part, and its heartbeat should say so. Not without
     /// [`SharedSlotsConfig::shared_order`], nor for a while after calls kept
-    /// failing in the order itself.
+    /// failing in the order itself or it was more than the backend could do.
     pub takes_part: AtomicBool,
     /// Told when that changes, and when the order stops deciding here: the
     /// next heartbeat should not wait for its turn. While some replicas are
@@ -39,6 +39,8 @@ pub struct OrderStats {
     pub listening: AtomicBool,
     /// Times it left because calls kept failing in the order itself.
     pub left: AtomicU64,
+    /// Times it left because the order asked more than the backend could do.
+    pub overloaded: AtomicU64,
     /// Times it was unsure whether a call was applied, and started over.
     pub restarts: AtomicU64,
     /// Slots given to a request that had gone, and given back.

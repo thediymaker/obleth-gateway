@@ -399,8 +399,13 @@ pub struct SharedSlotsConfig {
     /// its own.
     pub shared_order: bool,
     /// How long a replica whose calls of the order keep failing in the order
-    /// itself stays out of it; longer each time.
+    /// itself stays out of it; longer each time. One that left because it was
+    /// more than the backend could do looks after a sixth of that whether it
+    /// still would be, and tries again after the whole of it at the latest.
     pub order_rest: Duration,
+    /// Leave the order to claims when requests are so short and so many that
+    /// slots stand empty for its calls. Off only to try the order itself.
+    pub order_yields: bool,
 }
 
 impl SharedSlotsConfig {
@@ -425,6 +430,7 @@ impl Default for SharedSlotsConfig {
             view_interval: Duration::from_millis(500),
             shared_order: false,
             order_rest: Duration::from_secs(60),
+            order_yields: true,
         }
     }
 }

@@ -113,6 +113,9 @@ impl Gateway {
                 let config = SharedSlotsConfig {
                     reconcile_interval: INTERVAL,
                     order_rest: ms(1000),
+                    // Requests are short here, and all these tests share a
+                    // Redis: what is tried is the order, however slow.
+                    order_yields: false,
                     ..SharedSlotsConfig::default()
                 };
                 let heart = if kind == V2_17 {

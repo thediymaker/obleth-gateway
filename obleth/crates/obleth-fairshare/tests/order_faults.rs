@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::network::{Fate, Network, Sent};
+use common::network::{Fate, Lane, Network, Sent};
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{OrderCaller, OrderEnd};
 use obleth_fairshare::shared::{OrderCall, ORDER_BATCH};
@@ -915,6 +915,132 @@ async fn an_order_too_slow_is_left() {
     // Slots left on offer come free with the heartbeats.
     world.drained("too slow", CAP).await;
     beats.abort();
+}
+
+/// Requests so short and so many that the backend cannot keep up with their
+/// order are left to claims, by all gateways at once and without a moment of
+/// split limits, and the order comes back when there are fewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn too_many_short_requests_are_left_to_claims_until_there_are_fewer() {
+    let config = SharedSlotsConfig {
+        order_rest: ms(3_000),
+        ..config()
+    };
+    const SLOTS: usize = 48;
+    let world = World::apart(3, Duration::from_micros(300), config);
+    // Two for each request, so it does 2,000 of them in a second at most.
+    let lane = Lane(Arc::default(), Duration::from_micros(250));
+    for g in &world.gateways {
+        g.network.queue_in(&lane);
+    }
+    world.fleet(3);
+    world.all_on().await;
+    let beats = beats(&world);
+    let stats: Vec<_> = world.gateways.iter().map(|g| g.fs.stats()).collect();
+    let on = |s: &Arc<Stats>| s.order.on.load(Ordering::Relaxed);
+    let split = Arc::new(AtomicBool::new(false));
+    let (seen, all) = (split.clone(), stats.clone());
+    let watch = tokio::spawn(async move {
+        loop {
+            if all.iter().any(|s| s.mode() != SlotMode::Shared) {
+                seen.store(true, Ordering::Relaxed);
+            }
+            tokio::time::sleep(ms(1)).await;
+        }
+    });
+    let overloaded = || -> u64 {
+        let of = |s: &Arc<Stats>| s.order.overloaded.load(Ordering::Relaxed);
+        stats.iter().map(of).sum()
+    };
+
+    // Few of them are no reason.
+    let short = Arc::new(AtomicBool::new(false));
+    let few = world.load(0, Uuid::new_v4(), 1, SLOTS, ms(5), &short);
+    tokio::time::sleep(ms(1_500)).await;
+    assert!(few.load(Ordering::Relaxed) > 50 && stats.iter().all(on));
+
+    let served: Vec<_> = (0..3)
+        .map(|i| world.load(i, Uuid::new_v4(), 24, SLOTS, ms(5), &short))
+        .collect();
+    let sum = || read(&served).iter().sum::<usize>();
+    until("it is left", || !stats.iter().any(on)).await;
+    assert!((1..=3).contains(&overloaded()), "{}", overloaded());
+    tokio::time::sleep(ms(100)).await;
+    let (before, began) = (sum(), Instant::now());
+    // Much longer than it is out for at first.
+    tokio::time::sleep(ms(2_500)).await;
+    let per_sec = (sum() - before) as f64 / began.elapsed().as_secs_f64();
+    assert!(per_sec > 2_500.0, "claims serve {per_sec:.0} a second");
+    assert!(!stats.iter().any(on), "it came back to the same load");
+    let left = overloaded();
+
+    // Fewer and longer ones: back for good.
+    short.store(true, Ordering::Relaxed);
+    let stop = Arc::new(AtomicBool::new(false));
+    let served: Vec<_> = (0..3)
+        .map(|i| world.load(i, Uuid::new_v4(), 24, SLOTS, ms(100), &stop))
+        .collect();
+    until("it comes back", || stats.iter().all(on)).await;
+    tokio::time::sleep(ms(1_500)).await;
+    assert!(stats.iter().all(on) && overloaded() == left);
+    go_on("back", &served).await;
+    stop.store(true, Ordering::Relaxed);
+    watch.abort();
+    beats.abort();
+    assert!(!split.load(Ordering::Relaxed), "limits were split");
+    world.drained("too many short requests", SLOTS).await;
+    assert!(world.most.load(Ordering::SeqCst) <= SLOTS);
+    world.check_calls("too many short requests");
+}
+
+/// It was the backend that was slow for a while, not the requests that were
+/// too many: the order comes back though there are as many as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backend_slow_for_a_while_gets_its_order_back() {
+    let config = SharedSlotsConfig {
+        order_rest: ms(1_500),
+        ..config()
+    };
+    const SLOTS: usize = 48;
+    let world = World::apart(3, Duration::from_micros(300), config);
+    let queue = |each: Duration| {
+        let lane = Lane(Arc::default(), each);
+        for g in &world.gateways {
+            g.network.queue_in(&lane);
+        }
+    };
+    queue(Duration::from_micros(20));
+    world.fleet(3);
+    world.all_on().await;
+    let beats = beats(&world);
+    let stats: Vec<_> = world.gateways.iter().map(|g| g.fs.stats()).collect();
+    let on = |s: &Arc<Stats>| s.order.on.load(Ordering::Relaxed);
+    let overloaded = || -> u64 {
+        let of = |s: &Arc<Stats>| s.order.overloaded.load(Ordering::Relaxed);
+        stats.iter().map(of).sum()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let served: Vec<_> = (0..3)
+        .map(|i| world.load(i, Uuid::new_v4(), 24, SLOTS, ms(60), &stop))
+        .collect();
+    tokio::time::sleep(ms(1_200)).await;
+    assert!(stats.iter().all(on) && overloaded() == 0);
+
+    queue(ms(2));
+    until("it is left", || !stats.iter().any(on)).await;
+    let left = overloaded();
+    assert!((1..=3).contains(&left), "{left}");
+    queue(Duration::from_micros(20));
+    let began = Instant::now();
+    until("it comes back", || stats.iter().all(on)).await;
+    assert!(began.elapsed() > ms(1_200), "{:?}", began.elapsed());
+    tokio::time::sleep(ms(1_200)).await;
+    assert!(stats.iter().all(on) && overloaded() == left);
+    go_on("back", &served).await;
+    stop.store(true, Ordering::Relaxed);
+    beats.abort();
+    world.drained("slow for a while", SLOTS).await;
+    assert!(world.most.load(Ordering::SeqCst) <= SLOTS);
 }
 
 /// A gateway alone, and one whose order is off, ask nothing of the backend

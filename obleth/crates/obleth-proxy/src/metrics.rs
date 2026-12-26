@@ -136,12 +136,14 @@ impl Metrics {
              next here, 0 while this replica decides by its own queues",
         ))
         .unwrap();
-        // Labelled by event only (a fixed set of three).
+        // Labelled by event only (a fixed set of four).
         let fairshare_order_events = IntCounterVec::new(
             Opts::new(
                 "obleth_fairshare_shared_order_events_total",
                 "What the shared order of waiting requests did on this replica: left (calls kept \
                  failing in the order itself and this replica went back to its own queues), \
+                 overloaded (requests were so short and so many that slots stood empty for it, \
+                 and this replica went back to its own queues until there are fewer), \
                  restarted (it was unsure whether a call was applied and reported afresh) or \
                  returned (a slot for a request that had gone was given back)",
             ),
@@ -548,6 +550,7 @@ impl Metrics {
             .set(i64::from(order.on.load(Ordering::Relaxed)));
         for (event, total) in [
             ("left", &order.left),
+            ("overloaded", &order.overloaded),
             ("restarted", &order.restarts),
             ("returned", &order.returned),
         ] {
@@ -748,6 +751,7 @@ mod tests {
         order.left.store(2, Ordering::Relaxed);
         m.set_shared_order(&order);
         order.restarts.store(3, Ordering::Relaxed);
+        order.overloaded.store(4, Ordering::Relaxed);
         m.set_shared_order(&order);
         let text = m.encode();
         assert!(text.contains("obleth_fairshare_shared_order 1"));
@@ -755,6 +759,7 @@ mod tests {
         assert!(text.contains(&format!("{events}{{event=\"left\"}} 2")));
         assert!(text.contains(&format!("{events}{{event=\"restarted\"}} 3")));
         assert!(text.contains(&format!("{events}{{event=\"returned\"}} 0")));
+        assert!(text.contains(&format!("{events}{{event=\"overloaded\"}} 4")));
     }
 
     #[test]
