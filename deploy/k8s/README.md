@@ -151,8 +151,14 @@ hardened and made redundant):
 >   every live replica has it on and ranks by the same algorithm. During a
 >   rollout that turns it on or off, or from v2.17.0 or earlier, all replicas
 >   decide for themselves until the last pod is replaced; no request is lost.
->   It takes about three times as much of Redis' time per request, so leave it
->   off where a pool serves many short requests. A Redis with an `allkeys-*`
+>   It takes about three times as much of Redis' time per request. When
+>   requests are so short and so many that slots would stand empty while Redis
+>   works (from some 1,000 requests a second on, when they run for less than a
+>   tenth of a second), all replicas go over to deciding for themselves, and
+>   come back when their number has halved, or to try again after a minute,
+>   then two, up to sixteen; the metric
+>   `obleth_fairshare_shared_order_events_total{event="overloaded"}` counts
+>   that. Leave it off where that is the usual state. A Redis with an `allkeys-*`
 >   eviction policy may evict the order, which all replicas then start again;
 >   `volatile-lru`, as deployed here, does not. The metric
 >   `obleth_fairshare_shared_order` is 1 on a replica that follows it.
