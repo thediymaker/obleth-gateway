@@ -159,7 +159,9 @@ hardened and made redundant):
 >   works (from some 1,000 requests a second on, when they run for less than a
 >   tenth of a second), all replicas go over to deciding for themselves, and
 >   come back when their number has halved, or to try again after a minute,
->   then two, up to sixteen. Leave it off where that is the usual state. A
+>   then two, up to sixteen. One such model takes the order from all of them,
+>   so the shares of a slow chat model beside busy embeddings are then those
+>   without it. Leave it off where that is the usual state. A
 >   Redis with an `allkeys-*` eviction policy may evict the order, which all
 >   replicas then start again; `volatile-lru`, as deployed here, does not.
 > - The Fairshare page says which order is in use, and why it is not the

@@ -36,9 +36,9 @@ obleth:
   # a request takes 0.5 to 1 ms of Redis' time instead of 0.35 ms. That costs
   # next to nothing with requests of a second or more, and 1 to 4 % of the
   # slots' time with requests of 100 ms. When requests are so short and so many
-  # that slots would stand empty for it, the replicas decide for themselves
-  # until there are fewer. Setting it back to false is the way out; no request is lost over
-  # the rollout.
+  # that slots of a model would stand empty for it, the replicas decide for
+  # themselves until there are fewer, for all models. Setting it back to false
+  # is the way out; no request is lost over the rollout.
   fairshareSharedOrder: false
   # When shared slots are off, or Redis is unreachable, divide the limits
   # across the live replicas instead: each enforces ceil(value / replicas),
