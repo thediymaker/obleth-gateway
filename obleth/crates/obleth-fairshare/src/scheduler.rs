@@ -6,6 +6,8 @@ use crate::cluster::{OrderAnswer, OrderEnd, OrderUsage};
 use crate::shared::OrderError;
 
 mod ordered;
+#[cfg(test)]
+mod storm;
 
 pub(crate) enum Ctl {
     Admit {
@@ -87,6 +89,11 @@ pub(crate) enum Ctl {
     },
     ViewPublished {
         result: Result<(), SlotError>,
+    },
+    /// What is kept here of requests and calls that are over, or should be.
+    #[cfg(test)]
+    Leftovers {
+        respond: oneshot::Sender<Vec<String>>,
     },
     CountsRead {
         pools: Vec<PoolKey>,
@@ -225,11 +232,11 @@ impl Scheduler {
                     self.sweep();
                     self.publish_stats();
                 }
-                _ = tokio::time::sleep_until(deadline.unwrap_or_else(far_future).into()),
+                _ = time::sleep_until(deadline.unwrap_or_else(far_future)),
                     if deadline.is_some() => {
                     self.shared_timer();
                 }
-                _ = tokio::time::sleep_until(holds_due.unwrap_or_else(far_future).into()),
+                _ = time::sleep_until(holds_due.unwrap_or_else(far_future)),
                     if holds_due.is_some() => {
                     self.expire_holds();
                     self.dispatch_all();
@@ -746,6 +753,10 @@ impl Scheduler {
             Ctl::StandingsRead { pool, usage } => self.standings_read(&pool, usage),
             Ctl::ViewPublished { result } => self.view_published(result),
             Ctl::CountsRead { pools, result } => self.counts_read(pools, result),
+            #[cfg(test)]
+            Ctl::Leftovers { respond } => {
+                let _ = respond.send(self.leftovers());
+            }
         }
     }
 

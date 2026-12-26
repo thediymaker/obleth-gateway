@@ -42,7 +42,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use obleth_config::FairshareAlgorithm;
 use uuid::Uuid;
@@ -52,7 +52,7 @@ use crate::cluster::{
 };
 use crate::order::OrderSeed;
 use crate::view::{PeerView, PeerViews, ReplicaView};
-use crate::{FairShare, PoolKey};
+use crate::{FairShare, Instant, PoolKey};
 
 /// How long a refused claim marks its pool (or the ceiling) as waited on,
 /// as the Redis backend does.
@@ -486,8 +486,6 @@ struct MemState {
     /// against too, as in Redis.
     order: ClusterOrder,
     live: HashSet<String>,
-    /// Held slots by id, with when each runs out.
-    holds: HashMap<String, Instant>,
     /// When each session's step last finished, by hold id.
     recent: HashMap<String, Instant>,
     /// Holds in a row while the pool was waited on, by hold id.
@@ -524,6 +522,7 @@ impl MemState {
 
     fn add(&mut self, instance: &str, field: &str, n: isize) {
         self.order.counts.add(instance, field, n);
+        self.order.changed_outside(field);
     }
 
     fn count(&self, field: &str) -> usize {
@@ -536,16 +535,10 @@ impl MemState {
 
     /// Free the holds that ran out; returns the pools freed in.
     fn purge_holds(&mut self) -> Vec<String> {
-        let now = Instant::now();
-        let expired: Vec<String> = self
-            .holds
-            .iter()
-            .filter(|(_, until)| **until <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let expired = self.order.expired_holds(cluster_ms());
         let mut freed = Vec::new();
         for id in expired {
-            self.holds.remove(&id);
+            self.order.holds.remove(&id);
             freed.extend(self.reclaim(&hold_owner(&id)));
         }
         freed
@@ -555,6 +548,7 @@ impl MemState {
     fn free_pool_holds(&mut self, pool: &str, keep: Option<&str>) -> Vec<String> {
         let lead = format!("{pool}|");
         let ids: Vec<String> = self
+            .order
             .holds
             .keys()
             .filter(|id| id.starts_with(&lead) && Some(id.as_str()) != keep)
@@ -562,7 +556,7 @@ impl MemState {
             .collect();
         let mut freed = Vec::new();
         for id in ids {
-            self.holds.remove(&id);
+            self.order.holds.remove(&id);
             freed.extend(self.reclaim(&hold_owner(&id)));
         }
         freed
@@ -577,6 +571,9 @@ impl MemState {
     /// Free everything `instance` holds; the pools freed in.
     fn reclaim(&mut self, instance: &str) -> Vec<String> {
         let freed = self.order.counts.reclaim(instance);
+        for (field, _) in &freed {
+            self.order.changed_outside(field);
+        }
         let pools = freed.iter().filter_map(|(f, _)| f.strip_prefix("p|"));
         pools.map(str::to_string).collect()
     }
@@ -821,6 +818,9 @@ fn wake_all(subscribers: &[Woken], pools: Vec<String>) {
 
 /// The cluster's time.
 fn cluster_ms() -> u64 {
+    if cfg!(test) {
+        return crate::unix_ms();
+    }
     static BEGAN: OnceLock<(Instant, u64)> = OnceLock::new();
     let (began, ms) = BEGAN.get_or_init(|| (Instant::now(), crate::unix_ms()));
     ms + began.elapsed().as_millis() as u64
@@ -866,7 +866,10 @@ impl SharedSlots for InMemorySlots {
                 .insert(claim.pool.clone(), Instant::now() + WAIT_MARK);
             freed.extend(s.free_pool_holds(&claim.pool, claim.hold.as_deref()));
         }
-        let held = claim.hold.as_ref().filter(|id| s.holds.contains_key(*id));
+        let held = claim
+            .hold
+            .as_ref()
+            .filter(|id| s.order.holds.contains_key(*id));
         // Background work steps aside while an interactive request waits on
         // its model or on the ceiling anywhere, as the Redis backend does.
         let now = Instant::now();
@@ -909,7 +912,7 @@ impl SharedSlots for InMemorySlots {
         let outcome = if !live {
             AcquireOutcome::NotRegistered
         } else if let Some(id) = held {
-            s.holds.remove(id);
+            s.order.holds.remove(id);
             s.take_over(&hold_owner(id), &self.instance);
             AcquireOutcome::Redeemed
         } else if claim.redeem_only {
@@ -975,7 +978,7 @@ impl SharedSlots for InMemorySlots {
             && !starving
             && (!waited || run < hold.max_run)
             && s.count(&hf) < hold.max_held
-            && !s.holds.contains_key(&hold.id)
+            && !s.order.holds.contains_key(&hold.id)
             && mine(&s, &pf) > 0;
         if !can {
             s.chain.remove(&hold.id);
@@ -1006,7 +1009,8 @@ impl SharedSlots for InMemorySlots {
         } else {
             s.chain.remove(&hold.id);
         }
-        s.holds.insert(hold.id, Instant::now() + hold.ttl);
+        let until = cluster_ms() + hold.ttl.as_millis().max(1) as u64;
+        s.order.holds.insert(hold.id, until);
         let counts = ClusterCounts {
             pool: s.count(&pf),
             global: s.count(GLOBAL_FIELD),

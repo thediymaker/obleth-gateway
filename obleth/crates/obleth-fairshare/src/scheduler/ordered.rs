@@ -1189,6 +1189,34 @@ impl OrderCtl {
     }
 }
 
+#[cfg(test)]
+impl Scheduler {
+    /// What should not be there when nothing waits or runs any more.
+    pub(super) fn leftovers(&self) -> Vec<String> {
+        let mut left: Vec<String> = self.pools.values().flat_map(Pool::leftovers).collect();
+        if let Some(s) = &self.shared {
+            let o = &s.order;
+            for (what, n) in [
+                ("calls not answered", o.open.len()),
+                ("pools to send", o.to_send.len()),
+                ("releases put off", o.deferred.len() + s.deferred.len()),
+                ("claims under way", s.ops),
+                ("copies", o.copies),
+                ("reports", usize::from(s.reconciling.is_some())),
+            ] {
+                if n > 0 {
+                    left.push(format!("{n} {what}"));
+                }
+            }
+        }
+        let [queued, running] = [self.queued_total, self.in_flight];
+        if queued + running > 0 {
+            left.push(format!("{queued} queued and {running} running in all"));
+        }
+        left
+    }
+}
+
 /// Keep the times within `time` before `now`.
 fn since(times: &mut VecDeque<Instant>, now: Instant, time: Duration) {
     while times.front().is_some_and(|t| now - *t > time) {

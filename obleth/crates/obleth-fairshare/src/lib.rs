@@ -110,7 +110,7 @@ pub use view::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use obleth_config::routing::ModelLimits;
 use obleth_config::{Admission, FairshareAlgorithm, SessionAffinityConfig};
@@ -118,12 +118,38 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
-/// The wall clock, in ms.
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
+/// The clocks, which this crate's own tests can let go by at once.
+mod time {
+    #[cfg(not(test))]
+    pub(crate) use std::time::Instant;
+    #[cfg(test)]
+    pub(crate) use tokio::time::Instant;
+
+    pub(crate) fn sleep_until(at: Instant) -> tokio::time::Sleep {
+        #[cfg(not(test))]
+        let at = at.into();
+        tokio::time::sleep_until(at)
+    }
+
+    /// The wall clock, in ms.
+    pub(crate) fn unix_ms() -> u64 {
+        #[cfg(not(test))]
+        let now = std::time::SystemTime::now();
+        #[cfg(test)]
+        let now = {
+            // As far from when the tests began as `Instant` is.
+            use std::sync::OnceLock;
+            use std::time::{Instant, SystemTime};
+            static BEGAN: OnceLock<(Instant, SystemTime)> = OnceLock::new();
+            let (began, wall) = BEGAN.get_or_init(|| (Instant::now(), SystemTime::now()));
+            let now = tokio::time::Instant::now().into_std();
+            *wall + now.saturating_duration_since(*began) - began.saturating_duration_since(now)
+        };
+        now.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
 }
+use time::{unix_ms, Instant};
 
 /// Pool size for a model that has no explicit `max_in_flight`.
 pub const DEFAULT_MODEL_MAX_IN_FLIGHT: usize = 32;

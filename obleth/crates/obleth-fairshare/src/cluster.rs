@@ -512,7 +512,7 @@ pub struct ClusterOrder {
     offers: HashMap<String, BTreeMap<u64, Offer>>,
     /// Until when slots are held, for sessions by [`SlotHold::id`] and for
     /// offers by [`offer_id`].
-    holds: HashMap<String, u64>,
+    pub(crate) holds: HashMap<String, u64>,
     /// Which waiting request a session's held slot is for.
     hold_tickets: HashMap<String, Ticket>,
     recent: HashMap<String, u64>,
@@ -795,6 +795,13 @@ impl ClusterOrder {
         let part = self.ordering.values().filter(|(_, until)| *until > now);
         let live = self.live(now);
         (live, part.count() >= live)
+    }
+
+    /// A gateway that takes no part shuts down: `REPLICA_DEREGISTER`.
+    #[cfg(test)]
+    pub(crate) fn old_farewell(&mut self, gateway: &str) {
+        self.forget_gateway(gateway);
+        self.counts.reclaim(gateway);
     }
 
     /// Gateways with an offer they have not been told of. Redis pokes them.
@@ -1737,6 +1744,15 @@ impl ClusterOrder {
         }
     }
 
+    /// The held slots that ran out, for a gateway that claims to free. An offer
+    /// is the order's to take back, if there is one.
+    pub(crate) fn expired_holds(&self, now: u64) -> Vec<String> {
+        let due = self.holds.iter().filter(|(id, until)| {
+            **until <= now && (self.pools.is_empty() || !id.starts_with("offer:"))
+        });
+        due.map(|(id, _)| id.clone()).collect()
+    }
+
     /// What it does here when a gateway claims a slot without the order, where
     /// nothing is in its way: `SLOT_ACQUIRE`. For tests of the two together.
     #[doc(hidden)]
@@ -1751,14 +1767,9 @@ impl ClusterOrder {
         if !self.is_live(gateway, now) {
             return false;
         }
-        let mut due = self.holds.clone();
-        // An offer is the order's to take back.
-        due.retain(|id, until| {
-            *until <= now && (self.pools.is_empty() || !id.starts_with("offer:"))
-        });
-        for id in due.keys() {
-            self.holds.remove(id);
-            for (field, _) in self.counts.reclaim(&hold_owner(id)) {
+        for id in self.expired_holds(now) {
+            self.holds.remove(&id);
+            for (field, _) in self.counts.reclaim(&hold_owner(&id)) {
                 self.changed_outside(&field);
             }
         }

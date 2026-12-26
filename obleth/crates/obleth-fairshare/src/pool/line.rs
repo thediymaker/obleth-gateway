@@ -403,6 +403,30 @@ impl Pool {
         }
     }
 
+    /// What there is of an idle pool that there should not be.
+    #[cfg(test)]
+    pub(crate) fn leftovers(&self) -> Vec<String> {
+        let l = &self.line;
+        let counts = [
+            ("runs", l.runs.len()),
+            ("tickets", l.tickets.len()),
+            ("unsent", l.unsent.len()),
+            ("standing", l.standing.len()),
+            ("slots in line", l.slots),
+            ("leaving", l.leaving.len()),
+            ("calls", l.calls),
+            ("seeding", usize::from(l.seeding)),
+            ("ended", l.ended.len()),
+            ("queued", self.queued_total),
+            ("in flight", self.in_flight),
+            ("slots", self.slots),
+            ("pending", self.pending.len()),
+        ];
+        let left = counts.iter().filter(|(_, n)| *n > 0);
+        left.map(|(what, n)| format!("{}: {n} {what}", self.key.slot_id()))
+            .collect()
+    }
+
     fn find(&self, tenant: Uuid, key: Uuid, id: u64) -> Option<usize> {
         let queue = self.queues.get(&tenant)?.keys.get(&key)?;
         queue.iter().position(|w| w.ticket.id == id)
