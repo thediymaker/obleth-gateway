@@ -49,8 +49,10 @@ local function end_at_once()
   if bill then v_g, v_t, v_k = v_g + delta / at.w_g, v_t + delta / at.w_t, v_k + delta / at.w_k end
   local t_runs, k_runs = O.count(totals, own[3]) - 1, O.count(totals, own[4]) - 1
   local is_idle, is_quiet, clock_t = k_runs == 0 and v_k > t.clock, false, O.BY_GROUP and g.clock or p.clock
-  if is_idle and t.idle >= MAX_IDLE_KEYS then return false end
-  if t_runs == 0 then
+  -- With nothing waiting or running nobody is ahead of anyone.
+  local is_last = O.count(totals, own[2]) == slots
+  if is_idle and t.idle >= MAX_IDLE_KEYS and not is_last then return false end
+  if t_runs == 0 and not is_last then
     is_quiet = v_t > clock_t and (O.BY_GROUP and g or p)[O.BY_GROUP and 'tenants' or 'tenants_n'] > 1
     if k_runs > 0 or t.idle ~= t.keys - 1 or is_quiet and p.quiet_n >= MAX_QUIET
       or not is_quiet and t.idle > 0 then
@@ -64,10 +66,9 @@ local function end_at_once()
     O.change(totals, own[i], -n)
   end
   O.told[1] = pool
-  if O.count(totals, own[2]) == 0 then
-    -- With nothing waiting or running nobody is ahead of anyone.
+  if is_last then
     O.pools[pool], O.dropped = false, { [pool] = true }
-    O.set_count(totals, 'wa|' .. pool, 0)
+    O.change(totals, 'wa|' .. pool, -O.count(totals, 'wa|' .. pool))
     return true
   end
   g.running = g.running + t_runs - t.running
@@ -95,7 +96,7 @@ local function end_at_once()
   if g.running == 0 or g.tenants == 0 then O.place_g(p, g, g.running > 0 and 'a' or g.tenants == 0 and 'e') end
   return true
 end
-if calm and O.is_calm(p) and end_at_once() then
+if calm and p and O.is_calm(pool, p) and end_at_once() then
   local out = O.answer()
   O.flush()
   return out

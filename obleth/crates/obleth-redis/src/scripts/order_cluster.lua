@@ -124,16 +124,25 @@ function O.expire()
   local due = call('ZRANGEBYSCORE', O.HOLDS, '-inf', now, 'LIMIT', 0, EXPIRED + 1)
   if due[1] then O.free_expired(due) end
 end
+function O.new_pool(name, limits)
+  -- By the clock, so that not even a server that lost everything names two
+  -- ledgers alike.
+  O.shared.ledger = max(O.now_us, O.shared.ledger + 1)
+  local p = O.as_pool(name, limits, O.shared.ledger, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}, {})
+  p.new = true
+  O.pools[name] = p
+  return p
+end
 -- Whether nobody waits for this pool, the only one touched, nor is there
 -- anything else to see to. Then an arrival with room and the end of a request
--- take a short way.
-function O.is_calm(p)
+-- take a short way. `p`: the pool's record, false for none.
+function O.is_calm(name, p)
   local x, offers = O.shared, O.ORDER .. 'offers:' .. O.caller
-  if not p or p.waiting > 0 or sub(p.name, 1, 2) == 'b:' or O.touched[2] or x.voided[1] or x.due[1]
-    or x.behind[1] or x.ceiling[1][1] or x.ceiling[2][1] then
+  if p and p.waiting > 0 or sub(name, 1, 2) == 'b:' or x.voided[1] or x.due[1] or x.behind[1]
+    or x.ceiling[1][1] or x.ceiling[2][1] then
     return false
   end
-  local other = O.sibling(p.name)
+  local other = O.sibling(name)
   if other then return call('EXISTS', offers, O.ORDER .. 'order:' .. other) == 0 end
   return call('EXISTS', offers) == 0
 end
@@ -659,13 +668,7 @@ O.section('arriving', function()
       O.set_limits(p, limits)
       return p
     end
-    -- By the clock, so that not even a server that lost everything names two
-    -- ledgers alike.
-    O.shared.ledger = max(O.now_us, O.shared.ledger + 1)
-    p = O.as_pool(name, limits, O.shared.ledger, 0, 0, false, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, {}, {})
-    p.new = true
-    O.pools[name] = p
-    return p
+    return O.new_pool(name, limits)
   end
 end)
 

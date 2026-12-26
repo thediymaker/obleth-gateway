@@ -367,6 +367,9 @@ struct Fleet {
     listening: BTreeMap<String, redis::aio::PubSub>,
     pokes: BTreeMap<String, usize>,
     old_until: u64,
+    /// There is room for nearly everyone, so mostly nobody waits.
+    quiet: bool,
+    ended: Option<(usize, OrderRelease)>,
     /// What happened, to see that the test reaches everything.
     seen: BTreeMap<&'static str, usize>,
 }
@@ -413,6 +416,8 @@ impl Fleet {
             listening: BTreeMap::new(),
             pokes: BTreeMap::new(),
             old_until: 0,
+            quiet: false,
+            ended: None,
             seen: BTreeMap::new(),
             dice,
         };
@@ -427,6 +432,18 @@ impl Fleet {
 
     fn new_config(&mut self, pool: &'static str) {
         let d = &mut self.dice;
+        if self.quiet {
+            let cap = d.one(&[0, 5, 12, 12, 1_000, 1_000, 1_000, 1_000]);
+            let config = OrderConfig {
+                cap,
+                model_cap: cap,
+                floor: 0,
+                global_cap: d.one(&[8, 1_000, 1_000]),
+                global_share: 1_000,
+            };
+            self.configs.insert(pool, config);
+            return;
+        }
         let cap = d.one(&[1, 2, 4, 8, 20]);
         let model_cap = cap + d.roll(3) as usize;
         let config = OrderConfig {
@@ -537,7 +554,7 @@ impl Fleet {
 
     fn waiter(&mut self, p: usize) -> OrderWaiter {
         self.last_id += 1;
-        if self.dice.percent(2) {
+        if self.dice.percent(if self.quiet { 10 } else { 2 }) {
             // Somebody changed a weight, a cap, a group or an owner.
             let (person, d) = (&mut self.people[p], &mut self.dice);
             match d.roll(4) {
@@ -570,7 +587,7 @@ impl Fleet {
             key_weight: person.weights[2],
             key_cap: person.caps[1],
             hold: d
-                .percent(40)
+                .percent(if self.quiet { 4 } else { 40 })
                 .then(|| format!("S|{}|{}", person.key.simple(), d.roll(2))),
         }
     }
@@ -593,7 +610,8 @@ impl Fleet {
                 waiters.push(w);
             }
         } else {
-            for _ in 0..1 + self.dice.roll(3) {
+            let some = if self.quiet { 1 } else { 3 };
+            for _ in 0..1 + self.dice.roll(some) {
                 let p = self.dice.roll(self.people.len() as u64) as usize;
                 waiters.push(self.waiter(p));
             }
@@ -653,6 +671,7 @@ impl Fleet {
         };
         let by = self.by(g);
         let answer = self.both.release(&by, &release).await;
+        self.ended = Some((g, release.clone()));
         if let (Ok(reply), Some(hold)) = (&answer, &next) {
             let waiting = |grant: &OrderGrant| self.gateways[g].waiting.get(&grant.id);
             let mut holds = reply.grants.iter().filter_map(waiting);
@@ -894,6 +913,52 @@ impl Fleet {
         }
     }
 
+    /// Requests come and go one by one, and hardly any has to wait.
+    async fn quiet_step(&mut self) {
+        self.both.now += match self.dice.roll(100) {
+            0 => 700,
+            _ => self.dice.roll(12),
+        };
+        let g = self.dice.roll(self.names.len() as u64) as usize;
+        let running: usize = self.gateways.iter().map(|g| g.running.len()).sum();
+        if self.gateways.iter().all(|g| g.waiting.is_empty()) {
+            self.saw("nobody waits");
+        }
+        if running == 0 {
+            self.saw("nobody runs");
+        }
+        if !self.gateways[g].waiting.is_empty() && self.dice.percent(60) {
+            return self.leave(g).await;
+        }
+        match self.dice.roll(100) {
+            0..=2 => {
+                for name in self.names.clone() {
+                    self.beat(&name).await;
+                }
+            }
+            3 => self.poll(g).await,
+            4 => match self.dice.roll(10) {
+                0..=2 => self.seed(g).await,
+                3..=5 => self.report(g, false).await,
+                6 => {
+                    self.both.algorithm = if self.both.algorithm == H { W } else { H };
+                    for name in self.names.clone() {
+                        self.beat(&name).await;
+                    }
+                }
+                _ => {
+                    // Its answer was lost, so it is sent again.
+                    if let Some((g, release)) = self.ended.clone() {
+                        let answer = self.both.release(&self.by(g), &release).await;
+                        self.after(g, answer).await;
+                    }
+                }
+            },
+            _ if self.dice.roll(14) >= running as u64 => self.arrive(g).await,
+            _ => self.release(g).await,
+        }
+    }
+
     /// Everyone goes home. Nothing is left but what is kept on purpose.
     async fn drain(&mut self) {
         self.both.now = self.both.now.max(self.old_until) + 1;
@@ -1020,6 +1085,202 @@ async fn the_scripts_do_what_the_model_does() {
         "tickets",
     ] {
         assert!(seen.contains_key(what), "no {what} in the whole run");
+    }
+}
+
+/// The usual case, for which there is a short way: room, and nobody waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn the_scripts_do_what_the_model_does_when_nobody_waits() {
+    if test_store().await.is_none() {
+        return;
+    }
+    let seeds = size("ORDER_SEEDS", 24);
+    let calls = size("ORDER_CALLS", 600);
+    let first = size("ORDER_FIRST_SEED", 0);
+    let mut tasks = futures_util::stream::iter(first..first + seeds)
+        .map(|seed| {
+            let run = tokio::spawn(async move {
+                let store = test_store().await.unwrap();
+                let mut fleet = Fleet::new(store, seed).await;
+                fleet.quiet = true;
+                fleet.pools = vec![fleet.dice.one(&[POOLS[0], "u"])];
+                fleet.new_config(fleet.pools[0]);
+                for call in 0..calls {
+                    fleet.quiet_step().await;
+                    if call % 25 == 24 {
+                        fleet.compare().await;
+                    }
+                }
+                fleet.drain().await;
+                fleet.both.drop_keys().await;
+                fleet.seen
+            });
+            async move { (seed, run.await) }
+        })
+        .buffer_unordered(8);
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    while let Some((seed, done)) = tasks.next().await {
+        for (what, n) in done.unwrap_or_else(|_| panic!("seed {seed} failed")) {
+            *seen.entry(what).or_default() += n;
+        }
+    }
+    println!("{seen:?}");
+    assert!(seen["nobody waits"] as u64 > seeds * calls / 3);
+    for what in ["nobody runs", "idle keys", "quiet tenants"] {
+        assert!(seen.contains_key(what), "no {what} in the whole run");
+    }
+}
+
+/// Nobody waits either while many come once: the most that are remembered are
+/// as many on both sides.
+#[tokio::test]
+async fn many_that_come_once_are_not_all_remembered() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let (mut both, mut dice) = (Both::new(store, H).await, Dice(3));
+    both.heartbeat("gw-a").await;
+    let by = both.by("gw-a", 1);
+    both.reconcile(&by, &[], false).await.unwrap();
+    let config = OrderConfig {
+        cap: 50,
+        model_cap: 50,
+        global_cap: 5_000,
+        global_share: 5_000,
+        ..OrderConfig::default()
+    };
+    // The first one stays.
+    for i in 0..620 {
+        both.now += dice.roll(5);
+        let mut waiter = measured(i + 1, u128::from(i) * 5 + 1, &mut dice);
+        waiter.cost = 1e6 + dice.cost();
+        let reply = both.arrive(&by, "m:x", &config, &[waiter]).await;
+        let grant = reply.unwrap().grants.remove(0);
+        if i > 0 {
+            both.release(&by, &settled(grant)).await.unwrap();
+        }
+        if i % 100 == 0 {
+            both.compare().await;
+        }
+    }
+    let kept = both.compare().await;
+    let quiet = kept
+        .iter()
+        .filter(|line| line.starts_with("tenant") && line.contains(" true"));
+    // Of 512 and one more 64 go at once.
+    assert!((449..=512).contains(&quiet.count()));
+    both.drop_keys().await;
+}
+
+/// Call a script of the order for `gw-a` with what it takes itself.
+async fn call_order(
+    script: &redis::Script,
+    mut conn: redis::aio::ConnectionManager,
+    keys: &SlotKeys,
+    algorithm: FairshareAlgorithm,
+    rest: &[String],
+) -> redis::RedisResult<Vec<String>> {
+    let mut call = script.prepare_invoke();
+    for key in [
+        &keys.replicas,
+        &keys.ordering,
+        &keys.totals,
+        &keys.holds,
+        &keys.recent,
+        &keys.chain,
+        &keys.lines,
+    ] {
+        call.key(key);
+    }
+    call.arg(&[&keys.order_prefix, &keys.held_prefix, &keys.hold_prefix])
+        .arg(&keys.test_clock)
+        .arg(if algorithm == H { "h" } else { "w" })
+        .arg("gw-a")
+        .arg(1)
+        .arg(rest);
+    let reply: Vec<redis::Value> = call.invoke_async(&mut conn).await?;
+    let text = |value| match value {
+        redis::Value::Int(n) => Ok(n.to_string()),
+        other => redis::from_redis_value(&other),
+    };
+    reply.into_iter().map(text).collect()
+}
+
+/// With room and nobody in line neither an arrival nor the end of a request
+/// goes the long way: here that is an error.
+#[tokio::test]
+async fn with_room_the_way_is_short() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let short_only = |script: &str| {
+        let (long, error) = ("\nO.define('rules')\n", "\nerror('the long way')\n");
+        assert_eq!(script.matches(long).count(), 1);
+        redis::Script::new(&script.replace(long, error))
+    };
+    let arrive = short_only(scripts::ORDER_ARRIVE);
+    let release = short_only(scripts::ORDER_RELEASE);
+    let mut conn = store.conn.clone();
+    for algorithm in [H, W] {
+        let mut keys = replica_test_key();
+        keys.test_clock = format!("{}clock", keys.order_prefix);
+        let _: () = conn
+            .set(&keys.test_clock, 1_700_000_000_000_u64)
+            .await
+            .unwrap();
+        let by = OrderCaller {
+            gateway: "gw-a".into(),
+            algorithm,
+            epoch: 1,
+        };
+        let ttl = Duration::from_millis(TTL);
+        let beat = store.slot_order_heartbeat(&keys, &by.gateway, algorithm, ttl);
+        beat.await.unwrap();
+        let reply = store.slot_order_reconcile(&keys, &by, &[], false).await;
+        reply.unwrap().unwrap();
+        let come = |id: u64, tenant: u128, key: u128| {
+            let (tenant, key) = (Uuid::from_u128(tenant), Uuid::from_u128(key));
+            let row = format!(
+                "m:x 3 3 0 100 100 1 {id} 0 0 7.5 1 g{} 2 {tenant} 3 0 {key} 1 0 ",
+                id % 2
+            );
+            let row: Vec<String> = row.split(' ').map(String::from).collect();
+            let (arrive, conn, keys) = (&arrive, conn.clone(), &keys);
+            async move { call_order(arrive, conn, keys, algorithm, &row).await }
+        };
+        // The pool is new, a tenant is new, a key is new, nobody is.
+        let mut running = Vec::new();
+        for (id, tenant, key) in [(2, 1, 1), (3, 2, 2), (4, 1, 3)] {
+            let reply = come(id, tenant, key).await.unwrap();
+            assert_eq!(reply[8], "1", "{reply:?}");
+            running.push(reply[9..23].to_vec());
+        }
+        // One after the other goes, and comes back but at the end.
+        for i in 0..6 {
+            let g = running.remove(0);
+            let row = [
+                &g[1], &g[2], &g[3], &g[4], &g[5], &g[6], &g[7], &g[2], &g[8], &g[3],
+            ];
+            let mut row: Vec<String> = row.into_iter().cloned().collect();
+            row.extend_from_slice(&g[9..14]);
+            row.extend("s 40 9 | 1 1 0 0 1".split(' ').map(|x| x.replace('|', "")));
+            let reply = call_order(&release, conn.clone(), &keys, algorithm, &row).await;
+            let reply = reply.unwrap_or_else(|e| panic!("{algorithm:?} {i}: {e}"));
+            assert_eq!(reply[8], "0", "{reply:?}");
+            if i < 3 {
+                let who = [(1, 1), (2, 2), (1, 3)][i];
+                let reply = come(10 + 2 * i as u64 + who.0 as u64 - 1, who.0, who.1).await;
+                running.push(reply.unwrap()[9..23].to_vec());
+            }
+        }
+        // The fourth has to wait.
+        for id in [2, 4, 6] {
+            come(20 + id, 1, 1).await.unwrap();
+        }
+        let long = come(28, 1, 1).await.unwrap_err().to_string();
+        assert!(long.contains("the long way"), "{long}");
+        let all: Vec<String> = conn.keys(format!("{}*", keys.order_prefix)).await.unwrap();
+        let _: () = conn.del(all).await.unwrap();
     }
 }
 
@@ -1480,7 +1741,8 @@ async fn without_memory_nothing_is_changed() {
 /// How long Redis is busy with one call, by its own clock, as p50, p99 and
 /// the longest, in us: `n` tenants of five groups wait and `cap` requests
 /// run; each step one ends, which serves the next, and its tenant asks again.
-/// Beside it today's claim and release in a pool as large.
+/// Beside it today's claim and release in a pool as large. Before that, the
+/// same where nobody waits and there is room.
 #[tokio::test]
 #[ignore = "a measurement, about a minute; changes the slow log of the whole Redis"]
 async fn measure_the_scripts() {
@@ -1495,6 +1757,19 @@ async fn measure_the_scripts() {
     }
     slow_log(&mut conn).await;
     let sizes = [5, 10, 50, 100, 200, 1_000, 9_000];
+    println!("tenants running cap algorithm, nobody waits: script p50 p99 max (us)");
+    for size in [
+        (5, 1, 64),
+        (5, 20, 64),
+        (200, 60, 128),
+        (200, 200, 512),
+        (1_000, 1_000, 2_000),
+    ] {
+        for algorithm in [H, W] {
+            let mut times = measure_quiet(&store, &mut conn, algorithm, size).await;
+            println!("{size:?} {algorithm:?}:{}", percentiles(&mut times));
+        }
+    }
     println!("tenants cap algorithm: script p50 p99 max (us)");
     for (algorithm, n, cap) in sizes
         .iter()
@@ -1502,14 +1777,19 @@ async fn measure_the_scripts() {
         .chain([(H, 200, 512), (H, 1_000, 2_000)])
     {
         let mut times = measure(&store, &mut conn, algorithm, n, cap).await;
-        let mut line = format!("{n:>5} {cap:>5} {algorithm:?}:");
-        for (name, us) in times.iter_mut().filter(|(_, us)| !us.is_empty()) {
-            us.sort();
-            let at = |part: usize| us[(us.len() * part / 100).min(us.len() - 1)];
-            line += &format!("  {name} {} {} {}", at(50), at(99), us[us.len() - 1]);
-        }
-        println!("{line}");
+        let line = format!("{n:>5} {cap:>5} {algorithm:?}:");
+        println!("{line}{}", percentiles(&mut times));
     }
+}
+
+fn percentiles(times: &mut [(&'static str, Vec<u64>)]) -> String {
+    let mut line = String::new();
+    for (name, us) in times.iter_mut().filter(|(_, us)| !us.is_empty()) {
+        us.sort();
+        let at = |part: usize| us[(us.len() * part / 100).min(us.len() - 1)];
+        line += &format!("  {name} {} {} {}", at(50), at(99), us[us.len() - 1]);
+    }
+    line
 }
 
 /// The exec times of the EVALSHA calls since the last reset, in their order.
@@ -1524,6 +1804,96 @@ async fn slow_log(conn: &mut redis::aio::MultiplexedConnection) -> Vec<u64> {
     let mut cmd = redis::cmd("SLOWLOG");
     let _: () = cmd.arg("RESET").query_async(conn).await.unwrap();
     times
+}
+
+fn measured(id: u64, tenant: u128, dice: &mut Dice) -> OrderWaiter {
+    OrderWaiter {
+        id,
+        line: 0,
+        age_ms: 0,
+        cost: 100.0 + dice.roll(900) as f64 / 7.0,
+        slots: 1,
+        group: GROUPS[(tenant % 5) as usize].into(),
+        group_weight: 100 + (tenant % 5) as i64,
+        tenant: Uuid::from_u128(tenant),
+        tenant_weight: 100,
+        tenant_cap: 0,
+        key: Uuid::from_u128(tenant << 64),
+        key_weight: 100,
+        key_cap: 0,
+        hold: None,
+    }
+}
+
+/// Nobody waits: of `n` tenants `busy` requests run, there is room for `cap`,
+/// and each step one ends and another comes.
+async fn measure_quiet(
+    store: &RedisStore,
+    conn: &mut redis::aio::MultiplexedConnection,
+    algorithm: FairshareAlgorithm,
+    (n, busy, cap): (u64, u64, usize),
+) -> Vec<(&'static str, Vec<u64>)> {
+    let keys = replica_test_key();
+    let by = OrderCaller {
+        gateway: "gw-a".into(),
+        algorithm,
+        epoch: 1,
+    };
+    let ttl = Duration::from_secs(600);
+    let beat = store.slot_order_heartbeat(&keys, &by.gateway, algorithm, ttl);
+    beat.await.unwrap();
+    let reply = store.slot_order_reconcile(&keys, &by, &[], false).await;
+    reply.unwrap().unwrap();
+    let config = OrderConfig {
+        cap,
+        model_cap: cap,
+        global_cap: 10_000,
+        global_share: 10_000,
+        floor: 0,
+    };
+    let (mut dice, mut running) = (Dice(n), Vec::new());
+    for step in 0..busy + 600 {
+        if step == busy {
+            slow_log(conn).await;
+        }
+        if step >= busy {
+            let grant: OrderGrant = running.swap_remove(step as usize * 7 % running.len());
+            let release = settled(grant);
+            let reply = store.slot_order_release(&keys, &by, &release).await;
+            reply.unwrap().unwrap();
+        }
+        let tenant = if step < busy { step % n } else { dice.roll(n) };
+        let waiters = [measured(step + 1, u128::from(tenant) + 1, &mut dice)];
+        let reply = store.slot_order_arrive(&keys, &by, "m:x", &config, &waiters);
+        let grants = reply.await.unwrap().unwrap().grants;
+        assert_eq!(grants.len(), 1);
+        running.extend(grants);
+    }
+    let both = slow_log(conn).await;
+    let releases = both.iter().step_by(2).copied().collect();
+    let arrivals = both.iter().skip(1).step_by(2).copied().collect();
+    let all: Vec<String> = conn.keys(format!("{}*", keys.order_prefix)).await.unwrap();
+    for some in all.chunks(1_000) {
+        let _: () = conn.del(some).await.unwrap();
+    }
+    slow_log(conn).await;
+    vec![("release", releases), ("arrive", arrivals)]
+}
+
+/// The end of a request that took a tenth longer than was thought.
+fn settled(grant: OrderGrant) -> OrderRelease {
+    OrderRelease {
+        pool: grant.pool,
+        tenant: grant.tenant,
+        key: grant.key,
+        slots: 1,
+        end: OrderEnd::Settle {
+            held_ms: grant.charged.cost * 1.1,
+            cost: grant.charged.cost,
+        },
+        charged: grant.charged,
+        hold: None,
+    }
 }
 
 async fn measure(
@@ -1558,22 +1928,7 @@ async fn measure(
     let mut id = 0;
     let mut waiter = |tenant: u128| {
         id += 1;
-        OrderWaiter {
-            id,
-            line: 0,
-            age_ms: 0,
-            cost: 100.0 + dice.roll(900) as f64 / 7.0,
-            slots: 1,
-            group: GROUPS[(tenant % 5) as usize].into(),
-            group_weight: 100 + (tenant % 5) as i64,
-            tenant: Uuid::from_u128(tenant),
-            tenant_weight: 100,
-            tenant_cap: 0,
-            key: Uuid::from_u128(tenant << 64),
-            key_weight: 100,
-            key_cap: 0,
-            hold: None,
-        }
+        measured(id, tenant, &mut dice)
     };
     // Everyone has two in line beside those that run.
     let mut running = Vec::new();
@@ -1588,18 +1943,7 @@ async fn measure(
     for step in 0..steps {
         let grant = running.swap_remove(step * 7 % running.len());
         let tenant = grant.tenant.as_u128();
-        let release = OrderRelease {
-            pool: grant.pool,
-            tenant: grant.tenant,
-            key: grant.key,
-            slots: 1,
-            end: OrderEnd::Settle {
-                held_ms: grant.charged.cost * 1.1,
-                cost: grant.charged.cost,
-            },
-            charged: grant.charged,
-            hold: None,
-        };
+        let release = settled(grant);
         let reply = store.slot_order_release(&keys, &by[0], &release).await;
         let reply = reply.unwrap().unwrap();
         assert_eq!(reply.grants.len(), 1);

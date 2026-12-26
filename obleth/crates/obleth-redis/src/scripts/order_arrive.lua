@@ -33,14 +33,14 @@ local function serve_at_once(w)
     return false
   end
   local w_g, w_t, w_k = max(w.group_weight, 1), max(w.tenant_weight, 1), max(w.key_weight, 1)
-  local g, t, k = O.group(p, w.group), O.tenant(p, w.tenant), O.key_of(p, w.key)
+  local g, t, k = p and O.group(p, w.group), p and O.tenant(p, w.tenant), p and O.key_of(p, w.key)
   if g and g.w ~= w_g or t and (t.w ~= w_t or t.cap ~= w.tenant_cap or t.group ~= w.group)
     or k and (k.w ~= w_k or k.cap ~= w.key_cap or k.tenant ~= w.tenant)
     or not t and (k or tenant_runs > 0) or not k and key_runs > 0 then
     return false
   end
   -- Empty groups and idle keys the clocks may pass now.
-  if p.empty > (g and g.kind == 'e' and 1 or 0) then return false end
+  if p and p.empty > (g and g.kind == 'e' and 1 or 0) then return false end
   local clock, is_idle = t and t.clock or 0, k and k.seat == 'i'
   local began_k = k and (k.running > 0 and k.v or max(k.v, clock)) or clock
   if began_k > clock and t.idle > (is_idle and 1 or 0) then return false end
@@ -52,7 +52,11 @@ local function serve_at_once(w)
     return false
   end
 
-  p.cap, p.model_cap, p.floor, p.global_cap, p.global_share = unpack(limits)
+  if p then
+    p.cap, p.model_cap, p.floor, p.global_cap, p.global_share = unpack(limits)
+  else
+    p = O.new_pool(pool, limits)
+  end
   if not g then
     p.seq = p.seq + 1
     g = O.as_group(w.group, p.seq, w_g, p.clock_g, false, 0, 0, 0, 0, 0, 0, 0, 0, {}, {}, false)
@@ -100,7 +104,7 @@ local function serve_at_once(w)
   O.told[1] = pool
   return true
 end
-if n == 1 and calm and O.is_calm(p) and serve_at_once(waiters[1]) then
+if n == 1 and calm and O.is_calm(pool, p) and serve_at_once(waiters[1]) then
   local out = O.answer()
   O.flush()
   return out
