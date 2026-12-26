@@ -14,6 +14,9 @@
 
 use super::*;
 
+/// Gateways that say more than so often in a hundred all at once also say more
+/// at a time, and name callers nobody knows.
+const MOSTLY: u64 = 50;
 const CHAOS_POOLS: [&str; 5] = ["m:a", "b:a", "m:b", "b:b", "u"];
 
 #[derive(Clone, Debug)]
@@ -870,7 +873,8 @@ impl Chaos {
     /// What has ended, who has gone and who has come, all in one call.
     async fn all_at_once(&mut self, g: usize) {
         let mut all = OrderExchange::default();
-        for _ in 0..self.dice.roll(5) {
+        let strays = self.at_once > MOSTLY;
+        for _ in 0..self.dice.roll(if strays { 15 } else { 5 }) {
             all.ended.extend(self.ending(g));
         }
         let muted = self.now < self.nodes[g].muted_until;
@@ -881,6 +885,18 @@ impl Chaos {
                 if self.nodes[g].waiting.remove(&id).is_some() {
                     all.gone.push(id);
                 }
+            }
+        }
+        if strays && self.dice.percent(50) {
+            // Callers the order knows nothing of (any more): one never sent,
+            // one whose request runs, one that has just been named.
+            let runs = self.nodes[g].running.first().map(|r| r.grant.id);
+            let named = all.gone.first().copied();
+            let ids = [Some(self.last_id + 1_000_000), runs, named];
+            for id in ids.into_iter().flatten() {
+                let at = self.dice.roll(all.gone.len() as u64 + 1) as usize;
+                all.gone.insert(at, id);
+                self.saw("a stray");
             }
         }
         if !muted {
@@ -1299,11 +1315,11 @@ impl Chaos {
     }
 }
 
-/// With what gateways have to say call by call, and then with most of it at
-/// once. Those with a Redis beside are a quarter as many.
+/// With what gateways have to say call by call, then with half of it at once,
+/// then with most of it, and strays among it. Those with a Redis beside are a quarter as many.
 async fn histories(calls: u64, faults: u64, redis: bool) {
     let first = size("CHAOS_FIRST_SEED", 0);
-    for (at_once, seeds) in [(0, 24), (50, 8)] {
+    for (at_once, seeds) in [(0, 24), (MOSTLY, 8), (80, 8)] {
         let seeds = size("CHAOS_SEEDS", seeds) / if redis { 4 } else { 1 };
         some_histories(first..first + seeds, calls, faults, at_once, redis).await;
     }

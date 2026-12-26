@@ -73,6 +73,13 @@ struct Plan {
     reconcile: Duration,
     callers: usize,
     load: Duration,
+    /// The way of the last gateway is that much longer, in ms.
+    far: u64,
+    /// The backend does one call at a time, and each request it names takes so
+    /// many µs, as on Redis.
+    busy: u64,
+    /// Requests end together, at the next multiple of so many ms.
+    grid: u64,
 }
 
 impl Plan {
@@ -99,7 +106,19 @@ impl Plan {
             reconcile: Duration::from_millis([40, 500][dice.roll(2) as usize]),
             callers: 5 + dice.roll(50) as usize,
             load: Duration::from_secs(4 + dice.roll(10)),
+            far: 0,
+            busy: 0,
+            grid: 0,
         }
+    }
+
+    /// With dice of its own, so that a seed keeps the load it had without.
+    fn strained(mut self, seed: u64) -> Self {
+        let dice = Dice::new(!seed);
+        self.far = [0, 0, 0, 25, 90][dice.roll(5) as usize];
+        self.busy = [0, 0, 300, 1_000, 3_000][dice.roll(5) as usize];
+        self.grid = [0, 0, 20, 60][dice.roll(4) as usize];
+        self
     }
 
     /// Nothing goes wrong and nothing changes.
@@ -155,6 +174,8 @@ struct World {
     /// Faults still happen.
     faulty: Arc<AtomicBool>,
     cost: Arc<std::sync::atomic::AtomicU32>,
+    /// When the backend is done with what has come so far.
+    free_at: Shared<Option<Instant>>,
 }
 
 fn name(gateway: usize) -> String {
@@ -166,9 +187,26 @@ struct Wire {
     world: World,
     name: String,
     slots: InMemorySlots,
+    /// The longest way, one way, in ms.
+    trip: u64,
 }
 
 impl Wire {
+    /// The backend's turn for a call that names so many requests.
+    async fn turn(world: World, named: u64) {
+        if world.plan.busy == 0 {
+            return;
+        }
+        let done = {
+            let mut free = world.free_at.lock().unwrap();
+            let begins = free.unwrap_or(world.began).max(Instant::now());
+            let done = begins + Duration::from_micros(world.plan.busy * (1 + named) / 2);
+            *free = Some(done);
+            done
+        };
+        tokio::time::sleep_until(done).await;
+    }
+
     fn slow<T: Send + 'static, E: Send + 'static>(
         &self,
         ask: impl FnOnce(
@@ -178,10 +216,12 @@ impl Wire {
             + Send
             + 'static,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, E>> + Send>> {
-        let (slots, trip) = (self.slots.clone(), self.world.plan.trip + 1);
+        let (slots, trip) = (self.slots.clone(), self.trip + 1);
         let (there, back) = (self.world.dice.ms(trip), self.world.dice.ms(trip));
+        let world = self.world.clone();
         Box::pin(async move {
             tokio::time::sleep(there).await;
+            Wire::turn(world, 0).await;
             let answer = ask(&slots).await;
             tokio::time::sleep(back).await;
             answer
@@ -223,8 +263,9 @@ impl SharedSlots for Wire {
 
     fn order(&self, by: OrderBy, call: OrderCall) -> OrderFuture<OrderAnswer> {
         let (world, slots) = (self.world.clone(), self.slots.clone());
-        let (dice, trip) = (&world.dice, world.plan.trip + 1);
+        let (dice, trip) = (&world.dice, self.trip + 1);
         let (there, back) = (dice.ms(trip), dice.ms(trip));
+        let named = call.ended().len() + call.arrived().len() + call.gone().len();
         let faulty = world.faulty.load(Ordering::Relaxed);
         let fault = (faulty && dice.roll(1_000) < world.plan.faults).then(|| dice.roll(6));
         let late = Duration::from_millis(900) + dice.ms(1_500);
@@ -281,6 +322,7 @@ impl SharedSlots for Wire {
         };
         Box::pin(async move {
             tokio::time::sleep(there).await;
+            Wire::turn(world, named as u64).await;
             match fault {
                 None => {
                     let answer = apply().await;
@@ -339,7 +381,7 @@ struct Person {
 impl World {
     fn start(seed: u64) -> World {
         let dice = Dice::new(seed);
-        let plan = Plan::new(&dice);
+        let plan = Plan::new(&dice).strained(seed);
         let n = plan.gateways;
         let world = World {
             began: Instant::now(),
@@ -351,6 +393,7 @@ impl World {
             forgotten: Arc::new(Mutex::new(vec![false; n])),
             faulty: Arc::new(AtomicBool::new(true)),
             cost: Arc::new(1_000.into()),
+            free_at: Shared::default(),
             plan: Arc::new(plan),
         };
         let gateways = (0..n).map(|g| world.gateway(g)).collect();
@@ -378,6 +421,7 @@ impl World {
             world: self.clone(),
             name: name(g),
             slots: self.cluster.gateway(&name(g)),
+            trip: plan.trip + if g + 1 == plan.gateways { plan.far } else { 0 },
         };
         fs.enable_shared_slots(Arc::new(wire), config);
         self.cluster.subscribe(&fs);
@@ -449,8 +493,16 @@ impl World {
     /// Watch from outside that nobody stands beside a free slot.
     async fn watch(self) {
         let simple = !self.plan.capped && !self.plan.sessions && !self.plan.background;
+        // Into the order lead a report, what is known of who is ahead and only
+        // then the arrivals, each a call of its own, and the first waits for
+        // the claims that are under way.
+        let moving = 4 * 2 * (self.plan.trip + self.plan.far);
+        let decided = |fs: &FairShare| fs.stats.order.on.load(Ordering::Relaxed);
+        let (mut on, mut moved) = (Vec::new(), None::<Instant>);
         let longest = match (self.plan.faults, self.plan.mixed || self.plan.wild) {
-            (0, false) => size("STORM_IDLE", 400),
+            // Those on claims, after they left the order, ask for one slot at a
+            // time once one was refused: over a long way that takes long.
+            (0, false) => size("STORM_IDLE", 400) + 4 * 2 * self.plan.far,
             // A call is given up after a second, a gateway that let offers
             // lapse waits up to four, and an order that failed is left.
             _ => 9_000,
@@ -459,6 +511,12 @@ impl World {
             tokio::time::sleep(Duration::from_millis(1)).await;
             let now = Instant::now();
             self.note_rough();
+            let on_now: Vec<bool> = self.gateways.iter().map(decided).collect();
+            if on != on_now {
+                (on, moved) = (on_now, Some(now));
+            }
+            let moves = moved.is_some_and(|t| now - t < Duration::from_secs(1));
+            let longest = longest + if moves { moving } else { 0 };
             let mut books = self.books.lock().unwrap();
             for (model, cap) in ["a", "b"].iter().zip(self.plan.caps) {
                 let pool = PoolKey::Model(model.to_string()).slot_id();
@@ -720,6 +778,10 @@ impl World {
             _ => 40,
         };
         tokio::time::sleep(dice.ms(long)).await;
+        if self.plan.grid > 0 {
+            let past = self.began.elapsed().as_millis() as u64 % self.plan.grid;
+            tokio::time::sleep(Duration::from_millis(self.plan.grid - past)).await;
+        }
         let pardon = dice.percent(5);
         if pardon {
             admitted.permit.pardon().grant();
@@ -933,7 +995,10 @@ fn whatever_happens_every_request_is_served_once_and_nothing_is_left() {
                 results.push(done.unwrap_or_else(|_| {
                     let failed = vec!["it panicked".to_string()];
                     (
-                        format!("seed {seed}: {:?} panicked\n", Plan::new(&Dice::new(seed))),
+                        format!(
+                            "seed {seed}: {:?} panicked\n",
+                            Plan::new(&Dice::new(seed)).strained(seed)
+                        ),
                         failed,
                         BTreeMap::new(),
                     )
