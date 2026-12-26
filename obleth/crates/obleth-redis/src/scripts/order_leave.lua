@@ -1,5 +1,5 @@
 local ids = {}
-for i = 1, O.number() do ids[i] = O.number() end
+for i = 1, O.args('n') do ids[i] = O.args('n') end
 local refused = O.begin()
 if refused then return { refused } end
 local line = O.line_of(O.caller).line

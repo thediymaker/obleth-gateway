@@ -1,9 +1,9 @@
-local sole, fields, held = O.text() == '1', {}, {}
-for i = 1, O.number() do fields[i], held[i] = O.text(), O.number() end
+local sole, fields, held = O.args('t') == '1', {}, {}
+for i = 1, O.args('n') do fields[i], held[i] = O.args('tn') end
 local refused = O.enter()
 if refused then return { refused } end
 local known = O.line_of(O.caller)
-if known and O.epoch <= known.epoch then return { O.START_OVER } end
+if known and O.epoch <= known.epoch then return { START_OVER } end
 O.expire()
 O.void(O.caller, false)
 O.replace_holdings(O.caller, fields, held)

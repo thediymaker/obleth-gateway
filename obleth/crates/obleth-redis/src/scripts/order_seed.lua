@@ -1,11 +1,19 @@
-local pool, limits = O.text(), O.read_limits()
+local pool, limits = O.args('t'), { O.args('nnnnn') }
 local groups, tenants, keys = {}, {}, {}
-for i = 1, O.number() do groups[i] = { name = O.text(), w = O.number(), lead = O.number() } end
-for i = 1, O.number() do
-  tenants[i] = { id = O.text(), group = O.text(), w = O.number(), cap = O.number(), lead = O.number() }
+for i = 1, O.args('n') do
+  local s = {}
+  s.name, s.w, s.lead = O.args('tnn')
+  groups[i] = s
 end
-for i = 1, O.number() do
-  keys[i] = { id = O.text(), tenant = O.text(), w = O.number(), cap = O.number(), lead = O.number() }
+for i = 1, O.args('n') do
+  local s = {}
+  s.id, s.group, s.w, s.cap, s.lead = O.args('ttnnn')
+  tenants[i] = s
+end
+for i = 1, O.args('n') do
+  local s = {}
+  s.id, s.tenant, s.w, s.cap, s.lead = O.args('ttnnn')
+  keys[i] = s
 end
 -- Start from what another ledger knew: `PoolOrder::seed`.
 local function seed_order(p)

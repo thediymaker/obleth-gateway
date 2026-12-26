@@ -1,6 +1,6 @@
-local pool, ids, keys = O.text(), {}, {}
-for i = 1, O.number() do ids[i] = O.text() end
-for i = 1, O.number() do keys[i] = O.text() end
+local pool, ids, keys = O.args('t'), {}, {}
+for i = 1, O.args('n') do ids[i] = O.args('t') end
+for i = 1, O.args('n') do keys[i] = O.args('t') end
 local r, p = O.price_of(pool), O.pool_of(pool)
 if not p then return { now, 0, '0', '0', O.exact(r[1]), O.exact(r[2]), 0, 0, 0 } end
 local function standing(r, clock)

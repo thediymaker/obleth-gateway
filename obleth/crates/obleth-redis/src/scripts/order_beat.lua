@@ -1,5 +1,5 @@
 -- What the heartbeat and the farewell of a gateway have in common.
-O.CHANNEL = O.text()
+local CHANNEL, POOLS_PER_BEAT, QUIET_PER_BEAT = O.args('t'), 32, 512
 -- Housekeeping: `PoolOrder::forget_quiet_tenants`.
 local function forget_quiet_tenants(p)
   O.scan(p)
@@ -9,7 +9,7 @@ local function forget_quiet_tenants(p)
     for i = 1, #quiet do
       local t = quiet[i]
       local g = O.group(p, t.group)
-      local scope = O.scope(g)
+      local scope = g.scope
       levels[scope] = levels[scope] or O.level_t(p, g)
       if t.v <= levels[scope] then O.drop_t(p, t) else last[scope] = t end
     end
@@ -32,10 +32,10 @@ local function look_after_pools()
   end
   for _, name in ipairs(before) do turns[#turns + 1] = name end
   local quiet = 0
-  for i = 1, min(#turns, O.POOLS_PER_BEAT) do
+  for i = 1, min(#turns, POOLS_PER_BEAT) do
     local p = O.pool_of(turns[i])
     quiet = quiet + p.quiet_n
-    if quiet > O.QUIET_PER_BEAT then break end
+    if quiet > QUIET_PER_BEAT then break end
     forget_quiet_tenants(p)
     O.touch(turns[i])
     O.shared.beat_at = turns[i]
@@ -45,7 +45,7 @@ end
 -- Until when `gateway` is live: 0 for gone.
 function O.beat(gateway, till)
   O.shared = O.unpack_shared(call('HGET', O.LINES, '#'))
-  O.live_until[gateway] = till
+  O.live_until = { [gateway] = till }
   -- A line whose gateway is in the set of the live no more, and was not
   -- taken off by an order's heartbeat: gateways without one have been here.
   for _, field in ipairs(call('HKEYS', O.LINES)) do
@@ -53,6 +53,7 @@ function O.beat(gateway, till)
       O.shared.mixed = true
     end
   end
+  O.count_live()
   local ordered = O.all_take_part()
   local gone = {}
   if till <= now then gone[1] = gateway end
@@ -95,7 +96,7 @@ function O.beat(gateway, till)
     end
     for _, pool in ipairs(freed) do
       local here, all = O.count(O.TOTALS, 'w|' .. pool), O.count(O.TOTALS, 'w')
-      if here > now or all > now then O.later('PUBLISH', O.CHANNEL, pool) end
+      if here > now or all > now then O.later('PUBLISH', CHANNEL, pool) end
       if here <= now then
         O.set_count(O.TOTALS, 'w|' .. pool, 0)
         O.set_count(O.TOTALS, 'ws|' .. pool, 0)

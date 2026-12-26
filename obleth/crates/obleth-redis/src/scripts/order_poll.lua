@@ -1,7 +1,7 @@
 local changed, waited = {}, {}
-for i = 1, O.number() do changed[i] = { O.text(), O.read_limits() } end
-for i = 1, O.number() do waited[i] = O.text() end
-local starving_ms = O.number()
+for i = 1, O.args('n') do changed[i] = { O.args('t'), { O.args('nnnnn') } } end
+for i = 1, O.args('n') do waited[i] = O.args('t') end
+local starving_ms = O.args('n')
 local refused = O.begin()
 if refused then return { refused } end
 for _, c in ipairs(changed) do

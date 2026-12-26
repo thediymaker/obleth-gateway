@@ -200,7 +200,7 @@ local function dump_pool(pool)
     count_in(g, t, kind and kind ~= 'q', kind == 'T')
     if t.at then expected[t.at] = true end
     if O.BY_GROUP and kind == 'T' then
-      expected['p' .. O.scope(g) .. struct_pack('>dd', t.w, t.running) .. O.enc(t.at_v) .. O.enc(t.seq) .. t.id] = true
+      expected['p' .. g.scope .. struct_pack('>dd', t.w, t.running) .. O.enc(t.at_v) .. O.enc(t.seq) .. t.id] = true
     end
     O.catch_up(t, O.BY_GROUP and g.clock or p.clock)
     say('tenant', pool, t.id, t.seq, t.group, t.w, t.cap, bits(t.v), bits(t.clock), t.waiting,
