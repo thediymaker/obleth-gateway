@@ -1040,6 +1040,15 @@ return 0
 // of memory is refused at its first write. The one exception, forgetting an
 // order that is no longer good, is done first and is whole by itself.
 //
+// Redis runs the whole text of a script at every call, so what is in it costs
+// time even where it is not used. Most of it is therefore in sections that are
+// defined when the first function of one is needed (`O.section`). And the two
+// usual calls, one request that finds room where nobody waits and one that
+// ends there, take a short way: the same rules worked out for that case, or
+// the long way if there is anything more to see to. `measure_the_scripts` has
+// the times. (Redis functions would keep the text loaded, but need Redis 7 and
+// another right for the user, and are gone after FLUSHALL.)
+//
 // Should the records not go together any more, since Redis evicted one of
 // them to make room or somebody deleted it, the script that finds out fails,
 // but not before it has the order forgotten (`guarded`): every gateway then

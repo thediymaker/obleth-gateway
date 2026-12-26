@@ -110,8 +110,8 @@ function O.enter()
   -- A wipe has taken it along.
   if O.lines == no_lines then O.line_of(O.caller, found[2]) end
 end
--- The same for a call that has to know its line. Then held slots that ran out are freed, and offers taken back with
--- everything else of the gateway that left them.
+-- The same for a call that has to know its line. Then held slots that ran out
+-- are freed.
 function O.begin()
   local refused = O.enter()
   if refused then return refused end
