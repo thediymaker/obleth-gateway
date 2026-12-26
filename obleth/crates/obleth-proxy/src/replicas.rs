@@ -101,15 +101,11 @@ impl Fleet {
                 !still.await?
             }
         };
-        let OrderLive { live, ordered, .. } = match part {
+        let beat = match part {
             true => self.beat_in_order(algorithm).await?,
-            false => self.beat_beside_order().await?,
+            false => Beat::of(self.beat_beside_order().await?),
         };
-        Ok(Beat {
-            live,
-            ordered,
-            lapsed,
-        })
+        Ok(Beat { lapsed, ..beat })
     }
 
     async fn beat_without_order(&self) -> RedisResult<usize> {
@@ -119,35 +115,31 @@ impl Fleet {
         beat.await
     }
 
-    async fn beat_in_order(&self, by: FairshareAlgorithm) -> RedisResult<OrderLive> {
+    async fn beat_in_order(&self, by: FairshareAlgorithm) -> RedisResult<Beat> {
         let beat = self
             .redis
             .slot_order_heartbeat(&self.keys, &self.instance, by, self.ttl);
         match beat.await {
             // Whatever is wrong with the order, this gateway is live.
-            Err(e) if obleth_redis::failed_in_script(&e) => {
-                tracing::error!(
-                    error = %e,
-                    "the heartbeat of the shared fairshare order failed; every gateway decides \
-                     who goes next among its own requests"
-                );
-                self.beat_beside_order().await
-            }
-            beat => beat,
+            Err(e) if obleth_redis::failed_in_script(&e) => Ok(Beat {
+                order: Some(Err(e.to_string())),
+                ..Beat::of(self.beat_beside_order().await?)
+            }),
+            beat => beat.map(|found| Beat {
+                ordered: found.ordered,
+                order: Some(Ok(found)),
+                ..Beat::of(found.live)
+            }),
         }
     }
 
     /// Live, and no part of the order. Said every time, since a heartbeat
     /// given up for lost may have been late.
-    async fn beat_beside_order(&self) -> RedisResult<OrderLive> {
+    async fn beat_beside_order(&self) -> RedisResult<usize> {
         self.redis
             .slot_order_step_out(&self.keys, &self.instance)
             .await?;
-        Ok(OrderLive {
-            live: self.beat_without_order().await?,
-            ordered: false,
-            ..OrderLive::default()
-        })
+        self.beat_without_order().await
     }
 
     /// Take this gateway off, with every slot still on the books.
@@ -208,7 +200,7 @@ async fn listen_for_pokes(fleet: Fleet, fairshare: FairShare) {
 }
 
 /// What a heartbeat found.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Beat {
     /// Live gateways, this one included.
     live: usize,
@@ -217,6 +209,9 @@ struct Beat {
     /// This gateway had been live and Redis knew nothing of it any more, so
     /// others may be missing from the count that have yet to say so too.
     lapsed: bool,
+    /// What the heartbeat of the shared order answered, or why its script
+    /// failed; `None` for one that takes no part.
+    order: Option<Result<OrderLive, String>>,
 }
 
 impl Beat {
@@ -225,6 +220,7 @@ impl Beat {
             live,
             ordered: false,
             lapsed: false,
+            order: None,
         }
     }
 }
@@ -237,6 +233,9 @@ struct Heard {
     /// Until then a lower count is not believed.
     doubt: Option<Instant>,
     ttl: Duration,
+    /// The heartbeat of the shared order failed last time; logged once until
+    /// it works.
+    order_fails: bool,
 }
 
 impl Heard {
@@ -246,7 +245,19 @@ impl Heard {
             registered: None,
             doubt: None,
             ttl,
+            order_fails: false,
         }
+    }
+
+    /// Why the shared order's heartbeat failed, if it worked the last time it
+    /// was made.
+    fn new_failure<'a>(
+        &mut self,
+        answer: Option<&'a Result<OrderLive, String>>,
+    ) -> Option<&'a String> {
+        let failed = answer?.as_ref().err();
+        let before = std::mem::replace(&mut self.order_fails, failed.is_some());
+        failed.filter(|_| !before)
     }
 
     /// Hand on what the heartbeat sent at `began` found.
@@ -259,6 +270,16 @@ impl Heard {
         let known = self.tracker.count();
         let result = beat.map(|mut beat| {
             self.registered = Some(began);
+            if let Some(Ok(answer)) = &beat.order {
+                fairshare.stats().order.heartbeat(answer);
+            }
+            if let Some(e) = self.new_failure(beat.order.as_ref()) {
+                tracing::error!(
+                    error = %e,
+                    "the heartbeat of the shared fairshare order fails; every gateway decides \
+                     who goes next among its own requests until it works again"
+                );
+            }
             if beat.lapsed {
                 // Those that were live count for as long as if they had only
                 // gone silent. Taken for alone, this gateway would use every
@@ -372,18 +393,23 @@ async fn run_heartbeats<F, Fut, E>(
     let mut began = Instant::now();
     loop {
         let order = &stats.order;
-        let joining = heard.tracker.count() > 1
-            && order.takes_part.load(Ordering::Relaxed)
-            && !order.on.load(Ordering::Relaxed);
-        let pause = if joining {
-            interval.min(JOINING)
-        } else {
-            interval
+        let joining = || {
+            heard.tracker.count() > 1
+                && order.takes_part.load(Ordering::Relaxed)
+                && !order.on.load(Ordering::Relaxed)
         };
         // Counted from the last one's start; a slow one does not bring the
-        // next forward, beyond it being due at once.
+        // next forward, beyond it being due at once. Whether this gateway is
+        // still to join is looked at when that would be due: the scheduler
+        // has yet to hear what the last heartbeat found.
+        let due = async {
+            tokio::time::sleep_until(began + interval.min(JOINING)).await;
+            if !joining() {
+                tokio::time::sleep_until(began + interval).await;
+            }
+        };
         tokio::select! {
-            _ = tokio::time::sleep_until(began + pause) => {}
+            _ = due => {}
             _ = order.changed.notified() => {}
         }
         began = Instant::now();
@@ -509,6 +535,60 @@ mod tests {
         .expect("heartbeats keep running");
         assert_eq!(replicas(&fs).await, 1);
         task.abort();
+    }
+
+    /// A gateway joining the shared order makes its next heartbeat early even
+    /// if the scheduler hears only after the last one that it takes part.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_pause_of_a_joining_gateway_is_short() {
+        let fs = FairShare::start(
+            Arc::new(StaticCapacity::new(64)),
+            FairshareAlgorithm::Weighted,
+            8,
+        );
+        let calls = Arc::new(Mutex::new(0usize));
+        let beat = {
+            let calls = calls.clone();
+            move |_| {
+                *calls.lock().unwrap() += 1;
+                async { Ok::<_, &str>(Beat::of(2)) }
+            }
+        };
+        let mut heard = Heard::new(Duration::from_secs(90));
+        heard.hear(Instant::now(), Ok::<_, &str>(Beat::of(2)), &fs);
+        let made = || *calls.lock().unwrap();
+        let interval = Duration::from_secs(30);
+        let task = tokio::spawn(run_heartbeats(beat, fs.clone(), heard, interval));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let order = &fs.stats().order;
+        order.takes_part.store(true, Ordering::Relaxed);
+        tokio::time::sleep(JOINING * 2 + JOINING / 2).await;
+        assert!((2..=3).contains(&made()), "{} heartbeats", made());
+
+        // In the order there is no hurry any more.
+        order.on.store(true, Ordering::Relaxed);
+        let before = made();
+        tokio::time::sleep(JOINING * 2).await;
+        assert!(made() <= before + 1, "{} after {before}", made());
+        task.abort();
+    }
+
+    /// What fails in Redis is an error once, not with every heartbeat, and
+    /// again after it worked in between.
+    #[test]
+    fn a_failing_order_is_logged_once() {
+        let mut heard = Heard::new(Duration::from_secs(15));
+        let fails = Some(Err("wrong type".to_string()));
+        let works = Some(Ok(OrderLive::default()));
+        let mut logged = |answer: &Option<_>| heard.new_failure(answer.as_ref()).is_some();
+        assert!(!logged(&works));
+        assert!(logged(&fails));
+        assert!(!logged(&fails));
+        // No part in the order says nothing about it.
+        assert!(!logged(&None));
+        assert!(!logged(&fails));
+        assert!(!logged(&works));
+        assert!(logged(&fails));
     }
 
     /// Two replicas against the test Redis: each sees the other, and when
