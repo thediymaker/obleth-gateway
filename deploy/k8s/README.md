@@ -154,14 +154,16 @@ hardened and made redundant):
 >   It takes about three times as much of Redis' time per request. Requests
 >   that run for a second or more use the slots as fully as without it (within
 >   0.1 percentage points as measured with three replicas); with requests of
->   100 ms, 1 to 4 points of the slots' time are lost. When
+>   100 ms, 1 to 4 points of the slots' time are lost, and with some 350
+>   requests of 40 ms a second beside 256 long ones 5 to 8, while Redis is
+>   busy two thirds of the time instead of one third. When
 >   requests are so short and so many that slots would stand empty while Redis
 >   works (from some 1,000 requests a second on, when they run for less than a
 >   tenth of a second), all replicas go over to deciding for themselves, and
 >   come back when their number has halved, or to try again after a minute,
 >   then two, up to sixteen. One such model takes the order from all of them,
->   so the shares of a slow chat model beside busy embeddings are then those
->   without it. Leave it off where that is the usual state. A
+>   so the shares of a slow chat model beside very busy embeddings are then
+>   those without it. Leave it off where that is the usual state. A
 >   Redis with an `allkeys-*` eviction policy may evict the order, which all
 >   replicas then start again; `volatile-lru`, as deployed here, does not.
 > - The Fairshare page says which order is in use, and why it is not the
