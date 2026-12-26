@@ -1,0 +1,522 @@
+//! What the shared order costs: slot time used, requests per second and
+//! waits, beside those of the replicas that each decide by themselves. Both
+//! are measured in turn within one run, on three gateways.
+//!
+//! ```text
+//! OBLETH_TEST_REDIS_URL=redis://127.0.0.1:6379/ cargo test --release -p obleth-redis \
+//!     --test order_speed -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! `OBLETH_TEST_SPEED_ROUNDS` (3) and `OBLETH_TEST_SPEED_SECS` (3) say how
+//! often and how long, `OBLETH_TEST_SPEED_PLACE` and `OBLETH_TEST_SPEED_LOAD`
+//! pick some by a part of their name. A network trip is made up on both ways of each call
+//! and on the way of each message, besides what the real one takes.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use obleth_config::FairshareAlgorithm;
+use obleth_fairshare::cluster::{OrderAnswer, OrderUsage};
+use obleth_fairshare::shared::*;
+use obleth_fairshare::view::{PeerViews, ReplicaView};
+use obleth_fairshare::{AdmitRequest, FairShare, PoolHoldings, StaticCapacity};
+use obleth_redis::{RedisSlots, RedisStore, SlotKeys};
+use uuid::Uuid;
+
+#[path = "../../obleth-fairshare/tests/common/network.rs"]
+#[allow(dead_code)]
+mod network;
+use network::Network;
+
+const GATEWAYS: usize = 3;
+const ALGORITHM: FairshareAlgorithm = FairshareAlgorithm::Hierarchical;
+const TTL: Duration = Duration::from_secs(5);
+
+fn setting(name: &str, default: u64) -> u64 {
+    let set = std::env::var(name).ok();
+    set.and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+#[derive(Clone, Copy)]
+enum Backend {
+    Memory,
+    Redis,
+}
+
+struct Fleet {
+    gateways: Vec<FairShare>,
+    calls: Vec<Network>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    drop: Option<(RedisStore, SlotKeys)>,
+}
+
+impl Fleet {
+    async fn start(on: Backend, trip: Duration, ordered: bool) -> Fleet {
+        let config = SharedSlotsConfig {
+            shared_order: ordered,
+            ..SharedSlotsConfig::default()
+        };
+        let mut fleet = Fleet {
+            gateways: Vec::new(),
+            calls: Vec::new(),
+            tasks: Vec::new(),
+            drop: None,
+        };
+        let memory = InMemoryCluster::new();
+        let keys = SlotKeys::with_prefix(&format!("obleth:test:{}", Uuid::new_v4()));
+        let url = std::env::var("OBLETH_TEST_REDIS_URL").unwrap_or_default();
+        for i in 0..GATEWAYS {
+            let name = format!("gw-{i}");
+            let fs = FairShare::start(Arc::new(StaticCapacity::new(4096)), ALGORITHM, 32);
+            let store = match on {
+                Backend::Memory => None,
+                Backend::Redis => Some(RedisStore::connect(&url).await.expect("connect")),
+            };
+            let backend: Arc<dyn SharedSlots> = match &store {
+                None => Arc::new(memory.gateway(&name)),
+                Some(store) => {
+                    let slots = RedisSlots::with_keys(store.clone(), name.as_str(), keys.clone());
+                    Arc::new(slots)
+                }
+            };
+            let network = Network::new(backend, trip);
+            // Everybody is told after a trip.
+            let (way, woken) = (network.clone(), fs.clone());
+            let wake = move |pool: Option<&str>| {
+                let (way, woken, pool) = (way.clone(), woken.clone(), pool.map(str::to_string));
+                tokio::spawn(async move {
+                    way.way().await;
+                    match pool {
+                        Some(pool) => woken.wake(&pool),
+                        None => woken.wake_all(),
+                    }
+                });
+            };
+            let (way, poked) = (network.clone(), fs.clone());
+            let poke = move || {
+                let (way, poked) = (way.clone(), poked.clone());
+                tokio::spawn(async move {
+                    way.way().await;
+                    poked.poke();
+                });
+            };
+            let listening = fs.clone();
+            match store {
+                None => {
+                    memory.subscribe_with(wake);
+                    if ordered {
+                        memory.join_order_with(&name, ALGORITHM, poke);
+                        fs.set_poke_listening(true);
+                    }
+                }
+                Some(store) => {
+                    let (s, k) = (store.clone(), keys.clone());
+                    fleet.tasks.push(tokio::spawn(async move {
+                        let wake = move |pool: String| wake(Some(&pool));
+                        s.run_slot_release_listener(&k, wake, |_| {}).await;
+                    }));
+                    let (s, k, n) = (store.clone(), keys.clone(), name.clone());
+                    if ordered {
+                        fleet.tasks.push(tokio::spawn(async move {
+                            let heard = move |_| listening.set_poke_listening(true);
+                            s.run_poke_listener(&k, &n, poke, heard).await;
+                        }));
+                    }
+                    let (s, k, n) = (store.clone(), keys.clone(), name.clone());
+                    let beat = move || {
+                        let (s, k, n) = (s.clone(), k.clone(), n.clone());
+                        async move {
+                            if ordered {
+                                let beat = s.slot_order_heartbeat(&k, &n, ALGORITHM, TTL);
+                                beat.await.map(|_| ())
+                            } else {
+                                s.replica_heartbeat_in(&k, &n, TTL).await.map(|_| ())
+                            }
+                        }
+                    };
+                    beat().await.expect("a heartbeat");
+                    fleet.tasks.push(tokio::spawn(async move {
+                        loop {
+                            tokio::time::sleep(TTL / 3).await;
+                            let _ = beat().await;
+                        }
+                    }));
+                    fleet.drop = Some((store, keys.clone()));
+                }
+            }
+            fs.enable_shared_slots(Arc::new(network.clone()), config.clone());
+            fleet.gateways.push(fs);
+            fleet.calls.push(network);
+        }
+        for fs in &fleet.gateways {
+            fs.set_fleet(GATEWAYS, ordered);
+        }
+        for fs in &fleet.gateways {
+            let stats = fs.stats();
+            while stats.mode() != SlotMode::Shared
+                || stats.order.on.load(Ordering::Relaxed) != ordered
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        // Its subscriptions stand.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        fleet
+    }
+
+    async fn stop(self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+        if let Some((store, keys)) = self.drop {
+            for i in 0..GATEWAYS {
+                let name = format!("gw-{i}");
+                let _ = store.slot_order_deregister(&keys, &name, ALGORITHM).await;
+            }
+        }
+    }
+}
+
+/// How long the scripts of this Redis have run so far, in seconds.
+async fn scripts(on: Backend) -> f64 {
+    if matches!(on, Backend::Memory) {
+        return 0.0;
+    }
+    let url = std::env::var("OBLETH_TEST_REDIS_URL").unwrap_or_default();
+    let client = redis::Client::open(url).expect("a Redis URL");
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let mut info = redis::cmd("INFO");
+    let info: String = info
+        .arg("commandstats")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let line = info.lines().find(|l| l.starts_with("cmdstat_evalsha:"));
+    let us = line.and_then(|l| l.split("usec=").nth(1)?.split(',').next()?.parse().ok());
+    us.unwrap_or(0.0) / 1e6
+}
+
+/// `loops` callers of each of `tenants` on every gateway.
+#[derive(Clone, Copy)]
+struct Load {
+    name: &'static str,
+    tenants: usize,
+    loops: usize,
+    pools: usize,
+    cap: usize,
+    hold: Duration,
+}
+
+#[derive(Default, Clone, Copy)]
+struct Got {
+    used: f64,
+    per_sec: f64,
+    wait: f64,
+    longest: f64,
+    calls: f64,
+    /// How long Redis' scripts took of the time, in percent.
+    busy: f64,
+    /// The largest share of a tenant over the smallest.
+    spread: f64,
+}
+
+async fn run(on: Backend, trip: Duration, load: Load, ordered: bool) -> Got {
+    let secs = setting("OBLETH_TEST_SPEED_SECS", 3) as f64;
+    let fleet = Fleet::start(on, trip, ordered).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let counting = Arc::new(AtomicBool::new(false));
+    let waits: Arc<Mutex<Vec<f64>>> = Arc::default();
+    let tenants: Vec<Uuid> = (0..load.tenants).map(|_| Uuid::new_v4()).collect();
+    let slot_us: Arc<Vec<AtomicU64>> =
+        Arc::new(tenants.iter().map(|_| AtomicU64::new(0)).collect());
+    let models: Arc<Vec<String>> = Arc::new((0..load.pools).map(|i| format!("m{i}")).collect());
+    let mut callers = Vec::new();
+    for fs in &fleet.gateways {
+        for (t, tenant) in tenants.iter().copied().enumerate() {
+            for l in 0..load.loops {
+                let (fs, stop, counting) = (fs.clone(), stop.clone(), counting.clone());
+                let (waits, slot_us, models) = (waits.clone(), slot_us.clone(), models.clone());
+                callers.push(tokio::spawn(async move {
+                    while !stop.load(Ordering::Relaxed) {
+                        let asked = Instant::now();
+                        let request = AdmitRequest::new(tenant, &*models[l % models.len()], 1000)
+                            .model_cap(load.cap)
+                            .key(tenant, 1);
+                        let Some(admitted) = fs.admit(request).await else {
+                            return;
+                        };
+                        let began = Instant::now();
+                        tokio::time::sleep(load.hold).await;
+                        if counting.load(Ordering::Relaxed) {
+                            let us = began.elapsed().as_micros() as u64;
+                            slot_us[t].fetch_add(us, Ordering::Relaxed);
+                            let wait = (began - asked).as_secs_f64() * 1000.0;
+                            waits.lock().unwrap().push(wait);
+                        }
+                        drop(admitted);
+                    }
+                }));
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let calls = || fleet.calls.iter().map(|n| n.all()).sum::<usize>();
+    let (before, busy) = (calls(), scripts(on).await);
+    counting.store(true, Ordering::Relaxed);
+    let began = Instant::now();
+    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+    counting.store(false, Ordering::Relaxed);
+    let took = began.elapsed().as_secs_f64();
+    let (sent, busy) = (calls() - before, scripts(on).await - busy);
+    stop.store(true, Ordering::Relaxed);
+    for caller in callers {
+        let _ = tokio::time::timeout(Duration::from_secs(5), caller).await;
+    }
+    fleet.stop().await;
+    let mut waits = std::mem::take(&mut *waits.lock().unwrap());
+    waits.sort_by(f64::total_cmp);
+    let each: Vec<f64> = slot_us
+        .iter()
+        .map(|us| us.load(Ordering::Relaxed) as f64 / 1e6)
+        .collect();
+    let min = each.iter().copied().fold(f64::MAX, f64::min);
+    Got {
+        used: 100.0 * each.iter().sum::<f64>() / (took * (load.cap * load.pools) as f64),
+        per_sec: waits.len() as f64 / took,
+        wait: waits.iter().sum::<f64>() / waits.len().max(1) as f64,
+        longest: waits.last().copied().unwrap_or_default(),
+        calls: sent as f64 / waits.len().max(1) as f64,
+        busy: 100.0 * busy / took,
+        spread: each.iter().copied().fold(0.0, f64::max) / min.max(1e-9),
+    }
+}
+
+fn median(of: &[Got], what: fn(&Got) -> f64) -> f64 {
+    let mut all: Vec<f64> = of.iter().map(what).collect();
+    all.sort_by(f64::total_cmp);
+    all[all.len() / 2]
+}
+
+async fn compare(loads: &[Load]) {
+    let rounds = setting("OBLETH_TEST_SPEED_ROUNDS", 3);
+    let us = Duration::from_micros;
+    let mut places = vec![
+        ("in memory, 0.25 ms", Backend::Memory, us(250)),
+        ("in memory, 1 ms", Backend::Memory, us(1000)),
+    ];
+    if std::env::var("OBLETH_TEST_REDIS_URL").is_ok() {
+        places.push(("Redis beside it", Backend::Redis, us(0)));
+        places.push(("Redis, 0.25 ms more", Backend::Redis, us(250)));
+        places.push(("Redis, 1 ms more", Backend::Redis, us(1000)));
+    }
+    let only = |name: &str| std::env::var(name).unwrap_or_default();
+    places.retain(|p| p.0.contains(&only("OBLETH_TEST_SPEED_PLACE")));
+    for load in loads {
+        if !load.name.contains(&only("OBLETH_TEST_SPEED_LOAD")) {
+            continue;
+        }
+        println!("\n{}", load.name);
+        for (place, on, trip) in &places {
+            let mut got = [Vec::new(), Vec::new()];
+            for round in 0..rounds * 2 {
+                // Alternating, and the other one first in the next round.
+                let ordered = (round + round / 2) % 2 == 1;
+                got[usize::from(ordered)].push(run(*on, *trip, *load, ordered).await);
+            }
+            for (who, got) in [("each  ", &got[0]), ("shared", &got[1])] {
+                let used: Vec<String> = got.iter().map(|g| format!("{:.1}", g.used)).collect();
+                println!(
+                    "  {place:20} {who} | used {:5.1}% ({}) | {:7.0}/s | wait {:6.1} ms, \
+                     longest {:6.0} | calls per request {:.2} | Redis busy {:3.0}% | most/least {:.2}",
+                    median(got, |g| g.used),
+                    used.join(" "),
+                    median(got, |g| g.per_sec),
+                    median(got, |g| g.wait),
+                    median(got, |g| g.longest),
+                    median(got, |g| g.calls),
+                    median(got, |g| g.busy),
+                    median(got, |g| g.spread),
+                );
+            }
+        }
+    }
+}
+
+const fn load(name: &'static str, tenants: usize, loops: usize, cap: usize, ms: u64) -> Load {
+    Load {
+        name,
+        tenants,
+        loops,
+        pools: 1,
+        cap,
+        hold: Duration::from_millis(ms),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement, about four minutes"]
+async fn slot_time() {
+    compare(&[
+        load("4 tenants, 12 slots of 20 ms", 4, 5, 12, 20),
+        load("4 tenants, 12 slots of 100 ms", 4, 5, 12, 100),
+        load("20 tenants, 64 slots of 100 ms", 20, 4, 64, 100),
+    ])
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement, about four minutes"]
+async fn short_requests() {
+    let many = load("20 tenants, 4 pools of 64 slots of 2 ms", 20, 16, 64, 2);
+    compare(&[
+        load("4 tenants, 64 slots of 5 ms, seldom full", 4, 4, 64, 5),
+        load("20 tenants, 64 slots of 5 ms", 20, 4, 64, 5),
+        Load { pools: 4, ..many },
+    ])
+    .await;
+}
+
+/// Counts the time spent in `backend`.
+struct Timed {
+    backend: Arc<dyn SharedSlots>,
+    ns: Arc<AtomicU64>,
+}
+
+impl Timed {
+    fn time<T>(&self, ask: impl FnOnce(&dyn SharedSlots) -> T) -> T {
+        let began = Instant::now();
+        let answer = ask(&*self.backend);
+        let ns = began.elapsed().as_nanos() as u64;
+        self.ns.fetch_add(ns, Ordering::Relaxed);
+        answer
+    }
+}
+
+impl SharedSlots for Timed {
+    fn acquire(&self, claim: SlotClaim) -> SlotFuture<(AcquireOutcome, ClusterCounts)> {
+        self.time(|b| b.acquire(claim))
+    }
+    fn release(&self, slot: SlotRelease) -> SlotFuture<ClusterCounts> {
+        self.time(|b| b.release(slot))
+    }
+    fn hold(&self, slot: SlotRelease, hold: SlotHold) -> SlotFuture<(bool, ClusterCounts)> {
+        self.time(|b| b.hold(slot, hold))
+    }
+    fn reconcile(&self, holdings: Vec<PoolHoldings>) -> SlotFuture<ReconcileOutcome> {
+        self.time(|b| b.reconcile(holdings))
+    }
+    fn totals(&self, pools: Vec<String>) -> SlotFuture<(usize, Vec<usize>)> {
+        self.time(|b| b.totals(pools))
+    }
+    fn publish_view(&self, view: ReplicaView, ttl: Duration) -> SlotFuture<()> {
+        self.time(|b| b.publish_view(view, ttl))
+    }
+    fn peer_views(&self) -> SlotFuture<PeerViews> {
+        self.time(|b| b.peer_views())
+    }
+    fn order(&self, by: OrderBy, call: OrderCall) -> OrderFuture<OrderAnswer> {
+        self.time(|b| b.order(by, call))
+    }
+    fn order_usage(
+        &self,
+        algorithm: FairshareAlgorithm,
+        pool: String,
+        tenants: Vec<Uuid>,
+        keys: Vec<Uuid>,
+    ) -> OrderFuture<OrderUsage> {
+        self.time(|b| b.order_usage(algorithm, pool, tenants, keys))
+    }
+}
+
+/// How many requests a second one gateway's scheduler admits on one thread,
+/// with callers that hold their slot for no time, and what each costs apart
+/// from the backend.
+async fn throughput(
+    tenants: usize,
+    loops: usize,
+    cap: usize,
+    replicas: usize,
+    ordered: bool,
+) -> [f64; 2] {
+    let cluster = InMemoryCluster::new();
+    let config = SharedSlotsConfig {
+        shared_order: ordered,
+        ..SharedSlotsConfig::default()
+    };
+    let fs = FairShare::start(Arc::new(StaticCapacity::new(4096)), ALGORITHM, 32);
+    let ns = Arc::new(AtomicU64::new(0));
+    let backend = Timed {
+        backend: Arc::new(cluster.gateway("gw")),
+        ns: ns.clone(),
+    };
+    fs.enable_shared_slots(Arc::new(backend), config);
+    cluster.subscribe(&fs);
+    if ordered {
+        cluster.join_order("gw", ALGORITHM, &fs);
+    }
+    fs.set_fleet(replicas, ordered);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let on = fs.stats().order.on.load(Ordering::Relaxed);
+    assert_eq!(on, ordered && replicas > 1);
+    let admitted = Arc::new(AtomicU64::new(0));
+    for tenant in (0..tenants).map(|_| Uuid::new_v4()) {
+        for _ in 0..loops {
+            let (fs, admitted) = (fs.clone(), admitted.clone());
+            tokio::spawn(async move {
+                loop {
+                    let request = AdmitRequest::new(tenant, "m", 1000);
+                    let request = request.model_cap(cap).key(tenant, 1);
+                    let Some(slot) = fs.admit(request).await else {
+                        return;
+                    };
+                    admitted.fetch_add(1, Ordering::Relaxed);
+                    tokio::task::yield_now().await;
+                    drop(slot);
+                }
+            });
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let read = || (admitted.load(Ordering::Relaxed), ns.load(Ordering::Relaxed));
+    let (before, began) = (read(), Instant::now());
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (after, took) = (read(), began.elapsed());
+    let n = (after.0 - before.0).max(1) as f64;
+    let own = took.as_nanos() as f64 - (after.1 - before.1) as f64;
+    [n / took.as_secs_f64(), own / n / 1000.0]
+}
+
+#[test]
+#[ignore = "a measurement, about a minute"]
+fn scheduler() {
+    let rounds = setting("OBLETH_TEST_SPEED_ROUNDS", 3);
+    for (name, tenants, loops, cap) in [
+        ("4 tenants x 4, never full", 4, 4, 4096),
+        ("20 tenants x 16, 64 slots", 20, 16, 64),
+        ("200 tenants x 16, 64 slots", 200, 16, 64),
+    ] {
+        println!("\n{name}");
+        for (who, replicas) in [("alone", 1), ("one of several", 2)] {
+            let mut got = [Vec::new(), Vec::new()];
+            for round in 0..rounds * 2 {
+                let ordered = (round + round / 2) % 2 == 1;
+                let one = tokio::runtime::Builder::new_current_thread();
+                let one = { one }.enable_all().build().unwrap();
+                let run = throughput(tenants, loops, cap, replicas, ordered);
+                got[usize::from(ordered)].push(one.block_on(run));
+            }
+            for (switch, got) in ["off", "on "].iter().zip(&mut got) {
+                let mut median = |i: usize| {
+                    got.sort_by(|a, b| a[i].total_cmp(&b[i]));
+                    got[got.len() / 2][i]
+                };
+                println!(
+                    "  {who:15} order {switch} | {:8.0}/s | {:5.1} us each beside the backend",
+                    median(0),
+                    median(1)
+                );
+            }
+        }
+    }
+}

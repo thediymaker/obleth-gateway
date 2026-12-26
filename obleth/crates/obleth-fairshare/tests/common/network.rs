@@ -114,7 +114,9 @@ pub struct Network {
     trip: Arc<AtomicU64>,
     rule: Arc<Mutex<Option<Rule>>>,
     sent: Option<Sent>,
+    /// Calls of the order.
     pub calls: Arc<AtomicUsize>,
+    others: Arc<AtomicUsize>,
 }
 
 impl Network {
@@ -127,6 +129,7 @@ impl Network {
             rule: Arc::default(),
             sent: None,
             calls: Arc::default(),
+            others: Arc::default(),
         }
     }
 
@@ -146,6 +149,11 @@ impl Network {
         *self.rule.lock().unwrap() = None;
     }
 
+    /// Calls of any kind.
+    pub fn all(&self) -> usize {
+        self.calls.load(Ordering::Relaxed) + self.others.load(Ordering::Relaxed)
+    }
+
     pub async fn way(&self) {
         let us = self.trip.load(Ordering::Relaxed);
         self.clock.sleep(Duration::from_micros(us)).await;
@@ -157,6 +165,7 @@ impl Network {
             + Send
             + 'static,
     ) -> Pin<Box<dyn Future<Output = Result<T, E>> + Send>> {
+        self.others.fetch_add(1, Ordering::Relaxed);
         let this = self.clone();
         Box::pin(async move {
             this.way().await;

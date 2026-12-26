@@ -497,7 +497,7 @@ struct MemState {
     /// be held there, by pool id.
     starving: HashMap<String, Instant>,
     views: HashMap<String, MemView>,
-    subscribers: Vec<FairShare>,
+    subscribers: Vec<Woken>,
     /// The replicas that take part in the order, by instance.
     members: HashMap<String, (Poke, FairshareAlgorithm)>,
     failing: bool,
@@ -505,6 +505,9 @@ struct MemState {
 
 /// Tells a replica that a slot is on offer to it.
 type Poke = Arc<dyn Fn() + Send + Sync>;
+
+/// Tells a replica that a slot of this pool, or of any, came free.
+type Woken = Arc<dyn Fn(Option<&str>) + Send + Sync>;
 
 impl MemState {
     /// Who has an offer to collect.
@@ -613,11 +616,18 @@ impl InMemoryCluster {
 
     /// Deliver release wakeups to `fairshare`.
     pub fn subscribe(&self, fairshare: &FairShare) {
-        self.state
-            .lock()
-            .unwrap()
-            .subscribers
-            .push(fairshare.clone());
+        let fairshare = fairshare.clone();
+        self.subscribe_with(move |pool| match pool {
+            Some(pool) => fairshare.wake(pool),
+            None => fairshare.wake_all(),
+        });
+    }
+
+    /// [`InMemoryCluster::subscribe`] with `woken` to tell it of the pool
+    /// where a slot came free, or of all of them.
+    pub fn subscribe_with(&self, woken: impl Fn(Option<&str>) + Send + Sync + 'static) {
+        let mut s = self.state.lock().unwrap();
+        s.subscribers.push(Arc::new(woken));
     }
 
     /// `instance` takes part in the cluster's order from now on, and
@@ -674,14 +684,14 @@ impl InMemoryCluster {
                 s.order.deregister(instance, algorithm, cluster_ms());
                 let (poked, subs) = (s.poked(), s.subscribers.clone());
                 drop(s);
-                subs.iter().for_each(FairShare::wake_all);
+                subs.iter().for_each(|woken| woken(None));
                 return poked.iter().for_each(|poke| poke());
             }
             (s.reclaim(instance), s.subscribers.clone())
         };
         for pool in freed {
-            for fs in &subs {
-                fs.wake(&pool);
+            for woken in &subs {
+                woken(Some(&pool));
             }
         }
     }
@@ -773,10 +783,10 @@ impl InMemoryCluster {
     }
 }
 
-fn wake_all(subscribers: &[FairShare], pools: Vec<String>) {
+fn wake_all(subscribers: &[Woken], pools: Vec<String>) {
     for pool in pools {
-        for fs in subscribers {
-            fs.wake(&pool);
+        for woken in subscribers {
+            woken(Some(&pool));
         }
     }
 }
@@ -1008,10 +1018,10 @@ impl SharedSlots for InMemorySlots {
                 s.subscribers.clone(),
             )
         };
-        for fs in subs {
-            fs.wake(&slot.pool);
+        for woken in subs {
+            woken(Some(&slot.pool));
             if let Some(sibling) = &slot.sibling {
-                fs.wake(sibling);
+                woken(Some(sibling));
             }
         }
         Box::pin(async move { Ok(counts) })
@@ -1048,8 +1058,8 @@ impl SharedSlots for InMemorySlots {
             (freed, s.subscribers.clone())
         };
         for pool in freed {
-            for fs in &subs {
-                fs.wake(&pool);
+            for woken in &subs {
+                woken(Some(&pool));
             }
         }
         Box::pin(async { Ok(ReconcileOutcome::Synced) })
