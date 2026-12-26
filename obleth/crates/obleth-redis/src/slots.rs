@@ -20,11 +20,15 @@ mod order;
 
 use std::time::Duration;
 
+use obleth_config::FairshareAlgorithm;
+use obleth_fairshare::cluster::{OrderAnswer, OrderCaller, OrderUsage};
 use obleth_fairshare::{
-    AcquireOutcome, ClusterCounts, PeerView, PeerViews, PoolHoldings, ReconcileOutcome,
-    ReplicaView, SharedSlots, SlotClaim, SlotDenial, SlotError, SlotFuture, SlotHold, SlotRelease,
+    AcquireOutcome, ClusterCounts, OrderBy, OrderCall, OrderError, OrderFuture, PeerView,
+    PeerViews, PoolHoldings, ReconcileOutcome, ReplicaView, SharedSlots, SlotClaim, SlotDenial,
+    SlotError, SlotFuture, SlotHold, SlotRelease,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{RedisError, RedisStore};
 
@@ -78,9 +82,7 @@ pub const ORDER_PREFIX: &str = "obleth:fairshare:";
 /// publishing for as long as anyone is still waiting.
 pub(crate) const WAIT_MARK_MS: u64 = 1_000;
 
-/// How many requests to send in one arrival or leave of the order. Each costs
-/// Redis up to 0.2 ms, during which it answers nobody else.
-pub const ORDER_BATCH: usize = 16;
+pub use obleth_fairshare::ORDER_BATCH;
 
 /// Where replica and slot state lives. [`Default`] is the gateway's layout;
 /// tests use their own so they cannot disturb, or be disturbed by, anything
@@ -236,6 +238,37 @@ fn holding_fields(holdings: &[PoolHoldings]) -> Vec<(String, usize)> {
 
 fn slot_error(e: RedisError) -> SlotError {
     SlotError(e.to_string())
+}
+
+/// Whether a script of the order failed or Redis did not get to run it. A
+/// Redis that is loading, full, read-only or busy says so in the script's
+/// error too.
+fn order_error(e: RedisError) -> OrderError {
+    const NOT_NOW: [&str; 8] = [
+        "OOM",
+        "BUSY",
+        "LOADING",
+        "MISCONF",
+        "READONLY",
+        "MASTERDOWN",
+        "NOREPLICAS",
+        "max number of clients",
+    ];
+    use redis::ErrorKind::{ExtensionError, ParseError, ResponseError, TypeError};
+    let text = e.to_string();
+    let ran = match &e {
+        RedisError::Redis(e) => match e.kind() {
+            ResponseError | TypeError | ParseError => true,
+            ExtensionError => e.code() == Some("WRONGTYPE"),
+            _ => false,
+        },
+        RedisError::Serde(_) => true,
+    };
+    if ran && !NOT_NOW.iter().any(|sign| text.contains(sign)) {
+        OrderError::Script(text)
+    } else {
+        OrderError::Backend(text)
+    }
 }
 
 impl RedisStore {
@@ -546,12 +579,95 @@ impl SharedSlots for RedisSlots {
                 .map_err(slot_error)?
         })
     }
+
+    fn order(&self, by: OrderBy, call: OrderCall) -> OrderFuture<OrderAnswer> {
+        let this = self.clone();
+        Box::pin(async move {
+            let by = OrderCaller {
+                gateway: this.instance,
+                algorithm: by.algorithm,
+                epoch: by.epoch,
+            };
+            let (store, keys) = (&this.store, &this.keys);
+            let answer = match &call {
+                OrderCall::Arrive {
+                    pool,
+                    config,
+                    waiters,
+                } => {
+                    store
+                        .slot_order_arrive(keys, &by, pool, config, waiters)
+                        .await
+                }
+                OrderCall::Release(r) => store.slot_order_release(keys, &by, r).await,
+                OrderCall::Leave(ids) => store.slot_order_leave(keys, &by, ids).await,
+                OrderCall::Poll {
+                    configs,
+                    starving,
+                    starving_for,
+                } => {
+                    store
+                        .slot_order_poll(keys, &by, configs, starving, *starving_for)
+                        .await
+                }
+                OrderCall::Reconcile { holdings, sole } => {
+                    store.slot_order_reconcile(keys, &by, holdings, *sole).await
+                }
+                OrderCall::Seed { pool, config, seed } => {
+                    store.slot_order_seed(keys, &by, pool, config, seed).await
+                }
+            };
+            answer.map_err(order_error)
+        })
+    }
+
+    fn order_usage(
+        &self,
+        algorithm: FairshareAlgorithm,
+        pool: String,
+        tenants: Vec<Uuid>,
+        keys: Vec<Uuid>,
+    ) -> OrderFuture<OrderUsage> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.store
+                .slot_order_usage(&this.keys, algorithm, &pool, &tenants, &keys)
+                .await
+                .map_err(order_error)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use redis::Value;
+
+    /// Only the order's own failures count against it: a Redis that is away,
+    /// full or starting is not one.
+    #[test]
+    fn a_failed_script_is_told_from_a_redis_that_cannot_work() {
+        use redis::ErrorKind::*;
+        let of = |kind, text: &'static str| order_error(RedisError::Redis((kind, text).into()));
+        for (kind, text) in [
+            (
+                ResponseError,
+                "user_script:12: attempt to index a nil value",
+            ),
+            (TypeError, "unexpected reply to a script of the order"),
+        ] {
+            assert!(matches!(of(kind, text), OrderError::Script(_)), "{text}");
+        }
+        for (kind, text) in [
+            (IoError, "timed out"),
+            (BusyLoadingError, "loading the dataset in memory"),
+            (ReadOnly, "can't write against a read only replica"),
+            (ResponseError, "user_script:3: OOM command not allowed"),
+            (ExtensionError, "MISCONF errors writing to the disk"),
+        ] {
+            assert!(matches!(of(kind, text), OrderError::Backend(_)), "{text}");
+        }
+    }
 
     fn bulk(s: &str) -> Value {
         Value::BulkString(s.as_bytes().to_vec())

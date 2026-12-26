@@ -4,6 +4,9 @@
 use super::*;
 use crate::order::{Charged, Member, Place, PoolOrder};
 
+mod line;
+pub(crate) use line::{Given, Line, Run, Ticket};
+
 pub(crate) struct Waiter {
     /// Its place in the pool's order.
     place: Place,
@@ -27,6 +30,8 @@ pub(crate) struct Waiter {
     /// backend may yet refuse the slot.
     pub(crate) charged: Option<Charged>,
     claimed: bool,
+    /// Its place in the cluster's line.
+    ticket: Ticket,
     pub(crate) respond: oneshot::Sender<Admitted>,
 }
 
@@ -72,6 +77,8 @@ pub(crate) struct Grant {
     slots: usize,
     /// What it was billed, to be settled when it ends.
     charged: Option<Charged>,
+    /// What the cluster's order billed, if that gave the slot.
+    given: Option<Given>,
 }
 
 impl Grant {
@@ -83,6 +90,7 @@ impl Grant {
             jumped,
             slots: 1,
             charged: None,
+            given: None,
         }
     }
 
@@ -230,6 +238,8 @@ pub(crate) struct Pool {
     /// read from them (see [`ServerRoom`]). `None`: never read, so nothing
     /// is held back on their account.
     server_room: Option<ServerRoom>,
+    /// The pool's side of the cluster's order.
+    pub(crate) line: Line,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
 }
 
@@ -280,6 +290,7 @@ impl Pool {
             share: DEFAULT_BACKGROUND_SHARE,
             yielding: false,
             server_room: None,
+            line: Line::default(),
             ctl_tx,
         }
     }
@@ -545,7 +556,13 @@ impl Pool {
         self.order.forget_quiet_tenants();
     }
 
-    fn make_admitted(&self, grant: Grant, admission: Admission, waited: Duration) -> Admitted {
+    fn make_admitted(
+        &mut self,
+        mut grant: Grant,
+        admission: Admission,
+        waited: Duration,
+    ) -> Admitted {
+        let run = self.begin_run(&mut grant);
         Admitted {
             permit: Permit {
                 release: Some(self.ctl_tx.clone()),
@@ -556,6 +573,7 @@ impl Pool {
                 slots: grant.slots,
                 granted: Instant::now(),
                 charged: grant.charged,
+                run,
                 pardoned: Arc::new(AtomicBool::new(false)),
             },
             admission,
@@ -638,6 +656,7 @@ impl Pool {
                 fast,
                 charged: None,
                 claimed: false,
+                ticket: Ticket::NONE,
                 respond,
             },
         );
@@ -858,13 +877,13 @@ impl Pool {
 
     /// Drop every queued waiter whose caller has gone. Returns how many.
     pub(crate) fn prune_dead_waiters(&mut self) -> usize {
-        let mut dropped: Vec<(Uuid, Place)> = Vec::new();
+        let mut dropped: Vec<(Uuid, Place, Ticket)> = Vec::new();
         for queue in self.queues.values_mut() {
             for (key, deque) in &mut queue.keys {
                 deque.retain(|w| {
                     let waits = !w.respond.is_closed();
                     if !waits {
-                        dropped.push((*key, w.place));
+                        dropped.push((*key, w.place, w.ticket));
                     }
                     waits
                 });
@@ -877,8 +896,9 @@ impl Pool {
         }
         self.queues.retain(|_, q| !q.is_empty());
         self.queued_total = self.queued_total.saturating_sub(dropped.len());
-        for (key, place) in &dropped {
+        for (key, place, ticket) in &dropped {
             self.order.leave(*key, *place);
+            self.drop_ticket(*ticket, true);
         }
         dropped.len()
     }
@@ -893,18 +913,23 @@ impl Pool {
     /// billed, and each tenant and key ends up billed by its share of slot
     /// time, over all the `slots` it held. A request that was pardoned
     /// ([`Pardon`]) comes with nothing charged and is left as billed.
-    pub(crate) fn settle(&mut self, charged: Option<&Charged>, held: Duration, slots: usize) {
+    /// Returns what the bill comes to.
+    pub(crate) fn settle(
+        &mut self,
+        charged: Option<&Charged>,
+        held: Duration,
+        slots: usize,
+    ) -> Option<f64> {
         // Every finished request says how long a place is held, pardoned or not.
         self.held_ms = self.held_ms * SETTLE_DECAY + held.as_secs_f64() * 1000.0;
         self.held_n = self.held_n * SETTLE_DECAY + 1.0;
         let ms = held.as_secs_f64() * 1000.0 * slots.max(1) as f64;
-        let Some(charged) = charged.filter(|c| c.cost > 0.0 && ms > 0.0) else {
-            return;
-        };
+        let charged = charged.filter(|c| c.cost > 0.0 && ms > 0.0)?;
         self.settled_cost = self.settled_cost * SETTLE_DECAY + charged.cost;
         self.settled_ms = self.settled_ms * SETTLE_DECAY + ms;
         let bill = ms * self.settled_cost / self.settled_ms;
         self.order.settle(charged, bill - charged.cost);
+        Some(bill)
     }
 
     /// How long a request holds its place here, on average over roughly the
@@ -1157,6 +1182,7 @@ impl Pool {
     fn reset(&mut self) {
         self.order = Self::new_order(self.algorithm, self.divisor);
         self.queues.clear();
+        self.forget_copy();
     }
 
     /// Per-group in-flight/queued totals, for the history sampler. Cheaper

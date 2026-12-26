@@ -1913,6 +1913,7 @@ fn a_pardoned_permit_releases_with_nothing_to_settle() {
         .order
         .charged_now(Uuid::new_v4(), Uuid::new_v4(), 500.0);
     let permit = Permit {
+        run: 0,
         release: Some(tx),
         tenant: Uuid::new_v4(),
         key: Uuid::new_v4(),

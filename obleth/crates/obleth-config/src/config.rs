@@ -83,6 +83,11 @@ pub struct Config {
     /// and the fleet never exceeds it. With one replica there is no Redis
     /// call on the request path.
     pub fairshare_shared_slots: bool,
+    /// Keep one order of waiting requests for all gateway replicas in Redis,
+    /// so that who goes next is decided over all of them and not on each
+    /// replica alone. Needs `fairshare_shared_slots`, and every live replica
+    /// to have it on; otherwise it changes nothing.
+    pub fairshare_shared_order: bool,
     /// Divide the fairshare limits across the live gateway replicas, counted
     /// from Redis heartbeats, whenever shared slots are off or unavailable:
     /// each replica then enforces `ceil(configured / replicas)`. Off, each
@@ -577,6 +582,7 @@ impl Config {
                 &r.string("OBLETH_FAIRSHARE_ALGORITHM", "hierarchical"),
             ),
             fairshare_shared_slots: r.flag("OBLETH_FAIRSHARE_SHARED_SLOTS", true),
+            fairshare_shared_order: r.flag("OBLETH_FAIRSHARE_SHARED_ORDER", false),
             fairshare_replica_aware: r.flag("OBLETH_FAIRSHARE_REPLICA_AWARE", true),
             fairshare_replica_heartbeat,
             fairshare_replica_ttl,

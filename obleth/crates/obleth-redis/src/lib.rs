@@ -1142,6 +1142,24 @@ impl RedisStore {
             .await
     }
 
+    /// Run `on_poke` for every poke to `instance`, a gateway that takes part
+    /// in the order: a slot is on offer to it. As
+    /// [`RedisStore::run_slot_release_listener`] otherwise.
+    pub async fn run_poke_listener<F, S>(
+        &self,
+        keys: &SlotKeys,
+        instance: &str,
+        mut on_poke: F,
+        on_subscribed: S,
+    ) where
+        F: FnMut() + Send,
+        S: FnMut(bool) + Send,
+    {
+        let channel = keys.poke_channel(instance);
+        self.run_channel_listener(&channel, "order poke", move |_| on_poke(), on_subscribed)
+            .await
+    }
+
     async fn run_channel_listener<F, S>(
         &self,
         channel: &str,

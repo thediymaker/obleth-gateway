@@ -18,6 +18,25 @@ pub struct Stats {
     pub held: AtomicUsize,
     /// What session affinity did, as running totals.
     pub affinity: Arc<AffinityStats>,
+    /// The cluster's order as this replica uses it.
+    pub order: OrderStats,
+}
+
+/// How this replica gets on with the cluster's order (see [`cluster`]).
+#[derive(Debug, Default)]
+pub struct OrderStats {
+    /// It wants to take part, and its heartbeat should say so. Not without
+    /// [`SharedSlotsConfig::shared_order`], nor for a while after calls kept
+    /// failing in the order itself.
+    pub takes_part: AtomicBool,
+    /// The order decides who goes next here.
+    pub on: AtomicBool,
+    /// Times it left because calls kept failing in the order itself.
+    pub left: AtomicU64,
+    /// Times it was unsure whether a call was applied, and started over.
+    pub restarts: AtomicU64,
+    /// Slots given to a request that had gone, and given back.
+    pub returned: AtomicU64,
 }
 
 impl Stats {

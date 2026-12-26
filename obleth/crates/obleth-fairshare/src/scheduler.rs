@@ -2,6 +2,10 @@
 //! state machine that claims and releases cluster-wide slots.
 
 use super::*;
+use crate::cluster::{OrderAnswer, OrderEnd, OrderUsage};
+use crate::shared::OrderError;
+
+mod ordered;
 
 pub(crate) enum Ctl {
     Admit {
@@ -20,6 +24,8 @@ pub(crate) enum Ctl {
         /// when it was pardoned.
         held: Duration,
         charged: Option<order::Charged>,
+        /// [`Pool::begin_run`]'s number for it.
+        run: u64,
     },
     Snapshot {
         /// Include each pool's tenants and keys.
@@ -36,6 +42,12 @@ pub(crate) enum Ctl {
         respond: oneshot::Sender<LocalView>,
     },
     SetReplicas(usize),
+    SetFleet {
+        replicas: usize,
+        ordered: bool,
+    },
+    Poke,
+    PokeListening(bool),
     SetModelCaps(HashMap<String, usize>),
     SetServerRoom {
         rooms: HashMap<String, ServerLoad>,
@@ -63,6 +75,14 @@ pub(crate) enum Ctl {
     },
     ReconcileDone {
         result: Result<ReconcileOutcome, SlotError>,
+    },
+    OrderDone {
+        id: u64,
+        result: Result<OrderAnswer, OrderError>,
+    },
+    StandingsRead {
+        pool: PoolKey,
+        usage: Result<Box<OrderUsage>, OrderError>,
     },
     ViewPublished {
         result: Result<(), SlotError>,
@@ -119,6 +139,7 @@ pub(crate) struct SharedCtl {
     view_failing: bool,
     /// A read of quiet pools' cluster counts is outstanding.
     reading_counts: bool,
+    order: ordered::OrderCtl,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -127,6 +148,8 @@ pub(crate) struct Reconciling {
     /// it runs, so its holdings are exact when it lands.
     quiesced: bool,
     unrecorded_at: u64,
+    /// It is a report to the cluster's order.
+    order: bool,
 }
 
 pub(crate) struct Scheduler {
@@ -275,6 +298,10 @@ impl Scheduler {
             let room = self.replica_server_room(&key);
             if let Some(pool) = self.pools.get_mut(&key) {
                 pool.set_server_room(room);
+                pool.step_back();
+            }
+            if self.ordered() && self.pools[&key].to_send() {
+                self.has_to_send(&key);
             }
         }
         self.dispatch_all();
@@ -326,6 +353,7 @@ impl Scheduler {
         }
         if mode != self.mode {
             if self.mode == SlotMode::Shared {
+                self.stop_order();
                 // Refusals and cluster counts mean nothing outside shared mode.
                 for pool in self.pools.values_mut() {
                     pool.unblock();
@@ -441,8 +469,12 @@ impl Scheduler {
                 let fast = headroom > 0 && pool.can_grant_immediately(&req, effective);
                 if shared_mode {
                     // Every admission takes a cluster-wide slot first.
+                    let of = req.key;
                     pool.enqueue(req, respond, enqueued, fast);
                     self.queued_total += 1;
+                    if self.ordered() {
+                        self.enlist(&key, of);
+                    }
                     self.dispatch_all();
                 } else if fast && !quiescing {
                     pool.grant_fast(req, respond);
@@ -464,14 +496,36 @@ impl Scheduler {
                 slots,
                 held,
                 charged,
+                run,
             } => {
+                let mut run = self.pools.get_mut(&pool_key).and_then(|p| p.end_run(run));
+                // The pool's order may have started over since.
+                let charged = charged.map(|c| run.as_ref().map_or(c, |run| run.charged.clone()));
+                let mut bill = None;
                 if let Some(pool) = self.pools.get_mut(&pool_key) {
-                    pool.settle(charged.as_ref(), held, slots);
+                    bill = pool.settle(charged.as_ref(), held, slots);
                 }
+                let mut ended = match run.take().filter(|_| self.releases_to_order()) {
+                    Some(run) => {
+                        let held_ms = held.as_secs_f64() * 1000.0;
+                        let cost = run.charged.cost;
+                        Some(ordered::Finished {
+                            end: match charged {
+                                Some(_) => OrderEnd::Settle { held_ms, cost },
+                                None => OrderEnd::Pardon { held_ms },
+                            },
+                            bill: bill.unwrap_or(cost),
+                            hold: None,
+                            run,
+                        })
+                    }
+                    None => None,
+                };
                 // In shared mode the slot is the backend's, so a hold is kept
                 // there, where the session's next step can take it from any
                 // replica. Not while a quiesced reconcile holds releases back.
                 let hold_in = match self.mode {
+                    SlotMode::Shared if self.ordered() => HoldIn::Backend,
                     SlotMode::Shared if self.quiesced_reconcile_running() => HoldIn::Nowhere,
                     SlotMode::Shared => HoldIn::Backend,
                     _ => HoldIn::Pool,
@@ -482,6 +536,16 @@ impl Scheduler {
                 };
                 match end {
                     StepEnd::Held => {}
+                    StepEnd::Release if ended.is_some() => {
+                        self.finish(&pool_key, ended.take().expect("just seen"));
+                    }
+                    StepEnd::HoldInBackend { session, arrived } if ended.is_some() => {
+                        let mut ended = ended.take().expect("just seen");
+                        ended.hold = self
+                            .slot_hold(&pool_key, &session, arrived)
+                            .map(|hold| (hold, arrived));
+                        self.finish(&pool_key, ended);
+                    }
                     StepEnd::Release => self.release_slot(&pool_key, tenant, key, slots),
                     StepEnd::HoldInBackend { session, arrived } => {
                         self.hold_in_backend(&pool_key, tenant, key, &session, arrived)
@@ -529,11 +593,26 @@ impl Scheduler {
                     }
                 }
                 self.apply_mode();
+                if self.order_to_end() {
+                    if let Some(s) = self.shared.as_mut() {
+                        s.want_reconcile = true;
+                    }
+                }
                 self.maybe_start_reconcile();
                 // Growing frees slots for whoever is queued; shrinking finds
                 // nothing to dispatch and leaves every held permit alone.
                 self.dispatch_all();
                 self.publish_stats();
+            }
+            Ctl::SetFleet { replicas, ordered } => self.set_fleet(replicas, ordered),
+            Ctl::Poke => {
+                self.poked();
+                self.publish_stats();
+            }
+            Ctl::PokeListening(listening) => {
+                if let Some(s) = self.shared.as_mut() {
+                    s.order.listens(listening);
+                }
             }
             Ctl::SetModelCaps(caps) => {
                 if caps == self.model_caps {
@@ -550,6 +629,7 @@ impl Scheduler {
                 }
                 self.model_caps = caps;
                 self.publish_limits();
+                self.new_limits();
                 // Same as a replica-count change: growth dispatches waiters,
                 // a shrink leaves every held permit alone.
                 self.dispatch_all();
@@ -583,7 +663,14 @@ impl Scheduler {
                 if self.shared.is_some() {
                     return;
                 }
+                if config.shared_order {
+                    self.stats.order.takes_part.store(true, Ordering::Relaxed);
+                    for pool in self.pools.values_mut() {
+                        pool.line.keeps_runs = true;
+                    }
+                }
                 self.shared = Some(SharedCtl {
+                    order: ordered::OrderCtl::new(&config),
                     backend,
                     config,
                     synced: false,
@@ -608,7 +695,7 @@ impl Scheduler {
                 self.publish_stats();
             }
             Ctl::Wake(pool) => {
-                if self.mode != SlotMode::Shared {
+                if self.mode != SlotMode::Shared || self.ordered() {
                     return;
                 }
                 match pool {
@@ -647,6 +734,8 @@ impl Scheduler {
                 self.reconcile_done(result);
                 self.publish_stats();
             }
+            Ctl::OrderDone { id, result } => self.order_done(id, result),
+            Ctl::StandingsRead { pool, usage } => self.standings_read(&pool, usage),
             Ctl::ViewPublished { result } => self.view_published(result),
             Ctl::CountsRead { pools, result } => self.counts_read(pools, result),
         }
@@ -681,21 +770,10 @@ impl Scheduler {
         session: &str,
         arrived: Instant,
     ) {
-        let Some((cfg, pool)) = self
-            .pools
-            .get_mut(pool_key)
-            .and_then(|p| Some((p.affinity.config()?, p)))
-        else {
+        let hold = self.slot_hold(pool_key, session, arrived);
+        let (Some(hold), Some(pool)) = (hold, self.pools.get_mut(pool_key)) else {
             self.release_slot(pool_key, tenant, key, 1);
             return;
-        };
-        let hold = SlotHold {
-            id: hold_id(pool_key, session),
-            ttl: cfg.hold,
-            max_held: cfg.max_held(pool.configured_cap),
-            arrived_ago: arrived.elapsed(),
-            remember: cfg.warm_ttl,
-            max_run: cfg.max_jumps,
         };
         pool.release(tenant, key, 1);
         pool.settle_idle();
@@ -711,6 +789,20 @@ impl Scheduler {
         spawn_op(&self.ctl_tx, s.config.op_timeout, fut, move |result| {
             Ctl::HoldDone { pool, result }
         });
+    }
+
+    /// How the backend is to hold a slot for `session`'s next step.
+    fn slot_hold(&self, pool_key: &PoolKey, session: &str, arrived: Instant) -> Option<SlotHold> {
+        let pool = self.pools.get(pool_key)?;
+        let cfg = pool.affinity.config()?;
+        Some(SlotHold {
+            id: hold_id(pool_key, session),
+            ttl: cfg.hold,
+            max_held: cfg.max_held(pool.configured_cap),
+            arrived_ago: arrived.elapsed(),
+            remember: cfg.warm_ttl,
+            max_run: cfg.max_jumps,
+        })
     }
 
     /// When the next held slot runs out, or a request in a pool holding one
@@ -818,12 +910,17 @@ impl Scheduler {
         let s = self.shared.as_ref()?;
         let reconcile = (s.reconciling.is_none() && !s.want_reconcile).then_some(s.next_reconcile);
         let view = (self.replicas > 1 && !s.publishing_view).then_some(s.next_view);
-        [s.retry_at, reconcile, view].into_iter().flatten().min()
+        [s.retry_at, reconcile, view, self.order_deadline()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn shared_timer(&mut self) {
         let now = Instant::now();
         let multi = self.replicas > 1;
+        self.order_timer(now);
+        let put_off = self.put_off_report(now);
         let Some(s) = self.shared.as_mut() else {
             return;
         };
@@ -833,7 +930,7 @@ impl Scheduler {
             retry = true;
         }
         if s.reconciling.is_none() && !s.want_reconcile && s.next_reconcile <= now {
-            s.want_reconcile = true;
+            s.want_reconcile = !put_off;
             s.next_reconcile = now + s.config.reconcile_interval;
         }
         let view_due = multi && !s.publishing_view && s.next_view <= now;
@@ -1301,6 +1398,7 @@ impl Scheduler {
             s.unrecorded = s.unrecorded.wrapping_add(1);
         }
         s.next_reconcile = Instant::now() + s.config.recovery_interval;
+        self.stop_order();
         self.apply_mode();
     }
 
@@ -1318,6 +1416,14 @@ impl Scheduler {
         if !s.want_reconcile || s.reconciling.is_some() || s.ops > 0 {
             return;
         }
+        if self.order_wanted() || self.order_to_end() {
+            self.report();
+            return;
+        }
+        // What was asked of the order may still be applied.
+        if !s.order.idle() {
+            return;
+        }
         let holdings: Vec<PoolHoldings> = self.pools.values().filter_map(Pool::holdings).collect();
         let Some(s) = self.shared.as_mut() else {
             return;
@@ -1326,6 +1432,7 @@ impl Scheduler {
         s.reconciling = Some(Reconciling {
             quiesced: multi && !s.failing,
             unrecorded_at: s.unrecorded,
+            order: false,
         });
         let fut = s.backend.reconcile(holdings);
         spawn_op(&self.ctl_tx, s.config.op_timeout, fut, move |result| {
@@ -1401,6 +1508,7 @@ impl Scheduler {
 
     fn pool_mut(&mut self, key: &PoolKey) -> &mut Pool {
         if !self.pools.contains_key(key) {
+            let shared_order = |s: &SharedCtl| s.config.shared_order;
             let mut pool = Pool::new(
                 key.clone(),
                 self.algorithm,
@@ -1410,6 +1518,7 @@ impl Scheduler {
             pool.set_divisor(self.divisor);
             pool.affinity
                 .configure(self.session_affinity, self.stats.affinity.clone());
+            pool.line.keeps_runs = self.shared.as_ref().is_some_and(shared_order);
             // A background pool starts under the servers' last reading.
             pool.set_server_room(self.replica_server_room(key));
             self.pools.insert(key.clone(), pool);
@@ -1473,7 +1582,11 @@ impl Scheduler {
     fn dispatch_all(&mut self) {
         self.serve_holds();
         if self.mode == SlotMode::Shared {
-            self.dispatch_shared();
+            if self.ordered() {
+                self.dispatch_ordered();
+            } else {
+                self.dispatch_shared();
+            }
             return;
         }
         if self.quiescing() {
@@ -1599,6 +1712,7 @@ impl Scheduler {
         self.stats.mode.store(self.mode.to_u8(), Ordering::Relaxed);
         let held = self.pools.values().map(|p| p.affinity.held()).sum();
         self.stats.held.store(held, Ordering::Relaxed);
+        self.stats.order.on.store(self.ordered(), Ordering::Relaxed);
         let cluster = self
             .shared
             .as_ref()
@@ -1615,10 +1729,7 @@ impl Scheduler {
     /// history sampler from forcing that full walk every tick. Idle pools
     /// carry nothing to chart and are left out.
     fn build_sample(&self) -> FairshareSample {
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let ts_ms = unix_ms() as i64;
         let pools = self
             .pool_order
             .iter()

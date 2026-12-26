@@ -93,9 +93,9 @@ pub use replicas::{replica_share, ReplicaTracker};
 pub use scheduler::CLUSTER_READ_TIMEOUT;
 use scheduler::*;
 pub use shared::{
-    AcquireOutcome, ClusterCounts, InMemoryCluster, InMemorySlots, PoolHoldings, ReconcileOutcome,
-    SharedSlots, SharedSlotsConfig, SlotClaim, SlotDenial, SlotError, SlotFuture, SlotHold,
-    SlotMode, SlotRelease,
+    AcquireOutcome, ClusterCounts, InMemoryCluster, InMemorySlots, OrderBy, OrderCall, OrderError,
+    OrderFuture, PoolHoldings, ReconcileOutcome, SharedSlots, SharedSlotsConfig, SlotClaim,
+    SlotDenial, SlotError, SlotFuture, SlotHold, SlotMode, SlotRelease, ORDER_BATCH,
 };
 pub use snapshot::*;
 pub use view::{
@@ -113,6 +113,13 @@ use obleth_config::{Admission, FairshareAlgorithm, SessionAffinityConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+/// The wall clock, in ms.
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
 
 /// Pool size for a model that has no explicit `max_in_flight`.
 pub const DEFAULT_MODEL_MAX_IN_FLIGHT: usize = 32;
@@ -442,6 +449,8 @@ pub struct Permit {
     /// [`Pool::settle`]).
     granted: Instant,
     charged: Option<order::Charged>,
+    /// The pool's number for it, 0 where it keeps no account of what runs.
+    run: u64,
     /// Set through [`Pardon`]: the bill stays what was charged.
     pardoned: Arc<AtomicBool>,
 }
@@ -481,6 +490,7 @@ impl Drop for Permit {
                 pool: std::mem::replace(&mut self.pool, PoolKey::Unrouted),
                 session: self.session.take(),
                 slots: self.slots,
+                run: self.run,
                 held: self.granted.elapsed(),
                 charged: self
                     .charged
@@ -611,6 +621,28 @@ impl FairShare {
     /// in-flight requests are never cut short. 0 is read as 1.
     pub fn set_replicas(&self, replicas: usize) {
         let _ = self.ctl.send(Ctl::SetReplicas(replicas.max(1)));
+    }
+
+    /// [`FairShare::set_replicas`] for a replica with a shared order
+    /// ([`SharedSlotsConfig::shared_order`]): `ordered` says whether every
+    /// live replica takes part in it, as the replica's heartbeat found
+    /// ([`cluster::OrderLive`]). To be called after every heartbeat, changed
+    /// or not: the scheduler may have been told otherwise by a call since.
+    pub fn set_fleet(&self, replicas: usize, ordered: bool) {
+        let replicas = replicas.max(1);
+        let _ = self.ctl.send(Ctl::SetFleet { replicas, ordered });
+    }
+
+    /// A slot is on offer to this replica in the cluster's order: collect
+    /// it.
+    pub fn poke(&self) {
+        let _ = self.ctl.send(Ctl::Poke);
+    }
+
+    /// Whether this replica hears its pokes. While it does not, as before
+    /// the first call, it asks for offers more often.
+    pub fn set_poke_listening(&self, listening: bool) {
+        let _ = self.ctl.send(Ctl::PokeListening(listening));
     }
 
     /// Enforce the configured limits cluster-wide through `backend` whenever

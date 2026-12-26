@@ -183,6 +183,7 @@ async fn main() -> anyhow::Result<()> {
                 view_interval: cfg
                     .fairshare_replica_heartbeat
                     .min(Duration::from_millis(500)),
+                shared_order: cfg.fairshare_shared_order,
                 ..Default::default()
             },
         );
@@ -1094,6 +1095,7 @@ async fn metrics_handler(
         state.fs.held.load(Ordering::Relaxed) as i64,
         &state.fs.affinity,
     );
+    state.metrics.set_shared_order(&state.fs.order);
     for (discovery_state, count) in state.capacity_discovery.state_counts() {
         state
             .metrics
