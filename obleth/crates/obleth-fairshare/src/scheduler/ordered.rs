@@ -127,6 +127,9 @@ pub(super) struct OrderCtl {
     /// Answers in a row that something is left to do.
     more: u32,
     next_poll: Option<Instant>,
+    /// When to look for those who gave up waiting, and for those not sent
+    /// yet. By a clock of its own: every poke puts the next poll off.
+    next_look: Instant,
     /// Limits changed: tell the cluster with the next poll, now.
     new_limits: bool,
     /// Releases that wait for a report to go through, which still counts
@@ -170,6 +173,7 @@ impl OrderCtl {
             poll_again: false,
             more: 0,
             next_poll: None,
+            next_look: now,
             new_limits: false,
             deferred: Vec::new(),
             seed: false,
@@ -315,7 +319,11 @@ impl Scheduler {
             (asked, Ok(Ok(reply))) => self.replied(id, asked, reply),
             (_, Ok(Err(OrderRefusal::StartOver))) => {
                 // It has forgotten this replica, and so everything.
-                self.start_over("the shared order does not know this gateway's epoch", true);
+                self.start_over(
+                    "the shared order does not know this gateway's epoch",
+                    true,
+                    true,
+                );
             }
             (_, Ok(Err(OrderRefusal::NotLive))) => {
                 self.shared_failed("this gateway is not registered as live in the shared backend");
@@ -330,6 +338,7 @@ impl Scheduler {
 
     /// A call failed or was not answered.
     fn order_failed(&mut self, kind: usize, error: &OrderError) {
+        let mut doubt = true;
         if let OrderError::Script(e) = error {
             let Some(s) = self.shared.as_mut() else {
                 return;
@@ -339,6 +348,8 @@ impl Scheduler {
                 self.leave_order(e);
                 return;
             }
+            // The backend works: these have a count of their own.
+            doubt = false;
         }
         if self
             .shared
@@ -348,20 +359,23 @@ impl Scheduler {
             // Starting over is what failed.
             self.shared_failed(&error.to_string());
         } else {
-            self.start_over(&error.to_string(), false);
+            self.start_over(&error.to_string(), false, doubt);
         }
     }
 
     /// Whether the last calls were applied is not known: report what runs
-    /// here and send everyone waiting again.
-    fn start_over(&mut self, reason: &str, seed: bool) {
+    /// here and send everyone waiting again. `doubt`: the backend itself may
+    /// be out of order, as it is taken to be when that repeats.
+    fn start_over(&mut self, reason: &str, seed: bool, doubt: bool) {
         let now = Instant::now();
         let Some(s) = self.shared.as_mut() else {
             return;
         };
         self.stats.order.restarts.fetch_add(1, Ordering::Relaxed);
         s.order.seed |= seed;
-        s.order.doubts.push_back(now);
+        if doubt {
+            s.order.doubts.push_back(now);
+        }
         while s
             .order
             .doubts
@@ -370,7 +384,7 @@ impl Scheduler {
         {
             s.order.doubts.pop_front();
         }
-        if s.order.doubts.len() > MAX_DOUBTS {
+        if doubt && s.order.doubts.len() > MAX_DOUBTS {
             self.shared_failed(reason);
             return;
         }
@@ -400,6 +414,7 @@ impl Scheduler {
         s.order.faults = [0; 6];
         self.stats.order.left.fetch_add(1, Ordering::Relaxed);
         self.stats.order.takes_part.store(false, Ordering::Relaxed);
+        self.stats.order.changed.notify_one();
         tracing::error!(
             error,
             again_in_secs = rest.as_secs(),
@@ -950,9 +965,10 @@ impl Scheduler {
             return back;
         }
         let poll = s.order.next_poll.filter(|_| !s.order.polling);
+        let look = (self.queued_total > 0).then_some(s.order.next_look);
         let copy = (self.in_flight + self.queued_total > 0 && s.order.copies == 0)
             .then_some(s.order.next_copy);
-        [back, poll, copy, s.order.muted_until]
+        [back, poll, look, copy, s.order.muted_until]
             .into_iter()
             .flatten()
             .min()
@@ -965,6 +981,7 @@ impl Scheduler {
         if s.order.out_until.is_some_and(|t| t <= now) {
             s.order.out_until = None;
             self.stats.order.takes_part.store(true, Ordering::Relaxed);
+            self.stats.order.changed.notify_one();
             tracing::info!("this gateway takes part in the shared fairshare order again");
             self.follow_fleet();
         }
@@ -976,18 +993,23 @@ impl Scheduler {
         };
         let poll = !s.order.polling && s.order.next_poll.is_some_and(|t| t <= now);
         let copy = s.order.copies == 0 && s.order.next_copy <= now;
+        if self.queued_total > 0 && s.order.next_look <= now {
+            s.order.next_look = now + in_range(&POLL_MS);
+            self.look_after_waiting();
+        }
         if poll {
-            self.check_waiting(now);
+            self.poll_unless_done(now);
         }
         if copy {
             self.copy_standings(now);
         }
     }
 
-    /// The regular look at those who wait: drop who has gone, and ask for
-    /// offers nobody told of, unless a call has just done so.
-    fn check_waiting(&mut self, now: Instant) {
+    /// The regular look at those who wait: drop who has gone, and send who
+    /// is not in line yet.
+    fn look_after_waiting(&mut self) {
         let mut gone = Vec::new();
+        let mut unsent = Vec::new();
         for (key, pool) in self.pools.iter_mut().filter(|(_, p)| p.queued_total > 0) {
             let n = pool.prune_dead_waiters();
             if n > 0 {
@@ -995,21 +1017,22 @@ impl Scheduler {
                 pool.settle_idle();
                 gone.push(key.clone());
             }
-        }
-        for key in gone {
-            self.publish_model_load(&key);
-        }
-        // Nobody stays unsent for longer than this.
-        let mut unsent = Vec::new();
-        for (key, pool) in self.pools.iter_mut().filter(|(_, p)| p.queued_total > 0) {
             pool.hurry_all();
             if pool.to_send() {
                 unsent.push(key.clone());
             }
         }
+        for key in gone {
+            self.publish_model_load(&key);
+        }
         for key in unsent {
             self.has_to_send(&key);
         }
+    }
+
+    /// The regular poll, for offers nobody told of, unless a call has just
+    /// asked for them.
+    fn poll_unless_done(&mut self, now: Instant) {
         let ceiling = self.capacity.max_in_flight();
         let news = self.pools.values().any(|p| {
             let sent = p.line.sent.as_ref();

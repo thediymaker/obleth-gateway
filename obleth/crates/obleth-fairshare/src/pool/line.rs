@@ -154,13 +154,14 @@ impl Pool {
         }
     }
 
-    /// The last request of `key` in the queue gets a ticket and is to be
-    /// sent.
+    /// The new request of `key` gets a ticket and is to be sent. It need not
+    /// be the last in the queue, which goes by when they were made.
     pub(crate) fn enlist(&mut self, key: Uuid, id: u64) {
         let owner = self.key_owner(&key, key);
         let queue = self.queues.get_mut(&owner);
         let queue = queue.and_then(|q| q.keys.get_mut(&key));
-        let Some(w) = queue.and_then(|q| q.back_mut()) else {
+        let new = queue.and_then(|q| q.iter_mut().rev().find(|w| w.ticket.id == 0));
+        let Some(w) = new else {
             return;
         };
         w.ticket = Ticket { id, ..Ticket::NONE };

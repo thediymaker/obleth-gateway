@@ -668,9 +668,31 @@ impl InMemoryCluster {
         poked.iter().for_each(|poke| poke());
     }
 
+    /// `instance` leaves the order and stays live, as when its heartbeat
+    /// stops naming it as one that takes part; [`InMemoryCluster::revive`]
+    /// takes it back.
+    pub fn step_out(&self, instance: &str) {
+        self.state.lock().unwrap().order.step_out(instance);
+    }
+
     /// Make every call fail (a backend outage) or succeed again.
     pub fn set_failing(&self, failing: bool) {
         self.state.lock().unwrap().failing = failing;
+    }
+
+    /// The backend loses everything it knows, and its replicas beat again
+    /// next: a restart of Redis without its data.
+    pub fn forget(&self) {
+        let members: Vec<String> = {
+            let mut s = self.state.lock().unwrap();
+            s.order = ClusterOrder::default();
+            let members: Vec<String> = s.members.keys().cloned().collect();
+            for instance in &members {
+                s.order.set_listening(instance, true);
+            }
+            members
+        };
+        members.iter().for_each(|instance| self.beat(instance));
     }
 
     /// A replica's heartbeat expiring: it stops being live and everything it
