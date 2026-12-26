@@ -697,6 +697,7 @@ mod tests {
         serde_json::to_string(&StoredView {
             ttl_ms,
             view: ReplicaView {
+                order: None,
                 version: 1,
                 pools: Vec::new(),
             },

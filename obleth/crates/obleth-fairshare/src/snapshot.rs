@@ -1,6 +1,7 @@
 //! The serde snapshot types a fairshare view is reported in.
 
 use super::*;
+use crate::cluster::{OrderLive, OrderTally};
 
 /// Live counters for metrics/dashboards.
 #[derive(Debug, Default)]
@@ -45,12 +46,169 @@ pub struct OrderStats {
     pub restarts: AtomicU64,
     /// Slots given to a request that had gone, and given back.
     pub returned: AtomicU64,
+    /// What this replica's calls and heartbeats did with offers and lines,
+    /// whoever's they were ([`OrderTally`]): added up over the replicas, each
+    /// counts once.
+    pub taken: AtomicU64,
+    pub lapsed: AtomicU64,
+    pub refunded: AtomicU64,
+    pub voided: AtomicU64,
+    /// Calls sent and how long the backend worked on those it answered, in
+    /// µs, each by [`OrderKind`].
+    pub calls: [AtomicU64; OrderKind::ALL.len()],
+    pub script_us: [AtomicU64; OrderKind::ALL.len()],
+    /// How long, in ms, it was told together to wait before it lines up
+    /// again, after it had let offers lapse.
+    pub muted_ms: AtomicU64,
+    /// It is configured to take part ([`SharedSlotsConfig::shared_order`]).
+    pub(crate) wanted: AtomicBool,
+    /// Why it does not at the moment: [`PartState`] as a number.
+    pub(crate) part: AtomicU8,
+}
+
+/// What a call to the cluster's order is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderKind {
+    /// Requests that arrived, ended or were given up, and what is on offer.
+    Turn,
+    /// Only what is on offer, or changed limits.
+    Poll,
+    /// What runs here, to start over.
+    Report,
+    /// Who is ahead, to start a pool's order from.
+    Seed,
+    /// The heartbeat, which does the order's housekeeping.
+    Heartbeat,
+}
+
+impl OrderKind {
+    pub const ALL: [OrderKind; 5] = [
+        OrderKind::Turn,
+        OrderKind::Poll,
+        OrderKind::Report,
+        OrderKind::Seed,
+        OrderKind::Heartbeat,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrderKind::Turn => "turn",
+            OrderKind::Poll => "poll",
+            OrderKind::Report => "report",
+            OrderKind::Seed => "seed",
+            OrderKind::Heartbeat => "heartbeat",
+        }
+    }
+}
+
+/// Whether a replica that is configured to take part in the cluster's order
+/// does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartState {
+    #[default]
+    TakesPart,
+    /// The order is more than the backend can do.
+    Overloaded,
+    /// Calls kept failing in the order itself.
+    Failing,
+}
+
+/// Which order the waiting requests of the cluster are served in, as one
+/// replica sees it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OrderState {
+    /// Each replica serves its own queue: one order for all is not
+    /// configured here.
+    #[default]
+    Off,
+    /// One replica is live, and its queue is the only one.
+    Alone,
+    /// One order for all replicas decides who goes next.
+    On,
+    /// Every live replica takes part, and this one goes over to the order.
+    Starting,
+    /// This many live replicas take no part: they are of an earlier release,
+    /// have the order switched off or order by another algorithm.
+    Waiting(usize),
+    /// A replica left the order since it is more than the backend can do.
+    Overloaded,
+    /// A replica left the order since its calls kept failing.
+    Failing,
+    /// The shared backend does not answer.
+    Unavailable,
+}
+
+impl OrderState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OrderState::Off => "off",
+            OrderState::Alone => "alone",
+            OrderState::On => "on",
+            OrderState::Starting => "starting",
+            OrderState::Waiting(_) => "waiting",
+            OrderState::Overloaded => "overloaded",
+            OrderState::Failing => "failing",
+            OrderState::Unavailable => "unavailable",
+        }
+    }
+}
+
+impl OrderStats {
+    pub(crate) fn called(&self, kind: OrderKind) {
+        self.calls[kind as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The backend answered a call of this kind.
+    pub(crate) fn answered(&self, kind: OrderKind, tally: &OrderTally, script_us: u64) {
+        self.script_us[kind as usize].fetch_add(script_us, Ordering::Relaxed);
+        for (total, n) in [
+            (&self.taken, tally.taken),
+            (&self.lapsed, tally.lapsed),
+            (&self.refunded, tally.refunded),
+            (&self.voided, tally.voided),
+        ] {
+            total.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+
+    /// The backend answered a heartbeat of the order.
+    pub fn heartbeat(&self, answer: &OrderLive) {
+        self.called(OrderKind::Heartbeat);
+        self.answered(OrderKind::Heartbeat, &answer.tally, answer.script_us);
+    }
+
+    /// Whether this replica takes part, if it is configured to.
+    pub(crate) fn part(&self) -> Option<PartState> {
+        let states = [
+            PartState::TakesPart,
+            PartState::Overloaded,
+            PartState::Failing,
+        ];
+        let part = states[usize::from(self.part.load(Ordering::Relaxed))];
+        self.wanted.load(Ordering::Relaxed).then_some(part)
+    }
 }
 
 impl Stats {
     /// How this replica is enforcing the configured limits.
     pub fn mode(&self) -> SlotMode {
         SlotMode::from_u8(self.mode.load(Ordering::Relaxed))
+    }
+
+    /// Which order decides who goes next, and why it is not the cluster's if
+    /// that is configured, as far as this replica knows by itself. The
+    /// others' part in it is in [`ClusterSnapshot::order`].
+    pub fn order_state(&self) -> OrderState {
+        match self.order.part() {
+            None => OrderState::Off,
+            Some(_) if self.replicas.load(Ordering::Relaxed) <= 1 => OrderState::Alone,
+            Some(_) if self.mode() != SlotMode::Shared => OrderState::Unavailable,
+            Some(_) if self.order.on.load(Ordering::Relaxed) => OrderState::On,
+            Some(PartState::Overloaded) => OrderState::Overloaded,
+            Some(PartState::Failing) => OrderState::Failing,
+            Some(PartState::TakesPart) => OrderState::Starting,
+        }
     }
 }
 

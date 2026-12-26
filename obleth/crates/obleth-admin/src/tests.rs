@@ -5059,6 +5059,7 @@ async fn fairshare_live_reports_per_replica_shares() {
     assert_eq!(body["replicas"], serde_json::json!(2));
     assert_eq!(body["mode"], "split");
     assert_eq!(body["replica_aware"], serde_json::json!(true));
+    assert_eq!(body["shared_order"]["state"], "off");
     assert_eq!(body["cluster_in_flight"], serde_json::Value::Null);
     assert_eq!(body["hard_ceiling"], serde_json::json!(32), "ceil(64 / 2)");
     assert_eq!(body["configured_hard_ceiling"], serde_json::json!(64));
@@ -5235,6 +5236,7 @@ async fn fairshare_live_reports_cluster_wide_counts_in_shared_mode() {
     cluster.put_view(
         "other",
         obleth_fairshare::ReplicaView {
+            order: None,
             version: obleth_fairshare::view::VIEW_VERSION,
             pools: vec![obleth_fairshare::ReplicaPoolView {
                 pool: PoolKey::Model("shared".into()).slot_id(),
@@ -5296,6 +5298,10 @@ async fn fairshare_live_reports_cluster_wide_counts_in_shared_mode() {
     assert_eq!(body["replicas_reporting"], 2);
     assert!(body["scope_reason"].is_null());
     assert_eq!(
+        body["shared_order"],
+        serde_json::json!({"state": "off", "waiting_for": 0, "figures": false})
+    );
+    assert_eq!(
         (pool["in_flight"].clone(), pool["queued"].clone()),
         (3.into(), 5.into())
     );
@@ -5344,6 +5350,94 @@ async fn fairshare_live_reports_cluster_wide_counts_in_shared_mode() {
     assert_eq!(stats["mode"], "shared");
     assert_eq!(stats["cluster_in_flight"], 3);
     assert_eq!(stats["in_flight"], 1);
+}
+
+/// With one order for all replicas, what waits and runs on another is in the
+/// view from the order itself, and the view says which order is in use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fairshare_live_reads_its_figures_from_the_shared_order() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    let algorithm = obleth_config::FairshareAlgorithm::default();
+    let ceiling = Arc::new(obleth_fairshare::StaticCapacity::new(64));
+    let other = obleth_fairshare::FairShare::start(ceiling, algorithm, 32);
+    let cluster = obleth_fairshare::InMemoryCluster::new();
+    let config = obleth_fairshare::SharedSlotsConfig {
+        shared_order: true,
+        view_interval: std::time::Duration::from_millis(20),
+        ..Default::default()
+    };
+    for (fairshare, name) in [(&t.fairshare, "this"), (&other, "other")] {
+        fairshare.enable_shared_slots(Arc::new(cluster.gateway(name)), config.clone());
+        cluster.join_order(name, algorithm, fairshare);
+        fairshare.set_fleet(2, true);
+        cluster.subscribe(fairshare);
+    }
+    let get = || {
+        axum::http::Request::get("/api/v1/fairshare/live")
+            .header("authorization", format!("Bearer {TEST_ADMIN_TOKEN}"))
+            .body(axum::body::Body::empty())
+            .expect("build request")
+    };
+    let until = async |what: &str, ok: &dyn Fn(&serde_json::Value) -> bool| {
+        let mut body = serde_json::Value::Null;
+        for _ in 0..500 {
+            body = send(&t.app, get()).await.1;
+            if ok(&body) {
+                return body;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("{what}: {body}");
+    };
+    until("the order is on", &|b| b["shared_order"]["state"] == "on").await;
+
+    // One slot: a request runs there, and one of theirs and ours waits.
+    let (theirs, ours) = (Uuid::new_v4(), Uuid::new_v4());
+    let ask = |tenant| obleth_fairshare::AdmitRequest::new(tenant, "ordered", 1).model_cap(1);
+    let running = other.admit(ask(theirs)).await.expect("admitted");
+    let waiting = [(&other, theirs), (&t.fairshare, ours)].map(|(fairshare, tenant)| {
+        let (fairshare, ask) = (fairshare.clone(), ask(tenant));
+        tokio::spawn(async move { fairshare.admit(ask).await })
+    });
+    // The other's tenant is listed here once that replica has published it.
+    let body = until("both wait", &|b| {
+        b["global_queued"] == 2 && b["tenants"].as_array().is_some_and(|t| t.len() == 2)
+    })
+    .await;
+    assert_eq!(
+        body["shared_order"],
+        serde_json::json!({"state": "on", "waiting_for": 0, "figures": true})
+    );
+    assert_eq!(
+        (&body["scope"], &body["mode"]),
+        (&"cluster".into(), &"shared".into())
+    );
+    let pools = body["pools"].as_array().expect("pools");
+    let pool = pools
+        .iter()
+        .find(|p| p["model"] == "ordered")
+        .expect("pool");
+    assert_eq!(
+        (&pool["in_flight"], &pool["queued"]),
+        (&1.into(), &2.into())
+    );
+    assert_eq!(pool["replica_queued"], 1);
+    // Theirs has been served once, so ours is next.
+    let score = |id: Uuid| {
+        let tenants = pool["tenants"].as_array().expect("tenants");
+        let found = tenants.iter().find(|t| t["tenant_id"] == id.to_string());
+        found.expect("tenant")["share_score"]
+            .as_f64()
+            .expect("score")
+    };
+    assert!(score(ours) < score(theirs), "{pool}");
+    drop(running);
+    for task in waiting {
+        task.abort();
+    }
 }
 
 /// Shared mode with the backend not answering: the view falls back to

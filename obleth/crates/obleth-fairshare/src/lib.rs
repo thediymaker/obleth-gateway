@@ -87,6 +87,7 @@ pub use algorithm::{
 };
 pub use capacity::{CapacityProvider, StaticCapacity};
 pub use cluster::ClusterOrder;
+use cluster::OrderUsage;
 pub use history::{
     FairshareHistory, FairshareSample, GroupSample, HistoryPoint, PoolSample,
     FAIRSHARE_HISTORY_INTERVAL_MS,
@@ -103,10 +104,11 @@ pub use shared::{
 };
 pub use snapshot::*;
 pub use view::{
-    merge_views, ClusterSnapshot, PeerView, PeerViews, ReplicaGroupView, ReplicaKeyView,
-    ReplicaPoolView, ReplicaTenantView, ReplicaView,
+    merge_views, ClusterSnapshot, OrderPart, PeerView, PeerViews, ReplicaGroupView, ReplicaKeyView,
+    ReplicaPoolView, ReplicaTenantView, ReplicaView, Unlined,
 };
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -150,6 +152,10 @@ mod time {
     }
 }
 use time::{unix_ms, Instant};
+
+/// Tenants and keys the cluster's order is asked for in one call. Redis does
+/// nothing else meanwhile.
+const USAGE_IDS: usize = 400;
 
 /// Pool size for a model that has no explicit `max_in_flight`.
 pub const DEFAULT_MODEL_MAX_IN_FLIGHT: usize = 32;
@@ -760,6 +766,10 @@ impl FairShare {
     /// `cap` is its configured size and its `cluster_in_flight` is `None`
     /// (read the slot counts with [`FairShare::cluster_in_flight`]).
     ///
+    /// While one order decides for all replicas the figures are read from it,
+    /// so that every replica gives the same ones, in the ranking the next slot
+    /// goes by. If only that fails, they are added up from the views.
+    ///
     /// Fails outside shared mode or when the backend does not answer within
     /// [`CLUSTER_READ_TIMEOUT`]; a caller then has only
     /// [`FairShare::snapshot`], this replica's own.
@@ -770,7 +780,14 @@ impl FairShare {
         let mut views: Vec<&ReplicaView> = vec![&local.view];
         views.extend(peers.views.iter().map(|p| &p.view));
         let reporting = views.len();
-        let mut pools = merge_views(local.algorithm, &views, local.ceiling);
+        let known = self.stats.order_state();
+        let usage = match known {
+            OrderState::On => self.order_usage(local.algorithm, &views).await,
+            _ => None,
+        };
+        let ordered = usage.is_some();
+        let usage = usage.unwrap_or_default();
+        let mut pools = view::merge_ordered(local.algorithm, &views, local.ceiling, &usage);
         // Pools idle everywhere are in no view; keep this replica's, so the
         // pools it knows of are listed whichever way the view was built.
         for (model, cap) in local.pools {
@@ -797,7 +814,49 @@ impl FairShare {
             replicas_live: peers.live.max(reporting),
             replicas_reporting: reporting,
             max_age_ms: peers.views.iter().map(|p| p.age_ms).max().unwrap_or(0),
+            order: view::order_state(known, local.algorithm, &peers),
+            ordered,
         })
+    }
+
+    /// What the cluster's order knows of everyone in `views`, by pool. `None`
+    /// if it does not answer in time.
+    async fn order_usage(
+        &self,
+        algorithm: FairshareAlgorithm,
+        views: &[&ReplicaView],
+    ) -> Option<HashMap<String, OrderUsage>> {
+        let backend = self.shared_backend().ok()?;
+        let mut calls = Vec::new();
+        for (pool, [mut tenants, mut keys]) in view::members(views) {
+            loop {
+                let rest = tenants.split_off(tenants.len().min(USAGE_IDS));
+                let rest_keys = keys.split_off(keys.len().min(USAGE_IDS - tenants.len()));
+                calls.push((pool.clone(), tenants, keys));
+                (tenants, keys) = (rest, rest_keys);
+                if tenants.is_empty() && keys.is_empty() {
+                    break;
+                }
+            }
+        }
+        let read = async {
+            let mut out: HashMap<String, OrderUsage> = HashMap::new();
+            // One after the other, so that Redis has time for others between.
+            for (pool, tenants, keys) in calls {
+                let more = backend.order_usage(algorithm, pool.clone(), tenants, keys);
+                let more = more.await.ok()?;
+                match out.entry(pool) {
+                    Entry::Vacant(new) => {
+                        new.insert(more);
+                    }
+                    Entry::Occupied(mut known) => known.get_mut().add(more),
+                }
+            }
+            Some(out)
+        };
+        tokio::time::timeout(CLUSTER_READ_TIMEOUT, read)
+            .await
+            .ok()?
     }
 
     /// Replace what each model's servers can still start, read from them

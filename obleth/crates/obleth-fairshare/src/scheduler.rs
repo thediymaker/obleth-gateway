@@ -694,6 +694,7 @@ impl Scheduler {
                     return;
                 }
                 if config.shared_order {
+                    self.stats.order.wanted.store(true, Ordering::Relaxed);
                     self.stats.order.takes_part.store(true, Ordering::Relaxed);
                     for pool in self.pools.values_mut() {
                         pool.line.keeps_runs = true;
@@ -1022,16 +1023,24 @@ impl Scheduler {
         if self.mode != SlotMode::Shared {
             return;
         }
+        let mut lines = Vec::new();
         for (key, count) in pools.into_iter().zip(counts) {
             // A pool this replica has used since has a count of its own.
             let Some(pool) = self.pools.get_mut(&key).filter(|p| p.quiet()) else {
                 continue;
             };
-            if pool.cluster_in_flight != Some(count) {
+            // Who waits there matters where nobody finds room.
+            let full = count >= pool.configured_cap;
+            let had_line = !full && pool.line.queue.take().is_some();
+            if pool.cluster_in_flight != Some(count) || had_line {
                 pool.cluster_in_flight = Some(count);
                 self.publish_model_load(&key);
             }
+            if full {
+                lines.push(key);
+            }
         }
+        self.read_lines(lines);
     }
 
     /// Publish this replica's view for the cluster-wide dashboard. Off the
@@ -1699,8 +1708,13 @@ impl Scheduler {
             Some(n) if self.mode == SlotMode::Shared => n,
             _ => p.in_flight,
         };
-        let load = interactive.map_or(0, |p| occupancy(p) + p.queued_total)
-            + background.map_or(0, occupancy);
+        // While one order decides for all replicas, so is the queue.
+        let queue = |p: &Pool| {
+            let cluster = p.line.queue.as_ref().map_or(0, |line| line.waiting);
+            cluster.max(p.queued_total)
+        };
+        let load =
+            interactive.map_or(0, |p| occupancy(p) + queue(p)) + background.map_or(0, occupancy);
         if let Ok(mut shared) = self.model_load.write() {
             if load > 0 {
                 shared.insert(model.clone(), load);
@@ -1711,17 +1725,18 @@ impl Scheduler {
         // A wait only where an arrival would wait: requests already do, or
         // every place is taken. Elsewhere it is admitted at once. With shared
         // slots the places are the cluster's and their grants are spread over
-        // the gateways; otherwise both are local.
+        // the gateways, unless these have one line; otherwise both are local.
         let shared_slots = self.mode == SlotMode::Shared;
-        let waits = |p: &&Pool| p.queued_total > 0 || p.full(shared_slots);
+        let waits = |p: &&Pool| queue(p) > 0 || p.full(shared_slots);
         let wait = interactive.filter(waits).and_then(|p| {
-            let share = if shared_slots { self.replicas } else { 1 };
-            Some(expected_wait(
-                occupancy(p),
-                share,
-                p.waiting_keys(),
-                p.mean_hold()?,
-            ))
+            let (share, keys, hold) = match &p.line.queue {
+                Some(line) => (1, line.waiting_keys, line.mean_hold),
+                None if shared_slots => (self.replicas, 0, None),
+                None => (1, 0, None),
+            };
+            let keys = keys.max(p.waiting_keys());
+            let hold = hold.or_else(|| p.mean_hold())?;
+            Some(expected_wait(occupancy(p), share, keys, hold))
         });
         // Most models have no queue and no wait on record, which a read
         // settles: the write lock is taken only when there is a change to make.
@@ -1801,11 +1816,14 @@ impl Scheduler {
             .iter()
             .filter_map(|key| self.pools.get(key))
             .filter(|pool| !pool.is_idle())
-            .map(|pool| pool.view(&mut budget))
+            .map(|pool| pool.view(&mut budget, self.ordered()))
             .collect();
+        let algorithm = self.algorithm;
+        let part = self.stats.order.part();
         ReplicaView {
             version: view::VIEW_VERSION,
             pools,
+            order: part.map(|state| view::OrderPart { algorithm, state }),
         }
     }
 

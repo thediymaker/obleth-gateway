@@ -5,7 +5,7 @@ use super::*;
 use crate::order::{Charged, Member, Place, PoolOrder};
 
 mod line;
-pub(crate) use line::{Given, Line, Run, Ticket};
+pub(crate) use line::{ClusterQueue, Given, Line, Run, Ticket};
 
 pub(crate) struct Waiter {
     /// Its place in the pool's order.
@@ -154,6 +154,14 @@ const SETTLE_DECAY: f64 = 0.995;
 
 /// Finished requests before a pool's mean hold says anything ([`Pool::mean_hold`]).
 const MIN_HOLDS: i32 = 5;
+
+/// The mean of `n` holds of `ms` together, both decayed by [`SETTLE_DECAY`]
+/// with each finish, so [`MIN_HOLDS`] of them count for a little less than
+/// that many. `None` before there are as many.
+fn mean_hold(ms: f64, n: f64) -> Option<Duration> {
+    let enough = (1.0 - SETTLE_DECAY.powi(MIN_HOLDS)) / (1.0 - SETTLE_DECAY);
+    (n >= enough - 1e-9).then(|| Duration::from_secs_f64(ms / n / 1000.0))
+}
 
 /// What a model's other pool holds, waits for and keeps (see
 /// [`Pool::effective_with`]).
@@ -935,11 +943,7 @@ impl Pool {
     /// How long a request holds its place here, on average over roughly the
     /// last few hundred that finished. `None` until [`MIN_HOLDS`] have.
     pub(crate) fn mean_hold(&self) -> Option<Duration> {
-        // `held_n` decays with each finish, so [`MIN_HOLDS`] of them count
-        // for a little less than that many.
-        let enough = (1.0 - SETTLE_DECAY.powi(MIN_HOLDS)) / (1.0 - SETTLE_DECAY);
-        (self.held_n >= enough - 1e-9)
-            .then(|| Duration::from_secs_f64(self.held_ms / self.held_n / 1000.0))
+        mean_hold(self.held_ms, self.held_n)
     }
 
     /// Whether every place is taken, so the next arrival waits: the model's
@@ -1250,7 +1254,8 @@ impl Pool {
     /// This pool in a [`ReplicaView`]: its totals, and the groups, tenants
     /// and keys with a request running or waiting, the busiest first within
     /// the pool's bounds and what is left of `budget`.
-    pub(crate) fn view(&self, budget: &mut view::ViewBudget) -> ReplicaPoolView {
+    /// `ordered`: the cluster's order decides, and is to be told of apart.
+    pub(crate) fn view(&self, budget: &mut view::ViewBudget, ordered: bool) -> ReplicaPoolView {
         let mut tenants: Vec<ReplicaTenantView> = self
             .order
             .tenants
@@ -1306,6 +1311,16 @@ impl Pool {
             .collect();
         groups.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let unlined = ordered.then(|| {
+            let mut unlined = self.not_in_line();
+            unlined
+                .tenants
+                .retain(|id, _| tenants.iter().any(|t| t.id == *id));
+            unlined
+                .keys
+                .retain(|id, _| keys.iter().any(|k| k.id == *id));
+            unlined
+        });
         ReplicaPoolView {
             pool: self.key.slot_id(),
             configured_cap: self.reported_caps().1,
@@ -1317,7 +1332,26 @@ impl Pool {
             keys,
             omitted_tenants,
             omitted_keys,
+            unlined: unlined.filter(|u| u.queued > 0),
         }
+    }
+
+    /// Who waits here and is not in the cluster's line yet.
+    fn not_in_line(&self) -> view::Unlined {
+        let mut out = view::Unlined::default();
+        for (id, k) in &self.order.keys {
+            let n = self.unlined(id, k.waiting());
+            if n == 0 {
+                continue;
+            }
+            out.queued += n;
+            out.keys.insert(*id, n);
+            *out.tenants.entry(k.tenant).or_default() += n;
+            if let Some(t) = self.order.tenants.get(&k.tenant) {
+                *out.groups.entry(t.group.to_string()).or_default() += n;
+            }
+        }
+        out
     }
 
     /// `headroom` is the global ceiling's free slots, so group caps and

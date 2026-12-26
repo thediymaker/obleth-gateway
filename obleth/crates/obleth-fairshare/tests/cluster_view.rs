@@ -11,9 +11,9 @@ use std::time::Duration;
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::view::{VIEW_MAX_KEYS_PER_POOL, VIEW_VERSION};
 use obleth_fairshare::{
-    AdmitRequest, Admitted, ClusterSnapshot, FairShare, InMemoryCluster, ModelPoolFairshare,
-    PoolKey, ReplicaPoolView, ReplicaTenantView, ReplicaView, SharedSlotsConfig, SlotMode,
-    StaticCapacity,
+    AdmitRequest, Admitted, ClusterSnapshot, FairShare, GroupFairshare, InMemoryCluster,
+    ModelPoolFairshare, OrderState, PoolKey, ReplicaPoolView, ReplicaTenantView, ReplicaView,
+    SharedSlotsConfig, SlotMode, StaticCapacity,
 };
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -155,6 +155,104 @@ async fn a_single_tenant_full_pool_reads_as_full_from_any_gateway() {
         w.abort();
     }
     drop(permits);
+}
+
+/// Three gateways with work of the same tenants, some of which has ended, and
+/// requests waiting on each. With one order for all of them, each answers with
+/// the same figures to the last digit, and names the same tenant first, which
+/// is the one that gets the next slot. Without one they agree on who runs and
+/// waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_gateway_gives_the_same_figures() {
+    let cluster = InMemoryCluster::new();
+    let gws = gateways(&cluster, 3, config());
+    shared(&gws).await;
+    let ids: Vec<(Uuid, Uuid)> = (0..4).map(|_| (Uuid::new_v4(), Uuid::new_v4())).collect();
+    let req = |i: usize, cost: u32| {
+        let group = if i < 2 { "a" } else { "b" };
+        AdmitRequest::new(ids[i].0, MODEL, cost)
+            .key(ids[i].1, 100)
+            .group(group, 100 + 100 * i64::from(i >= 2))
+            .weight(100 + 50 * i as i64)
+            .model_cap(6)
+    };
+    // Service on one gateway that the others have to know of.
+    for cost in [700, 40, 90] {
+        let held = admit_now(&gws[0], req(0, 10)).await;
+        drop((admit_now(&gws[0], req(0, cost)).await, held));
+    }
+    let mut permits = Vec::new();
+    for (i, gateway) in [(0, 0), (0, 1), (1, 1), (2, 2), (3, 0), (3, 2)] {
+        permits.push(admit_now(&gws[gateway], req(i, 100 + i as u32)).await);
+    }
+    let mut waiters = Vec::new();
+    for (i, gateway) in [(0, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 2), (3, 2)] {
+        waiters.push(waiter(&gws[gateway], req(i, 50)));
+    }
+
+    let told = wait_until("the same from every gateway", async || {
+        let mut told = Vec::new();
+        for fs in &gws {
+            let s = fs.cluster_snapshot().await.ok()?;
+            let on = s.order == OrderState::On;
+            assert_eq!((on, s.ordered), (common::ordered(), common::ordered()));
+            let p = s.pools.into_iter().find(|p| p.model == MODEL)?;
+            // A tenant is listed once its gateway has published it.
+            let all = (s.replicas_reporting, p.queued, p.tenants.len()) == (3, 7, 4);
+            told.push(all.then_some(p)?);
+        }
+        Some(told)
+    })
+    .await;
+    let counts = |p: &ModelPoolFairshare| {
+        let rows = p
+            .tenants
+            .iter()
+            .map(|t| (t.tenant_id, t.in_flight, t.queued));
+        let mut rows: Vec<_> = rows.collect();
+        rows.sort_unstable();
+        rows
+    };
+    let mut expected = vec![
+        (ids[0].0, 2, 1),
+        (ids[1].0, 1, 2),
+        (ids[2].0, 1, 2),
+        (ids[3].0, 2, 2),
+    ];
+    expected.sort_unstable();
+    for p in &told {
+        assert_eq!((p.in_flight, p.queued), (6, 7));
+        assert_eq!(counts(p), expected);
+        if common::ordered() {
+            // Groups, tenants and keys, in their order, with every score.
+            assert_eq!(format!("{p:?}"), format!("{:?}", told[0]));
+        }
+    }
+
+    if common::ordered() {
+        // A slot comes free in the group that has more than its part, and goes
+        // to the first tenant of the other.
+        let p = &told[0];
+        let short = |g: &&GroupFairshare| g.in_flight < g.slot_cap;
+        let group = p.groups.iter().find(short).expect("one has less");
+        assert_eq!(group.name, "b");
+        let mut of_group = p.tenants.iter().filter(|t| t.fairshare_group == "b");
+        let next = of_group.next().expect("sorted by score");
+        let (first, running, queued) = (next.tenant_id, next.in_flight, next.queued);
+        drop(permits.remove(0));
+        wait_until("the slot to go to the first in line", async || {
+            let s = gws[1].cluster_snapshot().await.ok()?;
+            let t = pool(&s, MODEL)
+                .tenants
+                .iter()
+                .find(|t| t.tenant_id == first)?;
+            ((t.in_flight, t.queued) == (running + 1, queued - 1)).then_some(())
+        })
+        .await;
+    }
+    for w in &waiters {
+        w.abort();
+    }
 }
 
 /// Two tenants on different gateways: each gateway alone sees one tenant
@@ -387,6 +485,7 @@ async fn pools_from_other_gateways_and_idle_ones_are_listed() {
     cluster.put_view(
         "peer",
         ReplicaView {
+            order: None,
             version: VIEW_VERSION,
             pools: vec![ReplicaPoolView {
                 pool: PoolKey::Model("elsewhere".into()).slot_id(),

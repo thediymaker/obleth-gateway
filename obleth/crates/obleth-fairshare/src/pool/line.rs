@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::cluster::{OrderConfig, OrderGrant, OrderUsage, OrderWaiter};
+use crate::cluster::{OrderConfig, OrderCounts, OrderGrant, OrderUsage, OrderWaiter};
 use crate::order::{OrderSeed, SeedGroup, SeedKey, SeedTenant};
 use crate::shared::ORDER_BATCH;
 
@@ -83,6 +83,25 @@ struct Ended {
     settled: Option<u64>,
 }
 
+/// Who waits for a pool in the cluster's order, on whichever replica, and how
+/// long requests hold their places there.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ClusterQueue {
+    pub(crate) waiting: usize,
+    pub(crate) waiting_keys: usize,
+    pub(crate) mean_hold: Option<Duration>,
+}
+
+impl ClusterQueue {
+    pub(crate) fn of(counts: &OrderCounts) -> Self {
+        ClusterQueue {
+            waiting: counts.waiting,
+            waiting_keys: counts.waiting_keys,
+            mean_hold: mean_hold(counts.hold_ms, counts.holds),
+        }
+    }
+}
+
 /// Requests that ended since the last copy, at most.
 const MAX_ENDED: usize = 4_096;
 /// Tenants and keys asked for in one copy, together.
@@ -113,6 +132,8 @@ pub(crate) struct Line {
     pub(crate) seeding: bool,
     /// The limits as last sent.
     pub(crate) sent: Option<OrderConfig>,
+    /// The cluster's queue, as last heard of while its order decides.
+    pub(crate) queue: Option<ClusterQueue>,
     /// How things stood in the cluster's order a moment ago, and what ended
     /// here since, by the call that said so.
     copy: Option<OrderUsage>,
@@ -132,6 +153,12 @@ impl Line {
 
 impl Pool {
     // ---- in line ------------------------------------------------------------
+
+    /// How many of the waiting requests of `key` do not stand in the
+    /// cluster's line, which knows nothing of them yet.
+    pub(crate) fn unlined(&self, key: &Uuid, waiting: usize) -> usize {
+        waiting.saturating_sub(self.line.standing.get(key).copied().unwrap_or(0))
+    }
 
     /// The pool's limits as the cluster's order takes them.
     pub(crate) fn order_config(&self, ceiling: usize) -> OrderConfig {

@@ -14,7 +14,8 @@ use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{OrderCaller, OrderEnd};
 use obleth_fairshare::shared::{OrderCall, ORDER_BATCH};
 use obleth_fairshare::{
-    AdmitRequest, FairShare, InMemoryCluster, SharedSlotsConfig, SlotMode, StaticCapacity, Stats,
+    AdmitRequest, FairShare, InMemoryCluster, OrderState, SharedSlotsConfig, SlotMode,
+    StaticCapacity, Stats,
 };
 use uuid::Uuid;
 
@@ -856,6 +857,7 @@ async fn a_gateway_leaves_an_order_that_keeps_failing() {
     until("it leaves", || left(0) == 1).await;
     assert!(!stats[0].order.takes_part.load(Ordering::Relaxed));
     until("all follow", || (0..3).all(|i| !on(i))).await;
+    assert_eq!(stats[0].order_state(), OrderState::Failing);
     let calls = world.cluster.calls().acquire.load(Ordering::Relaxed);
     let before = read(&served);
     // Slots that were on offer come free after a quarter of a second.
@@ -972,6 +974,8 @@ async fn too_many_short_requests_are_left_to_claims_until_there_are_fewer() {
     let per_sec = (sum() - before) as f64 / began.elapsed().as_secs_f64();
     assert!(per_sec > 2_500.0, "claims serve {per_sec:.0} a second");
     assert!(!stats.iter().any(on), "it came back to the same load");
+    let says = |s: &Arc<Stats>| s.order_state() == OrderState::Overloaded;
+    assert!(stats.iter().any(says));
     let left = overloaded();
 
     // Fewer and longer ones: back for good.

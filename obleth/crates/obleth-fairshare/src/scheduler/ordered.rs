@@ -37,9 +37,9 @@
 use super::strain::Strain;
 use super::*;
 use crate::cluster::{
-    OrderArrivals, OrderExchange, OrderGrant, OrderRefusal, OrderRelease, OrderReply,
+    OrderArrivals, OrderCounts, OrderExchange, OrderGrant, OrderRefusal, OrderRelease, OrderReply,
 };
-use crate::pool::Run;
+use crate::pool::{ClusterQueue, Run};
 use crate::shared::{OrderBy, OrderCall, OrderError};
 
 /// While something waits here, offers are asked for this often, in ms, when
@@ -120,6 +120,15 @@ const REPORT: Kinds = 16;
 const SEED: Kinds = 32;
 
 impl Asked {
+    fn kind(&self) -> OrderKind {
+        match self {
+            Asked::Turn { kinds: POLL, .. } => OrderKind::Poll,
+            Asked::Turn { .. } => OrderKind::Turn,
+            Asked::Report => OrderKind::Report,
+            Asked::Seed { .. } => OrderKind::Seed,
+        }
+    }
+
     fn kinds(&self) -> Kinds {
         match self {
             Asked::Turn { kinds, .. } => *kinds,
@@ -373,6 +382,7 @@ impl Scheduler {
         let Some(s) = self.shared.as_mut() else {
             return;
         };
+        self.stats.order.called(asked.kind());
         let (epoch, sent) = (s.order.epoch, Instant::now());
         s.order.open.insert(id, Open { epoch, sent, asked });
         s.order.last_call = Some(sent);
@@ -392,6 +402,10 @@ impl Scheduler {
         let Some(call) = s.order.open.remove(&id) else {
             return;
         };
+        if let Ok(Ok(reply)) = &result {
+            let stats = &self.stats.order;
+            stats.answered(call.asked.kind(), &reply.tally, reply.script_us);
+        }
         if call.epoch != s.order.epoch {
             // This may be what a reconcile waited for.
             self.maybe_start_reconcile();
@@ -585,6 +599,11 @@ impl Scheduler {
 
     /// Take no part for `rest`, or until what overloads the backend is less.
     fn stay_out(&mut self, rest: Duration, overload: Option<Overload>) {
+        let why = match overload {
+            Some(_) => PartState::Overloaded,
+            None => PartState::Failing,
+        };
+        self.stats.order.part.store(why as u8, Ordering::Relaxed);
         if let Some(s) = self.shared.as_mut() {
             s.order.out_until = Some(Instant::now() + rest);
             s.order.overload = overload;
@@ -628,8 +647,8 @@ impl Scheduler {
         for pool in self.pools.values() {
             if let Some(mut h) = pool.holdings() {
                 for (here, there) in pool.given_to_others() {
-                    count(&mut h.tenants, here, -1);
-                    count(&mut h.tenants, there, 1);
+                    add_to(&mut h.tenants, here, -1);
+                    add_to(&mut h.tenants, there, 1);
                 }
                 holdings.insert(h.pool.clone(), h);
             }
@@ -644,8 +663,8 @@ impl Scheduler {
             h.pool.clone_from(&r.pool);
             h.in_flight += 1;
             h.slots += r.slots;
-            count(&mut h.tenants, r.tenant, 1);
-            count(&mut h.keys, r.key, 1);
+            add_to(&mut h.tenants, r.tenant, 1);
+            add_to(&mut h.keys, r.key, 1);
         }
         s.want_reconcile = false;
         s.reconciling = Some(Reconciling {
@@ -801,6 +820,9 @@ impl Scheduler {
             pool.adopt_copy();
             pool.leave_line();
         }
+        for key in self.pools.keys() {
+            self.publish_model_load(key);
+        }
     }
 
     /// Slots held here for sessions' next steps: the order holds them itself.
@@ -857,6 +879,8 @@ impl Scheduler {
             if new {
                 s.order.line = reply.line;
                 s.order.muted_until = after(Instant::now(), reply.mute_ms);
+                let muted = &self.stats.order.muted_ms;
+                muted.fetch_add(reply.mute_ms, Ordering::Relaxed);
             }
             // The requests of this call may have joined a line that has
             // ended since.
@@ -881,10 +905,16 @@ impl Scheduler {
             let Some(key) = PoolKey::from_slot_id(&counts.pool) else {
                 continue;
             };
-            if let Some(pool) = self.pools.get_mut(&key) {
-                pool.cluster_in_flight = Some(counts.slots);
-                self.publish_model_load(&key);
-            }
+            self.count(&key, counts);
+        }
+    }
+
+    /// How full `key`'s pool is in the cluster, and who waits there.
+    fn count(&mut self, key: &PoolKey, counts: &OrderCounts) {
+        if let Some(pool) = self.pools.get_mut(key) {
+            pool.cluster_in_flight = Some(counts.slots);
+            pool.line.queue = Some(ClusterQueue::of(counts));
+            self.publish_model_load(key);
         }
     }
 
@@ -1317,6 +1347,8 @@ impl Scheduler {
         }
         if s.order.out_until.is_some_and(|t| t <= now) {
             s.order.out_until = None;
+            let part = PartState::TakesPart as u8;
+            self.stats.order.part.store(part, Ordering::Relaxed);
             self.stats.order.takes_part.store(true, Ordering::Relaxed);
             self.stats.order.changed.notify_one();
             tracing::info!("this gateway takes part in the shared fairshare order again");
@@ -1415,10 +1447,26 @@ impl Scheduler {
         let some = keys[start..].iter().chain(&keys[..start]).take(COPIES);
         let some: Vec<PoolKey> = some.map(|key| (*key).clone()).collect();
         s.order.last_copied = some.last().cloned();
-        s.order.copies = some.len();
         for pool in some {
             let (tenants, keys) = self.pools[&pool].members();
-            let (id, algorithm) = (pool.slot_id(), self.algorithm);
+            self.read_usage(pool, tenants, keys);
+        }
+    }
+
+    /// Read who waits in the cluster in these full pools, which nobody here
+    /// uses.
+    pub(super) fn read_lines(&mut self, pools: Vec<PoolKey>) {
+        if self.ordered() {
+            for pool in pools.into_iter().take(COPIES) {
+                self.read_usage(pool, Vec::new(), Vec::new());
+            }
+        }
+    }
+
+    fn read_usage(&mut self, pool: PoolKey, tenants: Vec<Uuid>, keys: Vec<Uuid>) {
+        let (id, algorithm) = (pool.slot_id(), self.algorithm);
+        if let Some(s) = self.shared.as_mut() {
+            s.order.copies += 1;
             let fut = s.backend.order_usage(algorithm, id, tenants, keys);
             let (tx, timeout) = (self.ctl_tx.clone(), s.config.op_timeout);
             tokio::spawn(async move {
@@ -1439,10 +1487,12 @@ impl Scheduler {
         }
         // One that failed is read again in a while: calls that matter find
         // out about an outage themselves.
-        if let (Ok(usage), Some(pool), true) = (usage, self.pools.get_mut(pool), on) {
-            if !pool.is_idle() {
-                pool.set_copy(*usage);
-            }
+        let (Ok(usage), true) = (usage, on) else {
+            return;
+        };
+        self.count(pool, &usage.counts);
+        if let Some(pool) = self.pools.get_mut(pool).filter(|p| !p.is_idle()) {
+            pool.set_copy(*usage);
         }
     }
 
@@ -1549,7 +1599,7 @@ fn tenant_there(run: &Run) -> Uuid {
     run.given.as_ref().map_or(run.tenant, |given| given.tenant)
 }
 
-fn count(list: &mut Vec<(Uuid, usize)>, id: Uuid, by: isize) {
+fn add_to(list: &mut Vec<(Uuid, usize)>, id: Uuid, by: isize) {
     match list.iter_mut().find(|(known, _)| *known == id) {
         Some((_, n)) => *n = n.saturating_add_signed(by),
         None => list.push((id, by.max(0) as usize)),
