@@ -212,6 +212,11 @@ impl OrderCtl {
     pub(super) fn idle(&self) -> bool {
         self.open.is_empty()
     }
+
+    /// Nothing that would still count is under way.
+    pub(super) fn is_answered(&self) -> bool {
+        !self.on || self.open.values().all(|call| call.epoch != self.epoch)
+    }
 }
 
 fn in_range(ms: &std::ops::Range<u64>) -> Duration {
@@ -388,11 +393,24 @@ impl Scheduler {
             return;
         }
         tracing::debug!(reason, "starting over with the shared fairshare order");
-        // From here on no answer to an earlier call counts.
+        // From here on no answer to an earlier call counts, nor to a report.
         s.order.epoch += 1;
+        s.reconciling = s.reconciling.filter(|r| !r.order);
         s.order.polling = false;
         s.order.poll_again = false;
         s.want_reconcile = true;
+    }
+
+    /// Redis had forgotten this replica. While nothing starts or ends here, no
+    /// call finds that out.
+    pub(super) fn report_again(&mut self) {
+        if !self.ordered() {
+            return;
+        }
+        self.start_over("the shared backend had forgotten this gateway", true, false);
+        self.maybe_start_reconcile();
+        self.dispatch_all();
+        self.publish_stats();
     }
 
     /// The backend does not answer the order. Limits are enforced per replica
@@ -791,7 +809,8 @@ impl Scheduler {
         if let Some(pool) = self.pools.get_mut(key) {
             pool.release(run.tenant, run.key, run.slots);
         }
-        let wait = self.quiesced_reconcile_running();
+        // One is running, or is about to when all calls are answered.
+        let wait = self.quiescing();
         match self.shared.as_mut().filter(|_| wait) {
             Some(s) => s.order.deferred.push((key.clone(), ended)),
             None => self.send_release(key, ended),
@@ -828,7 +847,8 @@ impl Scheduler {
         };
         let asked = Asked::Release { pool: key.clone() };
         let id = self.call_order(OrderCall::Release(Box::new(release)), asked);
-        if let Some(pool) = self.pools.get_mut(key) {
+        // One put off by a report may be the last thing that happens here.
+        if let Some(pool) = self.pools.get_mut(key).filter(|p| !p.is_idle()) {
             pool.note_ended(id, &run, bill);
         }
     }
@@ -944,6 +964,10 @@ impl Scheduler {
 
     /// Ask for offers, with one call at a time.
     fn poll_now(&mut self) {
+        // The report collects them.
+        if self.quiescing() {
+            return;
+        }
         let ceiling = self.capacity.max_in_flight();
         let now = Instant::now();
         let Some(s) = self.shared.as_mut() else {

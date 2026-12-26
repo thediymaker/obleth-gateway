@@ -637,6 +637,13 @@ impl FairShare {
         let _ = self.ctl.send(Ctl::SetFleet { replicas, ordered });
     }
 
+    /// The backend has forgotten this replica: tell it at once what runs
+    /// here. The order would hear of it only with the next call that is
+    /// refused, and give the slots to others until then.
+    pub fn report_again(&self) {
+        let _ = self.ctl.send(Ctl::ReportAgain);
+    }
+
     /// A slot is on offer to this replica in the cluster's order: collect
     /// it.
     pub fn poke(&self) {

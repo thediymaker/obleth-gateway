@@ -584,6 +584,69 @@ async fn a_report_during_a_poll_does_not_end_the_polls() {
     world.drained("a report during a poll", 1).await;
 }
 
+/// A gateway that only runs long requests makes no call that would tell it
+/// that Redis lost everything. Its heartbeat finds out and says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_runs_is_reported_again_to_a_backend_that_forgot_it() {
+    let world = World::apart(2, ms(5), config());
+    world.fleet(2);
+    world.all_on().await;
+    let request = || AdmitRequest::new(Uuid::new_v4(), MODEL, 0).model_cap(1);
+    let long = world.admit(0, request()).await;
+    world.cluster.forget();
+    world.gateways[0].fs.report_again();
+    // Twice, as a report may be on its way already.
+    world.gateways[0].fs.report_again();
+    let pool = format!("m:{MODEL}");
+    until("its slot is counted", || {
+        world.cluster.held("gw-0", &pool) == 1
+    })
+    .await;
+    let caller = world.caller(1);
+    let other = tokio::spawn(async move { caller.admit(request()).await.is_some() });
+    tokio::time::sleep(ms(300)).await;
+    assert!(!other.is_finished(), "there is one slot");
+    drop(long);
+    let served = tokio::time::timeout(ms(2_000), other).await;
+    assert!(served.expect("its slot is free").unwrap());
+    world.drained("a backend that forgot", 1).await;
+}
+
+/// A session's step ends while its gateway enters the order: the bill goes
+/// there, and the slot is not kept here for the next step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sessions_step_that_ends_on_the_way_in_is_billed() {
+    let world = World::apart(2, ms(100), config());
+    let affinity = obleth_config::SessionAffinityConfig {
+        hold: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let g = &world.gateways[0];
+    g.fs.set_session_affinity(Some(affinity));
+    let tenant = Uuid::new_v4();
+    let step = || {
+        AdmitRequest::new(tenant, MODEL, 0)
+            .model_cap(4)
+            .session("s".to_string())
+    };
+    drop(world.admit(0, step()).await);
+    let second = world.admit(0, step()).await.unwrap();
+    let cost = f64::from(world.cost.load(Ordering::Relaxed) - 1);
+    world.fleet(2);
+    until("it reports", || count(&g.sent) > 0).await;
+    drop(second);
+    world.all_on().await;
+    let billed = |call: &OrderCall| match call {
+        OrderCall::Release(r) => matches!(r.end, OrderEnd::Settle { cost: c, .. } if c == cost),
+        _ => false,
+    };
+    until("it is billed", || {
+        g.sent.lock().unwrap().iter().any(|(_, call)| billed(call))
+    })
+    .await;
+    world.drained("a session on the way in", 4).await;
+}
+
 /// Whatever a gateway of that name sent before, its successor is heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn epochs_rise_over_a_restart() {

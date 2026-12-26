@@ -46,6 +46,7 @@ pub(crate) enum Ctl {
         replicas: usize,
         ordered: bool,
     },
+    ReportAgain,
     Poke,
     PokeListening(bool),
     SetModelCaps(HashMap<String, usize>),
@@ -528,6 +529,8 @@ impl Scheduler {
                     SlotMode::Shared if self.ordered() => HoldIn::Backend,
                     SlotMode::Shared if self.quiesced_reconcile_running() => HoldIn::Nowhere,
                     SlotMode::Shared => HoldIn::Backend,
+                    // Its release is on the way into the order.
+                    _ if ended.is_some() => HoldIn::Nowhere,
                     _ => HoldIn::Pool,
                 };
                 let end = match self.pools.get_mut(&pool_key) {
@@ -605,6 +608,7 @@ impl Scheduler {
                 self.publish_stats();
             }
             Ctl::SetFleet { replicas, ordered } => self.set_fleet(replicas, ordered),
+            Ctl::ReportAgain => self.report_again(),
             Ctl::Poke => {
                 self.poked();
                 self.publish_stats();
@@ -1421,6 +1425,11 @@ impl Scheduler {
             return;
         }
         if self.order_wanted() || self.order_to_end() {
+            // An answer that comes after the report no longer counts. Releases
+            // wait meanwhile and nothing else is sent, so it is a round trip.
+            if !s.order.is_answered() {
+                return;
+            }
             self.report();
             return;
         }

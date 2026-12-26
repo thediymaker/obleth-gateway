@@ -168,6 +168,12 @@ impl Pool {
         let for_session = w.session.is_some() && self.affinity.holds_on();
         self.line.tickets.insert(id, key);
         self.line.unsent.push_back((key, id));
+        // Those of a background pool may wait for long until its servers have
+        // room, and most of them have gone by then.
+        if self.line.unsent.len() > (2 * self.queued_total).max(ORDER_BATCH) {
+            let tickets = &self.line.tickets;
+            self.line.unsent.retain(|(_, id)| tickets.contains_key(id));
+        }
         if for_session {
             self.line.urgent = true;
         }
