@@ -313,6 +313,34 @@ one_gateway_shares! {
     a_light_tenant_beside_a_heavy_one: LIGHT,
 }
 
+/// Three gateways that share one order give everybody what one gateway does.
+macro_rules! together_as_one {
+    ($($test:ident: $scenario:expr,)*) => {$(
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn $test() {
+            let (one, _) = share_of_a(&$scenario, Deciding::One, 2).await;
+            let (share, used) = share_of_a(&$scenario, Deciding::Together, 3).await;
+            assert!(
+                (share - one).abs() <= 2.0,
+                "A had {share:.1}%, with one gateway {one:.1}%"
+            );
+            assert!(used >= 60.0, "only {used:.0}% of the slot time was used");
+        }
+    )*};
+}
+
+together_as_one! {
+    together_equal_tenants_share_evenly: SPREAD,
+    together_a_tenant_with_fewer_callers_shares_evenly: APART,
+    together_tenants_share_by_weight: WEIGHTS,
+    together_a_light_tenant_has_all_it_asks_for: LIGHT_APART,
+    together_a_light_tenant_has_all_it_asks_for_beside_many_callers: LIGHT_BESIDE,
+    together_ten_times_the_callers_get_no_more: TWO_TO_ONE,
+    together_a_high_estimate_costs_no_share: OVERBILLED,
+    together_a_high_estimate_costs_a_light_tenant_no_share: OVERBILLED_LIGHT,
+    together_a_light_tenant_beside_a_heavy_one: LIGHT,
+}
+
 /// Prints the table at the top of this file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a measurement, about two minutes"]

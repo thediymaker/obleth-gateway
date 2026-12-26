@@ -354,6 +354,122 @@ const fn load(name: &'static str, tenants: usize, loops: usize, cap: usize, ms: 
     }
 }
 
+/// One tenant's callers on one gateway: the gateway, 0 for A and 1 for B,
+/// how many, the tenant's weight and what each request is estimated to cost.
+type Callers = (usize, usize, usize, i64, u32);
+
+/// A's share of the slot time, and how much of it was used, both in percent.
+async fn share_of_a(fleet: &[FairShare], callers: &[Callers]) -> [f64; 2] {
+    const CAP: usize = 12;
+    let secs = setting("OBLETH_TEST_SPEED_SECS", 3) as f64;
+    let stop = Arc::new(AtomicBool::new(false));
+    let counting = Arc::new(AtomicBool::new(false));
+    let tenants = [Uuid::new_v4(), Uuid::new_v4()];
+    let slot_us: Arc<[AtomicU64; 2]> = Arc::default();
+    for (gateway, who, loops, weight, cost) in callers.iter().copied() {
+        for _ in 0..loops {
+            let fs = fleet[gateway % fleet.len()].clone();
+            let (stop, counting, slot_us) = (stop.clone(), counting.clone(), slot_us.clone());
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let request = AdmitRequest::new(tenants[who], "m", cost).model_cap(CAP);
+                    let request = request.weight(weight).key(tenants[who], 1);
+                    let Some(admitted) = fs.admit(request).await else {
+                        return;
+                    };
+                    let began = Instant::now();
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    if counting.load(Ordering::Relaxed) {
+                        let us = began.elapsed().as_micros() as u64;
+                        slot_us[who].fetch_add(us, Ordering::Relaxed);
+                    }
+                    drop(admitted);
+                }
+            });
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    counting.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+    counting.store(false, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
+    let [a, b] = [0, 1].map(|who| slot_us[who].load(Ordering::Relaxed) as f64 / 1e6);
+    [100.0 * a / (a + b), 100.0 * (a + b) / (secs * CAP as f64)]
+}
+
+/// The scenarios of `shared_order.rs` over a real Redis.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[ignore = "a measurement, about four minutes"]
+async fn shares() {
+    let scenarios: [(&str, &[Callers]); 9] = [
+        (
+            "a  A 60 on one gateway, B 60 on all three",
+            &[
+                (0, 0, 60, 1, 1000),
+                (0, 1, 20, 1, 1000),
+                (1, 1, 20, 1, 1000),
+                (2, 1, 20, 1, 1000),
+            ],
+        ),
+        (
+            "b  A 60 on one, B 12 on another",
+            &[(0, 0, 60, 1, 1000), (1, 1, 12, 1, 1000)],
+        ),
+        (
+            "c  weights 3:1, A on one gateway, B on the others",
+            &[
+                (0, 0, 60, 3, 1000),
+                (1, 1, 30, 1, 1000),
+                (2, 1, 30, 1, 1000),
+            ],
+        ),
+        (
+            "d  A 120 on one, B 1 on another",
+            &[(0, 0, 120, 1, 1000), (1, 1, 1, 1, 1000)],
+        ),
+        (
+            "e  A 120 on all three, B 1 on one",
+            &[
+                (0, 0, 40, 1, 1000),
+                (1, 0, 40, 1, 1000),
+                (2, 0, 40, 1, 1000),
+                (1, 1, 1, 1, 1000),
+            ],
+        ),
+        (
+            "f  A 120 on two, B 12 on the third",
+            &[
+                (0, 0, 60, 1, 1000),
+                (1, 0, 60, 1, 1000),
+                (2, 1, 12, 1, 1000),
+            ],
+        ),
+        (
+            "g  A bills 20 times too much up front",
+            &[(0, 0, 60, 1, 20_000), (0, 1, 60, 1, 1000)],
+        ),
+        (
+            "h  A 120, B 1 that bills 20 times too much",
+            &[(0, 0, 120, 1, 1000), (0, 1, 1, 1, 20_000)],
+        ),
+        ("i  A 120, B 1", &[(0, 0, 120, 1, 1000), (0, 1, 1, 1, 1000)]),
+    ];
+    for (name, callers) in scenarios {
+        let alone = FairShare::start(Arc::new(StaticCapacity::new(4096)), ALGORITHM, 32);
+        let one = share_of_a(&[alone], callers).await;
+        let mut line = format!("{name:50} one {:4.1}% {:3.0}%", one[0], one[1]);
+        for ordered in [false, true] {
+            let us = setting("OBLETH_TEST_SPEED_TRIP_US", 250);
+            let fleet = Fleet::start(Backend::Redis, Duration::from_micros(us), ordered).await;
+            let [share, used] = share_of_a(&fleet.gateways, callers).await;
+            fleet.stop().await;
+            let who = if ordered { "shared" } else { "each" };
+            line += &format!(" | {who} {share:4.1}% {used:3.0}%");
+        }
+        println!("{line}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "a measurement, about four minutes"]
 async fn slot_time() {
