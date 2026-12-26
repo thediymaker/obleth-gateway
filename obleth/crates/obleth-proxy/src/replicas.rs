@@ -71,9 +71,8 @@ pub(crate) struct Fleet {
 
 impl Fleet {
     /// Enforce the limits cluster-wide, and hear of slots that come free on
-    /// other gateways. Before [`ReplicaHeartbeat::start`], so that pokes are
-    /// heard when the first slot is offered.
-    pub(crate) fn share_slots(&self, fairshare: &FairShare, config: SharedSlotsConfig) {
+    /// other gateways.
+    fn share_slots(&self, fairshare: &FairShare, config: SharedSlotsConfig) {
         let config = SharedSlotsConfig {
             shared_order: self.order.is_some(),
             ..config
@@ -300,9 +299,21 @@ pub(crate) struct ReplicaHeartbeat {
 impl ReplicaHeartbeat {
     /// Heartbeat once before returning, so the scheduler is sized for the
     /// fleet before the first request, then keep heartbeating every
-    /// `interval` in the background. Returns the heartbeat and the replica
-    /// count the scheduler starts with.
-    pub(crate) async fn start(fleet: Fleet, fairshare: FairShare) -> (Self, usize) {
+    /// `interval` in the background. With `slots` the limits are cluster-wide.
+    /// Returns the heartbeat and the replica count the scheduler starts with.
+    pub(crate) async fn start(
+        fleet: Fleet,
+        fairshare: FairShare,
+        slots: Option<SharedSlotsConfig>,
+    ) -> (Self, usize) {
+        let began = Instant::now();
+        // The backend takes nothing from a gateway it does not know.
+        let first = fleet.clone().beat(fleet.order.is_some(), None).await;
+        if let Some(config) = slots {
+            fleet.share_slots(&fairshare, config);
+        }
+        let mut heard = Heard::new(fleet.ttl);
+        heard.hear(began, first, &fairshare);
         let stats = fairshare.stats();
         let beat = {
             let (fleet, stats) = (fleet.clone(), stats.clone());
@@ -311,9 +322,6 @@ impl ReplicaHeartbeat {
                 fleet.clone().beat(part, registered)
             }
         };
-        let mut heard = Heard::new(fleet.ttl);
-        let began = Instant::now();
-        heard.hear(began, beat(None).await, &fairshare);
         let replicas = heard.tracker.count();
         tracing::info!(
             instance = %fleet.instance,
@@ -527,9 +535,9 @@ mod tests {
             ttl,
             order: None,
         };
-        let (a, _) = ReplicaHeartbeat::start(fleet(), fs_a.clone()).await;
+        let (a, _) = ReplicaHeartbeat::start(fleet(), fs_a.clone(), None).await;
         let base = replicas(&fs_a).await;
-        let (b, n) = ReplicaHeartbeat::start(fleet(), fs_b.clone()).await;
+        let (b, n) = ReplicaHeartbeat::start(fleet(), fs_b.clone(), None).await;
         assert_eq!(n, base + 1);
         wait_for_replicas(&fs_a, base + 1).await;
 

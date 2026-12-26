@@ -176,8 +176,9 @@ async fn main() -> anyhow::Result<()> {
             .then_some(cfg.fairshare_algorithm),
     };
     let instance = fleet.instance.clone();
-    if cfg.fairshare_shared_slots {
-        let config = obleth_fairshare::SharedSlotsConfig {
+    let slots = cfg
+        .fairshare_shared_slots
+        .then(|| obleth_fairshare::SharedSlotsConfig {
             reconcile_interval: cfg.fairshare_replica_heartbeat,
             split_on_fallback: cfg.fairshare_replica_aware,
             // The cluster-wide counts add up views published at
@@ -188,9 +189,8 @@ async fn main() -> anyhow::Result<()> {
                 .fairshare_replica_heartbeat
                 .min(Duration::from_millis(500)),
             ..Default::default()
-        };
-        fleet.share_slots(&fairshare, config);
-    } else if cfg.fairshare_shared_order {
+        });
+    if cfg.fairshare_shared_order && !cfg.fairshare_shared_slots {
         tracing::warn!(
             "OBLETH_FAIRSHARE_SHARED_ORDER needs OBLETH_FAIRSHARE_SHARED_SLOTS, which is off; \
              it has no effect"
@@ -198,7 +198,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let (replica_heartbeat, replicas) = if cfg.fairshare_shared_slots || cfg.fairshare_replica_aware
     {
-        let (heartbeat, n) = replicas::ReplicaHeartbeat::start(fleet, fairshare.clone()).await;
+        let (heartbeat, n) =
+            replicas::ReplicaHeartbeat::start(fleet, fairshare.clone(), slots).await;
         (Some(heartbeat), n)
     } else {
         tracing::info!(

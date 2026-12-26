@@ -125,8 +125,8 @@ impl Gateway {
                         ttl: TTL,
                         order: kind.orders().then_some(kind.algorithm()),
                     };
-                    fleet.share_slots(&fs, config);
-                    Heart::New(Box::new(ReplicaHeartbeat::start(fleet, fs.clone()).await.0))
+                    let heart = ReplicaHeartbeat::start(fleet, fs.clone(), Some(config));
+                    Heart::New(Box::new(heart.await.0))
                 };
                 (fs, heart)
             })
