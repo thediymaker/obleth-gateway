@@ -702,6 +702,9 @@ impl Scheduler {
             } else {
                 self.return_slot(&key, grant);
             }
+            if self.pools.get(&key).is_some_and(Pool::to_send) {
+                self.has_to_send(&key);
+            }
         }
     }
 
@@ -995,6 +998,17 @@ impl Scheduler {
         }
         for key in gone {
             self.publish_model_load(&key);
+        }
+        // Nobody stays unsent for longer than this.
+        let mut unsent = Vec::new();
+        for (key, pool) in self.pools.iter_mut().filter(|(_, p)| p.queued_total > 0) {
+            pool.hurry_all();
+            if pool.to_send() {
+                unsent.push(key.clone());
+            }
+        }
+        for key in unsent {
+            self.has_to_send(&key);
         }
         let ceiling = self.capacity.max_in_flight();
         let news = self.pools.values().any(|p| {

@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::cluster::{OrderConfig, OrderGrant, OrderUsage, OrderWaiter};
 use crate::order::{OrderSeed, SeedGroup, SeedKey, SeedTenant};
+use crate::shared::ORDER_BATCH;
 
 /// Where a waiting request stands in the cluster's line, as far as this
 /// replica knows.
@@ -99,6 +100,11 @@ pub(crate) struct Line {
     /// Who is to be sent, in this order. Some may be in line already, or
     /// gone.
     unsent: VecDeque<(Uuid, u64)>,
+    /// Somebody among them is to be sent now. Otherwise they wait until
+    /// there are enough for one call: see [`Pool::hurry`].
+    urgent: bool,
+    /// Requests that stand in line, by key.
+    standing: HashMap<Uuid, usize>,
     /// The slots that requests in line, or on their way there, ask for.
     slots: usize,
     /// Requests that left and whose place is to be given up.
@@ -113,6 +119,17 @@ pub(crate) struct Line {
     /// here since, by the call that said so.
     copy: Option<OrderUsage>,
     ended: BTreeMap<u64, Ended>,
+}
+
+impl Line {
+    fn steps_out(&mut self, key: &Uuid) {
+        if let Some(n) = self.standing.get_mut(key) {
+            *n -= 1;
+            if *n == 0 {
+                self.standing.remove(key);
+            }
+        }
+    }
 }
 
 impl Pool {
@@ -147,8 +164,31 @@ impl Pool {
             return;
         };
         w.ticket = Ticket { id, ..Ticket::NONE };
+        let for_session = w.session.is_some() && self.affinity.holds_on();
         self.line.tickets.insert(id, key);
         self.line.unsent.push_back((key, id));
+        if for_session {
+            self.line.urgent = true;
+        }
+        self.hurry(&key);
+    }
+
+    /// Whether the unsent requests of `key` have to be sent now. They need
+    /// not while older ones of the same key stand in line, which are served
+    /// before them whatever comes free: as many as run here, so that the
+    /// line does not run dry when all of those end at once. What gathers
+    /// meanwhile goes with one call, and says how long it has waited.
+    fn hurry(&mut self, key: &Uuid) {
+        let running = self.order.keys.get(key).map_or(0, |k| k.running);
+        let standing = self.line.standing.get(key).copied().unwrap_or(0);
+        if standing < running.max(1) {
+            self.line.urgent = true;
+        }
+    }
+
+    /// Whoever is unsent is to be sent now.
+    pub(crate) fn hurry_all(&mut self) {
+        self.line.urgent = !self.line.unsent.is_empty();
     }
 
     /// Everyone waiting is to be sent, the first of each key before the
@@ -171,6 +211,8 @@ impl Pool {
         }
         all.sort_unstable();
         self.line.unsent = all.into_iter().map(|(_, _, key, id)| (key, id)).collect();
+        self.line.urgent = !self.line.unsent.is_empty();
+        self.line.standing.clear();
         self.line.slots = 0;
         self.line.leaving.clear();
         self.line.calls = 0;
@@ -202,15 +244,20 @@ impl Pool {
                     if old != line {
                         w.ticket.stand = Stand::Out(old);
                         self.line.slots -= w.ticket.slots;
+                        self.line.steps_out(key);
                         self.line.unsent.push_back((*key, w.ticket.id));
+                        self.line.urgent = true;
                     }
                 }
             }
         }
     }
 
+    /// Whether there is somebody to send now. A background pool sends as
+    /// its model's servers have room, not by who waits.
     pub(crate) fn to_send(&self) -> bool {
-        !self.line.unsent.is_empty()
+        let unsent = self.line.unsent.len();
+        unsent > 0 && (self.line.urgent || unsent >= ORDER_BATCH || self.server_room.is_some())
     }
 
     /// The next requests to send, at most `most`. A background pool sends no
@@ -227,6 +274,7 @@ impl Pool {
             };
             waiters.extend(self.send_waiter(key, id, now));
         }
+        self.line.urgent &= !self.line.unsent.is_empty();
         waiters
     }
 
@@ -342,6 +390,7 @@ impl Pool {
             let w = &mut queue.keys.get_mut(&key).expect("just seen")[at];
             w.ticket.stand = Stand::Out(0);
             self.line.slots -= w.ticket.slots;
+            self.line.steps_out(&key);
             self.line.leaving.push(id);
             self.line.unsent.push_front((key, id));
         }
@@ -410,6 +459,7 @@ impl Pool {
             let w = &mut queue.keys.get_mut(&key).expect("just seen")[at];
             if w.ticket.stand == Stand::Sent {
                 w.ticket.stand = Stand::In(line);
+                *self.line.standing.entry(key).or_default() += 1;
             }
         }
     }
@@ -420,9 +470,17 @@ impl Pool {
         if ticket.id == 0 {
             return;
         }
-        self.line.tickets.remove(&ticket.id);
+        let key = self.line.tickets.remove(&ticket.id);
         if ticket.in_line() {
             self.line.slots -= ticket.slots;
+        }
+        if let (Some(key), Stand::In(_)) = (key, ticket.stand) {
+            self.line.steps_out(&key);
+            // More than a few are sent anyway.
+            let unsent = &self.line.unsent;
+            if unsent.len() < ORDER_BATCH && unsent.iter().any(|(k, _)| *k == key) {
+                self.hurry(&key);
+            }
         }
         // One whose arrival is on the way leaves when that is answered.
         if gone && matches!(ticket.stand, Stand::In(_)) {
@@ -635,9 +693,8 @@ impl Pool {
         let new = Self::new_order(self.algorithm, self.divisor);
         let old = std::mem::replace(&mut self.order, new);
 
-        let mut keys: Vec<(&Uuid, &order::Key)> = old.keys.iter().collect();
-        keys.sort_unstable_by_key(|(_, k)| k.seq);
-        for (id, k) in keys {
+        let enter = |order: &mut PoolOrder, id: &Uuid| {
+            let k = &old.keys[id];
             let t = old.tenant(&k.tenant).expect("a key has a tenant");
             let member = Member {
                 group: &t.group,
@@ -650,7 +707,12 @@ impl Pool {
                 key_cap: k.cap,
                 end_user: k.end_user.as_ref(),
             };
-            self.order.meta_running(&member, [t.running, k.running]);
+            order.meta_running(&member, [t.running, k.running]);
+        };
+        let mut keys: Vec<(u64, &Uuid)> = old.keys.iter().map(|(id, k)| (k.seq, id)).collect();
+        keys.sort_unstable();
+        for (_, id) in keys {
+            enter(&mut self.order, id);
         }
         let mut seed = leads(&copy, self.algorithm);
         // Those that run here under a tenant without a key now, too.
@@ -693,6 +755,8 @@ impl Pool {
         }
         waiting.sort_unstable();
         for (place, key) in waiting {
+            // Whoever is level and runs nothing was forgotten again.
+            enter(&mut self.order, &key);
             self.order.enqueue(key, place);
         }
 
