@@ -22,15 +22,17 @@ O.RECENT, O.CHAIN, O.LINES = KEYS[5], KEYS[6], KEYS[7]
 O.ORDER, O.HELD, O.HOLD = ARGV[1], ARGV[2], ARGV[3]
 O.BY_GROUP = ARGV[5] == 'h'
 
+-- An error of the caller's, as Redis' own are: a table (see `guarded`).
+function O.refuse(why) error({ err = 'ERR ' .. why }) end
 O.arg_at = 7
 function O.text()
   O.arg_at = O.arg_at + 1
-  return ARGV[O.arg_at] or error('an argument is missing')
+  return ARGV[O.arg_at] or O.refuse('an argument is missing')
 end
 function O.number()
   local n = tonumber(O.text())
   if not n or n ~= n or n == math.huge or n == -math.huge then
-    error('argument ' .. O.arg_at .. ' is not a number')
+    O.refuse('argument ' .. O.arg_at .. ' is not a number')
   end
   return n
 end

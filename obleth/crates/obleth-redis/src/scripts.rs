@@ -1040,6 +1040,11 @@ return 0
 // of memory is refused at its first write. The one exception, forgetting an
 // order that is no longer good, is done first and is whole by itself.
 //
+// Should the records not go together any more, since Redis evicted one of
+// them to make room or somebody deleted it, the script that finds out fails,
+// but not before it has the order forgotten (`guarded`): every gateway then
+// starts over, where otherwise all would fail from there on.
+//
 // Who holds how much, held slots and live replicas are in the keys described
 // above, so gateways with and without the order count the same slots. See
 // `SlotKeys` for the keys the order adds and what removes them. They have no
@@ -1060,7 +1065,9 @@ macro_rules! order_script {
             include_str!("scripts/order_store.lua"),
             include_str!("scripts/order_rules.lua"),
             include_str!("scripts/order_cluster.lua"),
-            $(include_str!(concat!("scripts/order_", $file, ".lua"))),+
+            "return O.guarded(function()\n",
+            $(include_str!(concat!("scripts/order_", $file, ".lua"))),+,
+            "end)\n",
         )
     };
 }

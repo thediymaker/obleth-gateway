@@ -1443,7 +1443,8 @@ async fn a_script_that_fails_has_changed_nothing() {
         scene.call(name).await.unwrap();
         assert_ne!(before, scene.everything().await, "{name}");
     }
-    let _: () = conn.del(before.keys().collect::<Vec<_>>()).await.unwrap();
+    let left = scene.everything().await;
+    let _: () = conn.del(left.keys().collect::<Vec<_>>()).await.unwrap();
 }
 
 /// With a Redis of its own, in `ORDER_OWN_REDIS_URL`: no memory left.

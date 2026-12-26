@@ -652,6 +652,22 @@ function O.wipe(algorithm)
   call('HSET', O.LINES, '#', O.pack_shared())
 end
 
+-- Run a script. What Lua itself trips over is a record that is not there, or
+-- is not what it should be. The order would never recover from that, so it is
+-- forgotten, from what is stored and not from what this call made of it.
+-- Errors of Redis and of the caller's are tables. xpcall, since Redis' own
+-- pcall makes text of them.
+function O.guarded(script)
+  local ok, result = xpcall(script, function(e) return e end)
+  if ok then return result end
+  if type(result) == 'string' and ARGV[6] ~= '' then
+    local read, shared = pcall(O.unpack_shared, call('HGET', O.LINES, '#'))
+    O.shared = read and shared or O.unpack_shared(false)
+    O.wipe(ARGV[5])
+  end
+  error(result, 0)
+end
+
 O.live, O.ordering = 0, 0
 function O.count_live()
   O.live, O.ordering = 0, 0

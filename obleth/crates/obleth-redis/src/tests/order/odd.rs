@@ -180,6 +180,265 @@ async fn odd_names_and_numbers_come_out_alike() {
     while runs.next().await.is_some() {}
 }
 
+/// A gateway as a real one is, as far as this goes: whatever goes wrong, it
+/// starts over with what it runs and what waits.
+#[derive(Default)]
+struct Real {
+    epoch: u64,
+    line: u64,
+    lost: bool,
+    waiting: BTreeMap<u64, (OrderWaiter, u64)>,
+    running: Vec<OrderGrant>,
+}
+
+struct Plant {
+    store: RedisStore,
+    keys: SlotKeys,
+    now: u64,
+    gateways: [Real; 2],
+    last_id: u64,
+    errors: Vec<String>,
+}
+
+impl Plant {
+    async fn new(store: RedisStore) -> Self {
+        let mut keys = replica_test_key();
+        keys.test_clock = format!("{}clock", keys.order_prefix);
+        let mut plant = Plant {
+            store,
+            keys,
+            now: 1_700_000_000_000,
+            gateways: Default::default(),
+            last_id: 0,
+            errors: Vec::new(),
+        };
+        for gateway in &mut plant.gateways {
+            gateway.lost = true;
+        }
+        plant.beat().await;
+        plant
+    }
+
+    fn by(&self, g: usize) -> OrderCaller {
+        OrderCaller {
+            gateway: format!("gw{g}"),
+            algorithm: H,
+            epoch: self.gateways[g].epoch,
+        }
+    }
+
+    async fn pass(&mut self, ms: u64) {
+        self.now += ms;
+        let mut conn = self.store.conn.clone();
+        let _: () = conn.set(&self.keys.test_clock, self.now).await.unwrap();
+    }
+
+    async fn beat(&mut self) {
+        self.pass(0).await;
+        for g in 0..2 {
+            let (keys, ttl) = (&self.keys, Duration::from_millis(TTL));
+            let name = format!("gw{g}");
+            let live = self.store.slot_order_heartbeat(keys, &name, H, ttl).await;
+            if let Err(e) = live {
+                self.failed(g, &e);
+            }
+        }
+    }
+
+    fn failed(&mut self, g: usize, e: &dyn std::fmt::Display) {
+        self.errors.push(e.to_string());
+        self.gateways[g].lost = true;
+    }
+
+    fn took(&mut self, g: usize, answer: crate::Result<OrderAnswer>) {
+        let reply = match answer {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => return self.gateways[g].lost = true,
+            Err(e) => return self.failed(g, &e),
+        };
+        let gateway = &mut self.gateways[g];
+        gateway.line = reply.line;
+        for grant in reply.grants {
+            gateway.waiting.remove(&grant.id).expect("it waited");
+            gateway.running.push(grant);
+        }
+    }
+
+    fn ask(&mut self, g: usize, pool: usize) {
+        self.last_id += 1;
+        let n = self.last_id;
+        let waiter = OrderWaiter {
+            id: n,
+            line: pool as u64,
+            age_ms: 0,
+            cost: 10.0 + n as f64,
+            slots: 1,
+            group: format!("g{}", n % 2),
+            group_weight: 1,
+            tenant: Uuid::from_u128(1 + u128::from(n % 4)),
+            tenant_weight: 1,
+            tenant_cap: usize::from(n.is_multiple_of(4)),
+            key: Uuid::from_u128(100 + u128::from(n % 8)),
+            key_weight: 1,
+            key_cap: 0,
+            hold: n.is_multiple_of(3).then(|| format!("s{}", n % 8)),
+        };
+        self.gateways[g].waiting.insert(n, (waiter, 0));
+    }
+
+    /// What a gateway does in a moment.
+    async fn turn(&mut self, g: usize, end: usize) {
+        let (store, keys) = (self.store.clone(), self.keys.clone());
+        if self.gateways[g].lost {
+            let gateway = &mut self.gateways[g];
+            (gateway.epoch, gateway.lost) = (gateway.epoch + 1, false);
+            gateway.waiting.values_mut().for_each(|(_, line)| *line = 0);
+            let mut pools: BTreeMap<&str, PoolHoldings> = BTreeMap::new();
+            for r in &gateway.running {
+                let pool = pools.entry(&r.pool).or_default();
+                pool.pool = r.pool.clone();
+                (pool.in_flight, pool.slots) = (pool.in_flight + 1, pool.slots + 1);
+                for (list, id) in [(&mut pool.tenants, r.tenant), (&mut pool.keys, r.key)] {
+                    match list.iter_mut().find(|(known, _)| *known == id) {
+                        Some((_, n)) => *n += 1,
+                        None => list.push((id, 1)),
+                    }
+                }
+            }
+            let holdings: Vec<PoolHoldings> = pools.into_values().collect();
+            let by = self.by(g);
+            let answer = store.slot_order_reconcile(&keys, &by, &holdings, false);
+            let answer = answer.await;
+            self.took(g, answer);
+        }
+        for (i, pool) in ["m:a", "b:a", "m:c"].iter().enumerate() {
+            let gateway = &mut self.gateways[g];
+            let line = gateway.line;
+            let out = gateway.waiting.values_mut();
+            let out = out.filter(|(w, at)| w.line == i as u64 && (*at != line || line == 0));
+            let out: Vec<OrderWaiter> = out
+                .map(|(w, at)| {
+                    *at = line;
+                    OrderWaiter {
+                        line: 0,
+                        ..w.clone()
+                    }
+                })
+                .collect();
+            if out.is_empty() || gateway.lost {
+                continue;
+            }
+            let config = OrderConfig {
+                cap: 2,
+                model_cap: 2,
+                floor: 1,
+                global_cap: 4,
+                global_share: 3,
+            };
+            let by = self.by(g);
+            let answer = store.slot_order_arrive(&keys, &by, pool, &config, &out);
+            let answer = answer.await;
+            self.took(g, answer);
+        }
+        for n in 0..end {
+            if self.gateways[g].lost || self.gateways[g].running.is_empty() {
+                break;
+            }
+            let grant = self.gateways[g].running.remove(0);
+            let hold = (n == 0).then(|| SlotHold {
+                id: format!("s{}", grant.id % 8),
+                ttl: Duration::from_millis(300),
+                max_held: 2,
+                arrived_ago: Duration::from_millis(10),
+                remember: Duration::from_secs(5),
+                max_run: 2,
+            });
+            let release = OrderRelease {
+                pool: grant.pool,
+                tenant: grant.tenant,
+                key: grant.key,
+                slots: grant.slots,
+                charged: grant.charged,
+                end: OrderEnd::Settle {
+                    held_ms: 20.0,
+                    cost: 12.0,
+                },
+                hold,
+            };
+            let by = self.by(g);
+            let answer = store.slot_order_release(&keys, &by, &release).await;
+            self.took(g, answer);
+        }
+        if !self.gateways[g].lost {
+            let by = self.by(g);
+            let ms = Duration::from_millis(700);
+            let answer = store.slot_order_poll(&keys, &by, &[], &[], ms).await;
+            self.took(g, answer);
+        }
+    }
+
+    /// With a line in every pool, something on offer, and slots held.
+    async fn fill(&mut self) {
+        for i in 0..36 {
+            self.ask(i % 2, i / 2 % 3);
+        }
+        for _ in 0..3 {
+            self.pass(20).await;
+            for g in 0..2 {
+                self.turn(g, 1).await;
+            }
+        }
+        assert_eq!(self.errors, Vec::<String>::new());
+    }
+}
+
+/// Redis may evict a key to make room, and people delete some by hand. That
+/// may cost the order what it knew, and one call its answer, but all that
+/// waits is served soon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_that_is_lost_stops_nobody_for_long() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let mut conn = store.conn.clone();
+    let mut names = Vec::new();
+    for i in 0.. {
+        let mut plant = Plant::new(store.clone()).await;
+        plant.fill().await;
+        let prefix = plant.keys.order_prefix.clone();
+        let keys: Vec<String> = conn.keys(format!("{prefix}*")).await.unwrap();
+        if i == 0 {
+            names = keys.iter().map(|k| k[prefix.len()..].into()).collect();
+            // The test's own; and what a gateway holds, whose loss leaves
+            // the totals too high whether there is an order or not.
+            names.retain(|name: &String| name != "clock" && !name.starts_with("held:"));
+            assert!(names.len() > 12, "{names:?}");
+        }
+        let Some(name) = names.get(i) else {
+            let _: () = conn.del(keys).await.unwrap();
+            break;
+        };
+        let gone: usize = conn.del(format!("{prefix}{name}")).await.unwrap();
+        assert_eq!(gone, 1, "{name}");
+        let busy = |g: &Real| !g.waiting.is_empty() || !g.running.is_empty();
+        let mut turns = 0;
+        while plant.gateways.iter().any(busy) {
+            let errors = &plant.errors;
+            assert!(turns < 40 && errors.len() < 2, "without {name}: {errors:?}");
+            if turns % 25 == 0 {
+                plant.beat().await;
+            }
+            plant.pass(100).await;
+            for g in 0..2 {
+                plant.turn(g, 2).await;
+            }
+            turns += 1;
+        }
+        let left: Vec<String> = conn.keys(format!("{prefix}*")).await.unwrap();
+        let _: () = conn.del(left).await.unwrap();
+    }
+}
+
 /// More pools than one heartbeat looks after.
 #[tokio::test]
 async fn heartbeats_go_around_among_the_pools_alike() {
