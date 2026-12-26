@@ -41,6 +41,10 @@ const STARVING_FOR: Duration = Duration::from_secs(1);
 /// outage.
 const MAX_DOUBTS: usize = 3;
 const DOUBTS_WITHIN: Duration = Duration::from_secs(10);
+/// Outages of an order that had come back each time, within that time, after
+/// which it is taken to be more than the backend can do, and left.
+const MAX_OUTAGES: usize = 3;
+const OUTAGES_WITHIN: Duration = Duration::from_secs(60);
 /// Failures of the order itself in one kind of call, in a row, after which
 /// this replica leaves it, and by how much longer it stays out at most when
 /// that repeats.
@@ -139,6 +143,7 @@ pub(super) struct OrderCtl {
     /// ahead.
     seed: bool,
     doubts: VecDeque<Instant>,
+    outages: VecDeque<Instant>,
     faults: [u32; 6],
     /// Out of the order until then, after too many faults, and for how long
     /// next time.
@@ -178,6 +183,7 @@ impl OrderCtl {
             deferred: Vec::new(),
             seed: false,
             doubts: VecDeque::new(),
+            outages: VecDeque::new(),
             faults: [0; 6],
             out_until: None,
             rest: config.order_rest,
@@ -357,7 +363,7 @@ impl Scheduler {
             .is_some_and(|s| s.reconciling.is_some_and(|r| r.order))
         {
             // Starting over is what failed.
-            self.shared_failed(&error.to_string());
+            self.order_down(&error.to_string());
         } else {
             self.start_over(&error.to_string(), false, doubt);
         }
@@ -376,16 +382,9 @@ impl Scheduler {
         if doubt {
             s.order.doubts.push_back(now);
         }
-        while s
-            .order
-            .doubts
-            .front()
-            .is_some_and(|t| now - *t > DOUBTS_WITHIN)
-        {
-            s.order.doubts.pop_front();
-        }
+        since(&mut s.order.doubts, now, DOUBTS_WITHIN);
         if doubt && s.order.doubts.len() > MAX_DOUBTS {
-            self.shared_failed(reason);
+            self.order_down(reason);
             return;
         }
         tracing::debug!(reason, "starting over with the shared fairshare order");
@@ -394,6 +393,24 @@ impl Scheduler {
         s.order.polling = false;
         s.order.poll_again = false;
         s.want_reconcile = true;
+    }
+
+    /// The backend does not answer the order. Limits are enforced per replica
+    /// until it does; but an order that comes back and goes down again and
+    /// again asks more than the backend can do, which claims may not.
+    fn order_down(&mut self, reason: &str) {
+        let now = Instant::now();
+        if let Some(s) = self.shared.as_mut().filter(|s| s.order.on) {
+            s.order.outages.push_back(now);
+            since(&mut s.order.outages, now, OUTAGES_WITHIN);
+            if s.order.outages.len() >= MAX_OUTAGES {
+                s.order.outages.clear();
+                s.order.doubts.clear();
+                self.leave_order(reason);
+                return;
+            }
+        }
+        self.shared_failed(reason);
     }
 
     /// Calls fail in the order itself, again and again: this replica goes on
@@ -1138,6 +1155,13 @@ impl OrderCtl {
         if self.next_poll.is_some() {
             self.next_poll = Some(Instant::now() + self.poll_pause());
         }
+    }
+}
+
+/// Keep the times within `time` before `now`.
+fn since(times: &mut VecDeque<Instant>, now: Instant, time: Duration) {
+    while times.front().is_some_and(|t| now - *t > time) {
+        times.pop_front();
     }
 }
 

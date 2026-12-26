@@ -772,6 +772,43 @@ async fn a_gateway_leaves_an_order_that_keeps_failing() {
     world.check_slots("leaves");
 }
 
+/// The backend is too slow for the order and not for claims: gateways do not
+/// go back and forth between the order and none, but leave it for a while.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_too_slow_is_left() {
+    let config = SharedSlotsConfig {
+        op_timeout: ms(100),
+        order_rest: Duration::from_secs(60),
+        ..config()
+    };
+    let world = World::apart(3, Duration::from_micros(300), config);
+    world.fleet(3);
+    world.all_on().await;
+    let beats = beats(&world);
+    for g in &world.gateways {
+        g.network.rule(|call| match call {
+            OrderCall::Reconcile { .. } | OrderCall::Seed { .. } => Fate::Fine,
+            _ => Fate::AnsweredLate(ms(150)),
+        });
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let served = busy(&world, CAP, &stop);
+    let stats: Vec<_> = world.gateways.iter().map(|g| g.fs.stats()).collect();
+    let left = || stats.iter().map(|s| s.order.left.load(Ordering::Relaxed));
+    until("it is left", || left().sum::<u64>() > 0).await;
+    let shared =
+        |s: &Arc<Stats>| s.mode() == SlotMode::Shared && !s.order.on.load(Ordering::Relaxed);
+    until("claims decide", || stats.iter().all(shared)).await;
+    let calls = world.cluster.calls().order.load(Ordering::Relaxed);
+    go_on("claims decide", &served).await;
+    assert!(stats.iter().all(shared));
+    assert!(world.cluster.calls().order.load(Ordering::Relaxed) <= calls + 3);
+    stop.store(true, Ordering::Relaxed);
+    // Slots left on offer come free with the heartbeats.
+    world.drained("too slow", CAP).await;
+    beats.abort();
+}
+
 /// A gateway alone, and one whose order is off, ask nothing of the backend
 /// for a request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
