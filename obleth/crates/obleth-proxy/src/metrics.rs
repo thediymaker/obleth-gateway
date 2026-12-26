@@ -23,6 +23,8 @@ pub struct Metrics {
     fairshare_cluster_in_flight: IntGauge,
     fairshare_held: IntGauge,
     fairshare_affinity: IntCounterVec,
+    fairshare_shared_order: IntGauge,
+    fairshare_order_events: IntCounterVec,
     capacity_discovery_models: IntGaugeVec,
     capacity_discovery_servers: IntGaugeVec,
     background_backlog: IntGaugeVec,
@@ -124,6 +126,24 @@ impl Metrics {
                 "What session affinity did on this replica: jump (a request went ahead of an \
                  older one), hold (a slot was held for a session's next step), redeem (the \
                  next step took it) or expire (it was given back unused)",
+            ),
+            &["event"],
+        )
+        .unwrap();
+        let fairshare_shared_order = IntGauge::with_opts(Opts::new(
+            "obleth_fairshare_shared_order",
+            "1 while one order of waiting requests for all gateway replicas decides who goes \
+             next here, 0 while this replica decides by its own queues",
+        ))
+        .unwrap();
+        // Labelled by event only (a fixed set of three).
+        let fairshare_order_events = IntCounterVec::new(
+            Opts::new(
+                "obleth_fairshare_shared_order_events_total",
+                "What the shared order of waiting requests did on this replica: left (calls kept \
+                 failing in the order itself and this replica went back to its own queues), \
+                 restarted (it was unsure whether a call was applied and reported afresh) or \
+                 returned (a slot for a request that had gone was given back)",
             ),
             &["event"],
         )
@@ -279,6 +299,12 @@ impl Metrics {
             .register(Box::new(fairshare_affinity.clone()))
             .unwrap();
         registry
+            .register(Box::new(fairshare_shared_order.clone()))
+            .unwrap();
+        registry
+            .register(Box::new(fairshare_order_events.clone()))
+            .unwrap();
+        registry
             .register(Box::new(capacity_discovery_models.clone()))
             .unwrap();
         registry
@@ -349,6 +375,8 @@ impl Metrics {
             fairshare_cluster_in_flight,
             fairshare_held,
             fairshare_affinity,
+            fairshare_shared_order,
+            fairshare_order_events,
             capacity_discovery_models,
             capacity_discovery_servers,
             background_backlog,
@@ -507,6 +535,23 @@ impl Metrics {
             ("expire", &totals.expired),
         ] {
             let counter = self.fairshare_affinity.with_label_values(&[event]);
+            let total = total.load(Ordering::Relaxed);
+            counter.inc_by(total.saturating_sub(counter.get()));
+        }
+    }
+
+    /// Mirror how this replica gets on with the shared order of waiting
+    /// requests; the totals only ever grow.
+    pub fn set_shared_order(&self, order: &obleth_fairshare::OrderStats) {
+        use std::sync::atomic::Ordering;
+        self.fairshare_shared_order
+            .set(i64::from(order.on.load(Ordering::Relaxed)));
+        for (event, total) in [
+            ("left", &order.left),
+            ("restarted", &order.restarts),
+            ("returned", &order.returned),
+        ] {
+            let counter = self.fairshare_order_events.with_label_values(&[event]);
             let total = total.load(Ordering::Relaxed);
             counter.inc_by(total.saturating_sub(counter.get()));
         }
@@ -690,6 +735,26 @@ mod tests {
         assert!(text.contains("obleth_fairshare_affinity_total{event=\"hold\"} 7"));
         assert!(text.contains("obleth_fairshare_affinity_total{event=\"redeem\"} 4"));
         assert!(text.contains("obleth_fairshare_affinity_total{event=\"expire\"} 0"));
+    }
+
+    #[test]
+    fn shared_order_figures_render() {
+        use std::sync::atomic::Ordering;
+        let m = Metrics::new();
+        let order = obleth_fairshare::OrderStats::default();
+        m.set_shared_order(&order);
+        assert!(m.encode().contains("obleth_fairshare_shared_order 0"));
+        order.on.store(true, Ordering::Relaxed);
+        order.left.store(2, Ordering::Relaxed);
+        m.set_shared_order(&order);
+        order.restarts.store(3, Ordering::Relaxed);
+        m.set_shared_order(&order);
+        let text = m.encode();
+        assert!(text.contains("obleth_fairshare_shared_order 1"));
+        let events = "obleth_fairshare_shared_order_events_total";
+        assert!(text.contains(&format!("{events}{{event=\"left\"}} 2")));
+        assert!(text.contains(&format!("{events}{{event=\"restarted\"}} 3")));
+        assert!(text.contains(&format!("{events}{{event=\"returned\"}} 0")));
     }
 
     #[test]
