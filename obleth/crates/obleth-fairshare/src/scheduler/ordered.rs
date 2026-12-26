@@ -50,7 +50,7 @@ const POLL_UNHEARD_MS: std::ops::Range<u64> = 20..40;
 /// A call sent so recently has collected the offers too.
 const JUST_CALLED: Duration = Duration::from_millis(75);
 /// Slots given back in one call, and those with what else it says: a call
-/// that gives as many again stays well under 5 ms.
+/// full of them, that gives as many again, takes about 3 ms.
 const ENDS_PER_CALL: usize = 6;
 const SAID_PER_CALL: usize = 12;
 /// After this long a call no longer keeps others from being sent.

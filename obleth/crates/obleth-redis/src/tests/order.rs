@@ -1215,8 +1215,11 @@ fn size(name: &str, otherwise: u64) -> u64 {
 }
 
 /// Random histories, half of the calls with several things to say
-/// (`exchanges`) or none; what they came by.
+/// (`exchanges`) or none; what they came by. One kind after the other: other
+/// tests of slots that last for some 100 ms share this Redis.
 async fn histories(exchanges: bool) -> BTreeMap<&'static str, usize> {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
     let seeds = size("ORDER_SEEDS", if exchanges { 8 } else { 24 });
     let calls = size("ORDER_CALLS", 600);
     let first = size("ORDER_FIRST_SEED", 0);
@@ -1313,6 +1316,8 @@ async fn the_scripts_do_what_the_model_does_with_all_in_one_call() {
 /// Histories of the usual case, for which there is a short way: room, and
 /// nobody waits. Some of the calls say several things, if `exchanges`.
 async fn quiet_histories(exchanges: bool) {
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _turn = TURN.lock().await;
     let seeds = size("ORDER_SEEDS", if exchanges { 8 } else { 24 });
     let calls = size("ORDER_CALLS", 600);
     let first = size("ORDER_FIRST_SEED", 0);
@@ -2146,7 +2151,7 @@ async fn measure_an_exchange() {
         let _: () = cmd.query_async(&mut conn).await.unwrap();
     }
     for (tenants, cap) in [(4, 64), (20, 64), (20, 256), (200, 64), (200, 256)] {
-        for n in [1, 2, 4, 8] {
+        for n in [1, 2, 4, 6, 8] {
             let mut us = exchanges(&store, &mut conn, tenants, cap, n).await;
             us.sort();
             let [p50, p99, max] = [us[us.len() / 2], us[us.len() * 99 / 100], us[us.len() - 1]];
