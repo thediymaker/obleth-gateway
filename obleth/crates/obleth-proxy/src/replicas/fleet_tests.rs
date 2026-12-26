@@ -112,6 +112,7 @@ impl Gateway {
                 }));
                 let config = SharedSlotsConfig {
                     reconcile_interval: INTERVAL,
+                    order_rest: ms(1000),
                     ..SharedSlotsConfig::default()
                 };
                 let heart = if kind == V2_17 {
@@ -632,6 +633,46 @@ async fn slots_of_a_dead_gateway_come_back() {
         assert!((CAP - 1..=CAP).contains(&most), "{most} slots of {CAP}");
         world.end("one died").await;
     }
+}
+
+/// The order's scripts fail, all of them and for as long as something is wrong
+/// in Redis: the gateways are live all the same, and go on with claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_that_only_fails_is_done_without() {
+    let Some(url) = redis_url() else {
+        return;
+    };
+    let world = World::new(&url, &[On; 3]).await;
+    world.ordered("the order begins").await;
+    let [a, b] = [(); 2].map(|_| Uuid::new_v4());
+    world.load(a, 30, not_last, false);
+    world.load(b, 18, last, false);
+    tokio::time::sleep(ms(500)).await;
+    let mut conn = world.conn.clone();
+    let mut wrong = redis::cmd("SET");
+    wrong.arg(&world.keys.lines).arg("no hash");
+    let _: () = wrong.query_async(&mut conn).await.unwrap();
+    // More than a heartbeat's life.
+    tokio::time::sleep(TTL).await;
+    let served = world.served.load(Relaxed);
+    let steady = |g: &Gateway| g.stats.replicas.load(Relaxed) == 3 && !g.in_order();
+    for _ in 0..200 {
+        tokio::time::sleep(ms(5)).await;
+        assert!(world.all(steady), "three live gateways, without the order");
+    }
+    let served = world.served.load(Relaxed) - served;
+    assert!(served > 50, "{served} served");
+
+    // With that record gone nobody knows which others belong to it.
+    world.forget().await;
+    world.ordered("the order is back").await;
+    tokio::time::sleep(ms(300)).await;
+    world.most();
+    let share = world.shares(&[a, b], ms(1500)).await[0];
+    assert!((share - 50.0).abs() < 7.0, "{share:.1}%");
+    let most = world.most();
+    assert!(most <= CAP, "{most} slots of {CAP}");
+    world.end("the order failed").await;
 }
 
 fn claim(tenant: Uuid) -> SlotClaim {
