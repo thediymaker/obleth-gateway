@@ -3,6 +3,9 @@ for i = 1, O.args('n') do ids[i] = O.args('t') end
 for i = 1, O.args('n') do keys[i] = O.args('t') end
 local r, p = O.price_of(pool), O.pool_of(pool)
 if not p then return { now, 0, '0', '0', O.exact(r[1]), O.exact(r[2]), 0, 0, 0 } end
+-- By what the order was made by, which may not be what the caller goes by now:
+-- the first call that changes anything then starts another.
+O.BY_GROUP = (O.unpack_shared(call('HGET', O.LINES, '#')).algorithm or ARGV[5]) == 'h'
 local function standing(r, clock)
   O.catch_up(r, clock)
   return O.exact(r.v)

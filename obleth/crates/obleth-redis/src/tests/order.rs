@@ -1038,6 +1038,8 @@ async fn the_scripts_do_what_the_model_does() {
     let seeds = size("ORDER_SEEDS", 24);
     let calls = size("ORDER_CALLS", 600);
     let first = size("ORDER_FIRST_SEED", 0);
+    // 1 to find the call after which the two are no longer the same.
+    let every = size("ORDER_COMPARE", 50);
     let mut tasks = futures_util::stream::iter(first..first + seeds)
         .map(|seed| {
             let run = tokio::spawn(async move {
@@ -1046,7 +1048,7 @@ async fn the_scripts_do_what_the_model_does() {
                 let mut fleet = Fleet::new(store, seed).await;
                 for call in 0..calls {
                     fleet.step().await;
-                    if call % 50 == 49 {
+                    if call % every == every - 1 {
                         fleet.compare().await;
                     }
                 }
@@ -1709,6 +1711,77 @@ async fn a_script_that_fails_has_changed_nothing() {
     }
     let left = scene.everything().await;
     let _: () = conn.del(left.keys().collect::<Vec<_>>()).await.unwrap();
+}
+
+/// A gateway that has changed its algorithm reads the order that is still
+/// there by the one it was made by. (Seed 50021 of 2,000 calls found that the
+/// script went by the caller's.)
+#[tokio::test]
+async fn the_usage_of_an_order_is_read_by_its_own_algorithm() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let mut both = Both::new(store, H).await;
+    both.heartbeat("gw-a").await;
+    let by = both.by("gw-a", 1);
+    both.reconcile(&by, &[], false).await.unwrap();
+    let config = OrderConfig {
+        cap: 2,
+        model_cap: 2,
+        global_cap: 9,
+        global_share: 9,
+        ..OrderConfig::default()
+    };
+    let mut dice = Dice(5);
+    let (capped, other) = (uuid(&mut dice), uuid(&mut dice));
+    let waiter = |id: u64, tenant: Uuid, tenant_cap: usize| OrderWaiter {
+        id,
+        line: 0,
+        age_ms: 0,
+        cost: 10.0,
+        slots: 1,
+        group: "b".into(),
+        group_weight: 1,
+        tenant,
+        tenant_weight: 1,
+        tenant_cap,
+        key: tenant,
+        key_weight: 1,
+        key_cap: 0,
+        hold: None,
+    };
+    // `capped` runs one and has to wait with its second, while `other` goes on.
+    let mut waiters = vec![waiter(1, capped, 1), waiter(2, capped, 1)];
+    waiters.extend((3..9).map(|id| waiter(id, other, 0)));
+    let mut runs = Vec::new();
+    for waiter in &waiters {
+        let one = std::slice::from_ref(waiter);
+        let reply = both.arrive(&by, "u", &config, one).await.unwrap();
+        runs.extend(reply.grants);
+    }
+    for _ in 0..4 {
+        both.now += 5;
+        let at = runs.iter().position(|r| r.tenant == other).unwrap();
+        let ended = runs.remove(at);
+        let release = OrderRelease {
+            pool: ended.pool,
+            tenant: ended.tenant,
+            key: ended.key,
+            slots: 1,
+            end: OrderEnd::Pardon { held_ms: 5.0 },
+            charged: ended.charged,
+            hold: None,
+        };
+        runs.extend(both.release(&by, &release).await.unwrap().grants);
+    }
+    let everyone = [capped, other];
+    for algorithm in [H, W] {
+        both.algorithm = algorithm;
+        both.usage("u", &everyone, &everyone).await;
+    }
+    let usage = both.model.usage(both.now, "u", &everyone, &everyone);
+    assert!(usage.tenants[0].standing > 10.0, "it was raised: {usage:?}");
+    both.drop_keys().await;
 }
 
 /// With a Redis of its own, in `OBLETH_TEST_OWN_REDIS_URL`: no memory left.
