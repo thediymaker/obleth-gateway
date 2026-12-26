@@ -166,39 +166,39 @@ async fn main() -> anyhow::Result<()> {
     // off or Redis is unavailable, replica-aware sizing divides the limits
     // across the live replicas instead. Both need the heartbeat, which runs
     // before the listeners open so the first request sees the fleet.
-    let instance = replicas::instance_id();
+    let fleet = replicas::Fleet {
+        redis: redis.clone(),
+        keys: obleth_redis::SlotKeys::default(),
+        instance: replicas::instance_id(),
+        interval: cfg.fairshare_replica_heartbeat,
+        ttl: cfg.fairshare_replica_ttl,
+        order: (cfg.fairshare_shared_slots && cfg.fairshare_shared_order)
+            .then_some(cfg.fairshare_algorithm),
+    };
+    let instance = fleet.instance.clone();
     if cfg.fairshare_shared_slots {
-        fairshare.enable_shared_slots(
-            Arc::new(obleth_redis::RedisSlots::new(
-                redis.clone(),
-                instance.clone(),
-            )),
-            obleth_fairshare::SharedSlotsConfig {
-                reconcile_interval: cfg.fairshare_replica_heartbeat,
-                split_on_fallback: cfg.fairshare_replica_aware,
-                // The cluster-wide counts add up views published at
-                // different moments; requests that finish or start between
-                // them blur the sum, so publish often enough that the
-                // blur stays a slot or two.
-                view_interval: cfg
-                    .fairshare_replica_heartbeat
-                    .min(Duration::from_millis(500)),
-                shared_order: cfg.fairshare_shared_order,
-                ..Default::default()
-            },
+        let config = obleth_fairshare::SharedSlotsConfig {
+            reconcile_interval: cfg.fairshare_replica_heartbeat,
+            split_on_fallback: cfg.fairshare_replica_aware,
+            // The cluster-wide counts add up views published at
+            // different moments; requests that finish or start between
+            // them blur the sum, so publish often enough that the
+            // blur stays a slot or two.
+            view_interval: cfg
+                .fairshare_replica_heartbeat
+                .min(Duration::from_millis(500)),
+            ..Default::default()
+        };
+        fleet.share_slots(&fairshare, config);
+    } else if cfg.fairshare_shared_order {
+        tracing::warn!(
+            "OBLETH_FAIRSHARE_SHARED_ORDER needs OBLETH_FAIRSHARE_SHARED_SLOTS, which is off; \
+             it has no effect"
         );
-        spawn_slot_release_listener(redis.clone(), fairshare.clone());
     }
     let (replica_heartbeat, replicas) = if cfg.fairshare_shared_slots || cfg.fairshare_replica_aware
     {
-        let (heartbeat, n) = replicas::ReplicaHeartbeat::start(
-            redis.clone(),
-            fairshare.clone(),
-            instance.clone(),
-            cfg.fairshare_replica_heartbeat,
-            cfg.fairshare_replica_ttl,
-        )
-        .await;
+        let (heartbeat, n) = replicas::ReplicaHeartbeat::start(fleet, fairshare.clone()).await;
         (Some(heartbeat), n)
     } else {
         tracing::info!(
@@ -211,6 +211,7 @@ async fn main() -> anyhow::Result<()> {
         instance = %instance,
         replicas,
         shared_slots = cfg.fairshare_shared_slots,
+        shared_order = cfg.fairshare_shared_slots && cfg.fairshare_shared_order,
         replica_aware = cfg.fairshare_replica_aware,
         "fairshare limits are cluster-wide: {}",
         match (cfg.fairshare_shared_slots, cfg.fairshare_replica_aware) {
@@ -1248,27 +1249,6 @@ fn spawn_fairshare_history_sampler(fairshare: FairShare, history: Arc<FairshareH
                 history.push(sample);
             }
         }
-    });
-}
-
-/// Deliver shared-slot release wakeups from other replicas to the scheduler,
-/// so a waiter here retries as soon as a slot frees anywhere. After a
-/// reconnect every pool is retried, since wakeups sent meanwhile are lost;
-/// the scheduler's own retry timer covers the gap either way.
-fn spawn_slot_release_listener(redis: RedisStore, fairshare: FairShare) {
-    tokio::spawn(async move {
-        let woken = fairshare.clone();
-        redis
-            .run_slot_release_listener(
-                &obleth_redis::SlotKeys::default(),
-                move |pool| woken.wake(&pool),
-                move |reconnected| {
-                    if reconnected {
-                        fairshare.wake_all();
-                    }
-                },
-            )
-            .await;
     });
 }
 
