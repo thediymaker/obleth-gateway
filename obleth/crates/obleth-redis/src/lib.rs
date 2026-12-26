@@ -10,8 +10,9 @@ pub mod scripts;
 mod slots;
 
 pub use slots::{
-    RedisSlots, SlotKeys, REPLICAS_KEY, SLOT_CHAIN_KEY, SLOT_HELD_PREFIX, SLOT_HOLDS_KEY,
-    SLOT_HOLD_PREFIX, SLOT_RECENT_KEY, SLOT_RELEASE_CHANNEL, SLOT_TOTALS_KEY, SLOT_VIEW_PREFIX,
+    RedisSlots, SlotKeys, ORDERING_KEY, ORDER_BATCH, ORDER_LINES_KEY, ORDER_PREFIX, REPLICAS_KEY,
+    SLOT_CHAIN_KEY, SLOT_HELD_PREFIX, SLOT_HOLDS_KEY, SLOT_HOLD_PREFIX, SLOT_RECENT_KEY,
+    SLOT_RELEASE_CHANNEL, SLOT_TOTALS_KEY, SLOT_VIEW_PREFIX,
 };
 
 use std::sync::OnceLock;
@@ -46,6 +47,15 @@ cached_script!(slot_acquire_script, scripts::SLOT_ACQUIRE);
 cached_script!(slot_release_script, scripts::SLOT_RELEASE);
 cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
+cached_script!(order_arrive_script, scripts::ORDER_ARRIVE);
+cached_script!(order_release_script, scripts::ORDER_RELEASE);
+cached_script!(order_leave_script, scripts::ORDER_LEAVE);
+cached_script!(order_poll_script, scripts::ORDER_POLL);
+cached_script!(order_reconcile_script, scripts::ORDER_RECONCILE);
+cached_script!(order_seed_script, scripts::ORDER_SEED);
+cached_script!(order_usage_script, scripts::ORDER_USAGE);
+cached_script!(order_heartbeat_script, scripts::ORDER_HEARTBEAT);
+cached_script!(order_deregister_script, scripts::ORDER_DEREGISTER);
 cached_script!(crash_strike_script, scripts::CRASH_STRIKE);
 cached_script!(lease_script, scripts::LEASE);
 cached_script!(lease_release_script, scripts::LEASE_RELEASE);

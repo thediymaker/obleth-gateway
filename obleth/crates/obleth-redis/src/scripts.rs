@@ -1023,3 +1023,65 @@ pub const LEASE_RELEASE: &str = r#"
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
 "#;
+
+// ---------------------------------------------------------------------------
+// The cluster-wide order of the shared slots
+//
+// Which request goes next, for all gateways together. The Lua is in files of
+// its own under `scripts/`, put together here: what every script reads and
+// writes with, the order of one pool, the frame of a call, and the script.
+// They do step by step what `obleth_fairshare::cluster::ClusterOrder` does in
+// memory, whose text explains the rules; a test compares the two call by
+// call. No gateway calls them yet.
+//
+// A script keeps what it changes to itself until it is done, then writes it
+// all. So one that fails on the way (an argument that makes no sense, a key
+// of the wrong type) has changed nothing, and one that Redis refuses for want
+// of memory is refused at its first write. The one exception, forgetting an
+// order that is no longer good, is done first and is whole by itself.
+//
+// Who holds how much, held slots and live replicas are in the keys described
+// above, so gateways with and without the order count the same slots. See
+// `SlotKeys` for the keys the order adds and what removes them. They have no
+// TTL for the reason above. Sorted sets with one score for all are read by
+// the bytes of their members, never with Lua's `<` on text, which goes by the
+// server's locale.
+//
+// KEYS and the first seven ARGV are the same for all (see
+// `scripts/order_store.lua`). A refused call returns only a code: -4 the
+// gateway is not live, -2 a live gateway takes no part in the order, -5 the
+// gateway has to report what it runs first. The others return 1 and the reply
+// (`answer` in `scripts/order_cluster.lua`).
+// ---------------------------------------------------------------------------
+
+macro_rules! order_script {
+    ($($file:literal),+) => {
+        concat!(
+            include_str!("scripts/order_store.lua"),
+            include_str!("scripts/order_rules.lua"),
+            include_str!("scripts/order_cluster.lua"),
+            $(include_str!(concat!("scripts/order_", $file, ".lua"))),+
+        )
+    };
+}
+
+/// Requests of one pool join the line, or are served at once.
+pub const ORDER_ARRIVE: &str = order_script!("arrive");
+/// A request ended, or a grant found nobody.
+pub const ORDER_RELEASE: &str = order_script!("release");
+/// The callers of waiting requests have gone.
+pub const ORDER_LEAVE: &str = order_script!("leave");
+/// Collect what is on offer.
+pub const ORDER_POLL: &str = order_script!("poll");
+/// A gateway starts over: it holds what it reports, and nothing of it waits.
+pub const ORDER_RECONCILE: &str = order_script!("reconcile");
+/// Start a pool's ledger from what one gateway knew.
+pub const ORDER_SEED: &str = order_script!("seed");
+/// What a pool's order knows. Read only.
+pub const ORDER_USAGE: &str = order_script!("usage");
+/// `REPLICA_HEARTBEAT` for a gateway that takes part in the order. While one
+/// that does not is live it does the same as that. Returns the live count and
+/// whether all take part.
+pub const ORDER_HEARTBEAT: &str = order_script!("beat", "heartbeat");
+/// `REPLICA_DEREGISTER` for a gateway that takes part. KEYS[8] is its view.
+pub const ORDER_DEREGISTER: &str = order_script!("beat", "deregister");
