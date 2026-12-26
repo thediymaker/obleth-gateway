@@ -31,6 +31,8 @@ mod multipart;
 mod paths;
 mod settle;
 mod surfaces;
+#[cfg(test)]
+mod token_rate_tests;
 mod usage_stream;
 
 pub(crate) use discovery::*;
@@ -1701,6 +1703,7 @@ async fn run_pipeline(
         request_start,
         cache_status: cache_status_label.to_string(),
         capacity: reserved.capacity,
+        taken: reserved.taken,
         term_period: reserved.term_period,
         key_term_period: reserved.key_term_period,
         rates,
@@ -3216,10 +3219,12 @@ async fn run_pipeline(
 }
 
 /// What an admitted request holds against its budgets, for settlement: the
-/// per-minute capacity it reserved under, the term periods it reserved in,
+/// per-minute capacity it reserved under and the tokens it took from that
+/// bucket (0 when the reservation could not be made), the term periods it reserved in,
 /// and which of those reservations settlement must reconcile.
 pub(crate) struct Reserved {
     pub(crate) capacity: i64,
+    pub(crate) taken: i64,
     pub(crate) term_period: Option<String>,
     pub(crate) key_term_period: Option<String>,
     pub(crate) holds: TermHolds,
@@ -3282,6 +3287,9 @@ pub(crate) async fn reserve_budget(
     // takes ownership of it.
     let mut key_hold: Option<PendingTermHold> = None;
     let mut tenant_term_held = false;
+    // What the per-minute bucket gave. 0 on the fail-open path: settlement
+    // then gives nothing back, and charges what the request used.
+    let mut bucket_taken = 0;
     if let Some(gate) = key_term_gate {
         match state
             .redis
@@ -3372,7 +3380,8 @@ pub(crate) async fn reserve_budget(
             .instrument(tracing::info_span!("reserve_budget"))
             .await
         {
-            Ok(obleth_redis::ReserveOutcome::Reserved { .. }) => {
+            Ok(obleth_redis::ReserveOutcome::Reserved { taken, .. }) => {
+                bucket_taken = taken;
                 tenant_term_held = tenant_gate_armed;
             }
             Ok(obleth_redis::ReserveOutcome::RateLimited { .. }) => {
@@ -3455,6 +3464,7 @@ pub(crate) async fn reserve_budget(
     }
     Ok(Reserved {
         capacity,
+        taken: bucket_taken,
         term_period,
         key_term_period,
         holds: TermHolds {

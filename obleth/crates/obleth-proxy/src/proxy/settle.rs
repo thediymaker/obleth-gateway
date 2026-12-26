@@ -395,6 +395,9 @@ pub(crate) struct StreamAccounting {
     pub(crate) request_start: Instant,
     pub(crate) cache_status: String,
     pub(crate) capacity: i64,
+    /// What the per-minute bucket gave this request, returned at settlement
+    /// against what it used. Not the estimate: the bucket may have given less.
+    pub(crate) taken: i64,
     pub(crate) term_period: Option<String>,
     pub(crate) key_term_period: Option<String>,
     pub(crate) rates: obleth_config::TokenRates,
@@ -619,6 +622,7 @@ impl StreamAccounting {
             queue_wait_ms,
             cache_status,
             capacity,
+            taken,
             term_period,
             key_term_period,
             rates,
@@ -710,15 +714,17 @@ impl StreamAccounting {
             }
         };
         let reconcile_bucket = async {
-            // Reconcile estimate vs actual against the per-minute budget bucket.
+            // Settle what the reservation took from the per-minute bucket
+            // against what the request used.
             // A zero token rate means the tenant has no per-minute limiter.
             if capacity > 0 {
                 if let Err(e) = state
                     .redis
-                    .reconcile_budget(
+                    .settle_bucket(
                         &resolved.tenant_id,
                         capacity,
-                        est.total(),
+                        resolved.tokens_per_minute,
+                        taken,
                         input_tokens.saturating_add(output_tokens),
                     )
                     .await
@@ -728,9 +734,8 @@ impl StreamAccounting {
                         "redis_budget_reconcile_failed",
                         "Redis budget reconcile failed",
                         format!(
-                            "tenant `{}` model `{model}` estimated `{}` actual `{}`: {e}",
+                            "tenant `{}` model `{model}` reserved `{taken}` actual `{}`: {e}",
                             resolved.tenant_name,
-                            est.total(),
                             input_tokens.saturating_add(output_tokens),
                         ),
                     );

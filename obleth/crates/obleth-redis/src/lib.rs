@@ -162,8 +162,10 @@ pub struct TermGate<'a> {
 /// Result of the combined term-gate + token-bucket admission check.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ReserveOutcome {
-    /// Tokens reserved; carries the per-minute bucket remainder.
-    Reserved { remaining: i64 },
+    /// Tokens reserved; carries the per-minute bucket remainder and what the
+    /// reservation took out of the bucket, which [`RedisStore::settle_bucket`]
+    /// needs. An estimate above the bucket's capacity takes less than itself.
+    Reserved { remaining: i64, taken: i64 },
     /// Per-minute bucket exhausted; nothing reserved.
     RateLimited { remaining: i64 },
     /// Cumulative term budget exhausted; nothing reserved. Carries the term
@@ -847,7 +849,7 @@ impl RedisStore {
             ),
             None => (0u8, "", String::new(), String::new(), String::new()),
         };
-        let (status, remaining, term_tokens, term_cost): (i64, i64, i64, String) =
+        let (status, remaining, term_tokens, term_cost, taken): (i64, i64, i64, String, i64) =
             reserve_with_term_script()
                 .key(Self::budget_key(scope))
                 .key(Self::term_usage_key(scope))
@@ -866,7 +868,7 @@ impl RedisStore {
                 .invoke_async(&mut conn)
                 .await?;
         Ok(match status {
-            1 => ReserveOutcome::Reserved { remaining },
+            1 => ReserveOutcome::Reserved { remaining, taken },
             -1 => ReserveOutcome::TermExhausted {
                 used_tokens: term_tokens,
                 used_cost: term_cost.parse().unwrap_or(0.0),
@@ -879,20 +881,26 @@ impl RedisStore {
         })
     }
 
-    /// Reconcile the difference between estimated and actual cost.
-    pub async fn reconcile_budget(
+    /// Settle a finished request with the per-minute bucket: give back what
+    /// its reservation `taken` out ([`ReserveOutcome::Reserved`]; 0 when no
+    /// reservation was made) and take the tokens it really used. `capacity`
+    /// and `tokens_per_minute` are those of the reservation. Returns what is
+    /// left in the bucket, negative while it is in debt.
+    pub async fn settle_bucket(
         &self,
         tenant: &Uuid,
         capacity: i64,
-        estimated: u32,
+        tokens_per_minute: i64,
+        taken: i64,
         actual: u32,
     ) -> Result<i64> {
         let mut conn = self.conn.clone();
-        let delta = estimated as i64 - actual as i64;
+        let delta = taken - i64::from(actual);
         let remaining: i64 = reconcile_script()
             .key(Self::budget_key(tenant))
             .arg(capacity)
             .arg(delta)
+            .arg(tokens_per_minute as f64 / 60_000.0)
             .invoke_async(&mut conn)
             .await?;
         Ok(remaining)

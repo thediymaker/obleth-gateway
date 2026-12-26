@@ -97,13 +97,16 @@ end
 ///
 /// An estimate larger than the whole bucket can never fit, so it is admitted
 /// when the bucket is full and runs into the bounded debt (floor `-capacity`)
-/// instead of being rejected forever. Times are the Redis clock's.
+/// instead of being rejected forever. It then takes less than it asked for, at
+/// most twice the capacity, so the script says what it took: `RECONCILE` must
+/// give back no more than that. Times are the Redis clock's.
 ///
-/// Returns `{status, remaining_tokens, term_tokens, term_cost_string}` where
-/// status is 1 (reserved), 0 (per-minute bucket exhausted), -1 (term budget
+/// Returns `{status, remaining_tokens, term_tokens, term_cost_string,
+/// taken_tokens}` where status is 1 (reserved), 0 (per-minute bucket exhausted), -1 (term budget
 /// spent; nothing reserved) or -2 (what is left of the term budget is held by
 /// requests in flight; nothing reserved). `term_tokens`/`term_cost` are the
-/// committed usage observed by the gate.
+/// committed usage observed by the gate, `taken_tokens` what left the
+/// per-minute bucket (0 unless reserved, and without a per-minute limit).
 pub const RESERVE_WITH_TERM: &str = concat!(
     redis_clock!(),
     term_reservations!(),
@@ -150,18 +153,19 @@ if check_term then
   -- spent: the budget is used up, and stays so until the period rolls
   if (cap_tokens ~= '' and term_tokens >= tonumber(cap_tokens))
      or (cap_cost ~= '' and tonumber(term_cost) >= tonumber(cap_cost)) then
-    return { -1, 0, term_tokens, term_cost }
+    return { -1, 0, term_tokens, term_cost, 0 }
   end
   -- held: requests in flight hold what is left, and give back what they do
   -- not use when they finish
   if (cap_tokens ~= '' and term_tokens + reserved_tokens >= tonumber(cap_tokens))
      or (cap_cost ~= '' and tonumber(term_cost) + reserved_cost >= tonumber(cap_cost)) then
-    return { -2, 0, term_tokens, term_cost }
+    return { -2, 0, term_tokens, term_cost, 0 }
   end
 end
 
 local allowed   = 1
 local remaining = 0
+local taken     = 0
 if cap > 0 then
   local data    = redis.call('HMGET', bucket, 'tokens', 'ts')
   local tokens  = tonumber(data[1])
@@ -171,17 +175,19 @@ if cap > 0 then
 
   local elapsed = now - ts
   if elapsed < 0 then elapsed = 0 end
-  tokens = math.min(cap, tokens + elapsed * rate)
+  -- a debt made under a higher limit is cut to the floor of the one in force
+  tokens = math.min(cap, math.max(tokens, -cap) + elapsed * rate)
 
   allowed = 0
   if tokens >= req then
-    tokens = tokens - req
+    taken = req
     allowed = 1
   elseif req > cap and tokens >= cap then
     -- an estimate above capacity may only drain a full bucket
-    tokens = math.max(tokens - req, -cap)
+    taken = math.min(req, tokens + cap)
     allowed = 1
   end
+  tokens = tokens - taken
 
   redis.call('HSET', bucket, 'tokens', tokens, 'ts', now)
   redis.call('PEXPIRE', bucket, 600000)
@@ -199,15 +205,30 @@ if allowed == 1 and check_term then
   redis.call('PEXPIRE', ids, 600000)
 end
 
-return { allowed, remaining, term_tokens, term_cost }
+return { allowed, remaining, term_tokens, term_cost, taken }
 "#
 );
 
-/// Reconcile estimated vs actual cost after completion.
+/// Settle a finished request with the per-minute bucket: what its reservation
+/// took goes back and what it really used comes out.
 ///
 /// KEYS[1] = bucket key
 /// ARGV[1] = capacity
-/// ARGV[2] = delta (estimated - actual; positive refunds, negative charges more)
+/// ARGV[2] = delta (taken - actual; positive refunds, negative charges more).
+///           `taken` is what `RESERVE_WITH_TERM` said it took, not the
+///           estimate: that can be more, and giving it back would fill the
+///           bucket with tokens that never left it.
+/// ARGV[3] = refill_per_ms
+///
+/// The refill since the bucket was last touched counts here, against what the
+/// request used over that time, and the bucket is stamped now. Left for the
+/// next reserve to add, it would pay off a debt already cut to the floor with
+/// time that passed before the debt was made.
+///
+/// The capacity and rate are those the request was admitted under. When the
+/// limit has been raised or lowered since, a settlement never moves a bucket
+/// that is outside its own bounds the wrong way: a refund takes nothing from
+/// a bucket filled above them, a charge forgives no debt below them.
 ///
 /// Returns remaining tokens.
 pub const RECONCILE: &str = concat!(
@@ -221,21 +242,19 @@ if cap <= 0 then
   return 0
 end
 
-local tokens = tonumber(redis.call('HGET', key, 'tokens'))
-local recreated = tokens == nil
-if recreated then tokens = cap end
+local now    = now_ms()
+local data   = redis.call('HMGET', key, 'tokens', 'ts')
+local stored = tonumber(data[1])
+-- a bucket that expired mid-request had long been full again
+if stored == nil then stored = cap end
+local elapsed = now - (tonumber(data[2]) or now)
+if elapsed < 0 then elapsed = 0 end
 
-tokens = math.min(cap, tokens + delta)
 -- allow a bounded debt so over-budget requests are paid back over time
-if tokens < -cap then tokens = -cap end
+local tokens = stored + elapsed * tonumber(ARGV[3]) + delta
+tokens = math.min(math.max(cap, stored), math.max(math.min(-cap, stored), tokens))
 
-if recreated then
-  -- the bucket expired mid-request; without ts the next reserve would treat
-  -- the debt as fresh and without a TTL the hash would never expire
-  redis.call('HSET', key, 'tokens', tokens, 'ts', now_ms())
-else
-  redis.call('HSET', key, 'tokens', tokens)
-end
+redis.call('HSET', key, 'tokens', tokens, 'ts', now)
 redis.call('PEXPIRE', key, 600000)
 return math.floor(tokens)
 "#

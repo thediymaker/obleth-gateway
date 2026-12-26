@@ -1134,6 +1134,7 @@ async fn handler_inner(
         request_start,
         cache_status: "off".to_string(),
         capacity: reserved.capacity,
+        taken: reserved.taken,
         term_period: reserved.term_period,
         key_term_period: reserved.key_term_period,
         rates,
@@ -2552,6 +2553,34 @@ mod model_choice_tests {
             .as_str()
             .unwrap()
             .contains("'acme-gone', which is not registered"));
+    }
+
+    /// Verdicts settle with the tenant's per-minute bucket as chat does: the
+    /// estimate of the first request is above the limit, and gives back no
+    /// more than it took.
+    #[tokio::test]
+    async fn an_estimate_above_the_token_rate_does_not_switch_it_off() {
+        let Some(gw) = gateway(AutoRouterSettings::default()).await else {
+            return;
+        };
+        let (seen, base) = spawn_upstream().await;
+        gw.register("judge", &base).await;
+        let mut key = crate::boons::test_support::test_key();
+        key.key_id = Uuid::new_v4();
+        key.tenant_id = Uuid::new_v4();
+        key.tokens_per_minute = 25;
+        let secret = format!("sk-verdicts-{}", Uuid::new_v4());
+        let hash = obleth_config::hash_api_key(&secret);
+        gw.state.key_cache.insert(hash, Arc::new(key)).await;
+        // Each uses 21 of the 25.
+        let body = json!({"model": "judge", "state": "word ".repeat(200), "questions": question()});
+        let (status, answer) = gw.verdicts(&secret, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        for _ in 0..3 {
+            let (status, answer) = gw.verdicts(&secret, body.clone()).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

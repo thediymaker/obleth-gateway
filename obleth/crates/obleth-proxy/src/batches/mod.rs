@@ -159,7 +159,8 @@ const OWNER_TTL: Duration = Duration::from_secs(30);
 const OWNER_HOLD: Duration = Duration::from_secs(5);
 
 /// Longest a request refused by its owner's budget waits before it is tried
-/// again. The budgets that refuse for now free up within the minute.
+/// again. Most budgets that refuse for now free up within the minute; one in
+/// debt for more than its limit takes up to two, and refuses it once more.
 const BUDGET_DELAY_MAX_SECS: f64 = 60.0;
 
 /// Batches one claim looks at first. The rest of an owner's follow in claims
