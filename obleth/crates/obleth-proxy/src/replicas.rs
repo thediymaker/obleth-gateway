@@ -379,6 +379,11 @@ async fn run_heartbeats<F, Fut, E>(
 }
 
 #[cfg(test)]
+mod fleet_tests;
+#[cfg(test)]
+mod v2_17;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::VecDeque;
