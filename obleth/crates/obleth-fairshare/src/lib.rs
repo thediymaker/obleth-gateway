@@ -604,6 +604,7 @@ impl FairShare {
             model_load: model_load.clone(),
             model_wait: model_wait.clone(),
             limits: limits.clone(),
+            order_due: false,
         };
         tokio::spawn(scheduler.run(rx));
         FairShare {
@@ -673,7 +674,13 @@ impl FairShare {
     /// A slot is on offer to this replica in the cluster's order: collect
     /// it.
     pub fn poke(&self) {
-        let _ = self.ctl.send(Ctl::Poke);
+        self.poke_since(None);
+    }
+
+    /// [`FairShare::poke`] for a slot on offer since `at_ms` of the cluster's
+    /// time: a call answered since has collected it already.
+    pub fn poke_since(&self, at_ms: Option<u64>) {
+        let _ = self.ctl.send(Ctl::Poke(at_ms));
     }
 
     /// Whether this replica hears its pokes. While it does not, as before

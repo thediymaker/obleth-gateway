@@ -229,13 +229,11 @@ impl SharedSlots for Wire {
         let fault = (faulty && dice.roll(1_000) < world.plan.faults).then(|| dice.roll(6));
         let late = Duration::from_millis(900) + dice.ms(1_500);
         let failed = |text: &str| Err(OrderError::Backend(text.into()));
-        let bill = match &call {
-            OrderCall::Release(r) => match r.end {
-                OrderEnd::Settle { cost, .. } => Some(cost as u64),
-                OrderEnd::Pardon { .. } | OrderEnd::Undo => None,
-            },
-            _ => None,
-        };
+        let bills = call.ended().iter().filter_map(|r| match r.end {
+            OrderEnd::Settle { cost, .. } => Some(cost as u64),
+            OrderEnd::Pardon { .. } | OrderEnd::Undo => None,
+        });
+        let bills: Vec<u64> = bills.collect();
         let books = world.books.clone();
         let sender = self.name.clone();
         let logs = world.clone();
@@ -267,8 +265,10 @@ impl SharedSlots for Wire {
                 logs.log(format!("   {sender} at {} is told {told}", by.epoch));
             }
             let mut books = books.lock().unwrap();
-            if let (Some(bill), Ok(Ok(_))) = (bill, &answer) {
-                *books.settled.entry(bill).or_default() += 1;
+            if let Ok(Ok(_)) = &answer {
+                for bill in bills {
+                    *books.settled.entry(bill).or_default() += 1;
+                }
             }
             if let Ok(Err(refusal)) = &answer {
                 books.saw(match refusal {

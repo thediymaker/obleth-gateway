@@ -261,6 +261,35 @@ pub enum OrderCall {
     },
 }
 
+impl OrderCall {
+    /// The requests that ended, as the call says.
+    pub fn ended(&self) -> &[OrderRelease] {
+        match self {
+            OrderCall::Release(r) => std::slice::from_ref(r),
+            OrderCall::Exchange(all) => &all.ended,
+            _ => &[],
+        }
+    }
+
+    /// Those who came.
+    pub fn arrived(&self) -> Vec<&OrderWaiter> {
+        match self {
+            OrderCall::Arrive { waiters, .. } => waiters.iter().collect(),
+            OrderCall::Exchange(all) => all.arrived.iter().flat_map(|a| &a.waiters).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Those whose callers have gone.
+    pub fn gone(&self) -> &[u64] {
+        match self {
+            OrderCall::Leave(ids) => ids,
+            OrderCall::Exchange(all) => &all.gone,
+            _ => &[],
+        }
+    }
+}
+
 /// The most requests one call of the order may name: Redis does nothing else
 /// while it runs.
 pub const ORDER_BATCH: usize = 16;
@@ -356,6 +385,9 @@ pub struct SharedSlotsConfig {
     /// Claims one pool may have outstanding at once. After a refusal the pool
     /// sends one at a time until a claim succeeds.
     pub max_pending_per_pool: usize,
+    /// Calls of the cluster's order this replica has under way at once; what
+    /// there is to say meanwhile goes together with the next one.
+    pub order_calls: usize,
     /// In fallback mode, divide the limits across the live replicas (the
     /// split); otherwise each replica enforces them in full.
     pub split_on_fallback: bool,
@@ -388,6 +420,7 @@ impl Default for SharedSlotsConfig {
             retry_max: Duration::from_millis(250),
             op_timeout: Duration::from_secs(1),
             max_pending_per_pool: 8,
+            order_calls: 2,
             split_on_fallback: true,
             view_interval: Duration::from_millis(500),
             shared_order: false,

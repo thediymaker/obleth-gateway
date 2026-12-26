@@ -9,6 +9,9 @@ mod ordered;
 #[cfg(test)]
 mod storm;
 
+/// Messages taken in together at most before the cluster's order is told.
+const MAX_UNSAID: usize = 64;
+
 pub(crate) enum Ctl {
     Admit {
         pool: PoolKey,
@@ -49,7 +52,8 @@ pub(crate) enum Ctl {
         ordered: bool,
     },
     ReportAgain,
-    Poke,
+    /// Since when something is on offer, of the cluster's time.
+    Poke(Option<u64>),
     PokeListening(bool),
     SetModelCaps(HashMap<String, usize>),
     SetServerRoom {
@@ -196,6 +200,8 @@ pub(crate) struct Scheduler {
     pub(crate) model_wait: Arc<RwLock<HashMap<String, Duration>>>,
     /// The limits as published for the `auto` router.
     pub(crate) limits: Arc<RwLock<ModelLimits>>,
+    /// There may be something to tell the cluster's order.
+    pub(crate) order_due: bool,
 }
 
 /// How long a request arriving at a full pool is expected to wait. Requests
@@ -220,7 +226,14 @@ impl Scheduler {
         // history sampler is optional, and pruning must not depend on it.
         let mut housekeeping = tokio::time::interval(housekeeping_interval(self.idle_pool_ttl));
         housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Messages taken in since the order was last told.
+        let mut unsaid = 0;
         loop {
+            if self.order_due && (rx.is_empty() || unsaid >= MAX_UNSAID) {
+                (self.order_due, unsaid) = (false, 0);
+                self.dispatch_ordered();
+            }
+            unsaid += 1;
             let deadline = self.shared_deadline();
             let holds_due = self.next_hold_expiry();
             tokio::select! {
@@ -616,8 +629,8 @@ impl Scheduler {
             }
             Ctl::SetFleet { replicas, ordered } => self.set_fleet(replicas, ordered),
             Ctl::ReportAgain => self.report_again(),
-            Ctl::Poke => {
-                self.poked();
+            Ctl::Poke(at) => {
+                self.poked(at);
                 self.publish_stats();
             }
             Ctl::PokeListening(listening) => {
@@ -1607,7 +1620,8 @@ impl Scheduler {
         self.serve_holds();
         if self.mode == SlotMode::Shared {
             if self.ordered() {
-                self.dispatch_ordered();
+                // When everything that has come by now is taken in.
+                self.order_due = true;
             } else {
                 self.dispatch_shared();
             }

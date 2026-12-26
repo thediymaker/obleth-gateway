@@ -109,8 +109,6 @@ pub(crate) struct Line {
     slots: usize,
     /// Requests that left and whose place is to be given up.
     pub(crate) leaving: Vec<u64>,
-    /// Arrivals on the way.
-    pub(crate) calls: usize,
     /// The cluster has yet to hear how far ahead who is here.
     pub(crate) seeding: bool,
     /// The limits as last sent.
@@ -222,7 +220,6 @@ impl Pool {
         self.line.standing.clear();
         self.line.slots = 0;
         self.line.leaving.clear();
-        self.line.calls = 0;
         self.line.seeding = false;
     }
 
@@ -414,7 +411,6 @@ impl Pool {
             ("standing", l.standing.len()),
             ("slots in line", l.slots),
             ("leaving", l.leaving.len()),
-            ("calls", l.calls),
             ("seeding", usize::from(l.seeding)),
             ("ended", l.ended.len()),
             ("queued", self.queued_total),
@@ -690,7 +686,7 @@ impl Pool {
         self.line.copy = Some(copy);
     }
 
-    /// The end of `run` is told with call `id`.
+    /// The end of `run` is told under the number `id`.
     pub(crate) fn note_ended(&mut self, id: u64, run: &Run, bill: f64) {
         if self.line.ended.len() >= MAX_ENDED {
             self.line.ended.pop_first();

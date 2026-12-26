@@ -212,31 +212,26 @@ impl World {
                 assert!(*epoch >= last, "{what}: epoch {epoch} after {last}");
                 assert!(*epoch < 1 << 53, "{what}: epoch {epoch}");
                 last = *epoch;
-                match call {
-                    OrderCall::Release(r) => {
-                        // Not under a later epoch either.
-                        let OrderEnd::Settle { cost, .. } = r.end else {
-                            continue;
-                        };
-                        if let Some(before) = releases.insert(cost.to_bits(), (*epoch, r)) {
-                            panic!("{what}: released twice: {before:?} and {epoch} {r:?}");
-                        }
+                for r in call.ended() {
+                    // Not under a later epoch either.
+                    let OrderEnd::Settle { cost, .. } = r.end else {
+                        continue;
+                    };
+                    if let Some(before) = releases.insert(cost.to_bits(), (*epoch, r)) {
+                        panic!("{what}: released twice: {before:?} and {epoch} {r:?}");
                     }
-                    OrderCall::Arrive { waiters, .. } => {
-                        assert!(waiters.len() <= ORDER_BATCH);
-                        for w in waiters {
-                            let new = arrivals.insert((*epoch, w.id, w.line));
-                            assert!(new, "{what}: arrived twice: {epoch} {w:?}");
-                        }
-                    }
-                    OrderCall::Leave(ids) => assert!(ids.len() <= ORDER_BATCH),
-                    OrderCall::Reconcile { .. } => {
-                        assert!(
-                            reports.insert(*epoch),
-                            "{what}: reported twice under {epoch}"
-                        );
-                    }
-                    OrderCall::Poll { .. } | OrderCall::Seed { .. } => {}
+                }
+                assert!(call.arrived().len() <= ORDER_BATCH);
+                for w in call.arrived() {
+                    let new = arrivals.insert((*epoch, w.id, w.line));
+                    assert!(new, "{what}: arrived twice: {epoch} {w:?}");
+                }
+                assert!(call.gone().len() <= ORDER_BATCH);
+                if let OrderCall::Reconcile { .. } = call {
+                    assert!(
+                        reports.insert(*epoch),
+                        "{what}: reported twice under {epoch}"
+                    );
                 }
             }
         }
@@ -309,6 +304,12 @@ fn is(call: &OrderCall, kind: &str) -> bool {
         OrderCall::Poll { .. } => kind == "poll",
         OrderCall::Reconcile { .. } => kind == "reconcile",
         OrderCall::Seed { .. } => kind == "seed",
+        OrderCall::Exchange(_) => match kind {
+            "arrive" => !call.arrived().is_empty(),
+            "release" => !call.ended().is_empty(),
+            "leave" => !call.gone().is_empty(),
+            _ => false,
+        },
     }
 }
 
@@ -636,9 +637,9 @@ async fn a_sessions_step_that_ends_on_the_way_in_is_billed() {
     until("it reports", || count(&g.sent) > 0).await;
     drop(second);
     world.all_on().await;
-    let billed = |call: &OrderCall| match call {
-        OrderCall::Release(r) => matches!(r.end, OrderEnd::Settle { cost: c, .. } if c == cost),
-        _ => false,
+    let billed = |call: &OrderCall| {
+        let is_it = |end: &OrderEnd| matches!(end, OrderEnd::Settle { cost: c, .. } if *c == cost);
+        call.ended().iter().any(|r| is_it(&r.end))
     };
     until("it is billed", || {
         g.sent.lock().unwrap().iter().any(|(_, call)| billed(call))
