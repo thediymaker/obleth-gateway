@@ -66,28 +66,23 @@ fn say_key(id: Uuid, seq: u64, tenant: Uuid, v: f64, n: (usize, usize)) -> Strin
 
 impl PoolOrder {
     /// Everything it knows, with the raises it has put off made.
-    fn state(&self) -> Vec<String> {
-        let shown = |v: f64, held: Option<f64>, clock: f64| {
-            let (mut v, mut held) = (v, held);
-            catch_up(&mut v, &mut held, clock);
-            v
-        };
+    pub(crate) fn state(&self) -> Vec<String> {
         let mut state = vec![format!("group clock {:x}", self.group_clock.to_bits())];
         if self.algorithm == FairshareAlgorithm::Weighted {
             state.push(format!("clock {:x}", self.all.clock.to_bits()));
         }
         state.extend(self.groups.iter().map(|(name, g)| {
-            let v = shown(g.v, g.held, self.group_clock);
+            let [v, _] = self.group_at(g);
             let n = (g.waiting, g.running);
             say_group(name, g.seq, v, g.scope.clock, n)
         }));
         state.extend(self.tenants.iter().chain(&self.quiet).map(|(id, t)| {
-            let v = shown(t.v, t.held, self.scope(&t.group).clock);
+            let v = self.tenant_at(t);
             let n = (t.waiting, t.running);
             say_tenant(*id, t.seq, &t.group, v, t.key_clock, n)
         }));
         state.extend(self.keys.iter().map(|(id, k)| {
-            let v = shown(k.v, k.held, self.tenant(&k.tenant).unwrap().key_clock);
+            let v = self.key_at(k);
             say_key(*id, k.seq, k.tenant, v, (k.waiting.len(), k.running))
         }));
         state.sort();
@@ -95,7 +90,7 @@ impl PoolOrder {
     }
 
     /// The indexes hold what the records say and nothing else.
-    fn check(&self) {
+    pub(crate) fn check(&self) {
         let (mut ready, mut idle) = (0, 0);
         for (id, k) in &self.keys {
             let t = self.tenant(&k.tenant).expect("its tenant is known");

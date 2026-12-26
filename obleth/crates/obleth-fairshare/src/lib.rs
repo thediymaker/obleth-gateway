@@ -67,6 +67,7 @@
 mod affinity;
 mod algorithm;
 mod capacity;
+pub mod cluster;
 pub mod history;
 mod order;
 mod pool;
@@ -81,10 +82,12 @@ pub use algorithm::{
     group_slot_caps, pool_shares, weighted_caps, PoolShares, ShareKey, ShareTenant,
 };
 pub use capacity::{CapacityProvider, StaticCapacity};
+pub use cluster::ClusterOrder;
 pub use history::{
     FairshareHistory, FairshareSample, GroupSample, HistoryPoint, PoolSample,
     FAIRSHARE_HISTORY_INTERVAL_MS,
 };
+pub use order::{Charged, GroupId, OrderSeed, SeedGroup, SeedKey, SeedTenant};
 use pool::*;
 pub use replicas::{replica_share, ReplicaTracker};
 pub use scheduler::CLUSTER_READ_TIMEOUT;

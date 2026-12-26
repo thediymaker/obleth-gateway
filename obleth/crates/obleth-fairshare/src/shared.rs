@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+use crate::cluster::ClusterOrder;
 use crate::view::{PeerView, PeerViews, ReplicaView};
 use crate::{FairShare, PoolKey};
 
@@ -353,27 +354,27 @@ impl SlotMode {
 // In-process backend
 // ---------------------------------------------------------------------------
 
-fn pool_field(pool: &str) -> String {
+pub(crate) fn pool_field(pool: &str) -> String {
     format!("p|{pool}")
 }
-fn tenant_field(pool: &str, tenant: &Uuid) -> String {
+pub(crate) fn tenant_field(pool: &str, tenant: &Uuid) -> String {
     format!("t|{pool}|{tenant}")
 }
-fn key_field(pool: &str, key: &Uuid) -> String {
+pub(crate) fn key_field(pool: &str, key: &Uuid) -> String {
     format!("k|{pool}|{key}")
 }
-fn held_field(pool: &str) -> String {
+pub(crate) fn held_field(pool: &str) -> String {
     format!("h|{pool}")
 }
 /// A background pool's requests: each runs as one sequence on the model's
 /// servers, whatever slots its prompt takes in the pool.
-fn requests_field(pool: &str) -> String {
+pub(crate) fn requests_field(pool: &str) -> String {
     format!("n|{pool}")
 }
-const GLOBAL_FIELD: &str = "g";
+pub(crate) const GLOBAL_FIELD: &str = "g";
 
 /// The holdings owner a held slot is recorded under, beside the replicas.
-fn hold_owner(id: &str) -> String {
+pub(crate) fn hold_owner(id: &str) -> String {
     format!("hold:{id}")
 }
 
@@ -386,8 +387,9 @@ struct MemView {
 
 #[derive(Default)]
 struct MemState {
-    totals: HashMap<String, usize>,
-    held: HashMap<String, HashMap<String, usize>>,
+    /// The cluster's order, which nothing asks yet. Its counts are the ones
+    /// claims are checked against too, as in Redis.
+    order: ClusterOrder,
     live: HashSet<String>,
     /// Held slots by id, with when each runs out.
     holds: HashMap<String, Instant>,
@@ -410,21 +412,15 @@ struct MemState {
 
 impl MemState {
     fn add(&mut self, instance: &str, field: &str, n: isize) {
-        let held = self.held.entry(instance.to_string()).or_default();
-        let h = held.entry(field.to_string()).or_insert(0);
-        *h = (*h as isize + n).max(0) as usize;
-        if *h == 0 {
-            held.remove(field);
-        }
-        let t = self.totals.entry(field.to_string()).or_insert(0);
-        *t = (*t as isize + n).max(0) as usize;
-        if *t == 0 {
-            self.totals.remove(field);
-        }
+        self.order.counts.add(instance, field, n);
     }
 
     fn count(&self, field: &str) -> usize {
-        self.totals.get(field).copied().unwrap_or(0)
+        self.order.counts.total(field)
+    }
+
+    fn held(&self, instance: &str, field: &str) -> usize {
+        self.order.counts.held(instance, field)
     }
 
     /// Free the holds that ran out; returns the pools freed in.
@@ -464,33 +460,14 @@ impl MemState {
     /// Move everything `from` holds to `to`, apart from the held-slot count,
     /// which is dropped.
     fn take_over(&mut self, from: &str, to: &str) {
-        let Some(held) = self.held.get(from).cloned() else {
-            return;
-        };
-        for (field, n) in held {
-            self.add(from, &field, -(n as isize));
-            if !field.starts_with("h|") {
-                self.add(to, &field, n as isize);
-            }
-        }
-        self.held.remove(from);
+        self.order.counts.take_over(from, to);
     }
 
+    /// Free everything `instance` holds; the pools freed in.
     fn reclaim(&mut self, instance: &str) -> Vec<String> {
-        let mut freed = Vec::new();
-        if let Some(held) = self.held.remove(instance) {
-            for (field, n) in held {
-                if let Some(pool) = field.strip_prefix("p|") {
-                    freed.push(pool.to_string());
-                }
-                let t = self.totals.entry(field.clone()).or_insert(0);
-                *t = t.saturating_sub(n);
-                if *t == 0 {
-                    self.totals.remove(&field);
-                }
-            }
-        }
-        freed
+        let freed = self.order.counts.reclaim(instance);
+        let pools = freed.iter().filter_map(|(f, _)| f.strip_prefix("p|"));
+        pools.map(str::to_string).collect()
     }
 }
 
@@ -594,13 +571,8 @@ impl InMemoryCluster {
 
     /// What `instance` is recorded as holding in a pool.
     pub fn held(&self, instance: &str, pool: &str) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .held
-            .get(instance)
-            .and_then(|h| h.get(&pool_field(pool)).copied())
-            .unwrap_or(0)
+        let s = self.state.lock().unwrap();
+        s.held(instance, &pool_field(pool))
     }
 
     /// Record `n` extra slots for `instance` in a pool without a request
@@ -609,6 +581,11 @@ impl InMemoryCluster {
         let mut s = self.state.lock().unwrap();
         s.add(instance, &pool_field(pool), n as isize);
         s.add(instance, GLOBAL_FIELD, n as isize);
+    }
+
+    /// The cluster's order, for a call of one of its scripts.
+    pub fn with_order<T>(&self, call: impl FnOnce(&mut ClusterOrder) -> T) -> T {
+        call(&mut self.state.lock().unwrap().order)
     }
 
     pub fn calls(&self) -> &SlotCalls {
@@ -699,11 +676,9 @@ impl SharedSlots for InMemorySlots {
         // request's slots.
         let slots = claim.slots.max(1);
         let own = s.count(&pf);
-        let requests = |s: &MemState, pool: &str| {
-            s.totals
-                .get(&requests_field(pool))
-                .copied()
-                .unwrap_or_else(|| s.count(&pool_field(pool)))
+        let requests = |s: &MemState, pool: &str| match s.count(&requests_field(pool)) {
+            0 => s.count(&pool_field(pool)),
+            n => n,
         };
         let own_requests = requests(&s, &claim.pool);
         let (sib, sib_requests) = claim
@@ -786,12 +761,7 @@ impl SharedSlots for InMemorySlots {
             .is_some_and(|done| arrived.saturating_duration_since(done) <= hold.ttl);
         let pf = pool_field(&slot.pool);
         let hf = held_field(&slot.pool);
-        let mine = |s: &MemState, f: &str| {
-            s.held
-                .get(&self.instance)
-                .and_then(|h| h.get(f).copied())
-                .unwrap_or(0)
-        };
+        let mine = |s: &MemState, f: &str| s.held(&self.instance, f);
         let waited = [slot.pool.as_str(), ""]
             .iter()
             .any(|p| s.waiting.get(*p).is_some_and(|until| *until > now));
@@ -859,11 +829,7 @@ impl SharedSlots for InMemorySlots {
                 key_field(&slot.pool, &slot.key),
                 requests_field(&slot.pool),
             ] {
-                let held = s
-                    .held
-                    .get(&self.instance)
-                    .and_then(|h| h.get(&f).copied())
-                    .unwrap_or(0);
+                let held = s.held(&self.instance, &f);
                 let n = if f == pf { slot.slots.max(1) } else { 1 };
                 if held > 0 {
                     s.add(&self.instance, &f, -(n.min(held) as isize));

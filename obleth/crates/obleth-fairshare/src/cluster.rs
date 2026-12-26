@@ -1,0 +1,1779 @@
+//! One order for every gateway of a cluster: who waits where, who goes next,
+//! and who holds which slot.
+//!
+//! [`ClusterOrder`] is the shared state with one method per script of the
+//! Redis backend, which does the same step by step; the two are compared
+//! call by call against a real Redis. Time is an argument, in ms, and
+//! nothing depends on a map's iteration order. No gateway asks it yet.
+//!
+//! # How a slot is given
+//! Every waiting request has a place in its pool's [`PoolOrder`]. Whatever
+//! frees a slot serves the next request in the same step. If that waits at
+//! the gateway that called, the grant is in the reply. If not, the slot
+//! becomes an offer: counted and billed already, and collected by the next
+//! call of that gateway, which is poked to make one. An offer nobody
+//! collects within [`OFFER_MS`] is taken back and its bill undone.
+//!
+//! # Lines and epochs
+//! A gateway's places count while they name its current line. A gateway that
+//! let an offer lapse, or cannot be reached, gets a new line, so all it had
+//! waiting stops counting at once; it reads the new number in the next reply
+//! and brings its requests again, with their age. What is left of an old
+//! line is swept a little at a time.
+//!
+//! Every call names the gateway's epoch. After any doubt whether a call was
+//! applied the gateway reports what it runs under a higher one
+//! ([`ClusterOrder::reconcile`]), and calls of an older one are refused.
+//!
+//! # Gateways without an order
+//! While a gateway that does not take part is live, every call is refused
+//! ([`OrderRefusal::OldGateway`]) and all of them make claims as before. The
+//! same goes for gateways that disagree on the algorithm. When they are gone
+//! the first call wipes what is left of the order.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use obleth_config::FairshareAlgorithm;
+use uuid::Uuid;
+
+use crate::order::{Charged, Member, OrderSeed, Place, PoolOrder};
+#[cfg(test)]
+use crate::order::{SeedGroup, SeedKey, SeedTenant};
+use crate::shared::{
+    held_field, hold_owner, key_field, pool_field, requests_field, tenant_field, PoolHoldings,
+    SlotHold, GLOBAL_FIELD,
+};
+use crate::PoolKey;
+
+/// How long an offer waits to be collected: longer than a gateway takes to
+/// poll, so that a lost poke is no lapse.
+pub const OFFER_MS: u64 = 250;
+/// A gateway that called this recently may have offers although nobody
+/// listens for its pokes: its polls collect them.
+pub const SEEN_MS: u64 = 300;
+/// Offers that lapse within this of each other count as strikes in a row.
+const STRIKE_MS: u64 = 10_000;
+/// The longest a gateway is asked to wait before it lines up again.
+const MAX_MUTE_MS: u64 = 4_000;
+/// Slots given in one call; what is left is done by the next one. This and the
+/// next three keep Redis from being busy for long with one script.
+const GRANTS_PER_CALL: usize = 8;
+/// Places of old lines dropped at the head of the queues in one call, and
+/// swept away.
+const DROPS_PER_CALL: usize = 16;
+const SWEEP_PER_CALL: usize = 16;
+/// Held slots and offers that ran out, looked at in one call.
+const EXPIRED_PER_CALL: usize = 16;
+/// Finished sessions forgotten in one call.
+const FORGET_FINISHED_PER_CALL: usize = 64;
+/// Turns pools take in one round while the global ceiling is what holds them.
+const CEILING_TURNS: usize = 32;
+/// Rounds of serving in one call: taking back a gateway's offers while
+/// serving one pool frees slots of others.
+const ROUNDS: usize = 4;
+/// As a pool's going rate on one gateway.
+const RATE_DECAY: f64 = 0.995;
+/// How long the rate of a pool nobody uses is kept.
+const PRICE_TTL_MS: u64 = 600_000;
+
+/// Who calls.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderCaller {
+    pub gateway: String,
+    pub algorithm: FairshareAlgorithm,
+    pub epoch: u64,
+}
+
+/// A pool's limits, cluster-wide, as its gateways are configured.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderConfig {
+    /// The slots of the pool: the model's, or background work's share.
+    pub cap: usize,
+    /// The slots of the model.
+    pub model_cap: usize,
+    /// The slots kept for background work while it waits.
+    pub floor: usize,
+    /// The global ceiling, and background work's share of it.
+    pub global_cap: usize,
+    pub global_share: usize,
+}
+
+/// A request that joins the line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderWaiter {
+    /// The gateway's own number for it, never used twice.
+    pub id: u64,
+    /// The line it stood in before, 0 for none: it keeps its place if that
+    /// is still known.
+    pub line: u64,
+    /// How long ago it arrived.
+    pub age_ms: u64,
+    pub cost: f64,
+    pub slots: usize,
+    pub group: String,
+    pub group_weight: i64,
+    pub tenant: Uuid,
+    pub tenant_weight: i64,
+    /// 0 for none, as for the key.
+    pub tenant_cap: usize,
+    pub key: Uuid,
+    pub key_weight: i64,
+    pub key_cap: usize,
+    /// The slot held for its session, if one is ([`SlotHold::id`]).
+    pub hold: Option<String>,
+}
+
+/// A request that has ended, or a grant nobody had use for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderRelease {
+    pub pool: String,
+    pub tenant: Uuid,
+    pub key: Uuid,
+    pub slots: usize,
+    pub charged: Charged,
+    pub end: OrderEnd,
+    /// Keep the slot for the session's next step, if it may be held.
+    pub hold: Option<SlotHold>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum OrderEnd {
+    /// Billed for the time it held its slots. `cost` is the estimate of the
+    /// request that ran, which need not be the one the slot was given for.
+    Settle { held_ms: f64, cost: f64 },
+    /// Left as billed.
+    Pardon { held_ms: f64 },
+    /// Nothing ran: the bill is undone.
+    Undo,
+}
+
+/// A slot for the request `id` of the gateway that gets this.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderGrant {
+    pub id: u64,
+    pub pool: String,
+    pub tenant: Uuid,
+    pub key: Uuid,
+    pub slots: usize,
+    pub charged: Charged,
+}
+
+/// A pool after a call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OrderCounts {
+    pub pool: String,
+    pub slots: usize,
+    pub waiting: usize,
+    pub waiting_keys: usize,
+    /// How long requests held their slots together, and how many they were,
+    /// both fading with each that ends.
+    pub hold_ms: f64,
+    pub holds: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderReply {
+    /// The gateway's line now. Requests that joined another have to again.
+    pub line: u64,
+    /// How long to wait before they do.
+    pub mute_ms: u64,
+    /// Something is left to do: poll again right away.
+    pub more: bool,
+    /// The cluster's time.
+    pub now: u64,
+    /// Requests running in all pools together.
+    pub global: usize,
+    pub grants: Vec<OrderGrant>,
+    /// The pools the call may have changed.
+    pub pools: Vec<OrderCounts>,
+    /// A seed's answer: the pool's ledger, and whether it took the seed.
+    pub seeded: Option<(u64, bool)>,
+}
+
+/// Why nothing was done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderRefusal {
+    /// The gateway's heartbeat has expired.
+    NotLive,
+    /// A gateway that takes no part in the order is live.
+    OldGateway,
+    /// The epoch is not the gateway's current one: it has to report first.
+    StartOver,
+}
+
+pub type OrderAnswer = Result<OrderReply, OrderRefusal>;
+
+/// The answer to a heartbeat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderLive {
+    pub live: usize,
+    /// Every live gateway takes part in the order.
+    pub ordered: bool,
+}
+
+/// What a pool's order knows, for a page or to go on without the cluster.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderUsage {
+    pub now: u64,
+    pub ledger: u64,
+    pub group_clock: f64,
+    /// The weighted algorithm's one clock of tenants.
+    pub clock: f64,
+    /// Cost per slot-ms is the first over the second.
+    pub rate: [f64; 2],
+    pub groups: Vec<GroupUsage>,
+    pub tenants: Vec<TenantUsage>,
+    pub keys: Vec<KeyUsage>,
+}
+
+/// `standing` times `weight` is the service a group, tenant or key counts as
+/// having had.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupUsage {
+    pub name: String,
+    pub weight: i64,
+    pub standing: f64,
+    /// The clock of its tenants.
+    pub clock: f64,
+    pub waiting: usize,
+    pub running: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenantUsage {
+    pub id: Uuid,
+    pub group: String,
+    pub weight: i64,
+    pub standing: f64,
+    pub key_clock: f64,
+    pub waiting: usize,
+    pub running: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyUsage {
+    pub id: Uuid,
+    pub tenant: Uuid,
+    pub weight: i64,
+    pub standing: f64,
+    pub waiting: usize,
+    pub running: usize,
+}
+
+/// Slots taken by limit: together, and by whom they are held, which is a
+/// gateway, a session's hold or an offer. The totals are always the sum.
+#[derive(Debug, Default)]
+pub(crate) struct Counts {
+    totals: HashMap<String, usize>,
+    held: HashMap<String, HashMap<String, usize>>,
+}
+
+fn change(counts: &mut HashMap<String, usize>, field: &str, n: isize) {
+    let count = counts.entry(field.to_string()).or_insert(0);
+    *count = count.saturating_add_signed(n);
+    if *count == 0 {
+        counts.remove(field);
+    }
+}
+
+impl Counts {
+    pub(crate) fn add(&mut self, owner: &str, field: &str, n: isize) {
+        self.assign(owner, field, n);
+        change(&mut self.totals, field, n);
+    }
+
+    /// Change what `owner` holds and not the total.
+    fn assign(&mut self, owner: &str, field: &str, n: isize) {
+        let held = self.held.entry(owner.to_string()).or_default();
+        change(held, field, n);
+        if held.is_empty() {
+            self.held.remove(owner);
+        }
+    }
+
+    pub(crate) fn total(&self, field: &str) -> usize {
+        self.totals.get(field).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn held(&self, owner: &str, field: &str) -> usize {
+        let held = self.held.get(owner).and_then(|h| h.get(field));
+        held.copied().unwrap_or(0)
+    }
+
+    /// Free up to `n` of what `owner` holds.
+    fn free(&mut self, owner: &str, field: &str, n: usize) {
+        let n = n.min(self.held(owner, field));
+        if n > 0 {
+            self.add(owner, field, -(n as isize));
+        }
+    }
+
+    /// Free everything `owner` holds.
+    pub(crate) fn reclaim(&mut self, owner: &str) -> Vec<(String, usize)> {
+        let held = self.held.remove(owner).unwrap_or_default();
+        for (field, n) in &held {
+            change(&mut self.totals, field, -(*n as isize));
+        }
+        held.into_iter().collect()
+    }
+
+    /// Move everything `from` holds to `to`, apart from the count of held
+    /// slots, which is dropped.
+    pub(crate) fn take_over(&mut self, from: &str, to: &str) {
+        for (field, n) in self.reclaim(from) {
+            if !field.starts_with("h|") {
+                self.add(to, &field, n as isize);
+            }
+        }
+    }
+}
+
+/// What a request takes: the counts of the slots it holds.
+fn taken(pool: &str, tenant: &Uuid, key: &Uuid, slots: usize) -> Vec<(String, usize)> {
+    let mut fields = vec![
+        (GLOBAL_FIELD.to_string(), 1),
+        (pool_field(pool), slots),
+        (tenant_field(pool, tenant), 1),
+        (key_field(pool, key), 1),
+    ];
+    if is_background(pool) {
+        fields.push((requests_field(pool), 1));
+    }
+    fields
+}
+
+fn is_background(pool: &str) -> bool {
+    PoolKey::from_slot_id(pool).is_some_and(|k| k.is_background())
+}
+
+fn sibling(pool: &str) -> Option<String> {
+    PoolKey::from_slot_id(pool)?.sibling().map(|k| k.slot_id())
+}
+
+fn push_new(list: &mut Vec<String>, item: &str) {
+    if !list.iter().any(|known| known == item) {
+        list.push(item.to_string());
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    epoch: u64,
+    line: u64,
+    seen: u64,
+    /// Offers that lapsed in a row, when the last did, and until when the
+    /// gateway should not line up again.
+    strikes: u32,
+    struck: u64,
+    until: u64,
+}
+
+/// A request's place as its gateway knows it: its line and its own number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ticket {
+    gateway: String,
+    line: u64,
+    id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Waiting {
+    pool: String,
+    key: Uuid,
+    place: Place,
+    cost: f64,
+    slots: usize,
+    hold: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Offer {
+    /// Offers are collected, and taken back, in the order they were made.
+    turn: u64,
+    grant: OrderGrant,
+}
+
+struct PoolState {
+    order: PoolOrder,
+    config: OrderConfig,
+    /// Requests that ever waited: of two that arrived in the same ms the one
+    /// that was here first goes first.
+    arrivals: u64,
+    seeded: bool,
+    tickets: HashMap<u64, Ticket>,
+}
+
+/// What requests cost and how long they hold their slots, fading with each
+/// that ends.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Price {
+    cost: f64,
+    slot_ms: f64,
+    hold_ms: f64,
+    holds: f64,
+    at: u64,
+}
+
+/// What a pool may fill now, and whether a request too big for the room may
+/// have the pool to itself.
+struct Room {
+    slots: usize,
+    alone: bool,
+    used: usize,
+}
+
+impl Room {
+    fn fits(&self, slots: usize) -> bool {
+        self.used + slots <= self.slots || (self.alone && self.used == 0 && self.slots > 0)
+    }
+}
+
+/// One call on its way.
+struct Call {
+    gateway: Option<String>,
+    now: u64,
+    grants: Vec<OrderGrant>,
+    /// Gateways with a new offer.
+    pokes: BTreeSet<String>,
+    /// Pools where something changed that may let another request go.
+    touched: Vec<String>,
+    /// The pools the reply tells of.
+    told: Vec<String>,
+    grants_left: usize,
+    drops_left: usize,
+    more: bool,
+    seeded: Option<(u64, bool)>,
+}
+
+impl Call {
+    fn new(gateway: Option<&str>, now: u64) -> Self {
+        Call {
+            gateway: gateway.map(str::to_string),
+            now,
+            grants: Vec::new(),
+            pokes: BTreeSet::new(),
+            touched: Vec::new(),
+            told: Vec::new(),
+            grants_left: GRANTS_PER_CALL,
+            drops_left: DROPS_PER_CALL,
+            more: false,
+            seeded: None,
+        }
+    }
+
+    fn touch(&mut self, pool: &str) {
+        push_new(&mut self.touched, pool);
+    }
+
+    fn is_by(&self, gateway: &str) -> bool {
+        self.gateway.as_deref() == Some(gateway)
+    }
+}
+
+/// The state every gateway shares (see the module's text).
+#[derive(Default)]
+pub struct ClusterOrder {
+    pub(crate) counts: Counts,
+    /// Until when each gateway is live, and those among them that take part
+    /// in an order, with its algorithm.
+    replicas: HashMap<String, u64>,
+    ordering: HashMap<String, (FairshareAlgorithm, u64)>,
+    /// Gateways that hear their pokes.
+    listening: HashSet<String>,
+    algorithm: Option<FairshareAlgorithm>,
+    /// A gateway that takes no part was seen since the last wipe.
+    mixed: bool,
+    lines: HashMap<String, Line>,
+    /// Counts lines and offers, and never starts again.
+    turns: u64,
+    last_ledger: u64,
+    pools: BTreeMap<String, PoolState>,
+    waits: HashMap<(String, u64), BTreeMap<u64, Waiting>>,
+    /// Lines whose places are still to be swept.
+    voided: VecDeque<(String, u64)>,
+    offers: HashMap<String, BTreeMap<u64, Offer>>,
+    /// Until when slots are held, for sessions by [`SlotHold::id`] and for
+    /// offers by [`offer_id`].
+    holds: HashMap<String, u64>,
+    /// Which waiting request a session's held slot is for.
+    hold_tickets: HashMap<String, Ticket>,
+    recent: HashMap<String, u64>,
+    chain: HashMap<String, u32>,
+    /// Until when no slot is held in a pool.
+    starving: HashMap<String, u64>,
+    /// Pools held back only by the global ceiling, in turn: interactive
+    /// ones, which go first, and background ones.
+    at_ceiling: [Vec<String>; 2],
+    /// Pools left to serve when a call had done its share.
+    due: Vec<String>,
+    prices: HashMap<String, Price>,
+    /// Gateways to poke since [`ClusterOrder::take_pokes`].
+    pokes: BTreeSet<String>,
+    /// Every request that got a slot, in the order that was decided.
+    #[cfg(test)]
+    served: Vec<(String, u64)>,
+    #[cfg(test)]
+    lapses: usize,
+    /// Slots that went straight to a session's next step.
+    #[cfg(test)]
+    passed_on: usize,
+}
+
+fn offer_id(gateway: &str, id: u64) -> String {
+    format!("offer:{gateway}|{id}")
+}
+
+impl ClusterOrder {
+    // ---- one method per script ----------------------------------------------
+
+    /// Requests of one pool join the line, or are served at once.
+    pub fn arrive(
+        &mut self,
+        by: &OrderCaller,
+        now: u64,
+        pool: &str,
+        config: &OrderConfig,
+        waiters: &[OrderWaiter],
+    ) -> OrderAnswer {
+        let mut call = self.begin(by, now)?;
+        call.touch(pool);
+        self.pool_mut(pool, by.algorithm, now).config = config.clone();
+        for w in waiters {
+            self.join(&by.gateway, w, pool, &mut call);
+        }
+        Ok(self.end(call))
+    }
+
+    /// A request ended, or a grant found nobody.
+    pub fn release(&mut self, by: &OrderCaller, now: u64, r: &OrderRelease) -> OrderAnswer {
+        let mut call = self.begin(by, now)?;
+        call.touch(&r.pool);
+        self.settle(r, now);
+        if !self.pass_on(&by.gateway, r, &mut call) {
+            for (field, n) in taken(&r.pool, &r.tenant, &r.key, r.slots) {
+                self.counts.free(&by.gateway, &field, n);
+            }
+            self.recount(&r.pool, &[r.tenant], &[r.key]);
+        }
+        Ok(self.end(call))
+    }
+
+    /// The callers of these requests have gone.
+    pub fn leave(&mut self, by: &OrderCaller, now: u64, ids: &[u64]) -> OrderAnswer {
+        let mut call = self.begin(by, now)?;
+        let line = self.lines[&by.gateway].line;
+        for id in ids {
+            if self.offered(&by.gateway, *id) {
+                self.take_back(&by.gateway, *id, &mut call);
+            } else {
+                self.drop_place(&by.gateway, line, *id, Some(&mut call));
+            }
+        }
+        Ok(self.end(call))
+    }
+
+    /// Collect what is on offer. `configs` are pools whose limits changed;
+    /// in the pools named by `starving` a request has waited too long to go
+    /// on yielding to held slots, for as long as `starving_ms`.
+    pub fn poll(
+        &mut self,
+        by: &OrderCaller,
+        now: u64,
+        configs: &[(String, OrderConfig)],
+        starving: &[String],
+        starving_ms: u64,
+    ) -> OrderAnswer {
+        let mut call = self.begin(by, now)?;
+        for (pool, config) in configs {
+            if let Some(p) = self.pools.get_mut(pool) {
+                p.config = config.clone();
+                call.touch(pool);
+            }
+        }
+        for pool in starving {
+            if !self.pools.contains_key(pool) {
+                continue;
+            }
+            call.touch(pool);
+            self.starving.insert(pool.clone(), now + starving_ms);
+            for id in self.held_in(pool) {
+                self.free_hold(&id, &mut call);
+            }
+        }
+        Ok(self.end(call))
+    }
+
+    /// The gateway starts over under a higher epoch: what it holds is what
+    /// it reports, and nothing of it is in line or on offer. With `sole` and
+    /// no other gateway live, the order is over; the line is then 0.
+    pub fn reconcile(
+        &mut self,
+        by: &OrderCaller,
+        now: u64,
+        holdings: &[PoolHoldings],
+        sole: bool,
+    ) -> OrderAnswer {
+        self.enter(by, now)?;
+        let known = self.lines.get(&by.gateway);
+        if known.is_some_and(|l| by.epoch <= l.epoch) {
+            return Err(OrderRefusal::StartOver);
+        }
+        let mut call = Call::new(Some(&by.gateway), now);
+        self.expire(&mut call);
+        self.void(&by.gateway, false, &mut call);
+        self.replace_holdings(&by.gateway, reported(holdings), &mut call);
+        if sole && self.live(now) == 1 {
+            self.wipe();
+            let global = self.counts.total(GLOBAL_FIELD);
+            return Ok(OrderReply {
+                now,
+                global,
+                ..OrderReply::default()
+            });
+        }
+        let line = self.lines.get_mut(&by.gateway).expect("voided just now");
+        line.epoch = by.epoch;
+        line.seen = now;
+        Ok(self.end(call))
+    }
+
+    /// Start a pool's ledger from what one gateway knew. Only the first seed
+    /// of a ledger counts.
+    pub fn seed(
+        &mut self,
+        by: &OrderCaller,
+        now: u64,
+        pool: &str,
+        config: &OrderConfig,
+        seed: &OrderSeed,
+    ) -> OrderAnswer {
+        let mut call = self.begin(by, now)?;
+        call.touch(pool);
+        self.pool_mut(pool, by.algorithm, now).config = config.clone();
+        let counts = &self.counts;
+        let p = self.pools.get_mut(pool).expect("just made");
+        let taken = !p.seeded;
+        if taken {
+            p.seeded = true;
+            p.order.seed(seed, &|id, tenant| {
+                counts.total(&if tenant {
+                    tenant_field(pool, id)
+                } else {
+                    key_field(pool, id)
+                })
+            });
+        }
+        call.seeded = Some((p.order.ledger(), taken));
+        Ok(self.end(call))
+    }
+
+    /// What the pool's order knows of these tenants, their groups and these
+    /// keys. Changes nothing.
+    pub fn usage(&self, now: u64, pool: &str, tenants: &[Uuid], keys: &[Uuid]) -> OrderUsage {
+        let price = self.prices.get(pool).cloned().unwrap_or_default();
+        let mut usage = OrderUsage {
+            now,
+            rate: [price.cost, price.slot_ms],
+            ..OrderUsage::default()
+        };
+        let Some(order) = self.pools.get(pool).map(|p| &p.order) else {
+            return usage;
+        };
+        usage.ledger = order.ledger();
+        [usage.group_clock, usage.clock] = order.clocks();
+        for id in tenants {
+            let Some(t) = order.tenant(id) else {
+                continue;
+            };
+            usage.tenants.push(TenantUsage {
+                id: *id,
+                group: t.group.to_string(),
+                weight: t.weight,
+                standing: order.tenant_at(t),
+                key_clock: t.key_clock,
+                waiting: t.waiting,
+                running: t.running,
+            });
+            if usage.groups.iter().any(|g| *g.name == *t.group) {
+                continue;
+            }
+            let g = &order.groups[&t.group];
+            let [standing, clock] = order.group_at(g);
+            usage.groups.push(GroupUsage {
+                name: t.group.to_string(),
+                weight: g.weight,
+                standing,
+                clock,
+                waiting: g.waiting,
+                running: g.running,
+            });
+        }
+        for id in keys {
+            if let Some(k) = order.keys.get(id) {
+                usage.keys.push(KeyUsage {
+                    id: *id,
+                    tenant: k.tenant,
+                    weight: k.weight,
+                    standing: order.key_at(k),
+                    waiting: k.waiting(),
+                    running: k.running,
+                });
+            }
+        }
+        usage
+    }
+
+    /// `gateway` is live for `ttl_ms` more. Those that are no longer lose
+    /// their lines, and their slots are freed. The housekeeping is done here.
+    pub fn heartbeat(
+        &mut self,
+        gateway: &str,
+        algorithm: FairshareAlgorithm,
+        now: u64,
+        ttl_ms: u64,
+    ) -> OrderLive {
+        let until = now + ttl_ms;
+        self.replicas.insert(gateway.to_string(), until);
+        self.ordering
+            .insert(gateway.to_string(), (algorithm, until));
+        self.beat(algorithm, now)
+    }
+
+    /// `gateway` is gone for good: what an expired heartbeat would do.
+    pub fn deregister(&mut self, gateway: &str, algorithm: FairshareAlgorithm, now: u64) {
+        self.replicas.insert(gateway.to_string(), 0);
+        self.ordering.insert(gateway.to_string(), (algorithm, 0));
+        self.beat(algorithm, now);
+    }
+
+    /// The heartbeat of a gateway that takes no part. It knows nothing of
+    /// the order: slots of the dead, and those held too long, are freed and
+    /// nobody is served.
+    pub fn old_heartbeat(&mut self, gateway: &str, now: u64, ttl_ms: u64) -> usize {
+        self.replicas.insert(gateway.to_string(), now + ttl_ms);
+        self.old_beat(now);
+        self.live(now)
+    }
+
+    /// Gateways with an offer they have not been told of. Redis pokes them.
+    pub fn take_pokes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pokes).into_iter().collect()
+    }
+
+    /// Whether `gateway` hears its pokes.
+    pub fn set_listening(&mut self, gateway: &str, listens: bool) {
+        if listens {
+            self.listening.insert(gateway.to_string());
+        } else {
+            self.listening.remove(gateway);
+        }
+    }
+
+    // ---- the frame of a call ------------------------------------------------
+
+    fn is_live(&self, gateway: &str, now: u64) -> bool {
+        self.replicas.get(gateway).is_some_and(|until| *until > now)
+    }
+
+    fn live(&self, now: u64) -> usize {
+        self.replicas.values().filter(|until| **until > now).count()
+    }
+
+    /// Whether every live gateway orders by `algorithm`. If not, that is
+    /// noted; if so, what an order of others left behind is wiped.
+    fn all_take_part(&mut self, algorithm: FairshareAlgorithm, now: u64) -> bool {
+        let part = |(by, until): &&(FairshareAlgorithm, u64)| *by == algorithm && *until > now;
+        if self.live(now) > self.ordering.values().filter(part).count() {
+            self.mixed = true;
+            return false;
+        }
+        if self.mixed || self.algorithm.is_some_and(|a| a != algorithm) {
+            self.wipe();
+        }
+        self.algorithm = Some(algorithm);
+        true
+    }
+
+    fn enter(&mut self, by: &OrderCaller, now: u64) -> Result<(), OrderRefusal> {
+        if !self.is_live(&by.gateway, now) {
+            return Err(OrderRefusal::NotLive);
+        }
+        if !self.all_take_part(by.algorithm, now) {
+            return Err(OrderRefusal::OldGateway);
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, by: &OrderCaller, now: u64) -> Result<Call, OrderRefusal> {
+        self.enter(by, now)?;
+        match self.lines.get_mut(&by.gateway) {
+            Some(line) if line.epoch == by.epoch => line.seen = now,
+            _ => return Err(OrderRefusal::StartOver),
+        }
+        let mut call = Call::new(Some(&by.gateway), now);
+        self.expire(&mut call);
+        Ok(call)
+    }
+
+    /// Collect what is on offer to the caller, serve what has room, and
+    /// answer.
+    fn end(&mut self, mut call: Call) -> OrderReply {
+        self.sweep(&mut call);
+        if let Some(gateway) = call.gateway.clone() {
+            self.collect(&gateway, &mut call);
+        }
+        for _ in 0..ROUNDS {
+            let left_over = !self.due.is_empty() || self.next_at_ceiling().is_some();
+            if call.touched.is_empty() && !left_over {
+                break;
+            }
+            self.serve_touched(&mut call);
+            if call.touched.is_empty() {
+                break;
+            }
+        }
+        for pool in std::mem::take(&mut call.touched) {
+            push_new(&mut self.due, &pool);
+            push_new(&mut call.told, &pool);
+            call.more = true;
+        }
+        self.pokes.append(&mut call.pokes);
+        let line = call.gateway.as_ref().map(|g| &self.lines[g]);
+        OrderReply {
+            line: line.map_or(0, |l| l.line),
+            mute_ms: line.map_or(0, |l| l.until.saturating_sub(call.now)),
+            more: call.more,
+            now: call.now,
+            global: self.counts.total(GLOBAL_FIELD),
+            pools: call.told.iter().map(|p| self.counts_of(p)).collect(),
+            grants: call.grants,
+            seeded: call.seeded,
+        }
+    }
+
+    fn counts_of(&self, pool: &str) -> OrderCounts {
+        let order = self.pools.get(pool).map(|p| &p.order);
+        let price = self.prices.get(pool);
+        OrderCounts {
+            pool: pool.to_string(),
+            slots: self.counts.total(&pool_field(pool)),
+            waiting: order.map_or(0, |o| o.waiting()),
+            waiting_keys: order.map_or(0, |o| o.waiting_keys()),
+            hold_ms: price.map_or(0.0, |p| p.hold_ms),
+            holds: price.map_or(0.0, |p| p.holds),
+        }
+    }
+
+    fn collect(&mut self, gateway: &str, call: &mut Call) {
+        let offers = self.offers.remove(gateway).unwrap_or_default();
+        if offers.is_empty() {
+            return;
+        }
+        let mut offers: Vec<Offer> = offers.into_values().collect();
+        offers.sort_by_key(|o| o.turn);
+        for offer in offers {
+            let id = offer_id(gateway, offer.grant.id);
+            self.holds.remove(&id);
+            self.counts.take_over(&hold_owner(&id), gateway);
+            call.grants.push(offer.grant);
+        }
+        let line = self.lines.get_mut(gateway).expect("it has called");
+        line.strikes = 0;
+    }
+
+    // ---- joining the line ---------------------------------------------------
+
+    fn pool_mut(&mut self, pool: &str, algorithm: FairshareAlgorithm, now: u64) -> &mut PoolState {
+        if !self.pools.contains_key(pool) {
+            // By the clock, so that not even a backend that lost everything
+            // names two ledgers alike.
+            self.last_ledger = (now * 1_000).max(self.last_ledger + 1);
+            let state = PoolState {
+                order: PoolOrder::new(self.last_ledger, algorithm, 1),
+                config: OrderConfig::default(),
+                arrivals: 0,
+                seeded: false,
+                tickets: HashMap::new(),
+            };
+            self.pools.insert(pool.to_string(), state);
+        }
+        self.pools.get_mut(pool).expect("just made")
+    }
+
+    fn join(&mut self, gateway: &str, w: &OrderWaiter, pool: &str, call: &mut Call) {
+        let line = self.lines[gateway].line;
+        let here = |waits: &HashMap<(String, u64), BTreeMap<u64, Waiting>>, line: u64| {
+            let waits = waits.get(&(gateway.to_string(), line));
+            waits.is_some_and(|w1| w1.contains_key(&w.id))
+        };
+        if self.offered(gateway, w.id) || here(&self.waits, line) {
+            return;
+        }
+        let ticket = Ticket {
+            gateway: gateway.to_string(),
+            line,
+            id: w.id,
+        };
+        if w.line != 0 && here(&self.waits, w.line) {
+            self.move_ticket(w.line, ticket);
+            return;
+        }
+
+        let running = [
+            self.counts.total(&tenant_field(pool, &w.tenant)),
+            self.counts.total(&key_field(pool, &w.key)),
+        ];
+        let p = self.pools.get_mut(pool).expect("made for the call");
+        let member = Member {
+            group: &w.group,
+            group_weight: w.group_weight,
+            tenant: w.tenant,
+            tenant_weight: w.tenant_weight,
+            tenant_cap: w.tenant_cap,
+            key: w.key,
+            key_weight: w.key_weight,
+            key_cap: w.key_cap,
+            end_user: None,
+        };
+        p.order.meta_running(&member, running);
+        let grant = |charged: Charged| OrderGrant {
+            id: w.id,
+            pool: pool.to_string(),
+            tenant: w.tenant,
+            key: w.key,
+            slots: w.slots,
+            charged,
+        };
+
+        // The slot held for its session never stopped counting.
+        let held = w.hold.as_ref().filter(|id| {
+            let owner = hold_owner(id);
+            let holds = |field: String| self.counts.held(&owner, &field) > 0;
+            self.holds.contains_key(*id)
+                && w.slots == 1
+                && holds(tenant_field(pool, &w.tenant))
+                && holds(key_field(pool, &w.key))
+        });
+        if let Some(id) = held.cloned() {
+            let charged = p.order.serve_held(w.tenant, w.key, None, w.cost);
+            self.holds.remove(&id);
+            self.hand_out(gateway, grant(charged), Some(&hold_owner(&id)), call);
+            return;
+        }
+        let at_cap = |running: usize, cap: usize| cap > 0 && running >= cap;
+        let below = p.config.global_cap;
+        if p.order.waiting() == 0
+            && self.counts.total(GLOBAL_FIELD) < below
+            && !at_cap(running[0], w.tenant_cap)
+            && !at_cap(running[1], w.key_cap)
+            && self.room(pool).fits(w.slots)
+        {
+            let p = self.pools.get_mut(pool).expect("made for the call");
+            let charged = p.order.serve_now(w.tenant, w.key, w.cost);
+            self.hand_out(gateway, grant(charged), None, call);
+            return;
+        }
+
+        let p = self.pools.get_mut(pool).expect("made for the call");
+        p.arrivals += 1;
+        let place = Place {
+            arrival: call.now.saturating_sub(w.age_ms),
+            id: p.arrivals,
+        };
+        p.order.enqueue(w.key, place);
+        p.tickets.insert(place.id, ticket.clone());
+        if let Some(id) = &w.hold {
+            self.hold_tickets.insert(id.clone(), ticket);
+        }
+        let waiting = Waiting {
+            pool: pool.to_string(),
+            key: w.key,
+            place,
+            cost: w.cost,
+            slots: w.slots,
+            hold: w.hold.clone(),
+        };
+        let line = (gateway.to_string(), line);
+        self.waits.entry(line).or_default().insert(w.id, waiting);
+    }
+
+    /// A request waits in an old line of its gateway still: it keeps its
+    /// place under the new one.
+    fn move_ticket(&mut self, from: u64, ticket: Ticket) {
+        let waiting = self.take_waiting(&ticket.gateway, from, ticket.id);
+        let waiting = waiting.expect("the caller has looked");
+        let p = self.pools.get_mut(&waiting.pool).expect("someone waits");
+        p.tickets.insert(waiting.place.id, ticket.clone());
+        if let Some(id) = &waiting.hold {
+            self.hold_tickets.insert(id.clone(), ticket.clone());
+        }
+        let line = (ticket.gateway, ticket.line);
+        let waits = self.waits.entry(line).or_default();
+        waits.insert(ticket.id, waiting);
+    }
+
+    fn take_waiting(&mut self, gateway: &str, line: u64, id: u64) -> Option<Waiting> {
+        let line = (gateway.to_string(), line);
+        let waits = self.waits.get_mut(&line)?;
+        let waiting = waits.remove(&id);
+        if waits.is_empty() {
+            self.waits.remove(&line);
+        }
+        waiting
+    }
+
+    /// The request at `ticket` is served or gone: forget that a session's
+    /// held slot is for it.
+    fn forget_hold_ticket(&mut self, hold: Option<&String>, ticket: &Ticket) {
+        if let Some(id) = hold {
+            if self.hold_tickets.get(id) == Some(ticket) {
+                self.hold_tickets.remove(id);
+            }
+        }
+    }
+
+    /// Take a request out of its line, if it is there. `call`: somebody else
+    /// may go now.
+    fn drop_place(&mut self, gateway: &str, line: u64, id: u64, call: Option<&mut Call>) {
+        let Some(w) = self.take_waiting(gateway, line, id) else {
+            return;
+        };
+        let ticket = Ticket {
+            gateway: gateway.to_string(),
+            line,
+            id,
+        };
+        self.forget_hold_ticket(w.hold.as_ref(), &ticket);
+        let p = self.pools.get_mut(&w.pool).expect("someone waits");
+        p.tickets.remove(&w.place.id);
+        p.order.leave(w.key, w.place);
+        if let Some(call) = call {
+            call.touch(&w.pool);
+        }
+    }
+
+    // ---- slots --------------------------------------------------------------
+
+    /// Give a slot that has been billed. `counted`: whose it was, for one
+    /// that never stopped counting.
+    fn hand_out(&mut self, to: &str, grant: OrderGrant, counted: Option<&str>, call: &mut Call) {
+        let direct = call.is_by(to);
+        let offer = offer_id(to, grant.id);
+        let owner = if direct {
+            to.to_string()
+        } else {
+            hold_owner(&offer)
+        };
+        if counted != Some(owner.as_str()) {
+            for (field, n) in taken(&grant.pool, &grant.tenant, &grant.key, grant.slots) {
+                if let Some(from) = counted {
+                    self.counts.free(from, &field, n);
+                }
+                self.counts.add(&owner, &field, n as isize);
+            }
+            if let Some(from) = counted {
+                // The count of held slots, where it was one.
+                self.counts.free(from, &held_field(&grant.pool), 1);
+            }
+        }
+        #[cfg(test)]
+        self.has_served(&grant);
+        if direct {
+            call.grants.push(grant);
+            return;
+        }
+        self.turns += 1;
+        self.holds.insert(offer, call.now + OFFER_MS);
+        call.pokes.insert(to.to_string());
+        let offers = self.offers.entry(to.to_string()).or_default();
+        let turn = self.turns;
+        offers.insert(grant.id, Offer { turn, grant });
+    }
+
+    fn settle(&mut self, r: &OrderRelease, now: u64) {
+        let at = &r.charged;
+        let (held_ms, cost) = match r.end {
+            OrderEnd::Undo => {
+                if let Some(p) = self.pools.get_mut(&r.pool) {
+                    p.order.settle(at, -at.cost);
+                }
+                return;
+            }
+            OrderEnd::Pardon { held_ms } => (held_ms, None),
+            OrderEnd::Settle { held_ms, cost } => (held_ms, Some(cost)),
+        };
+        let price = self.prices.entry(r.pool.clone()).or_default();
+        price.at = now;
+        price.hold_ms = price.hold_ms * RATE_DECAY + held_ms;
+        price.holds = price.holds * RATE_DECAY + 1.0;
+        let ms = held_ms * r.slots as f64;
+        let Some(cost) = cost.filter(|cost| *cost > 0.0 && ms > 0.0) else {
+            return;
+        };
+        price.cost = price.cost * RATE_DECAY + cost;
+        price.slot_ms = price.slot_ms * RATE_DECAY + ms;
+        let bill = ms * price.cost / price.slot_ms;
+        let Some(p) = self.pools.get_mut(&r.pool) else {
+            return;
+        };
+        if !p.order.settle(at, bill - at.cost) {
+            p.order.bill(r.tenant, r.key, bill);
+        }
+    }
+
+    /// Requests of these tenants and keys ended: let the pool's order know
+    /// how many run now.
+    fn recount(&mut self, pool: &str, tenants: &[Uuid], keys: &[Uuid]) {
+        let Some(p) = self.pools.get_mut(pool) else {
+            return;
+        };
+        let count = |id: &Uuid, field: String| (*id, self.counts.total(&field));
+        let tenants = tenants.iter().map(|t| count(t, tenant_field(pool, t)));
+        let keys = keys.iter().map(|k| count(k, key_field(pool, k)));
+        p.order
+            .recount(&tenants.collect::<Vec<_>>(), &keys.collect::<Vec<_>>());
+    }
+
+    /// Keep the slot of a session's finished step for the next one: give it
+    /// to that one if it waits already, else hold it.
+    fn pass_on(&mut self, gateway: &str, r: &OrderRelease, call: &mut Call) -> bool {
+        let Some(hold) = r.hold.as_ref().filter(|_| r.slots == 1) else {
+            return false;
+        };
+        let now = call.now;
+        let since = now.saturating_sub(hold.remember.as_millis().max(1) as u64);
+        let mut old: Vec<(u64, String)> = self
+            .recent
+            .iter()
+            .filter(|(_, at)| **at <= since)
+            .map(|(id, at)| (*at, id.clone()))
+            .collect();
+        old.sort();
+        for (_, id) in old.into_iter().take(FORGET_FINISHED_PER_CALL) {
+            self.recent.remove(&id);
+            self.chain.remove(&id);
+        }
+        let before = self.recent.insert(hold.id.clone(), now);
+        let before = before.filter(|at| *at > since);
+        let ttl = hold.ttl.as_millis().max(1) as u64;
+        let arrived = now.saturating_sub(hold.arrived_ago.as_millis() as u64);
+        let chained = before.is_some_and(|at| arrived <= at + ttl);
+        let run = match before {
+            Some(_) => self.chain.get(&hold.id).copied().unwrap_or(0),
+            None => 0,
+        };
+        let waited = self
+            .pools
+            .get(&r.pool)
+            .is_some_and(|p| p.order.waiting() > 0)
+            || self.at_ceiling.iter().any(|pools| !pools.is_empty());
+        let starving = self.starving.get(&r.pool).is_some_and(|until| *until > now);
+        if !starving {
+            self.starving.remove(&r.pool);
+        }
+        let held = held_field(&r.pool);
+        let slot = taken(&r.pool, &r.tenant, &r.key, 1);
+        let can = chained
+            && !starving
+            && (!waited || run < hold.max_run.max(1))
+            && self.counts.total(&held) < hold.max_held
+            && !self.holds.contains_key(&hold.id)
+            && slot.iter().all(|(f, _)| self.counts.held(gateway, f) > 0);
+        if !can {
+            self.chain.remove(&hold.id);
+            return false;
+        }
+        if waited {
+            self.chain.insert(hold.id.clone(), run + 1);
+        } else {
+            self.chain.remove(&hold.id);
+        }
+        if self.pass_to_next(gateway, r, &hold.id, call) {
+            #[cfg(test)]
+            {
+                self.passed_on += 1;
+            }
+            return true;
+        }
+        let owner = hold_owner(&hold.id);
+        for (field, _) in &slot {
+            self.counts.free(gateway, field, 1);
+            self.counts.add(&owner, field, 1);
+        }
+        self.counts.add(&owner, &held, 1);
+        self.holds.insert(hold.id.clone(), now + ttl);
+        true
+    }
+
+    /// The session's next step waits already: it goes on in the slot of the
+    /// one that ended.
+    fn pass_to_next(&mut self, gateway: &str, r: &OrderRelease, id: &str, call: &mut Call) -> bool {
+        let Some(next) = self.hold_tickets.get(id).cloned() else {
+            return false;
+        };
+        if !self.stands(&next) {
+            return false;
+        }
+        let line = (next.gateway.clone(), next.line);
+        let Some(w) = self.waits.get(&line).and_then(|w| w.get(&next.id)) else {
+            return false;
+        };
+        if w.pool != r.pool || w.key != r.key || w.slots != 1 {
+            return false;
+        }
+        if !call.is_by(&next.gateway) && !self.reachable(&next.gateway, call.now) {
+            return false;
+        }
+        if self.pools[&r.pool].order.keys[&w.key].tenant != r.tenant {
+            return false;
+        }
+        let w = self
+            .take_waiting(&next.gateway, next.line, next.id)
+            .expect("just seen");
+        self.forget_hold_ticket(w.hold.as_ref(), &next);
+        let p = self.pools.get_mut(&r.pool).expect("someone waits");
+        p.tickets.remove(&w.place.id);
+        let charged = p.order.serve_held(r.tenant, r.key, Some(w.place), w.cost);
+        let grant = OrderGrant {
+            id: next.id,
+            pool: w.pool,
+            tenant: r.tenant,
+            key: r.key,
+            slots: 1,
+            charged,
+        };
+        self.hand_out(&next.gateway, grant, Some(gateway), call);
+        true
+    }
+
+    /// Slots held for sessions in `pool`, the first to run out first.
+    fn held_in(&self, pool: &str) -> Vec<String> {
+        let field = held_field(pool);
+        let mut held: Vec<(u64, &String)> = self
+            .holds
+            .iter()
+            .filter(|(id, _)| self.counts.held(&hold_owner(id), &field) > 0)
+            .map(|(id, until)| (*until, id))
+            .collect();
+        held.sort();
+        held.into_iter().map(|(_, id)| id.clone()).collect()
+    }
+
+    /// Free a slot held for a session.
+    fn free_hold(&mut self, id: &str, call: &mut Call) {
+        self.holds.remove(id);
+        let freed = self.counts.reclaim(&hold_owner(id));
+        let pool = freed.iter().find_map(|(f, _)| f.strip_prefix("p|"));
+        let Some(pool) = pool else {
+            return;
+        };
+        let named = |kind: &str| {
+            let of = format!("{kind}|{pool}|");
+            let ids = freed.iter().filter_map(|(f, _)| f.strip_prefix(&of));
+            ids.filter_map(|id| Uuid::parse_str(id).ok())
+                .collect::<Vec<_>>()
+        };
+        self.recount(pool, &named("t"), &named("k"));
+        call.touch(pool);
+    }
+
+    // ---- lines and offers ---------------------------------------------------
+
+    fn stands(&self, t: &Ticket) -> bool {
+        self.lines.get(&t.gateway).is_some_and(|l| l.line == t.line)
+    }
+
+    fn offered(&self, gateway: &str, id: u64) -> bool {
+        self.offers
+            .get(gateway)
+            .is_some_and(|o| o.contains_key(&id))
+    }
+
+    /// Whether an offer to `gateway` has a chance to be collected.
+    fn reachable(&self, gateway: &str, now: u64) -> bool {
+        self.is_live(gateway, now)
+            && (self.listening.contains(gateway) || self.lines[gateway].seen + SEEN_MS >= now)
+    }
+
+    /// Nothing `gateway` has in line or on offer counts any more. `lapsed`:
+    /// it left an offer lying, so it is asked to wait before it lines up
+    /// again, longer each time.
+    fn void(&mut self, gateway: &str, lapsed: bool, call: &mut Call) {
+        self.turns += 1;
+        let new = Line {
+            epoch: 0,
+            line: self.turns,
+            seen: 0,
+            strikes: 0,
+            struck: 0,
+            until: 0,
+        };
+        match self.lines.get_mut(gateway) {
+            Some(line) => {
+                self.voided.push_back((gateway.to_string(), line.line));
+                line.line = self.turns;
+                if lapsed {
+                    let again = line.strikes > 0 && call.now <= line.struck + STRIKE_MS;
+                    line.strikes = if again { line.strikes + 1 } else { 1 };
+                    line.struck = call.now;
+                    let mute = match line.strikes {
+                        1 => 0,
+                        n => (125 << n.min(6)).min(MAX_MUTE_MS),
+                    };
+                    line.until = call.now + mute;
+                }
+            }
+            None => {
+                self.lines.insert(gateway.to_string(), new);
+            }
+        }
+        let offers = self.offers.get(gateway).into_iter().flatten();
+        let mut offers: Vec<(u64, u64)> = offers.map(|(id, o)| (o.turn, *id)).collect();
+        offers.sort();
+        for (_, id) in offers {
+            self.take_back(gateway, id, call);
+        }
+    }
+
+    /// An offer is not collected: its bill is undone and its slot free.
+    fn take_back(&mut self, gateway: &str, id: u64, call: &mut Call) {
+        let offers = self.offers.get_mut(gateway).expect("the caller has looked");
+        let grant = offers.remove(&id).expect("the caller has looked").grant;
+        if offers.is_empty() {
+            self.offers.remove(gateway);
+        }
+        let hold = offer_id(gateway, id);
+        self.holds.remove(&hold);
+        self.counts.reclaim(&hold_owner(&hold));
+        if let Some(p) = self.pools.get_mut(&grant.pool) {
+            p.order.settle(&grant.charged, -grant.charged.cost);
+        }
+        self.recount(&grant.pool, &[grant.tenant], &[grant.key]);
+        call.touch(&grant.pool);
+    }
+
+    /// Held slots that ran out are freed, and offers taken back with
+    /// everything else of the gateway that left them.
+    fn expire(&mut self, call: &mut Call) {
+        let due = self.holds.iter().filter(|(_, until)| **until <= call.now);
+        let mut due: Vec<(u64, String)> = due.map(|(id, until)| (*until, id.clone())).collect();
+        due.sort();
+        if due.len() > EXPIRED_PER_CALL {
+            due.truncate(EXPIRED_PER_CALL);
+            call.more = true;
+        }
+        for (_, id) in due {
+            if !self.holds.contains_key(&id) {
+                continue;
+            }
+            let offer = id.strip_prefix("offer:").and_then(|o| o.rsplit_once('|'));
+            let offer =
+                offer.filter(|(gateway, id)| id.parse().is_ok_and(|id| self.offered(gateway, id)));
+            match offer {
+                Some((gateway, _)) => {
+                    #[cfg(test)]
+                    {
+                        self.lapses += 1;
+                    }
+                    self.void(gateway, true, call);
+                }
+                None => self.free_hold(&id, call),
+            }
+        }
+    }
+
+    fn sweep(&mut self, call: &mut Call) {
+        let mut left = SWEEP_PER_CALL;
+        while let Some(line) = self.voided.front().cloned() {
+            let waits = self.waits.get(&line);
+            let ids: Vec<u64> = waits
+                .into_iter()
+                .flat_map(|w| w.keys().take(left).copied())
+                .collect();
+            for id in &ids {
+                self.drop_place(&line.0, line.1, *id, Some(call));
+            }
+            left -= ids.len();
+            if self.waits.contains_key(&line) {
+                return;
+            }
+            self.voided.pop_front();
+        }
+    }
+
+    // ---- serving ------------------------------------------------------------
+
+    fn waits(&self, pool: &str) -> bool {
+        self.pools.get(pool).is_some_and(|p| p.order.waiting() > 0)
+    }
+
+    /// What `pool` may fill now (the rules of `Pool::effective_with`,
+    /// with real queues in place of marks).
+    fn room(&mut self, pool: &str) -> Room {
+        let used = self.counts.total(&pool_field(pool));
+        let config = self.pools[pool].config.clone();
+        let Some(other) = sibling(pool) else {
+            return Room {
+                slots: config.cap,
+                alone: true,
+                used,
+            };
+        };
+        let interactive = self.counts.total(&pool_field(&other));
+        if !is_background(pool) {
+            let mut reserved = self.counts.total(&requests_field(&other));
+            // One more for background work that is below its floor.
+            if used + reserved < config.cap && self.next_fits_floor(&other) {
+                reserved += 1;
+            }
+            return Room {
+                slots: config.cap.saturating_sub(reserved),
+                alone: true,
+                used,
+            };
+        }
+        let requests = self.counts.total(&requests_field(pool));
+        let floor = if requests + interactive < config.model_cap {
+            config.floor
+        } else {
+            0
+        };
+        if self.waits(&other) || !self.at_ceiling[0].is_empty() {
+            return Room {
+                slots: used.max(floor),
+                alone: false,
+                used,
+            };
+        }
+        let share = config.global_share;
+        let global = share.saturating_sub(self.counts.total(GLOBAL_FIELD));
+        let slots = config.cap.saturating_sub(interactive);
+        Room {
+            slots: slots.min(used + global).max(floor),
+            alone: true,
+            used,
+        }
+    }
+
+    /// Whether the background pool `pool` would go on to fill its floor with
+    /// the request it serves next.
+    fn next_fits_floor(&mut self, pool: &str) -> bool {
+        let used = self.counts.total(&pool_field(pool));
+        let Some(p) = self.pools.get_mut(pool) else {
+            return false;
+        };
+        let floor = p.config.floor;
+        if used >= floor {
+            return false;
+        }
+        let Some((_, key)) = p.order.peek(floor) else {
+            return false;
+        };
+        let place = p.order.head(&key).expect("it waits");
+        let t = &p.tickets[&place.id];
+        let waits = &self.waits[&(t.gateway.clone(), t.line)];
+        used + waits[&t.id].slots <= floor
+    }
+
+    fn wait_for_ceiling(&mut self, pool: &str) {
+        push_new(&mut self.at_ceiling[usize::from(is_background(pool))], pool);
+    }
+
+    fn leave_ceiling(&mut self, pool: &str) {
+        for pools in &mut self.at_ceiling {
+            pools.retain(|p| p != pool);
+        }
+    }
+
+    /// Serve the pools something was freed in, and those left over.
+    fn serve_touched(&mut self, call: &mut Call) {
+        let mut todo: Vec<String> = Vec::new();
+        let mut pools = std::mem::take(&mut call.touched);
+        for pool in std::mem::take(&mut self.due) {
+            push_new(&mut pools, &pool);
+        }
+        for pool in pools {
+            let other = sibling(&pool);
+            // Interactive work first.
+            let pair = if is_background(&pool) {
+                [other, Some(pool.clone())]
+            } else {
+                [Some(pool.clone()), other]
+            };
+            for p in pair.into_iter().flatten() {
+                if self.pools.contains_key(&p) {
+                    push_new(&mut todo, &p);
+                } else if p == pool {
+                    push_new(&mut call.told, &p);
+                }
+            }
+        }
+        for pool in &todo {
+            push_new(&mut call.told, pool);
+        }
+        if self.at_ceiling.iter().all(Vec::is_empty) {
+            for pool in &todo {
+                self.serve(pool, usize::MAX, call);
+            }
+        } else {
+            self.take_turns(&todo, call);
+        }
+        for pool in &todo {
+            self.drop_if_idle(pool);
+        }
+    }
+
+    /// The global ceiling was full: pools take turns, a slot each.
+    fn take_turns(&mut self, todo: &[String], call: &mut Call) {
+        for pool in todo {
+            if self.waits(pool) {
+                self.wait_for_ceiling(pool);
+            }
+        }
+        for _ in 0..CEILING_TURNS {
+            if call.grants_left == 0 {
+                break;
+            }
+            let Some(pool) = self.next_at_ceiling() else {
+                return;
+            };
+            self.leave_ceiling(&pool);
+            if self.serve(&pool, 1, call) > 0 && self.waits(&pool) {
+                self.wait_for_ceiling(&pool);
+            }
+        }
+        call.more |= self.next_at_ceiling().is_some();
+    }
+
+    /// The pool whose turn it is below its ceiling.
+    fn next_at_ceiling(&self) -> Option<String> {
+        let running = self.counts.total(GLOBAL_FIELD);
+        let below = |pool: &&String| {
+            let p = self.pools.get(*pool);
+            p.is_none_or(|p| running < p.config.global_cap)
+        };
+        self.at_ceiling.iter().flatten().find(below).cloned()
+    }
+
+    /// Serve who is next in `pool` while there is room, at most `most` of
+    /// them. How many got a slot.
+    fn serve(&mut self, pool: &str, most: usize, call: &mut Call) -> usize {
+        let mut served = 0;
+        while self.waits(pool) {
+            if served == most {
+                return served;
+            }
+            if call.grants_left == 0 {
+                push_new(&mut self.due, pool);
+                call.more = true;
+                return served;
+            }
+            let running = self.counts.total(GLOBAL_FIELD);
+            let ceiling = self.pools[pool].config.global_cap;
+            if running >= ceiling {
+                self.wait_for_ceiling(pool);
+                return served;
+            }
+            let room = self.room(pool);
+            if !room.fits(1) {
+                return served;
+            }
+            let p = self.pools.get_mut(pool).expect("someone waits");
+            let slots = room.slots.min(room.used + ceiling - running);
+            let Some((tenant, key)) = p.order.pick(slots) else {
+                return served;
+            };
+            let place = p.order.head(&key).expect("it was picked");
+            let ticket = p.tickets[&place.id].clone();
+            if !self.stands(&ticket) {
+                if call.drops_left == 0 {
+                    push_new(&mut self.due, pool);
+                    call.more = true;
+                    return served;
+                }
+                call.drops_left -= 1;
+                self.drop_place(&ticket.gateway, ticket.line, ticket.id, None);
+                continue;
+            }
+            if !call.is_by(&ticket.gateway) && !self.reachable(&ticket.gateway, call.now) {
+                call.grants_left -= 1;
+                self.void(&ticket.gateway, false, call);
+                continue;
+            }
+            let line = (ticket.gateway.clone(), ticket.line);
+            // It waits for all its slots rather than let smaller ones past.
+            if !room.fits(self.waits[&line][&ticket.id].slots) {
+                return served;
+            }
+            let w = self
+                .take_waiting(&ticket.gateway, ticket.line, ticket.id)
+                .expect("just seen");
+            self.forget_hold_ticket(w.hold.as_ref(), &ticket);
+            let p = self.pools.get_mut(pool).expect("someone waits");
+            p.tickets.remove(&place.id);
+            let charged = p.order.serve(key, place, w.cost, false);
+            let grant = OrderGrant {
+                id: ticket.id,
+                pool: w.pool,
+                tenant,
+                key,
+                slots: w.slots,
+                charged,
+            };
+            self.hand_out(&ticket.gateway, grant, None, call);
+            call.grants_left -= 1;
+            served += 1;
+        }
+        self.leave_ceiling(pool);
+        served
+    }
+
+    // ---- gateways that go ---------------------------------------------------
+
+    /// Everything `gateway` is recorded as holding becomes `new`.
+    fn replace_holdings(&mut self, gateway: &str, new: Vec<(String, usize)>, call: &mut Call) {
+        let mut changed: BTreeMap<String, isize> = BTreeMap::new();
+        for (field, n) in self.counts.reclaim(gateway) {
+            *changed.entry(field).or_default() -= n as isize;
+        }
+        for (field, n) in new {
+            self.counts.add(gateway, &field, n as isize);
+            *changed.entry(field).or_default() += n as isize;
+        }
+        // By pool, as text, so that they are served in one order.
+        let mut pools: BTreeMap<String, [Vec<Uuid>; 2]> = BTreeMap::new();
+        for (field, n) in changed {
+            if n == 0 {
+                continue;
+            }
+            if let Some(pool) = field.strip_prefix("p|") {
+                pools.entry(pool.to_string()).or_default();
+            }
+            for (i, kind) in ["t|", "k|"].iter().enumerate() {
+                let who = field.strip_prefix(kind).and_then(|f| f.rsplit_once('|'));
+                if let Some((pool, id)) = who {
+                    let id = Uuid::parse_str(id).expect("holdings name tenants and keys");
+                    pools.entry(pool.to_string()).or_default()[i].push(id);
+                }
+            }
+        }
+        for (pool, [tenants, keys]) in pools {
+            self.recount(&pool, &tenants, &keys);
+            call.touch(&pool);
+        }
+    }
+
+    /// Expired gateways, the longest dead first.
+    fn expired(&self, now: u64) -> Vec<String> {
+        let gone = self.replicas.iter().filter(|(_, until)| **until <= now);
+        let mut gone: Vec<(u64, &String)> = gone.map(|(g, until)| (*until, g)).collect();
+        gone.sort();
+        gone.into_iter().map(|(_, g)| g.clone()).collect()
+    }
+
+    fn beat(&mut self, algorithm: FairshareAlgorithm, now: u64) -> OrderLive {
+        // Whoever takes a gateway off takes its line along, unless it takes
+        // no part: then gateways that do not have been here unseen.
+        let known = |gateway: &String| self.replicas.contains_key(gateway);
+        self.mixed |= !self.lines.keys().all(known);
+        let ordered = self.all_take_part(algorithm, now);
+        if !ordered {
+            self.old_beat(now);
+        } else {
+            let mut call = Call::new(None, now);
+            self.expire(&mut call);
+            for gone in self.expired(now) {
+                if self.lines.contains_key(&gone) {
+                    self.void(&gone, false, &mut call);
+                    self.lines.remove(&gone);
+                }
+                self.replace_holdings(&gone, Vec::new(), &mut call);
+                self.forget_gateway(&gone);
+            }
+            for (pool, p) in &mut self.pools {
+                p.order.forget_quiet_tenants();
+                call.touch(pool);
+            }
+            self.end(call);
+            let pools = &self.pools;
+            self.prices
+                .retain(|pool, p| pools.contains_key(pool) || p.at + PRICE_TTL_MS > now);
+        }
+        let live = self.live(now);
+        OrderLive { live, ordered }
+    }
+
+    fn forget_gateway(&mut self, gateway: &str) {
+        self.replicas.remove(gateway);
+        self.ordering.remove(gateway);
+    }
+
+    fn old_beat(&mut self, now: u64) {
+        for gone in self.expired(now) {
+            self.forget_gateway(&gone);
+            self.counts.reclaim(&gone);
+        }
+        let held: Vec<String> = self
+            .holds
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in held {
+            self.holds.remove(&id);
+            self.counts.reclaim(&hold_owner(&id));
+        }
+    }
+
+    /// With nothing waiting or running in a pool nobody is ahead of anyone,
+    /// and its order can go.
+    fn drop_if_idle(&mut self, pool: &str) {
+        if !self.waits(pool) && self.counts.total(&pool_field(pool)) == 0 {
+            self.pools.remove(pool);
+            self.starving.remove(pool);
+        }
+    }
+
+    /// Forget the order: every place, offer and standing, but not who holds
+    /// what. Slots on offer are freed when their time is up.
+    fn wipe(&mut self) {
+        self.mixed = false;
+        self.algorithm = None;
+        self.lines.clear();
+        self.starving
+            .retain(|pool, _| !self.pools.contains_key(pool));
+        self.pools.clear();
+        self.waits.clear();
+        self.voided.clear();
+        self.offers.clear();
+        self.hold_tickets.clear();
+        self.at_ceiling = Default::default();
+        self.due.clear();
+        self.pokes.clear();
+    }
+}
+
+/// The counts a report of holdings stands for.
+fn reported(holdings: &[PoolHoldings]) -> Vec<(String, usize)> {
+    let mut fields = Vec::new();
+    let all = holdings.iter().map(|h| h.in_flight).sum();
+    fields.push((GLOBAL_FIELD.to_string(), all));
+    for h in holdings {
+        fields.push((pool_field(&h.pool), h.slots));
+        if h.is_background() {
+            fields.push((requests_field(&h.pool), h.in_flight));
+        }
+        fields.extend(
+            h.tenants
+                .iter()
+                .map(|(t, n)| (tenant_field(&h.pool, t), *n)),
+        );
+        fields.extend(h.keys.iter().map(|(k, n)| (key_field(&h.pool, k), *n)));
+    }
+    fields.retain(|(_, n)| *n > 0);
+    fields
+}
+
+mod dump;
+#[cfg(test)]
+mod tests;

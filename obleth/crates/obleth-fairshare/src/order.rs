@@ -94,7 +94,7 @@ const FORGET_PER_GRANT: usize = 16;
 /// requests taking turns do not reach it.
 const CREDIT: f64 = 8.0;
 
-pub(crate) type GroupId = Arc<str>;
+pub type GroupId = Arc<str>;
 
 /// A standing as a sort key.
 #[derive(Debug, Clone, Copy)]
@@ -144,16 +144,54 @@ pub(crate) struct Member<'a> {
 /// the turn they were placed in, so a bill settled or undone after a key or
 /// tenant moved does not reach a standing that was never charged for it.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Charged {
-    /// The ledger the bill is in ([`PoolOrder::ledger`]).
-    pub(crate) ledger: u64,
-    pub(crate) group: (GroupId, u64),
-    pub(crate) tenant: (Uuid, u64),
-    pub(crate) key: (Uuid, u64),
+pub struct Charged {
+    /// The ledger the bill is in: each pool's order has one, and a new one
+    /// whenever it starts over.
+    pub ledger: u64,
+    pub group: (GroupId, u64),
+    pub tenant: (Uuid, u64),
+    pub key: (Uuid, u64),
     /// The group's, tenant's and key's weights then, or what the slot stood
-    /// for ([`billed_weight`]).
-    pub(crate) weights: [f64; 3],
-    pub(crate) cost: f64,
+    /// for where that is more.
+    pub weights: [f64; 3],
+    pub cost: f64,
+}
+
+/// How far ahead of the others each group, tenant and key of a pool is, to
+/// start a new ledger from ([`PoolOrder::seed`]). A lead is standing above
+/// the level, 0 or more.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OrderSeed {
+    pub groups: Vec<SeedGroup>,
+    pub tenants: Vec<SeedTenant>,
+    pub keys: Vec<SeedKey>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedGroup {
+    pub name: String,
+    pub weight: i64,
+    pub lead: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedTenant {
+    pub id: Uuid,
+    /// One of [`OrderSeed::groups`].
+    pub group: String,
+    pub weight: i64,
+    pub cap: usize,
+    pub lead: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeedKey {
+    pub id: Uuid,
+    /// One of [`OrderSeed::tenants`].
+    pub tenant: Uuid,
+    pub weight: i64,
+    pub cap: usize,
+    pub lead: f64,
 }
 
 /// Who is served next, and what a slot stands for among the groups and among
@@ -173,7 +211,7 @@ pub(crate) struct Scope {
     low: Option<f64>,
     /// The weight one of its slots stands for, as of the last grant by parts
     /// ([`Parts::weight_of_a_slot`]).
-    slot_weight: f64,
+    pub(crate) slot_weight: f64,
     /// Quiet tenants kept for their lead, by standing.
     quiet: BTreeSet<(Standing, Uuid)>,
 }
@@ -210,6 +248,11 @@ fn catch_up(v: &mut f64, held: &mut Option<f64>, clock: f64) {
     }
 }
 
+fn caught_up(mut v: f64, mut held: Option<f64>, clock: f64) -> f64 {
+    catch_up(&mut v, &mut held, clock);
+    v
+}
+
 fn lower(low: &mut Option<f64>, v: f64) {
     *low = Some(low.map_or(v, |low| low.min(v)));
 }
@@ -220,7 +263,7 @@ pub(crate) struct Group {
     pub(crate) weight: i64,
     /// Standing.
     pub(crate) v: f64,
-    scope: Scope,
+    pub(crate) scope: Scope,
     /// Set while it waits but is held (see [`catch_up`]).
     held: Option<f64>,
     /// One of its waiting tenants is not held, as of the last scan.
@@ -229,7 +272,7 @@ pub(crate) struct Group {
     pub(crate) waiting: usize,
     pub(crate) running: usize,
     /// Its tenants with a record here.
-    tenants: usize,
+    pub(crate) tenants: usize,
 }
 
 #[derive(Debug)]
@@ -251,7 +294,7 @@ pub(crate) struct Tenant {
     held: Option<f64>,
     /// Keys it owns, and of those the ones waiting and not held, next first,
     /// and the ones with nothing waiting or running, kept for their lead.
-    keys: usize,
+    pub(crate) keys: usize,
     ready: BTreeSet<(Standing, Place, Uuid)>,
     pub(crate) idle: BTreeSet<(Standing, Uuid)>,
 }
@@ -275,7 +318,7 @@ impl Tenant {
 
 /// Where a key is kept among its tenant's.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Seat {
+pub(crate) enum Seat {
     /// Nothing waits.
     Out,
     /// In `ready`, by its oldest waiting request.
@@ -298,7 +341,7 @@ pub(crate) struct Key {
     out: usize,
     waiting: BTreeSet<Place>,
     held: Option<f64>,
-    seat: Seat,
+    pub(crate) seat: Seat,
     /// The end user it stands for (dashboards only).
     pub(crate) end_user: Option<EndUser>,
 }
@@ -318,7 +361,7 @@ pub(crate) struct PoolOrder {
     /// What the caps are divided by ([`replica_share`]).
     divisor: usize,
     /// The last turn given out.
-    seq: u64,
+    pub(crate) seq: u64,
     /// Requests waiting.
     waiting: usize,
     /// The tenants' one scope under the weighted algorithm.
@@ -326,7 +369,7 @@ pub(crate) struct PoolOrder {
     group_clock: f64,
     group_low: Option<f64>,
     /// [`Scope::slot_weight`], for the groups.
-    group_slot_weight: f64,
+    pub(crate) group_slot_weight: f64,
     pub(crate) groups: HashMap<GroupId, Group>,
     /// Every tenant but the quiet ones, which each grant would otherwise
     /// walk past.
@@ -368,9 +411,16 @@ impl PoolOrder {
     /// was served before is not weighed again. Returns the tenant the key
     /// moved from, if it did; its waiting requests have moved with it.
     pub(crate) fn meta(&mut self, m: &Member<'_>) -> Option<Uuid> {
+        self.meta_running(m, [0, 0])
+    }
+
+    /// [`PoolOrder::meta`] where requests may run that this order never
+    /// served: `running` is how many the tenant and the key have, for a
+    /// record made now.
+    pub(crate) fn meta_running(&mut self, m: &Member<'_>, running: [usize; 2]) -> Option<Uuid> {
         let group = self.meta_group(m.group, m.group_weight.max(1));
-        self.meta_tenant(m, group);
-        self.meta_key(m)
+        self.meta_tenant(m, group, running[0]);
+        self.meta_key(m, running[1])
     }
 
     /// The next turn: ties go by it, and bills name records by it.
@@ -402,7 +452,7 @@ impl PoolOrder {
         id
     }
 
-    fn meta_tenant(&mut self, m: &Member<'_>, group: GroupId) {
+    fn meta_tenant(&mut self, m: &Member<'_>, group: GroupId, running: usize) {
         self.wake(m.tenant);
         if let Some(t) = self.tenants.get_mut(&m.tenant) {
             t.weight = m.tenant_weight.max(1);
@@ -414,7 +464,9 @@ impl PoolOrder {
         }
         self.scan();
         let (v, seq) = (self.scope(&group).level(), self.place());
-        self.group_mut(&group).tenants += 1;
+        let g = self.group_mut(&group);
+        g.tenants += 1;
+        g.running += running;
         let tenant = Tenant {
             seq,
             group,
@@ -423,7 +475,7 @@ impl PoolOrder {
             v,
             key_clock: 0.0,
             waiting: 0,
-            running: 0,
+            running,
             out: 0,
             held: None,
             keys: 0,
@@ -433,7 +485,7 @@ impl PoolOrder {
         self.tenants.insert(m.tenant, tenant);
     }
 
-    fn meta_key(&mut self, m: &Member<'_>) -> Option<Uuid> {
+    fn meta_key(&mut self, m: &Member<'_>, running: usize) -> Option<Uuid> {
         if let Some(k) = self.keys.get_mut(&m.key) {
             k.weight = m.key_weight.max(1);
             if k.end_user.as_ref() != m.end_user {
@@ -459,7 +511,7 @@ impl PoolOrder {
             weight: m.key_weight.max(1),
             cap: m.key_cap,
             v: owner.key_level(),
-            running: 0,
+            running,
             out: 0,
             waiting: BTreeSet::new(),
             held: None,
@@ -873,6 +925,175 @@ impl PoolOrder {
             self.put(id);
         }
         true
+    }
+
+    /// Bill `amount` to `tenant` and `key` as they stand now, whatever they
+    /// were billed before: for a request whose own bill is in another ledger.
+    pub(crate) fn bill(&mut self, tenant: Uuid, key: Uuid, amount: f64) {
+        let Some(t) = self.tenant(&tenant) else {
+            return;
+        };
+        let g = &self.groups[&t.group];
+        let k = self.keys.get(&key).filter(|k| k.tenant == tenant);
+        let at = Charged {
+            ledger: self.ledger,
+            group: (t.group.clone(), g.seq),
+            tenant: (tenant, t.seq),
+            // No record has turn 0.
+            key: (key, k.map_or(0, |k| k.seq)),
+            weights: [
+                g.weight as f64,
+                t.weight as f64,
+                k.map_or(1.0, |k| k.weight as f64),
+            ],
+            cost: amount,
+        };
+        self.settle(&at, amount);
+    }
+
+    /// How many requests run under these `tenants` and `keys` now, where
+    /// something else than [`PoolOrder::release`] changed that. Those it does
+    /// not know are left out.
+    pub(crate) fn recount(&mut self, tenants: &[(Uuid, usize)], keys: &[(Uuid, usize)]) {
+        let mut by_turn: Vec<(u64, Uuid)> = Vec::new();
+        for (id, running) in tenants {
+            if *running > 0 {
+                self.wake(*id);
+            }
+            let Some(t) = self.tenants.get_mut(id) else {
+                continue;
+            };
+            let before = std::mem::replace(&mut t.running, *running);
+            by_turn.push((t.seq, *id));
+            let group = t.group.clone();
+            let g = self.group_mut(&group);
+            g.running = g.running + running - before;
+        }
+        by_turn.sort();
+        let mut key_turns: Vec<(u64, Uuid)> = Vec::new();
+        for (id, running) in keys {
+            if let Some(k) = self.keys.get_mut(id) {
+                k.running = *running;
+                key_turns.push((k.seq, *id));
+                let owner = k.tenant;
+                if *running > 0 {
+                    self.wake(owner);
+                }
+            }
+        }
+        key_turns.sort();
+        // Every key has its seat before one is forgotten: what is forgotten
+        // depends on the lowest one that waits.
+        for (_, id) in &key_turns {
+            self.seat(*id);
+        }
+        let owners = key_turns.iter().map(|(_, id)| self.keys[id].tenant);
+        let mut quiet: Vec<Uuid> = owners.collect();
+        for (_, id) in &key_turns {
+            if self.keys.contains_key(id) {
+                self.forget_key(*id);
+            }
+        }
+        quiet.extend(by_turn.iter().map(|(_, id)| *id));
+        for id in quiet {
+            self.forget_tenant(id);
+        }
+    }
+
+    /// Start from what another ledger knew: whoever was ahead there is ahead
+    /// here by as much. Nobody is moved back. `running` is how many requests
+    /// a tenant (`true`) or key has now.
+    pub(crate) fn seed(&mut self, seed: &OrderSeed, running: &dyn Fn(&Uuid, bool) -> usize) {
+        for g in &seed.groups {
+            if !self.groups.contains_key(g.name.as_str()) {
+                self.meta_group(&g.name, g.weight.max(1));
+            }
+        }
+        let member = |t: &SeedTenant| Member {
+            group: "",
+            group_weight: 1,
+            tenant: t.id,
+            tenant_weight: t.weight,
+            tenant_cap: t.cap,
+            key: Uuid::nil(),
+            key_weight: 1,
+            key_cap: 0,
+            end_user: None,
+        };
+        for t in &seed.tenants {
+            let group = self.groups.get_key_value(t.group.as_str());
+            let group = group.map(|(id, _)| id.clone());
+            if let (None, Some(group)) = (self.tenant(&t.id), group) {
+                self.meta_tenant(&member(t), group, running(&t.id, true));
+            }
+        }
+        for k in &seed.keys {
+            if self.keys.contains_key(&k.id) || self.tenant(&k.tenant).is_none() {
+                continue;
+            }
+            self.wake(k.tenant);
+            let member = Member {
+                group: "",
+                group_weight: 1,
+                tenant: k.tenant,
+                tenant_weight: 1,
+                tenant_cap: 0,
+                key: k.id,
+                key_weight: k.weight,
+                key_cap: k.cap,
+                end_user: None,
+            };
+            self.meta_key(&member, running(&k.id, false));
+        }
+
+        // Every level is read before anyone is raised.
+        self.scan();
+        let group_level = self.group_level();
+        let tenants = seed.tenants.iter().filter_map(|t| {
+            let known = self.tenant(&t.id)?;
+            Some((t.id, self.scope(&known.group).level() + t.lead))
+        });
+        let tenants: Vec<(Uuid, f64)> = tenants.collect();
+        let keys = seed.keys.iter().filter_map(|k| {
+            let known = self.keys.get(&k.id).filter(|now| now.tenant == k.tenant)?;
+            let owner = self.tenant(&known.tenant).expect("a key has a tenant");
+            Some((k.id, owner.key_level() + k.lead))
+        });
+        let keys: Vec<(Uuid, f64)> = keys.collect();
+        let clock = self.group_clock;
+        for g in &seed.groups {
+            if let Some(known) = self.groups.get_mut(g.name.as_str()) {
+                catch_up(&mut known.v, &mut known.held, clock);
+                known.v = known.v.max(group_level + g.lead);
+            }
+        }
+        for (id, at_least) in &tenants {
+            self.wake(*id);
+            let clock = self.scope(&self.tenants[id].group).clock;
+            let t = self.tenant_mut(id);
+            catch_up(&mut t.v, &mut t.held, clock);
+            t.v = t.v.max(*at_least);
+        }
+        for (id, at_least) in &keys {
+            self.lift(*id);
+            let clock = self.owner_mut(*id).key_clock;
+            let k = self.key_mut(id);
+            catch_up(&mut k.v, &mut k.held, clock);
+            k.v = k.v.max(*at_least);
+            self.put(*id);
+        }
+
+        for (id, _) in &keys {
+            if self.keys.contains_key(id) {
+                self.forget_key(*id);
+            }
+        }
+        let owners = seed.keys.iter().map(|k| k.tenant);
+        for id in tenants.iter().map(|(id, _)| *id).chain(owners) {
+            self.forget_tenant(id);
+        }
+        self.scan();
+        self.forget_empty_groups();
     }
 
     // ---- claims on the shared backend ---------------------------------------
@@ -1307,13 +1528,14 @@ impl PoolOrder {
         self.quiet.insert(id, t);
         self.scope_mut(&group).quiet.insert((Standing(v), id));
         if self.quiet.len() > MAX_QUIET_TENANTS {
-            let mut by_lead: Vec<(Standing, Uuid)> = self
+            let lead = |t: &Tenant| Standing(t.v - self.scope(&t.group).level());
+            let mut by_lead: Vec<(Standing, u64, Uuid)> = self
                 .quiet
                 .iter()
-                .map(|(id, t)| (Standing(t.v - self.scope(&t.group).level()), *id))
+                .map(|(id, t)| (lead(t), t.seq, *id))
                 .collect();
             by_lead.sort();
-            for (_, id) in by_lead.into_iter().take(QUIET_TENANT_EVICT_BATCH) {
+            for (_, _, id) in by_lead.into_iter().take(QUIET_TENANT_EVICT_BATCH) {
                 self.drop_tenant(id);
             }
         }
@@ -1410,6 +1632,46 @@ impl PoolOrder {
 
     // ---- lookups ------------------------------------------------------------
 
+    pub(crate) fn ledger(&self) -> u64 {
+        self.ledger
+    }
+
+    /// Requests waiting.
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting
+    }
+
+    /// Keys with a request waiting.
+    pub(crate) fn waiting_keys(&self) -> usize {
+        let waiting = |k: &&Key| !k.waiting.is_empty();
+        self.keys.values().filter(waiting).count()
+    }
+
+    /// The oldest request of `key` that waits.
+    pub(crate) fn head(&self, key: &Uuid) -> Option<Place> {
+        self.keys.get(key)?.waiting.first().copied()
+    }
+
+    /// The clock of the groups, and the weighted algorithm's one of tenants.
+    pub(crate) fn clocks(&self) -> [f64; 2] {
+        [self.group_clock, self.all.clock]
+    }
+
+    /// Where a group stands, with the clock of its tenants, and where a
+    /// tenant or key does: with the raises that are put off for one held.
+    pub(crate) fn group_at(&self, g: &Group) -> [f64; 2] {
+        [caught_up(g.v, g.held, self.group_clock), g.scope.clock]
+    }
+
+    pub(crate) fn tenant_at(&self, t: &Tenant) -> f64 {
+        caught_up(t.v, t.held, self.scope(&t.group).clock)
+    }
+
+    pub(crate) fn key_at(&self, k: &Key) -> f64 {
+        let clock = self.tenant(&k.tenant).map_or(0.0, |t| t.key_clock);
+        caught_up(k.v, k.held, clock)
+    }
+
     /// `tenant`'s record, quiet or not.
     pub(crate) fn tenant(&self, id: &Uuid) -> Option<&Tenant> {
         self.tenants.get(id).or_else(|| self.quiet.get(id))
@@ -1460,4 +1722,4 @@ fn weighted<K: Clone, T>(items: &[(K, &T)], of: impl Fn(&T) -> i64) -> Vec<(K, i
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
