@@ -8,13 +8,16 @@
 //! reason. It counts as too much when, a second long, both of these hold:
 //! there was mostly something to say that had to wait for calls under way,
 //! and slots given back stood empty for a good part of the time they had been
-//! in use. How long the quickest call took does not count, since that is the
+//! in use. The second is looked at pool by pool: a model with long requests
+//! has so much slot time that what short ones beside it lose would not show.
+//! How long the quickest call took does not count, since that is the
 //! way there and back, and claims take it too. Long requests lose little by
 //! waiting for a call, and few short ones do not wait: neither is too much.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
-use super::Instant;
+use super::{Instant, PoolKey};
 
 /// It is looked at once in so long, and has to be too much so often in a row.
 const WINDOW: Duration = Duration::from_millis(500);
@@ -24,19 +27,24 @@ const WINDOWS: u32 = 2;
 const TOO_MUCH: f64 = 0.04;
 const HELD_UP: f64 = 0.15;
 const LOST: f64 = 0.08;
-/// Fewer requests than this in a window say nothing.
+/// Fewer requests of a pool than this in a window say nothing.
 const LEAST: usize = 10;
+
+/// Slot time of a pool that was used and that was lost, in ms, and how many
+/// requests that was of.
+#[derive(Default)]
+struct Given {
+    used: f64,
+    lost: f64,
+    ended: usize,
+}
 
 pub(super) struct Strain {
     /// Since when this window runs, and since when something has had to wait.
     since: Instant,
     held_up_since: Option<Instant>,
     held_up: Duration,
-    /// Slot time that was used and that was lost, in ms, and how many
-    /// requests that was of.
-    used: f64,
-    lost: f64,
-    ended: usize,
+    given: HashMap<PoolKey, Given>,
     /// Windows in a row that were too much.
     strained: u32,
     /// The quickest call since the order decides here, and how long they take
@@ -51,9 +59,7 @@ impl Strain {
             since: now,
             held_up_since: None,
             held_up: Duration::ZERO,
-            used: 0.0,
-            lost: 0.0,
-            ended: 0,
+            given: HashMap::new(),
             strained: 0,
             quickest: f64::MAX,
             usual: 0.0,
@@ -84,13 +90,14 @@ impl Strain {
         Duration::from_secs_f64(self.usual / 1e3)
     }
 
-    /// A request that ran for `ran` ms in so many slots ended so long ago,
-    /// and the backend knows now.
-    pub(super) fn given_back(&mut self, ran: f64, slots: usize, ago: Duration) {
+    /// A request that ran for `ran` ms in so many slots of `pool` ended so
+    /// long ago, and the backend knows now.
+    pub(super) fn given_back(&mut self, pool: PoolKey, ran: f64, slots: usize, ago: Duration) {
         let late = (ago.as_secs_f64() * 1e3 - self.quickest).max(0.0);
-        self.used += ran * slots as f64;
-        self.lost += late * slots as f64;
-        self.ended += 1;
+        let given = self.given.entry(pool).or_default();
+        given.used += ran * slots as f64;
+        given.lost += late * slots as f64;
+        given.ended += 1;
     }
 
     /// Once a window is over: how many requests ended in a second, if it has
@@ -104,14 +111,16 @@ impl Strain {
         self.holds_up(now, false);
         let took = took.as_secs_f64();
         let held_up = self.held_up.as_secs_f64() / took;
-        let lost = self.lost / (self.lost + self.used).max(f64::MIN_POSITIVE);
+        let most = self.given.values().filter(|of| of.ended >= LEAST);
+        let most = most.map(|of| of.lost / (of.lost + of.used).max(f64::MIN_POSITIVE));
+        let lost = most.fold(0.0, f64::max);
         // Not one that began long before anything happened.
-        let counts = took < 4.0 * WINDOW.as_secs_f64() && self.ended >= LEAST;
+        let counts = took < 4.0 * WINDOW.as_secs_f64();
         let strained = counts && held_up >= HELD_UP && lost >= LOST && held_up * lost >= TOO_MUCH;
-        let rate = self.ended as f64 / took;
+        let ended: usize = self.given.drain().map(|(_, of)| of.ended).sum();
+        let rate = ended as f64 / took;
         self.strained = if strained { self.strained + 1 } else { 0 };
-        (self.since, self.held_up, self.ended) = (now, Duration::ZERO, 0);
-        (self.used, self.lost) = (0.0, 0.0);
+        (self.since, self.held_up) = (now, Duration::ZERO);
         self.holds_up(now, waits);
         (self.strained >= WINDOWS).then_some(rate)
     }
@@ -125,6 +134,10 @@ mod tests {
         Duration::from_secs_f64(ms / 1e3)
     }
 
+    fn pool(name: &str) -> PoolKey {
+        PoolKey::Model(name.into())
+    }
+
     /// Windows in which requests of `ran` ms end, so many in each, that wait
     /// `late` ms to be given back, with something to say for that part of the
     /// time. When it is too much, and how many end in a second then.
@@ -136,7 +149,7 @@ mod tests {
             strain.holds_up(now, true);
             strain.holds_up(now + WINDOW.mul_f64(waits), false);
             for _ in 0..n {
-                strain.given_back(ran, 1, ms(1.0 + late));
+                strain.given_back(pool("m"), ran, 1, ms(1.0 + late));
             }
             now += WINDOW;
             if let Some(rate) = strain.too_much(now) {
@@ -162,6 +175,28 @@ mod tests {
         assert_eq!(found(10, 5, 5.0, 9.0, 1.0), None);
     }
 
+    /// A model with long requests has nearly all the slot time, so in the sum
+    /// what the short ones of another lose is next to nothing.
+    #[test]
+    fn long_requests_beside_do_not_hide_it() {
+        let mut now = Instant::now();
+        let mut strain = Strain::new(now);
+        strain.answered(ms(1.0));
+        let mut found = Vec::new();
+        for _ in 0..2 {
+            strain.holds_up(now, true);
+            for _ in 0..15 {
+                strain.given_back(pool("chat"), 3000.0, 1, ms(11.0));
+            }
+            for _ in 0..150 {
+                strain.given_back(pool("embeddings"), 60.0, 1, ms(11.0));
+            }
+            now += WINDOW;
+            found.push(strain.too_much(now));
+        }
+        assert_eq!(found, [None, Some(330.0)]);
+    }
+
     #[test]
     fn the_way_there_does_not_count() {
         let mut now = Instant::now();
@@ -170,7 +205,7 @@ mod tests {
         for _ in 0..10 {
             strain.holds_up(now, true);
             for _ in 0..100 {
-                strain.given_back(40.0, 1, ms(12.0));
+                strain.given_back(pool("m"), 40.0, 1, ms(12.0));
             }
             now += WINDOW;
             assert_eq!(strain.too_much(now), None);
@@ -186,7 +221,7 @@ mod tests {
             let bad = window % 2 == 0;
             strain.holds_up(now, bad);
             for _ in 0..100 {
-                strain.given_back(40.0, 1, ms(if bad { 60.0 } else { 2.0 }));
+                strain.given_back(pool("m"), 40.0, 1, ms(if bad { 60.0 } else { 2.0 }));
             }
             now += WINDOW;
             strain.holds_up(now, false);
@@ -196,7 +231,7 @@ mod tests {
         strain.holds_up(now, true);
         for _ in 0..2 {
             for _ in 0..100 {
-                strain.given_back(40.0, 1, ms(60.0));
+                strain.given_back(pool("m"), 40.0, 1, ms(60.0));
             }
             now += WINDOW * 5;
             assert_eq!(strain.too_much(now), None);

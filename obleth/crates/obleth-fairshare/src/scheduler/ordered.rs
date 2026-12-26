@@ -862,7 +862,7 @@ impl Scheduler {
                         pool.note_settled(id, reply.now);
                     }
                     if let Some(s) = self.shared.as_mut().filter(|_| ran > 0.0) {
-                        s.order.strain.given_back(ran, slots, at.elapsed());
+                        s.order.strain.given_back(key, ran, slots, at.elapsed());
                     }
                 }
             }
