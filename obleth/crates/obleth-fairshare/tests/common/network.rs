@@ -125,6 +125,8 @@ pub struct Network {
     /// Calls of the order.
     pub calls: Arc<AtomicUsize>,
     others: Arc<AtomicUsize>,
+    /// Of how many tenants and keys the standings were read, call by call.
+    pub read: Arc<Mutex<Vec<usize>>>,
 }
 
 impl Network {
@@ -139,6 +141,7 @@ impl Network {
             lane: Arc::default(),
             calls: Arc::default(),
             others: Arc::default(),
+            read: Arc::default(),
         }
     }
 
@@ -289,6 +292,7 @@ impl SharedSlots for Network {
         tenants: Vec<Uuid>,
         keys: Vec<Uuid>,
     ) -> OrderFuture<OrderUsage> {
+        self.read.lock().unwrap().push(tenants.len() + keys.len());
         self.there_and_back(move |b| b.order_usage(algorithm, pool, tenants, keys))
     }
 }

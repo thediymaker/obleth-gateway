@@ -1343,3 +1343,38 @@ async fn shares_stay_even_through_every_turn() {
         case.await.unwrap();
     }
 }
+
+/// Each gateway reads how things stand, to go on from there without the
+/// order. With many waiting it does so some at a time and less often, since
+/// Redis does nothing else meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn standings_of_many_are_read_in_parts() {
+    let world = World::apart(2, ms(0), config());
+    world.fleet(2);
+    world.all_on().await;
+    let ask = |n: u128| {
+        let request = AdmitRequest::new(Uuid::from_u128(n), MODEL, 1);
+        request.key(Uuid::from_u128(n), 1).model_cap(1)
+    };
+    let running = world.admit(0, ask(1)).await.unwrap();
+    let waiting: Vec<_> = (1..=400)
+        .map(|n| {
+            let (caller, request) = (world.caller(0), ask(n));
+            tokio::spawn(async move { caller.admit(request).await })
+        })
+        .collect();
+    let read = &world.gateways[0].network.read;
+    until("everybody's standing was read", || {
+        let read = read.lock().unwrap();
+        read.iter().rev().take(8).sum::<usize>() == 800
+    })
+    .await;
+    read.lock().unwrap().clear();
+    tokio::time::sleep(ms(4_500)).await;
+    let read = read.lock().unwrap().clone();
+    assert!(read.iter().all(|ids| *ids <= 100), "{read:?}");
+    let ids: usize = read.iter().sum();
+    assert!((800..=1_600).contains(&ids), "{read:?}");
+    waiting.iter().for_each(|task| task.abort());
+    drop(running);
+}

@@ -319,6 +319,36 @@ impl std::error::Error for OrderError {}
 /// A boxed, sendable future returned by the calls of the order.
 pub type OrderFuture<T> = Pin<Box<dyn Future<Output = Result<T, OrderError>> + Send + 'static>>;
 
+/// Tenants and keys the order is asked for in one call, together. Redis does
+/// nothing else meanwhile.
+const USAGE_IDS: usize = 100;
+
+/// Ask for tenants and keys of one pool some at a time, one call after the
+/// other, so that Redis has time for others between.
+pub(crate) async fn in_parts<E, F: Future<Output = Result<OrderUsage, E>>>(
+    mut tenants: Vec<Uuid>,
+    mut keys: Vec<Uuid>,
+    ask: impl Fn(Vec<Uuid>, Vec<Uuid>) -> F,
+) -> Result<OrderUsage, E> {
+    let mut all: Option<OrderUsage> = None;
+    loop {
+        let rest = tenants.split_off(tenants.len().min(USAGE_IDS));
+        let rest_keys = keys.split_off(keys.len().min(USAGE_IDS - tenants.len()));
+        let more = ask(tenants, keys).await?;
+        let known = match all.take() {
+            Some(mut known) => {
+                known.add(more);
+                known
+            }
+            None => more,
+        };
+        if rest.is_empty() && rest_keys.is_empty() {
+            return Ok(known);
+        }
+        (all, tenants, keys) = (Some(known), rest, rest_keys);
+    }
+}
+
 /// Cluster-wide slot accounting, one handle per replica.
 ///
 /// Implementations must make [`SharedSlots::acquire`] atomic across every

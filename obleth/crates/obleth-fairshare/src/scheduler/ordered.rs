@@ -40,7 +40,7 @@ use crate::cluster::{
     OrderArrivals, OrderCounts, OrderExchange, OrderGrant, OrderRefusal, OrderRelease, OrderReply,
 };
 use crate::pool::{ClusterQueue, Run};
-use crate::shared::{OrderBy, OrderCall, OrderError};
+use crate::shared::{in_parts, OrderBy, OrderCall, OrderError};
 
 /// While something waits here, offers are asked for this often, in ms, when
 /// no poke came: at a time picked from the range, so that replicas do not
@@ -79,8 +79,11 @@ const MAX_REST: u32 = 16;
 /// less often here. After as many such looks it comes back whatever they say.
 const OVERLOAD_REST: u32 = 6;
 const LESS: f64 = 0.5;
-/// How often the cluster's standings are read, to go on from without it.
+/// How often the cluster's standings are read, to go on from without it, when
+/// up to so many tenants and keys are here. With more it is that much longer,
+/// up to ten times: each of them takes Redis more than 10 us, on every replica.
 const COPY_EVERY: Duration = Duration::from_secs(1);
+const COPY_IDS: usize = 250;
 /// Pools read at once.
 const COPIES: usize = 16;
 /// What runs here is reported anew every so many reconcile intervals, in
@@ -1440,16 +1443,20 @@ impl Scheduler {
         let Some(s) = self.shared.as_mut() else {
             return;
         };
-        s.order.next_copy = now + COPY_EVERY;
         // Some at a time, going on after the last one.
         let last = s.order.last_copied.as_ref().map(PoolKey::slot_id);
         let start = last.map_or(0, |last| keys.partition_point(|key| key.slot_id() <= last));
         let some = keys[start..].iter().chain(&keys[..start]).take(COPIES);
         let some: Vec<PoolKey> = some.map(|key| (*key).clone()).collect();
         s.order.last_copied = some.last().cloned();
+        let mut ids = 0;
         for pool in some {
             let (tenants, keys) = self.pools[&pool].members();
+            ids += tenants.len() + keys.len();
             self.read_usage(pool, tenants, keys);
+        }
+        if let Some(s) = self.shared.as_mut() {
+            s.order.next_copy = now + COPY_EVERY * ids.div_ceil(COPY_IDS).clamp(1, 10) as u32;
         }
     }
 
@@ -1467,10 +1474,14 @@ impl Scheduler {
         let (id, algorithm) = (pool.slot_id(), self.algorithm);
         if let Some(s) = self.shared.as_mut() {
             s.order.copies += 1;
-            let fut = s.backend.order_usage(algorithm, id, tenants, keys);
+            let backend = s.backend.clone();
             let (tx, timeout) = (self.ctl_tx.clone(), s.config.op_timeout);
             tokio::spawn(async move {
-                let usage = answered(timeout, fut).await.map(Box::new);
+                let ask = |tenants, keys| {
+                    let fut = backend.order_usage(algorithm, id.clone(), tenants, keys);
+                    answered(timeout, fut)
+                };
+                let usage = in_parts(tenants, keys, ask).await.map(Box::new);
                 let _ = tx.send(Ctl::StandingsRead { pool, usage });
             });
         }

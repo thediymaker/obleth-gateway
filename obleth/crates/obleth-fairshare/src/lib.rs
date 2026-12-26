@@ -97,6 +97,7 @@ use pool::*;
 pub use replicas::{replica_share, ReplicaTracker};
 pub use scheduler::CLUSTER_READ_TIMEOUT;
 use scheduler::*;
+use shared::in_parts;
 pub use shared::{
     AcquireOutcome, ClusterCounts, InMemoryCluster, InMemorySlots, OrderBy, OrderCall, OrderError,
     OrderFuture, PoolHoldings, ReconcileOutcome, SharedSlots, SharedSlotsConfig, SlotClaim,
@@ -108,7 +109,6 @@ pub use view::{
     ReplicaPoolView, ReplicaTenantView, ReplicaView, Unlined,
 };
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
@@ -152,10 +152,6 @@ mod time {
     }
 }
 use time::{unix_ms, Instant};
-
-/// Tenants and keys the cluster's order is asked for in one call. Redis does
-/// nothing else meanwhile.
-const USAGE_IDS: usize = 100;
 
 /// Pool size for a model that has no explicit `max_in_flight`.
 pub const DEFAULT_MODEL_MAX_IN_FLIGHT: usize = 32;
@@ -827,30 +823,12 @@ impl FairShare {
         views: &[&ReplicaView],
     ) -> Option<HashMap<String, OrderUsage>> {
         let backend = self.shared_backend().ok()?;
-        let mut calls = Vec::new();
-        for (pool, [mut tenants, mut keys]) in view::members(views) {
-            loop {
-                let rest = tenants.split_off(tenants.len().min(USAGE_IDS));
-                let rest_keys = keys.split_off(keys.len().min(USAGE_IDS - tenants.len()));
-                calls.push((pool.clone(), tenants, keys));
-                (tenants, keys) = (rest, rest_keys);
-                if tenants.is_empty() && keys.is_empty() {
-                    break;
-                }
-            }
-        }
         let read = async {
-            let mut out: HashMap<String, OrderUsage> = HashMap::new();
-            // One after the other, so that Redis has time for others between.
-            for (pool, tenants, keys) in calls {
-                let more = backend.order_usage(algorithm, pool.clone(), tenants, keys);
-                let more = more.await.ok()?;
-                match out.entry(pool) {
-                    Entry::Vacant(new) => {
-                        new.insert(more);
-                    }
-                    Entry::Occupied(mut known) => known.get_mut().add(more),
-                }
+            let mut out = HashMap::new();
+            for (pool, [tenants, keys]) in view::members(views) {
+                let ask =
+                    |tenants, keys| backend.order_usage(algorithm, pool.clone(), tenants, keys);
+                out.insert(pool.clone(), in_parts(tenants, keys, ask).await.ok()?);
             }
             Some(out)
         };
