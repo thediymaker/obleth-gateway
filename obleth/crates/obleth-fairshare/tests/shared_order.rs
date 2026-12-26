@@ -48,6 +48,7 @@ struct Callers {
     gateway: usize,
     tenant: Uuid,
     group: &'static str,
+    group_weight: i64,
     weight: i64,
     cost: u32,
     loops: usize,
@@ -58,6 +59,7 @@ fn callers(gateway: usize, tenant: Uuid, loops: usize) -> Callers {
         gateway,
         tenant,
         group: "g",
+        group_weight: 1,
         weight: 1,
         cost: 1000,
         loops,
@@ -126,7 +128,7 @@ fn start(fleet: &[FairShare], callers: &Callers, cap: usize, stop: &Arc<AtomicBo
                     .model_cap(cap)
                     .weight(callers.weight)
                     .key(callers.tenant, 1)
-                    .group(callers.group, 1);
+                    .group(callers.group, callers.group_weight);
                 let Some(admitted) = fs.admit(request).await else {
                     return;
                 };
@@ -399,6 +401,62 @@ async fn a_new_group_gets_its_part() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_group_gets_its_part_after_a_burst() {
     a_late_group_gets_its_part(true).await;
+}
+
+/// Two that weigh 5:4 on a pool of three, groups or tenants of one, and after
+/// a second and a half two more that weigh 4 each. Each one's share of the
+/// slot time while there are two, and in the second after the others came.
+async fn odd_slots(as_groups: bool) -> (Vec<f64>, Vec<f64>) {
+    const POOL: usize = 3;
+    let fleet = fleet(1).await;
+    let stop = Arc::new(AtomicBool::new(false));
+    let begin = |group: &'static str, weight: i64| {
+        let mut callers = callers(0, Uuid::new_v4(), 10);
+        if as_groups {
+            (callers.group, callers.group_weight) = (group, weight);
+        } else {
+            callers.weight = weight;
+        }
+        start(&fleet, &callers, POOL, &stop)
+    };
+    let shares = |got: &[f64]| -> Vec<f64> {
+        let all: f64 = got.iter().sum();
+        got.iter().map(|got| 100.0 * got / all).collect()
+    };
+    let mut got = vec![begin("a", 5), begin("b", 4)];
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let first: Vec<f64> = got.iter().map(|g| g.slot_ms()).collect();
+    got.extend([begin("c", 4), begin("d", 4)]);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let then: Vec<f64> = (0..4)
+        .map(|i| got[i].slot_ms() - first.get(i).unwrap_or(&0.0))
+        .collect();
+    stop.store(true, Ordering::Relaxed);
+    let (first, then) = (shares(&first), shares(&then));
+    println!("5:4 on three slots {first:.0?}, then with two more {then:.0?}");
+    (first, then)
+}
+
+/// The odd slot goes around by weight, and nobody has to pay for it later.
+/// With the odd slot always the first one's it was 67 to 33 before, and the
+/// first one had nothing at all for most of the second after.
+async fn an_odd_slot_leaves_no_debt(as_groups: bool) {
+    let (first, then) = odd_slots(as_groups).await;
+    let near = |had: f64, fair: f64| assert!((had - fair).abs() <= 5.0, "{had:.1}% of {fair}%");
+    near(first[0], 55.6);
+    near(first[1], 44.4);
+    near(then[0], 29.4);
+    then[1..].iter().for_each(|had| near(*had, 23.5));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_odd_slot_leaves_a_group_no_debt() {
+    an_odd_slot_leaves_no_debt(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_odd_slot_leaves_a_tenant_no_debt() {
+    an_odd_slot_leaves_no_debt(false).await;
 }
 
 /// Prints the late group's shares in three windows of 2 s.
