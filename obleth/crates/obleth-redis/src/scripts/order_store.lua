@@ -34,6 +34,8 @@ local O = {
   grants_left = 8, drops_left = 16, more = false,
   -- How many gateways are live and how many of them take part.
   live = 0, ordering = 0,
+  -- Whether gateways that claim have changed counts (see `count_again`).
+  outside = false,
   -- Prices by pool, and the pool whose price has changed.
   prices = {}, priced = false,
   -- What few calls need is false until its section makes a table of it: a

@@ -28,6 +28,9 @@ impl ClusterOrder {
         for (field, n) in &self.counts.totals {
             say(format!("total {field} {n}"));
         }
+        for field in &self.outside {
+            say(format!("outside {field}"));
+        }
         for (owner, fields) in &self.counts.held {
             let hold = owner.strip_prefix("hold:");
             for (field, n) in fields {
@@ -36,7 +39,9 @@ impl ClusterOrder {
                     None => say(format!("held {owner} {field} {n}")),
                 }
                 if let (Some(id), Some(pool)) = (hold, field.strip_prefix("h|")) {
-                    say(format!("listed {pool} {id} {}", self.holds[id]));
+                    if let Some(until) = self.holds.get(id) {
+                        say(format!("listed {pool} {id} {until}"));
+                    }
                 }
             }
         }

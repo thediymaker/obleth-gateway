@@ -64,6 +64,8 @@ const DROPS_PER_CALL: usize = 16;
 const SWEEP_PER_CALL: usize = 16;
 /// Held slots and offers that ran out, looked at in one call.
 const EXPIRED_PER_CALL: usize = 16;
+/// Counts changed by gateways that claim, taken in by one call.
+const OUTSIDE_PER_CALL: usize = 200;
 /// Finished sessions forgotten in one call.
 const FORGET_FINISHED_PER_CALL: usize = 64;
 /// Turns pools take in one round while the global ceiling is what holds them.
@@ -529,6 +531,9 @@ pub struct ClusterOrder {
     /// Pools left to serve when a call had done its share.
     due: Vec<String>,
     prices: HashMap<String, Price>,
+    /// Counts of tenants and keys that gateways changed which claim their
+    /// slots still, or again, since an order call last looked.
+    outside: BTreeSet<String>,
     /// Gateways to poke since [`ClusterOrder::take_pokes`].
     pokes: BTreeSet<String>,
     /// Every request that got a slot, in the order that was decided.
@@ -781,6 +786,15 @@ impl ClusterOrder {
         self.replicas.insert(gateway.to_string(), now + ttl_ms);
         self.old_beat(now);
         self.live(now)
+    }
+
+    /// How many gateways are live and whether all of them take part, as a
+    /// heartbeat would say.
+    #[cfg(test)]
+    pub(crate) fn fleet(&self, now: u64) -> (usize, bool) {
+        let part = self.ordering.values().filter(|(_, until)| *until > now);
+        let live = self.live(now);
+        (live, part.count() >= live)
     }
 
     /// Gateways with an offer they have not been told of. Redis pokes them.
@@ -1106,7 +1120,7 @@ impl ClusterOrder {
             }
         }
         #[cfg(test)]
-        self.has_served(&grant);
+        self.has_served(&grant, counted.is_none());
         if direct {
             call.grants.push(grant);
             return;
@@ -1391,6 +1405,7 @@ impl ClusterOrder {
     /// Held slots that ran out are freed, and offers taken back with
     /// everything else of the gateway that left them.
     fn expire(&mut self, call: &mut Call) {
+        self.count_again(call);
         let due = self.holds.iter().filter(|(_, until)| **until <= call.now);
         let mut due: Vec<(u64, String)> = due.map(|(id, until)| (*until, id.clone())).collect();
         due.sort();
@@ -1710,6 +1725,76 @@ impl ClusterOrder {
         served
     }
 
+    // ---- gateways that claim ------------------------------------------------
+
+    /// A gateway that has not begun with the order yet, or has left it for a
+    /// moment, claims and frees slots without it. The counts are the same for
+    /// both, but the order also keeps how many run under each tenant and key
+    /// it knows: every such change is noted while there is an order.
+    pub(crate) fn changed_outside(&mut self, field: &str) {
+        if !self.pools.is_empty() && (field.starts_with("t|") || field.starts_with("k|")) {
+            self.outside.insert(field.to_string());
+        }
+    }
+
+    /// What it does here when a gateway claims a slot without the order, where
+    /// nothing is in its way: `SLOT_ACQUIRE`. For tests of the two together.
+    #[doc(hidden)]
+    pub fn claim(
+        &mut self,
+        gateway: &str,
+        now: u64,
+        pool: &str,
+        [tenant, key]: [Uuid; 2],
+        slots: usize,
+    ) -> bool {
+        if !self.is_live(gateway, now) {
+            return false;
+        }
+        let mut due = self.holds.clone();
+        // An offer is the order's to take back.
+        due.retain(|id, until| {
+            *until <= now && (self.pools.is_empty() || !id.starts_with("offer:"))
+        });
+        for id in due.keys() {
+            self.holds.remove(id);
+            for (field, _) in self.counts.reclaim(&hold_owner(id)) {
+                self.changed_outside(&field);
+            }
+        }
+        for (field, n) in taken(pool, &tenant, &key, slots) {
+            self.counts.add(gateway, &field, n as isize);
+            self.changed_outside(&field);
+        }
+        true
+    }
+
+    /// As [`ClusterOrder::claim`], when it gives the slot back:
+    /// `SLOT_RELEASE`.
+    #[doc(hidden)]
+    pub fn unclaim(&mut self, gateway: &str, pool: &str, [tenant, key]: [Uuid; 2], slots: usize) {
+        for (field, n) in taken(pool, &tenant, &key, slots) {
+            if self.counts.held(gateway, &field) > 0 {
+                self.counts.free(gateway, &field, n);
+                self.changed_outside(&field);
+            }
+        }
+    }
+
+    /// Let the order know of what was noted. Otherwise a tenant could pass
+    /// its cap, or wait below it for good.
+    fn count_again(&mut self, call: &mut Call) {
+        let mut changed = BTreeMap::new();
+        while changed.len() < OUTSIDE_PER_CALL {
+            let Some(field) = self.outside.pop_first() else {
+                break;
+            };
+            changed.insert(field, 1);
+        }
+        call.more |= !self.outside.is_empty();
+        self.recount_changed(changed, call);
+    }
+
     // ---- gateways that go ---------------------------------------------------
 
     /// Everything `gateway` is recorded as holding becomes `new`.
@@ -1722,6 +1807,11 @@ impl ClusterOrder {
             self.counts.add(gateway, &field, n as isize);
             *changed.entry(field).or_default() += n as isize;
         }
+        self.recount_changed(changed, call);
+    }
+
+    /// These counts changed by so much, other than by a request that ended.
+    fn recount_changed(&mut self, changed: BTreeMap<String, isize>, call: &mut Call) {
         // By pool, as text, so that they are served in one order.
         let mut pools: BTreeMap<String, [Vec<Uuid>; 2]> = BTreeMap::new();
         for (field, n) in changed {
@@ -1852,6 +1942,7 @@ impl ClusterOrder {
         self.behind_others.clear();
         self.beat_at.clear();
         self.due.clear();
+        self.outside.clear();
         self.pokes.clear();
     }
 }

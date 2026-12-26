@@ -393,8 +393,25 @@ local function now_ms()
   local t = redis.call('TIME')
   return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 end
+-- While there is a cluster-wide order (see below), whose own call this is not:
+-- which counts of tenants and keys the call changes, for the order to take in.
+-- `lines`, `pools` and `outside` are keys of the order.
+local order_lines, order_outside
+local function tell_order(lines, pools, outside)
+  if redis.call('EXISTS', pools) == 1 then order_lines, order_outside = lines, outside end
+end
+local function changed(field)
+  if order_outside then
+    local kind = string.sub(field, 1, 2)
+    if kind == 't|' or kind == 'k|' then
+      redis.call('ZADD', order_outside, 0, field)
+      redis.call('HSET', order_lines, '!', 1)
+    end
+  end
+end
 local function adjust(key, field, n)
   local v = redis.call('HINCRBY', key, field, n)
+  changed(field)
   if v <= 0 then redis.call('HDEL', key, field) end
   return v
 end
@@ -433,9 +450,13 @@ local function free_hold(totals, holds, prefix, channel, now, id)
   reclaim(totals, hold, channel, now)
   redis.call('ZREM', holds, id)
 end
+-- Slots the order has on offer are held too, and only it takes them back: an
+-- offer whose slot was free again would still be collected.
 local function purge_holds(totals, holds, prefix, channel, now)
   for _, id in ipairs(redis.call('ZRANGEBYSCORE', holds, '-inf', now)) do
-    free_hold(totals, holds, prefix, channel, now, id)
+    if not (order_outside and string.sub(id, 1, 6) == 'offer:') then
+      free_hold(totals, holds, prefix, channel, now, id)
+    end
   end
 end
 local function free_pool_holds(totals, holds, prefix, channel, now, pool, keep)
@@ -549,7 +570,7 @@ return out
 ///
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
 /// KEYS[3] = replica set, KEYS[4] = held slot ids (and, with `:<pool>`
-/// appended, each pool's)
+/// appended, each pool's), KEYS[5..7] = keys of the order (`tell_order`)
 /// ARGV[1] = instance id, ARGV[2] = pool id, ARGV[3] = tenant, ARGV[4] = key
 /// ARGV[5] = pool cap, ARGV[6] = global cap,
 /// ARGV[7] = tenant cap (0: none), ARGV[8] = key cap (0: none)
@@ -610,6 +631,7 @@ pub const SLOT_ACQUIRE: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held = KEYS[1], KEYS[2]
+tell_order(KEYS[5], KEYS[6], KEYS[7])
 local pool = ARGV[2]
 local pf = 'p|' .. pool
 local tf = 't|' .. pool .. '|' .. ARGV[3]
@@ -701,6 +723,7 @@ if background then counted[4] = 'n|' .. pool end
 for _, f in ipairs(counted) do
   redis.call('HINCRBY', totals, f, 1)
   redis.call('HINCRBY', held, f, 1)
+  changed(f)
 end
 redis.call('HINCRBY', totals, pf, slots)
 redis.call('HINCRBY', held, pf, slots)
@@ -710,7 +733,8 @@ return { 1, p + slots, g + 1 }
 
 /// Give back one request's slots this replica holds.
 ///
-/// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings
+/// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
+/// KEYS[3..5] = keys of the order (`tell_order`)
 /// ARGV[1] = pool id, ARGV[2] = tenant, ARGV[3] = key, ARGV[4] = release
 /// channel, ARGV[5] = the same model's other pool ('' for none),
 /// ARGV[6] = the slots its claim took in the pool (missing: 1)
@@ -728,6 +752,7 @@ pub const SLOT_RELEASE: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held = KEYS[1], KEYS[2]
+tell_order(KEYS[3], KEYS[4], KEYS[5])
 local pool = ARGV[1]
 local pf = 'p|' .. pool
 local slots = math.max(1, tonumber(ARGV[6] or '1') or 1)
@@ -757,7 +782,8 @@ return { freed, tonumber(c[1]) or 0, tonumber(c[2]) or 0 }
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
 /// KEYS[3] = held slot ids (and, with `:<pool>` appended, each pool's),
 /// KEYS[4] = sessions' last finished steps,
-/// KEYS[5] = sessions' holds in a row while waited on
+/// KEYS[5] = sessions' holds in a row while waited on,
+/// KEYS[6..8] = keys of the order (`tell_order`)
 /// ARGV[1] = pool id, ARGV[2] = tenant, ARGV[3] = key, ARGV[4] = release
 /// channel, ARGV[5] = held slot hash prefix, ARGV[6] = hold id,
 /// ARGV[7] = how long to hold it, in ms, ARGV[8] = most slots the pool may
@@ -788,6 +814,7 @@ pub const SLOT_HOLD: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held, holds, recent, chain = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+tell_order(KEYS[6], KEYS[7], KEYS[8])
 local pool = ARGV[1]
 local pf = 'p|' .. pool
 local hf = 'h|' .. pool
@@ -852,7 +879,7 @@ return { freed, tonumber(c[1]) or 0, tonumber(c[2]) or 0 }
 /// Replace everything this replica is recorded as holding.
 ///
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
-/// KEYS[3] = replica set
+/// KEYS[3] = replica set, KEYS[4..6] = keys of the order (`tell_order`)
 /// ARGV[1] = instance id, ARGV[2] = release channel,
 /// ARGV[3..] = field, count pairs (the fields of the totals hash)
 ///
@@ -866,6 +893,7 @@ pub const SLOT_RECONCILE: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held = KEYS[1], KEYS[2]
+tell_order(KEYS[4], KEYS[5], KEYS[6])
 local now = now_ms()
 local live = tonumber(redis.call('ZSCORE', KEYS[3], ARGV[1]))
 if live == nil or live <= now then

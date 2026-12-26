@@ -44,12 +44,13 @@ end
 
 -- Until when `gateway` is live: 0 for gone.
 function O.beat(gateway, till)
-  O.shared = O.unpack_shared(call('HGET', O.LINES, '#'))
+  local found = call('HMGET', O.LINES, '#', '!')
+  O.shared, O.outside = O.unpack_shared(found[1]), found[2]
   O.live_until = { [gateway] = till }
   -- A line whose gateway is in the set of the live no more, and was not
   -- taken off by an order's heartbeat: gateways without one have been here.
   for _, field in ipairs(call('HKEYS', O.LINES)) do
-    if field ~= '#' and field ~= '@' .. gateway and not call('ZSCORE', O.REPLICAS, sub(field, 2)) then
+    if sub(field, 1, 1) == '@' and field ~= '@' .. gateway and not call('ZSCORE', O.REPLICAS, sub(field, 2)) then
       O.shared.mixed = true
     end
   end

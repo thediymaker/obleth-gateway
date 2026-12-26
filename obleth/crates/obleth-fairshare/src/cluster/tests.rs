@@ -32,16 +32,25 @@ impl Dice {
 }
 
 impl ClusterOrder {
-    /// A slot was given: no limit is passed by that.
-    pub(super) fn has_served(&mut self, grant: &OrderGrant) {
+    /// A slot was given: no limit is passed by that. `new`: it had not been
+    /// somebody's before, who may have got it when there were too many.
+    pub(super) fn has_served(&mut self, grant: &OrderGrant, new: bool) {
         self.served.push((grant.pool.clone(), grant.id));
+        if !new {
+            return;
+        }
         let pool = grant.pool.as_str();
         let p = &self.pools[pool];
         let count = |field: String| self.counts.total(&field);
         let c = &p.config;
         assert!(self.counts.total(GLOBAL_FIELD) <= c.global_cap);
         let t = p.order.tenant(&grant.tenant).unwrap();
-        assert!(t.cap == 0 || count(tenant_field(pool, &grant.tenant)) <= t.cap);
+        assert!(
+            t.cap == 0 || count(tenant_field(pool, &grant.tenant)) <= t.cap,
+            "{grant:?} passes the cap {}: {:?}",
+            t.cap,
+            self.counts.held
+        );
         let k = &p.order.keys[&grant.key];
         assert!(k.cap == 0 || count(key_field(pool, &grant.key)) <= k.cap);
         let (used, other) = (count(pool_field(pool)), sibling(pool));
@@ -1103,4 +1112,40 @@ fn what_ran_before_counts_for_a_tenant_the_order_meets_later() {
     assert!(s.arrive_as("b", POOL, w).grants.is_empty());
     assert!(s.report("a", 3, &[holding(1, 1)]).is_ok());
     assert_eq!(s.poll("b").grants.len(), 1);
+}
+
+/// Gateways do not begin with the order at the same moment, nor leave it: what
+/// one claims meanwhile counts against a cap at once, and what it gives back
+/// no longer does.
+#[test]
+fn a_cap_holds_with_a_gateway_that_claims_beside_the_order() {
+    let mut s = Scene::new(&["a"], 10);
+    s.c.heartbeat("b", H, s.now, 60_000);
+    let capped = |s: &mut Scene| {
+        let mut w = s.waiter(1);
+        w.tenant_cap = 2;
+        s.arrive_as("a", POOL, w).grants.len()
+    };
+    let who = [id(1), id(10)];
+    assert_eq!(capped(&mut s), 1);
+    assert!(s.c.claim("b", s.now, POOL, who, 1));
+    assert_eq!(capped(&mut s), 0, "two run");
+    s.c.unclaim("b", POOL, who, 1);
+    assert_eq!(s.poll("a").grants.len(), 1, "one runs");
+    assert_eq!(s.running(POOL), 2);
+}
+
+/// Its slot would be free for others while the gateway may still collect it.
+#[test]
+fn an_offer_that_ran_out_is_not_freed_by_a_gateway_that_claims() {
+    let mut s = Scene::new(&["a", "b"], 1);
+    s.c.heartbeat("c", H, s.now, 60_000);
+    let first = s.arrive("a", 1).grants.remove(0);
+    s.arrive("b", 2);
+    s.end("a", &first);
+    s.now += OFFER_MS;
+    assert!(s.c.claim("c", s.now, "another", [id(3), id(30)], 1));
+    assert_eq!(s.running(POOL), 1);
+    assert!(s.poll("b").grants.is_empty(), "it is taken back");
+    assert_eq!(s.running(POOL), 0);
 }

@@ -60,7 +60,8 @@ pub const SLOT_CHAIN_KEY: &str = "obleth:fairshare:chain";
 pub const ORDERING_KEY: &str = "obleth:gateway:replicas:order";
 /// Where each gateway stands with the order (`@<instance>`, removed with its
 /// heartbeat), and in the field `#` what is one for all: the counter of lines
-/// and offers, which must never start again, so that one stays.
+/// and offers, which must never start again, so that one stays. `!` is there
+/// while `outside` is (below).
 pub const ORDER_LINES_KEY: &str = "obleth:fairshare:lines";
 /// Prefix of the order's other keys, each gone when it is empty:
 /// - `pools`, the pools that have an order, `order:<pool>`, its records, and
@@ -72,6 +73,9 @@ pub const ORDER_LINES_KEY: &str = "obleth:fairshare:lines";
 /// - `tickets`, which of them a session's held slot is for, gone with it;
 /// - `offers:<instance>`, slots given to a gateway that did not ask, gone when
 ///   it collects them or after a quarter of a second, by any call;
+/// - `outside`, which counts of tenants and keys gateways changed that claim
+///   their slots though there is an order: written only while there is one, and
+///   gone with the next call of it;
 /// - `prices`, what a pool's requests cost and how long they run, removed by
 ///   a heartbeat ten minutes after a pool without an order was last used;
 /// - `poke:<instance>` is no key but the channel a gateway is told of offers on.
@@ -152,6 +156,12 @@ impl SlotKeys {
 
     pub fn view(&self, instance: &str) -> String {
         format!("{}{instance}", self.view_prefix)
+    }
+
+    /// What a script that claims slots tells the order with (`tell_order`).
+    pub(crate) fn order_keys(&self) -> [String; 3] {
+        let of = |name| format!("{}{name}", self.order_prefix);
+        [self.lines.clone(), of("pools"), of("outside")]
     }
 
     /// The channel that tells `instance` a slot is on offer to it.
@@ -290,6 +300,7 @@ impl RedisStore {
             .key(keys.held(instance))
             .key(&keys.replicas)
             .key(&keys.holds)
+            .key(&keys.order_keys())
             .arg(instance)
             .arg(&claim.pool)
             .arg(claim.tenant.to_string())
@@ -342,6 +353,7 @@ impl RedisStore {
         let (freed, pool, global): (i64, i64, i64) = crate::slot_release_script()
             .key(&keys.totals)
             .key(keys.held(instance))
+            .key(&keys.order_keys())
             .arg(&slot.pool)
             .arg(slot.tenant.to_string())
             .arg(slot.key.to_string())
@@ -380,6 +392,7 @@ impl RedisStore {
             .key(&keys.holds)
             .key(&keys.recent)
             .key(&keys.chain)
+            .key(&keys.order_keys())
             .arg(&slot.pool)
             .arg(slot.tenant.to_string())
             .arg(slot.key.to_string())
@@ -416,6 +429,7 @@ impl RedisStore {
             .key(&keys.totals)
             .key(keys.held(instance))
             .key(&keys.replicas)
+            .key(&keys.order_keys())
             .arg(instance)
             .arg(&keys.channel);
         for (field, n) in holding_fields(holdings) {

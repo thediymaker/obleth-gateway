@@ -60,6 +60,9 @@ for _, r in ipairs(pairs_of('HGETALL', O.ORDER .. 'prices')) do
   say('price', r[1], bits(a), bits(b), bits(c), bits(d), at)
 end
 O.shared = O.unpack_shared(call('HGET', O.LINES, '#'))
+local outside = call('ZRANGE', O.ORDER .. 'outside', 0, -1)
+for _, field in ipairs(outside) do say('outside', field) end
+if (outside[1] ~= nil) ~= (call('HEXISTS', O.LINES, '!') == 1) then say('BAD: outside', #outside) end
 local function listed(names)
   local quoted = {}
   for i = 1, #names do quoted[i] = '"' .. names[i] .. '"' end
@@ -74,7 +77,7 @@ say('shared turns=' .. string.format('%.0f ledger=%.0f', O.shared.turns, O.share
   .. ' background=' .. listed(O.shared.ceiling[2]) .. ' behind=' .. listed(behind) .. ' beat='
   .. O.shared.beat_at .. ' voided=' .. voided)
 for _, field in ipairs(call('HKEYS', O.LINES)) do
-  if field ~= '#' then
+  if sub(field, 1, 1) == '@' then
     local l = O.line_of(sub(field, 2))
     say('line', sub(field, 2), string.format('epoch=%.0f line=%.0f seen=%.0f strikes=%.0f struck=%.0f until=%.0f',
       l.epoch, l.line, l.seen, l.strikes, l.struck, l.muted))

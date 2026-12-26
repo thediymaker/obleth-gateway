@@ -2,7 +2,10 @@
 -- cluster.rs, step by step, whose text says why.
 --
 -- Beside the pools (see above), under the order's prefix:
---   lines (KEYS[7])     `@<gateway>` its line, `#` what is one for all
+--   lines (KEYS[7])     `@<gateway>` its line, `#` what is one for all, `!` if
+--                       there is anything in the next
+--   outside             counts of tenants and keys that gateways changed which
+--                       claim their slots still, or again (`slot_helpers`)
 --   waits:<gw>|<line>   its waiting requests, by its own number for them
 --   offers:<gw>         slots it is to collect, by the same number
 --   tickets             which waiting request a session's held slot is for
@@ -10,7 +13,7 @@
 --   prices              what a pool's requests cost and how long they run
 --   poke:<gw>           the channel that says that something is on offer
 local OFFER_MS, SEEN_MS, STRIKE_MS, MAX_MUTE_MS = 250, 300, 10000, 4000
-local SWEEP, EXPIRED, CEILING_TURNS, ROUNDS = 16, 16, 32, 4
+local SWEEP, EXPIRED, CEILING_TURNS, ROUNDS, OUTSIDE = 16, 16, 32, 4, 200
 local NOT_LIVE, OLD_GATEWAY, START_OVER = -4, -2, -5
 
 function O.unpack_shared(s)
@@ -100,8 +103,8 @@ end
 -- Read who calls; why it is refused, if it is.
 function O.enter()
   O.caller = ARGV[6]
-  local found = call('HMGET', O.LINES, '#', '@' .. O.caller)
-  O.shared = O.unpack_shared(found[1])
+  local found = call('HMGET', O.LINES, '#', '@' .. O.caller, '!')
+  O.shared, O.outside = O.unpack_shared(found[1]), found[3]
   local no_lines = O.lines
   if not O.count_live() then return NOT_LIVE end
   if (O.live > O.ordering or O.shared.mixed or O.shared.algorithm ~= ARGV[5]) and not O.all_take_part() then
@@ -121,6 +124,7 @@ function O.begin()
   O.expire()
 end
 function O.expire()
+  if O.outside then O.count_again() end
   local due = call('ZRANGEBYSCORE', O.HOLDS, '-inf', now, 'LIMIT', 0, EXPIRED + 1)
   if due[1] then O.free_expired(due) end
 end
@@ -882,7 +886,7 @@ O.section('seldom', function()
   -- Everything `gateway` is recorded as holding becomes `new`, `fields` in
   -- order.
   function O.replace_holdings(gateway, fields, new)
-    local changed, names, by_pool = {}, {}, {}
+    local changed = {}
     for field, n in pairs(O.reclaim(O.HELD .. gateway)) do changed[field] = -n end
     if #fields > 0 then O.prefetch(O.TOTALS, fields) end
     for i = 1, #fields do
@@ -890,6 +894,24 @@ O.section('seldom', function()
       O.add(O.HELD .. gateway, field, new[i])
       changed[field] = (changed[field] or 0) + new[i]
     end
+    O.recount_changed(changed)
+  end
+  -- Take in what gateways that claim have changed.
+  function O.count_again()
+    local found, changed = call('ZRANGE', O.ORDER .. 'outside', 0, OUTSIDE - 1), {}
+    for i = 1, #found do changed[found[i]] = 1 end
+    if found[1] then O.later('ZREM', O.ORDER .. 'outside', unpack(found)) end
+    if #found < OUTSIDE or call('ZCARD', O.ORDER .. 'outside') == OUTSIDE then
+      O.later('HDEL', O.LINES, '!')
+    else
+      O.more = true
+    end
+    O.prefetch(O.TOTALS, found)
+    O.recount_changed(changed)
+  end
+  -- These counts changed by so much, other than by a request that ended.
+  function O.recount_changed(changed)
+    local names, by_pool = {}, {}
     local function lists_of(pool)
       if not by_pool[pool] then
         by_pool[pool] = { t = {}, k = {} }
@@ -935,7 +957,7 @@ O.section('seldom', function()
     local all = call('HGETALL', O.LINES)
     -- The first write is the one that is refused without memory.
     call('HSET', O.LINES, '#', O.pack_shared())
-    local keys = { O.ORDER .. 'pools', O.ORDER .. 'tickets' }
+    local keys = { O.ORDER .. 'pools', O.ORDER .. 'tickets', O.ORDER .. 'outside' }
     local starving = {}
     for _, pool in ipairs(call('SMEMBERS', O.ORDER .. 'pools')) do
       keys[#keys + 1] = O.ORDER .. 'order:' .. pool
@@ -944,7 +966,7 @@ O.section('seldom', function()
     end
     for _, line in ipairs(O.shared.voided) do keys[#keys + 1] = O.waits_of(line[1], line[2]).key end
     for i = 1, #all, 2 do
-      if all[i] ~= '#' then
+      if sub(all[i], 1, 1) == '@' then
         local gateway, _, line = sub(all[i], 2), unpack_all(all[i + 1])
         keys[#keys + 1] = O.waits_of(gateway, line).key
         keys[#keys + 1] = O.ORDER .. 'offers:' .. gateway

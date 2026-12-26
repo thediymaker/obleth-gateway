@@ -12,7 +12,7 @@ use obleth_fairshare::cluster::{
     OrderWaiter,
 };
 use obleth_fairshare::{
-    ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold,
+    ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold, SlotRelease,
 };
 
 use crate::test_util::{connect_for_tests, replica_test_key, test_store};
@@ -71,8 +71,9 @@ struct Both {
     store: RedisStore,
     keys: SlotKeys,
     dump: redis::Script,
-    /// `REPLICA_HEARTBEAT` on the test's clock.
+    /// `REPLICA_HEARTBEAT` and `SLOT_ACQUIRE` on the test's clock.
     old_heartbeat: redis::Script,
+    acquire: redis::Script,
     now: u64,
     algorithm: FairshareAlgorithm,
     /// The algorithm the order that is there was made by.
@@ -95,7 +96,9 @@ impl Both {
         let mut keys = replica_test_key();
         keys.test_clock = format!("{}clock", keys.order_prefix);
         let time = "redis.call('TIME')";
-        assert_eq!(scripts::REPLICA_HEARTBEAT.matches(time).count(), 1);
+        for script in [scripts::REPLICA_HEARTBEAT, scripts::SLOT_ACQUIRE] {
+            assert_eq!(script.matches(time).count(), 1);
+        }
         let clock = format!(
             "(function() local ms = tonumber(redis.call('GET', '{}')) \
              return {{ math.floor(ms / 1000), ms % 1000 * 1000 }} end)()",
@@ -107,6 +110,7 @@ impl Both {
             keys,
             dump: redis::Script::new(DUMP),
             old_heartbeat: redis::Script::new(&scripts::REPLICA_HEARTBEAT.replace(time, &clock)),
+            acquire: redis::Script::new(&scripts::SLOT_ACQUIRE.replace(time, &clock)),
             now: 1_700_000_000_000,
             algorithm,
             ordered_by: algorithm,
@@ -249,6 +253,50 @@ impl Both {
     }
 
     /// The heartbeat of a gateway of the version before the order.
+    /// A gateway that has not begun with the order claims a slot, with no
+    /// limit in its way. Whether it is live.
+    async fn claim(&mut self, gateway: &str, pool: &str, who: [Uuid; 2], slots: usize) -> bool {
+        self.set_clock().await;
+        let mut conn = self.store.conn.clone();
+        let (code, _, _): (i64, i64, i64) = self
+            .acquire
+            .key(&self.keys.totals)
+            .key(self.keys.held(gateway))
+            .key(&self.keys.replicas)
+            .key(&self.keys.holds)
+            .key(&self.keys.order_keys())
+            .arg(gateway)
+            .arg(pool)
+            .arg(who[0].to_string())
+            .arg(who[1].to_string())
+            .arg(&[1_000_000, 1_000_000, 0, 0, 1_000])
+            .arg(&self.keys.hold_prefix)
+            .arg(&self.keys.channel)
+            .arg(&["", "0", "0", ""])
+            .arg(usize::from(pool.starts_with("b:")))
+            .arg(&[slots, 0, 0])
+            .invoke_async(&mut conn)
+            .await
+            .unwrap();
+        let live = self.model.claim(gateway, self.now, pool, who, slots);
+        assert_eq!(code == 1, live, "claim");
+        live
+    }
+
+    /// It gives it back.
+    async fn unclaim(&mut self, gateway: &str, pool: &str, who: [Uuid; 2], slots: usize) {
+        let slot = SlotRelease {
+            pool: pool.into(),
+            tenant: who[0],
+            key: who[1],
+            sibling: None,
+            slots,
+        };
+        let done = self.store.slot_release(&self.keys, gateway, &slot).await;
+        done.unwrap();
+        self.model.unclaim(gateway, pool, who, slots);
+    }
+
     async fn old_heartbeat(&mut self, gateway: &str) {
         self.set_clock().await;
         let mut conn = self.store.conn.clone();
@@ -370,6 +418,8 @@ struct Fleet {
     /// There is room for nearly everyone, so mostly nobody waits.
     quiet: bool,
     ended: Option<(usize, OrderRelease)>,
+    /// Slots that gateways have claimed without the order.
+    claimed: Vec<(String, &'static str, [Uuid; 2], usize)>,
     /// What happened, to see that the test reaches everything.
     seen: BTreeMap<&'static str, usize>,
 }
@@ -418,6 +468,7 @@ impl Fleet {
             old_until: 0,
             quiet: false,
             ended: None,
+            claimed: Vec::new(),
             seen: BTreeMap::new(),
             dice,
         };
@@ -734,6 +785,34 @@ impl Fleet {
         self.after(g, answer).await;
     }
 
+    /// The gateway claims a slot without the order, or gives one back.
+    async fn claim(&mut self, g: usize) {
+        if !self.claimed.is_empty() && self.dice.percent(50) {
+            let at = self.dice.roll(self.claimed.len() as u64) as usize;
+            let (gateway, pool, who, slots) = self.claimed.swap_remove(at);
+            self.both.unclaim(&gateway, pool, who, slots).await;
+            return self.saw("given back");
+        }
+        let (pool, person) = (
+            self.dice.one(&self.pools),
+            self.dice.roll(self.people.len() as u64),
+        );
+        let who = [
+            self.people[person as usize].tenant,
+            self.people[person as usize].key,
+        ];
+        let slots = if pool.starts_with("b:") {
+            1 + self.dice.roll(3) as usize
+        } else {
+            1
+        };
+        let name = self.names[g].clone();
+        if self.both.claim(&name, pool, who, slots).await {
+            self.claimed.push((name, pool, who, slots));
+            self.saw("claimed");
+        }
+    }
+
     async fn seed(&mut self, g: usize) {
         let pool = self.dice.one(&self.pools);
         let mut seed = OrderSeed::default();
@@ -864,7 +943,8 @@ impl Fleet {
             }
             return;
         }
-        match self.dice.roll(1_000) {
+        match self.dice.roll(1_020) {
+            1_000.. => self.claim(g).await,
             0..=379 => self.arrive(g).await,
             380..=719 => self.release(g).await,
             720..=859 => self.poll(g).await,
@@ -962,6 +1042,9 @@ impl Fleet {
     /// Everyone goes home. Nothing is left but what is kept on purpose.
     async fn drain(&mut self) {
         self.both.now = self.both.now.max(self.old_until) + 1;
+        for (gateway, pool, who, slots) in std::mem::take(&mut self.claimed) {
+            self.both.unclaim(&gateway, pool, who, slots).await;
+        }
         for g in 0..self.names.len() {
             self.gateways[g].gone = false;
             self.beat(&self.names[g].clone()).await;
@@ -1070,6 +1153,8 @@ async fn the_scripts_do_what_the_model_does() {
         "again",
         "at the ceiling",
         "background at the ceiling",
+        "claimed",
+        "given back",
         "held keys",
         "holds",
         "idle keys",
