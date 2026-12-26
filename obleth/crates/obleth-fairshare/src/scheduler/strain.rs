@@ -8,8 +8,9 @@
 //! reason. It counts as too much when, a second long, both of these hold:
 //! there was mostly something to say that had to wait for calls under way,
 //! and slots given back stood empty for a good part of the time they had been
-//! in use. The second is looked at pool by pool: a model with long requests
-//! has so much slot time that what short ones beside it lose would not show.
+//! in use. A model with long requests has so much slot time that what short
+//! ones beside it lose would not show, so each pool is also looked at by
+//! itself. More has to be lost then, since all others lose the order too.
 //! How long the quickest call took does not count, since that is the
 //! way there and back, and claims take it too. Long requests lose little by
 //! waiting for a call, and few short ones do not wait: neither is too much.
@@ -25,6 +26,10 @@ const WINDOWS: u32 = 2;
 /// The part of the time that something had to wait to be said times the part of
 /// slot time lost from which on it is too much, and the least of each.
 const TOO_MUCH: f64 = 0.04;
+/// The same for one pool among others: some 350 requests of 40 ms a second
+/// beside 256 long ones come to 0.02 to 0.055, three times as many, which
+/// Redis cannot keep up with, to 0.17 and more.
+const TOO_MUCH_OF_ONE: f64 = 0.1;
 const HELD_UP: f64 = 0.15;
 const LOST: f64 = 0.08;
 /// Fewer requests of a pool than this in a window say nothing.
@@ -111,14 +116,21 @@ impl Strain {
         self.holds_up(now, false);
         let took = took.as_secs_f64();
         let held_up = self.held_up.as_secs_f64() / took;
-        let most = self.given.values().filter(|of| of.ended >= LEAST);
-        let most = most.map(|of| of.lost / (of.lost + of.used).max(f64::MIN_POSITIVE));
-        let lost = most.fold(0.0, f64::max);
+        let all = self.given.values().fold(Given::default(), |all, of| Given {
+            used: all.used + of.used,
+            lost: all.lost + of.lost,
+            ended: all.ended + of.ended,
+        });
+        let hurts = |of: &Given, too_much: f64| {
+            let lost = of.lost / (of.lost + of.used).max(f64::MIN_POSITIVE);
+            of.ended >= LEAST && lost >= LOST && held_up * lost >= too_much
+        };
+        let one = self.given.values().any(|of| hurts(of, TOO_MUCH_OF_ONE));
         // Not one that began long before anything happened.
         let counts = took < 4.0 * WINDOW.as_secs_f64();
-        let strained = counts && held_up >= HELD_UP && lost >= LOST && held_up * lost >= TOO_MUCH;
-        let ended: usize = self.given.drain().map(|(_, of)| of.ended).sum();
-        let rate = ended as f64 / took;
+        let strained = counts && held_up >= HELD_UP && (hurts(&all, TOO_MUCH) || one);
+        self.given.clear();
+        let rate = all.ended as f64 / took;
         self.strained = if strained { self.strained + 1 } else { 0 };
         (self.since, self.held_up) = (now, Duration::ZERO);
         self.holds_up(now, waits);
@@ -179,22 +191,31 @@ mod tests {
     /// what the short ones of another lose is next to nothing.
     #[test]
     fn long_requests_beside_do_not_hide_it() {
-        let mut now = Instant::now();
-        let mut strain = Strain::new(now);
-        strain.answered(ms(1.0));
-        let mut found = Vec::new();
-        for _ in 0..2 {
-            strain.holds_up(now, true);
-            for _ in 0..15 {
-                strain.given_back(pool("chat"), 3000.0, 1, ms(11.0));
+        // So many short ones of so long that lose so much each.
+        let beside = |n: usize, ran: f64, late: f64, waits: f64| {
+            let mut now = Instant::now();
+            let mut strain = Strain::new(now);
+            strain.answered(ms(1.0));
+            let mut found = Vec::new();
+            for _ in 0..2 {
+                strain.holds_up(now, true);
+                strain.holds_up(now + WINDOW.mul_f64(waits), false);
+                for _ in 0..15 {
+                    strain.given_back(pool("chat"), 3000.0, 1, ms(late + 1.0));
+                }
+                for _ in 0..n {
+                    strain.given_back(pool("embeddings"), ran, 1, ms(late + 1.0));
+                }
+                now += WINDOW;
+                found.push(strain.too_much(now));
             }
-            for _ in 0..150 {
-                strain.given_back(pool("embeddings"), 60.0, 1, ms(11.0));
-            }
-            now += WINDOW;
-            found.push(strain.too_much(now));
-        }
-        assert_eq!(found, [None, Some(330.0)]);
+            found
+        };
+        assert_eq!(beside(435, 64.0, 13.0, 0.7), [None, Some(900.0)]);
+        // Too little for all to lose the order over it, which it would be if
+        // there was nothing else.
+        assert_eq!(beside(100, 40.0, 6.0, 0.35), [None, None]);
+        assert_eq!(found(2, 100, 40.0, 6.0, 0.35), Some((1, 200.0)));
     }
 
     #[test]
