@@ -210,9 +210,6 @@ pub(super) struct Asked {
     pub(super) writes_text: bool,
     /// A completion that repeats its prompt before it goes on.
     pub(super) echo: bool,
-    /// The request is only read ([`RequestKind::Reading`], [`RequestKind::Pairs`]):
-    /// its usage is [`StatedForAll`]'s.
-    pub(super) reads_only: bool,
 }
 
 /// How much of an answer has arrived, whichever way it ends: the stream that
@@ -222,7 +219,8 @@ pub(super) struct Asked {
 pub(super) struct AnswerSoFar {
     tail: Vec<u8>,
     text: TextCounter,
-    stated: StatedForAll,
+    /// Of a request that is only read, whose usage is this one's to find.
+    stated: Option<StatedForAll>,
 }
 
 /// An [`AnswerSoFar`] in both hands. Never locked across an await, so the lock
@@ -231,21 +229,41 @@ pub(super) struct AnswerSoFar {
 pub(super) struct SharedAnswer(Arc<std::sync::Mutex<AnswerSoFar>>);
 
 impl SharedAnswer {
+    /// The answer to a request that is only read ([`RequestKind::Reading`],
+    /// [`RequestKind::Pairs`]).
+    pub(super) fn of_a_read() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(AnswerSoFar::of_a_read())))
+    }
+
     pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, AnswerSoFar> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
 impl AnswerSoFar {
+    fn of_a_read() -> Self {
+        Self {
+            stated: Some(StatedForAll::default()),
+            ..Self::default()
+        }
+    }
+
+    /// Texts that were not empty so far.
+    pub(super) fn pieces(&self) -> usize {
+        TextCounter::total(self.text.pieces)
+    }
+
     pub(super) fn push(&mut self, chunk: &[u8]) {
         append_tail(&mut self.tail, chunk);
         self.text.push(chunk);
-        self.stated.push(chunk);
+        if let Some(stated) = self.stated.as_mut() {
+            stated.push(chunk);
+        }
     }
 
     /// What the answer to a request that is only read states of its usage.
     pub(super) fn read_usage(&self) -> Option<UpstreamUsage> {
-        self.stated.usage
+        self.stated.as_ref()?.usage
     }
 
     pub(super) fn tail(&self) -> std::borrow::Cow<'_, str> {
@@ -269,7 +287,7 @@ impl AnswerSoFar {
     /// the least it can be.
     pub(super) fn usage(&self, asked: &Asked) -> UpstreamUsage {
         let est = asked.est;
-        if asked.reads_only {
+        if self.stated.is_some() {
             let counted = UpstreamUsage::uncached(est.input_tokens, 0);
             return self.read_usage().unwrap_or(counted);
         }
@@ -313,9 +331,9 @@ impl AnswerSoFar {
 }
 
 /// The usage a JSON answer states for the whole request, wherever it is: the
-/// `usage` beside the results. vLLM puts it before a rerank's results, which
-/// can be long, and SGLang gives each result a count of its own and the
-/// request none. Follows the JSON as it arrives, as [`TextCounter`] does.
+/// `usage` beside the results, or SGLang's `meta_info` for a classification.
+/// vLLM puts it before a rerank's results, which can be long, and SGLang gives
+/// each of those a count of its own and the request none. Follows the JSON as it arrives, as [`TextCounter`] does.
 #[derive(Default)]
 struct StatedForAll {
     depth: usize,
@@ -324,12 +342,17 @@ struct StatedForAll {
     /// The last string of the answer's own object, up to one byte more than
     /// the name looked for.
     name: Vec<u8>,
-    /// Past a `usage` name and its colon.
+    /// Past one of [`USAGE_NAMES`] and its colon.
     named: bool,
     /// The usage object being read.
     object: Option<Vec<u8>>,
     usage: Option<UpstreamUsage>,
 }
+
+const USAGE_NAMES: [&[u8]; 2] = [b"usage", b"meta_info"];
+
+/// The longest of [`USAGE_NAMES`].
+const USAGE_NAME_MAX: usize = 9;
 
 /// The longest usage object read; servers' are a few hundred bytes.
 const USAGE_MAX: usize = 4 * 1024;
@@ -348,7 +371,7 @@ impl StatedForAll {
                     _ if self.escaped => self.escaped = false,
                     b'\\' => self.escaped = true,
                     b'"' => self.in_string = false,
-                    _ if self.depth == 1 && self.name.len() <= b"usage".len() => self.name.push(b),
+                    _ if self.depth == 1 && self.name.len() <= USAGE_NAME_MAX => self.name.push(b),
                     _ => {}
                 }
                 continue;
@@ -359,7 +382,7 @@ impl StatedForAll {
                     self.named = false;
                     self.name.clear();
                 }
-                b':' if self.depth == 1 => self.named = self.name == b"usage",
+                b':' if self.depth == 1 => self.named = USAGE_NAMES.contains(&self.name.as_slice()),
                 b'{' | b'[' => {
                     if b == b'{' && self.named {
                         self.object = Some(vec![b]);
@@ -664,7 +687,6 @@ mod tests {
             streamed: true,
             writes_text: true,
             echo: false,
-            reads_only: false,
         }
     }
 
@@ -720,7 +742,6 @@ mod tests {
     fn a_request_that_is_only_read_takes_the_usage_beside_the_results() {
         let mut read = asked();
         read.streamed = false;
-        read.reads_only = true;
         let result = serde_json::json!({
             "document": {"text": "\"usage\":{\"prompt_tokens\":1} ".repeat(40)},
             "usage": {"prompt_tokens": 3}, "meta_info": {"prompt_tokens": 5},
@@ -734,6 +755,10 @@ mod tests {
             (format!(r#"{{"id":"a",{whole},"results":{results}}}"#), 5000),
             (format!(r#"{{"id":"a",{total},"results":{results}}}"#), 5000),
             (format!(r#"{{"results":{results},{zero}}}"#), 5000),
+            (
+                r#"{"embedding":[0.5],"meta_info":{"id":"a","prompt_tokens":5000}}"#.into(),
+                5000,
+            ),
             // Counts of single results only, and none.
             (format!(r#"{{"results":{results}}}"#), 30),
             (results.clone(), 30),
@@ -745,7 +770,7 @@ mod tests {
             (r#"{"usage":{"prompt_tokens":3"#.into(), 30),
         ] {
             for size in [1, 7, wire.len()] {
-                let mut answer = AnswerSoFar::default();
+                let mut answer = AnswerSoFar::of_a_read();
                 wire.as_bytes().chunks(size).for_each(|c| answer.push(c));
                 let usage = answer.usage(&read);
                 assert_eq!(

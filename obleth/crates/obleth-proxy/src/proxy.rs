@@ -1379,10 +1379,18 @@ async fn run_pipeline(
         // admission estimate must reflect what is actually sent upstream.
         est = state.tokenizer.estimate(kind, &json);
     }
-    // A long text to embed or to rank is cut to the model's window.
-    if matches!(kind, RequestKind::Reading | RequestKind::Pairs) {
-        est = est.within_window(route.as_deref().map_or(0, |r| r.context_window));
-    }
+    // The bill of a request that is only read, when its server states no usage:
+    // some, such as Text Embeddings Inference, cut each text to the model's
+    // window. What is reserved is all it sent, as the window may be a default
+    // nobody has checked.
+    let reads_only = matches!(kind, RequestKind::Reading | RequestKind::Pairs);
+    let window = route.as_deref().map_or(0, |r| r.context_window);
+    let read_at_most = match u32::try_from(window) {
+        Ok(window) if reads_only && window > 0 && est.longest_prompt > window => {
+            state.tokenizer.input_within(kind, &json, window)
+        }
+        _ => est.input_tokens,
+    };
     let boons_applied = boon_outcome.applied;
     // Compact compression summary for the `x-obleth-compression` response header,
     // so a back-to-back A/B client can diff savings without reading traces.
@@ -2698,7 +2706,6 @@ async fn run_pipeline(
             streamed: false,
             writes_text: true,
             echo: false,
-            reads_only: false,
         };
         accounting.arm_buffering(&mut settle_guard, move |_| {
             answer_so_far.lock().usage(&asked)
@@ -3005,14 +3012,16 @@ async fn run_pipeline(
     // A client that leaves is billed for the text written by then. Text in a
     // JSON answer to anything but a completion need not be the model's: a
     // rerank repeats the documents it was sent.
-    let so_far = SharedAnswer::default();
-    let reads_only = matches!(kind, RequestKind::Reading | RequestKind::Pairs);
+    let so_far = if reads_only {
+        SharedAnswer::of_a_read()
+    } else {
+        SharedAnswer::default()
+    };
     let asked = Asked {
         est,
         streamed: accounting.meta.streamed,
         writes_text: expect_end || accounting.meta.streamed,
         echo,
-        reads_only,
     };
     let answer_so_far = so_far.clone();
     accounting.arm_answering(&mut settle_guard, move |_| {
@@ -3127,8 +3136,11 @@ async fn run_pipeline(
         // shrink effective concurrency whenever Redis is slow.
         drop(permit);
 
+        let mut est = est;
         let (usage, stated, streamed_chars) = {
             let answer = so_far.lock();
+            // More pieces than tokens allowed: the limit was not kept to.
+            est.output_limit = est.output_limit.filter(|limit| answer.pieces() <= *limit as usize);
             let tail = answer.tail();
             if reads_only {
                 (answer.read_usage(), StatedCounts::default(), answer.chars())
@@ -3237,6 +3249,9 @@ async fn run_pipeline(
                 Some(watch) if watch.is_sse() || failure.is_some() => streamed_chars,
                 _ => 0,
             };
+            if reads_only {
+                est.input_tokens = read_at_most;
+            }
             let settled = drained_settlement(
                 status_code,
                 failure.as_ref().map(|f| f.status),
