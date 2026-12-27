@@ -2123,7 +2123,8 @@ fn drive_stream(
         let mut failure: Option<u16> = None;
         let mut error_forwarded = false;
         let mut cont_chars = 0usize;
-        let mut cont_so_far = RunningUsage::default();
+        let output_limit = obleth_tokenizer::chat_output_limit(&plan.request);
+        let mut cont_so_far = RunningUsage::limited(output_limit);
         let escalate_start = crate::tracer::now_ms();
         match dispatch_stream(&state, &route, &body, dispatch_timeout).await {
             Ok(resp) => {
@@ -2214,7 +2215,7 @@ fn drive_stream(
         if !error_forwarded && (broke_off || (!done_seen && finish.is_none())) {
             let cont_out = match cont_usage {
                 Some(_) => cont.output,
-                None => obleth_tokenizer::output_tokens_from_chars(cont_chars),
+                None => crate::proxy::written_tokens(cont_chars, 0, output_limit),
             };
             if let Ok(mut st) = stats.lock() {
                 st.usage =

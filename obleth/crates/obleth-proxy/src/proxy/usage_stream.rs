@@ -78,8 +78,8 @@ impl TextCounter {
     }
 
     /// The tokens the text came to (see [`written_tokens`]).
-    fn tokens(&self) -> u32 {
-        written_tokens(self.chars(), Self::total(self.pieces))
+    fn tokens(&self, limit: Option<u32>) -> u32 {
+        written_tokens(self.chars(), Self::total(self.pieces), limit)
     }
 
     pub(super) fn push(&mut self, chunk: &[u8]) {
@@ -185,8 +185,12 @@ pub(super) fn delta_text_chars(piece: &[u8]) -> usize {
 /// The tokens of an answer still being written: about 4 characters each, and
 /// at least one for each piece it came in. Model servers send a token or more
 /// at a time, and digits or Chinese come to far less than 4 characters each.
-pub(crate) fn written_tokens(chars: usize, pieces: usize) -> u32 {
-    obleth_tokenizer::output_tokens_from_chars(chars).max(u32::try_from(pieces).unwrap_or(u32::MAX))
+/// Long words come to more, so the characters count up to the `limit` the
+/// request set. More pieces than that say the server did not keep to it.
+pub(crate) fn written_tokens(chars: usize, pieces: usize, limit: Option<u32>) -> u32 {
+    obleth_tokenizer::output_tokens_from_chars(chars)
+        .min(limit.unwrap_or(u32::MAX))
+        .max(u32::try_from(pieces).unwrap_or(u32::MAX))
 }
 
 /// What of its request the bill of an answer that stops short depends on.
@@ -259,19 +263,22 @@ impl AnswerSoFar {
             }
             None => (est.input_tokens, 0),
         };
-        let counted = |text: &TextCounter| match asked.writes_text {
-            true => text.tokens(),
+        let counted = |text: &TextCounter, limit| match asked.writes_text {
+            true => text.tokens(limit),
             false => 0,
         };
         let echoed = if asked.echo { est.input_tokens } else { 0 };
-        let whole = counted(&self.text).saturating_sub(echoed);
+        let limit = est.output_limit;
+        let with_echo = limit.map(|limit| limit.saturating_add(echoed));
+        let whole = counted(&self.text, with_echo).saturating_sub(echoed);
         let output = match last_stated(&tail, "completion_tokens") {
             // The rest of its event is covered by the count.
             Some((n, _, end)) => {
                 let after = tail[end..]
                     .find('\n')
                     .map_or("", |line| &tail[end + line..]);
-                let stated = n.saturating_add(counted(&text_of(after.as_bytes())));
+                let rest = limit.map(|limit| limit.saturating_sub(n));
+                let stated = n.saturating_add(counted(&text_of(after.as_bytes()), rest));
                 if one_of_many(end) {
                     stated.max(whole)
                 } else {
@@ -561,6 +568,39 @@ mod tests {
 
     fn so_far(wire: &str) -> UpstreamUsage {
         stops(wire, &asked())
+    }
+
+    /// Long words come to more tokens by their characters than were written.
+    /// The bill stops at the limit the request set, but not below what the
+    /// server stated or the pieces it sent, which say it went past that.
+    #[test]
+    fn text_counts_up_to_the_limit_of_the_request() {
+        let mut limited = asked();
+        limited.est.output_limit = Some(10);
+        let long = content_event(&"x".repeat(400));
+        let short = content_event("x");
+        let stated = |n: u32| {
+            format!("data: {{\"usage\":{{\"prompt_tokens\":9,\"completion_tokens\":{n}}}}}\n\n")
+        };
+        for (wire, unlimited, output) in [
+            (long.clone(), 100, 10),
+            (short.repeat(6), 6, 6),
+            (short.repeat(25), 25, 25),
+            (format!("{}{long}", stated(4)), 104, 10),
+            (format!("{}{long}", stated(12)), 112, 13),
+            (format!("{long}{}", stated(12)), 12, 12),
+        ] {
+            assert_eq!(so_far(&wire).output, unlimited, "{wire:.90}");
+            assert_eq!(stops(&wire, &limited).output, output, "{wire:.90}");
+        }
+        // The prompt a completion repeats is not part of what it may write.
+        limited.echo = true;
+        let wire = format!("{}{long}", content_event(&"p".repeat(120)));
+        assert_eq!(stops(&wire, &limited).output, 10);
+        // A limit of 1 beside a server's own word for it is not gone by.
+        limited.echo = false;
+        limited.est.output_limit = None;
+        assert_eq!(stops(&long, &limited).output, 100);
     }
 
     #[test]

@@ -497,6 +497,25 @@ async fn usage_stated_for_one_answer_is_not_the_bill_of_all() {
     }
 }
 
+/// Words longer than 4 characters do not take the bill of an answer left early
+/// past the `max_tokens` it was asked with. A server's own name for the limit,
+/// which it may follow instead, leaves the text to be counted.
+#[tokio::test]
+async fn leaving_never_costs_more_than_the_request_allowed() {
+    let words = says(&"incomprehensibilities ".repeat(10));
+    for (n_predict, output) in [(None, 40), (Some(8_000), 55)] {
+        let Some(run) = run(LIMIT, vec![Reply::stream(&[words.clone(), says("end")])]).await else {
+            return;
+        };
+        let mut body = chat(Some(40));
+        if let Some(n) = n_predict {
+            body["n_predict"] = json!(n);
+        }
+        run.leave_after(CHAT, &body, "end").await;
+        assert_eq!(run.left().await, (prompt(), output), "{n_predict:?}");
+    }
+}
+
 /// A client that leaves at `[DONE]`, before the upstream has closed and the
 /// request has settled, pays what the upstream reported.
 #[tokio::test]

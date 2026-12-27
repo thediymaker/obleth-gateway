@@ -238,6 +238,8 @@ pub fn run(
         let idle = stream_idle_timeout();
         let mut current: Option<reqwest::Response> = Some(first);
         let mut running = RunningTurn::default();
+        // What the request lets each turn write.
+        let output_limit = obleth_tokenizer::chat_output_limit(&request);
         let mut image_ctx = image_gen.as_ref().map(|cfg| super::image_gen::ImageCtx {
             cfg,
             key: &key,
@@ -294,7 +296,7 @@ pub fn run(
             };
 
             let mut reader = TurnReader::new(resp, idle);
-            let mut turn = Turn::new(&upstream_model, true);
+            let mut turn = Turn::new(&upstream_model, true, output_limit);
             loop {
                 match reader.next().await {
                     TurnEvent::Chunk { value, failure } => {
@@ -546,7 +548,7 @@ pub fn run(
         };
 
         let mut reader = TurnReader::new(final_resp, idle);
-        let mut turn = Turn::new(&upstream_model, false);
+        let mut turn = Turn::new(&upstream_model, false, output_limit);
         loop {
             match reader.next().await {
                 TurnEvent::Chunk { value, failure } => {
@@ -801,7 +803,7 @@ struct Turn {
 }
 
 impl Turn {
-    fn new(upstream_model: &str, tools: bool) -> Self {
+    fn new(upstream_model: &str, tools: bool, output_limit: Option<u32>) -> Self {
         Self {
             id: String::from("chatcmpl-toolstream"),
             model: upstream_model.to_string(),
@@ -814,7 +816,7 @@ impl Turn {
             error_forwarded: false,
             chars: 0,
             written: 0,
-            running: RunningUsage::default(),
+            running: RunningUsage::limited(output_limit),
             broke_off: false,
         }
     }
@@ -1594,7 +1596,7 @@ mod tests {
             json!({"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t", "function": {"name": "search", "arguments": "{}"}}]}, "finish_reason": null}]}),
             json!({"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}),
         ];
-        let mut turn = Turn::new("up", true);
+        let mut turn = Turn::new("up", true, None);
         let mut role_sent = false;
         let mut frames = Vec::new();
         for c in &chunks {

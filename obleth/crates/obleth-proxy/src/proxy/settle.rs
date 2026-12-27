@@ -293,7 +293,7 @@ fn truncated_stream_billing(
     if streamed_chars == 0 {
         return (UpstreamUsage::default(), false);
     }
-    let output = obleth_tokenizer::output_tokens_from_chars(streamed_chars);
+    let output = written_tokens(streamed_chars, 0, est.output_limit);
     (UpstreamUsage::uncached(est.input_tokens, output), true)
 }
 
@@ -350,9 +350,18 @@ pub(crate) struct RunningUsage {
     many: bool,
     /// `output` was reported on an event of one choice.
     of_one: bool,
+    /// The most the request lets the answer write, when it says.
+    limit: Option<u32>,
 }
 
 impl RunningUsage {
+    pub(crate) fn limited(limit: Option<u32>) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
     /// Take in one event: the usage it reports, if any, which covers the
     /// `chars` of text beside it. A 0 is a placeholder some servers send until
     /// they know. `choice` is the index of the choice the event is about.
@@ -383,11 +392,12 @@ impl RunningUsage {
     /// The usage so far; `prompt` stands in for a prompt not reported yet.
     pub(crate) fn tokens(&self, prompt: u32) -> UpstreamUsage {
         let (input, cached) = self.input.unwrap_or((prompt, 0));
-        let since = written_tokens(self.chars, self.pieces);
+        let rest = self.limit.map(|limit| limit.saturating_sub(self.output));
+        let since = written_tokens(self.chars, self.pieces, rest);
         let stated = self.output.saturating_add(since);
         // Usage on a chunk of one choice is that choice's alone (vLLM's is).
         let output = if self.many && self.of_one {
-            stated.max(written_tokens(self.written.0, self.written.1))
+            stated.max(written_tokens(self.written.0, self.written.1, self.limit))
         } else {
             stated
         };

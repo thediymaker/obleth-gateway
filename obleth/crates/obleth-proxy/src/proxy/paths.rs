@@ -198,7 +198,10 @@ pub(super) fn estimate_kind(path: &str) -> RequestKind {
     match request_type_for_path(path) {
         "chat" => RequestKind::Chat,
         "completion" => RequestKind::Completion,
-        "embedding" => RequestKind::Embedding,
+        "embedding" | "moderation" => RequestKind::Reading,
+        "rerank" => RequestKind::Pairs,
+        _ if path.ends_with("/score") => RequestKind::Pairs,
+        _ if path.ends_with("/classify") || path.ends_with("/pooling") => RequestKind::Reading,
         _ => RequestKind::Other,
     }
 }
@@ -384,7 +387,10 @@ mod tests {
             let kind = match *path {
                 "/v1/chat/completions" => RequestKind::Chat,
                 "/v1/completions" => RequestKind::Completion,
-                "/v1/embeddings" => RequestKind::Embedding,
+                "/v1/embeddings" | "/v1/moderations" | "/v1/classify" | "/classify"
+                | "/v1/pooling" | "/pooling" => RequestKind::Reading,
+                "/v1/rerank" | "/v1/reranking" | "/rerank" | "/reranking" | "/v1/score"
+                | "/score" => RequestKind::Pairs,
                 _ => RequestKind::Other,
             };
             assert_eq!(estimate_kind(path), kind, "{path}");

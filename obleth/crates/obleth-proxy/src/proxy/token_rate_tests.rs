@@ -124,6 +124,11 @@ async fn run(used: u64) -> Option<Run> {
         .route("/v1/completions", post(answer))
         .route("/v1/embeddings", post(answer))
         .route("/v1/images/generations", post(answer))
+        .route("/v1/rerank", post(answer))
+        .route("/v1/score", post(answer))
+        .route("/v1/moderations", post(answer))
+        .route("/v1/classify", post(answer))
+        .route("/v1/pooling", post(answer))
         .route("/v1/audio/speech", post(answer))
         .with_state(up.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -292,6 +297,20 @@ async fn a_request_takes_what_it_asks_for() {
             600,
         ),
         ("/v1/embeddings", json!({"input": words(40_000)}), 40_000),
+        // The query is read with each document.
+        (
+            "/v1/rerank",
+            json!({"query": words(20), "documents": vec![words(100); 5]}),
+            600,
+        ),
+        (
+            "/v1/score",
+            json!({"text_1": words(20), "text_2": vec![words(100); 5]}),
+            600,
+        ),
+        ("/v1/moderations", json!({"input": words(600)}), 600),
+        ("/v1/classify", json!({"input": vec![words(300); 2]}), 600),
+        ("/v1/pooling", json!({"input": words(40_000)}), 40_000),
     ];
     for (uri, mut body, estimate) in cases {
         let Some(run) = run(1).await else { return };
@@ -311,8 +330,8 @@ async fn a_request_takes_what_it_asks_for() {
     }
 }
 
-/// Where the model server reports no usage, an embedding is billed its input
-/// and no output. An image or a speech request is billed what it always was,
+/// Where the model server reports no usage, an embedding or a rerank is billed
+/// its input and no output. An image or a speech request is billed what it always was,
 /// its prompt and one guess: `n` pictures and the text to speak are paid for
 /// by the picture and the character, not in tokens.
 #[tokio::test]
@@ -324,6 +343,12 @@ async fn an_unreported_usage_is_billed_by_the_kind_of_request() {
             "embedding",
             json!({"input": vec![words(100); 3]}),
             300,
+        ),
+        (
+            "/v1/rerank",
+            "rerank",
+            json!({"query": words(20), "documents": vec![words(100); 5]}),
+            600,
         ),
         (
             "/v1/images/generations",

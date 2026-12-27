@@ -41,6 +41,7 @@ pub(crate) use discovery::*;
 use multipart::*;
 pub(crate) use paths::*;
 pub(crate) use settle::*;
+pub(crate) use usage_stream::written_tokens;
 pub(crate) use surfaces::looks_like_context_length_error;
 use surfaces::*;
 use usage_stream::*;

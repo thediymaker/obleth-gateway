@@ -660,6 +660,7 @@ fn estimate(
         open_ended: false,
         longest_prompt: prompts.iter().copied().max().unwrap_or(0),
         answers: users.len() as u32,
+        output_limit: None,
     }
 }
 

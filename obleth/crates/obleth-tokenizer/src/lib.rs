@@ -21,8 +21,12 @@ pub enum RequestKind {
     Chat,
     /// A `prompt` or a list of them, each answered `n` (or `best_of`) times.
     Completion,
-    /// An `input` or a list of them, and no output tokens.
-    Embedding,
+    /// An `input` or a list of them that is read and answered without output
+    /// tokens: embeddings, moderation, classification, pooling.
+    Reading,
+    /// A query that is read with each of a list of documents, and no output
+    /// tokens: reranking and scoring.
+    Pairs,
     /// Everything else. Images, speech and video are billed by what they
     /// make, so their `n` and `input` are not tokens. The estimate is one
     /// prompt and one answer, whatever the body holds.
@@ -45,6 +49,10 @@ pub struct CostEstimate {
     pub longest_prompt: u32,
     /// How many answers the request asks for. 0 reads as 1.
     pub answers: u32,
+    /// The most the request lets its answers write together, as it states it:
+    /// `estimated_output_tokens` stops at a ceiling and this does not. `None`
+    /// when it states no limit, or none to rely on (see [`stated_limit`]).
+    pub output_limit: Option<u32>,
 }
 
 impl CostEstimate {
@@ -86,10 +94,10 @@ pub trait Tokenizer: Send + Sync {
             RequestKind::Completion => asked_for(body, "n")
                 .max(asked_for(body, "best_of"))
                 .saturating_mul(prompts.count.max(1)),
-            RequestKind::Embedding | RequestKind::Other => 1,
+            RequestKind::Reading | RequestKind::Pairs | RequestKind::Other => 1,
         };
         let (each, open_ended) = match kind {
-            RequestKind::Embedding => (0, false),
+            RequestKind::Reading | RequestKind::Pairs => (0, false),
             _ => estimate_output_tokens(body, prompts.longest),
         };
         CostEstimate {
@@ -98,6 +106,7 @@ pub trait Tokenizer: Send + Sync {
             open_ended,
             longest_prompt: prompts.longest,
             answers,
+            output_limit: stated_limit(body).map(|each| each.saturating_mul(answers)),
         }
     }
 }
@@ -148,23 +157,30 @@ impl Prompts {
         self.longest = self.longest.max(tokens);
         self.count = self.count.saturating_add(1);
     }
+
+    fn append(&mut self, more: Prompts) {
+        self.tokens = self.tokens.saturating_add(more.tokens);
+        self.longest = self.longest.max(more.longest);
+        self.count = self.count.saturating_add(more.count);
+    }
 }
 
-/// Where the prompts of each kind are: `messages`, or the `prompt` or `input`
-/// of an endpoint that takes a list of them.
+/// Where the prompts of each kind are: `messages`, or the fields of an endpoint
+/// that takes a list of them. Servers name those differently, and which one a
+/// server reads when a body has several is its own choice, so all count.
 fn count_prompts<T: Tokenizer + ?Sized>(tk: &T, kind: RequestKind, body: &Value) -> Prompts {
-    let list = match kind {
-        RequestKind::Completion => body.get("prompt"),
-        RequestKind::Embedding => body.get("input"),
-        RequestKind::Chat | RequestKind::Other => None,
+    let mut prompts = match kind {
+        RequestKind::Completion => count_fields(tk, body, &["prompt"]),
+        RequestKind::Reading => count_fields(tk, body, &["input", "text"]),
+        RequestKind::Pairs => count_pairs(tk, body),
+        RequestKind::Chat | RequestKind::Other => Prompts::default(),
     };
-    let Some(list) = list else {
+    if prompts.count == 0 {
         let mut one = Prompts::default();
         one.add(count_prompt_tokens(tk, body, body.get("prompt")));
         one.tokens = one.tokens.saturating_add(maybe_read(tk, body));
         return one;
-    };
-    let mut prompts = count_list(tk, list);
+    }
     // A completion's `suffix` is read with each of its prompts.
     if let (RequestKind::Completion, Some(suffix)) = (kind, body.get("suffix")) {
         let suffix = count_item(tk, suffix);
@@ -172,12 +188,58 @@ fn count_prompts<T: Tokenizer + ?Sized>(tk: &T, kind: RequestKind, body: &Value)
         prompts.tokens = prompts.tokens.saturating_add(each);
         prompts.longest = prompts.longest.saturating_add(suffix);
     }
-    // Some servers also embed `messages`. Which field a server reads when a
-    // body has both is its own choice, so both count, but as no more answers.
+    // Some servers also embed or classify `messages`. They count beside the
+    // list, but as no more answers.
     let beside = count_prompt_tokens(tk, body, None);
     prompts.tokens = prompts.tokens.saturating_add(beside);
     prompts.longest = prompts.longest.max(beside);
     prompts
+}
+
+/// The prompts of all of `fields` that a body has.
+fn count_fields<T: Tokenizer + ?Sized>(tk: &T, body: &Value, fields: &[&str]) -> Prompts {
+    let mut prompts = Prompts::default();
+    for value in fields.iter().filter_map(|name| body.get(*name)) {
+        if !value.is_null() {
+            prompts.append(count_list(tk, value));
+        }
+    }
+    prompts
+}
+
+/// The prompts of a rerank or a score. A cross-encoder reads the query, and an
+/// instruction where there is one, again with each document. Of two lists the
+/// first of one is read with the first of the other, and so on.
+fn count_pairs<T: Tokenizer + ?Sized>(tk: &T, body: &Value) -> Prompts {
+    let mut queries = count_fields(tk, body, &["queries", "text_1", "data_1"]);
+    // One query, though it may be a list: of token ids, or of content parts.
+    if let Some(query) = body.get("query").filter(|query| !query.is_null()) {
+        queries.add(count_item(tk, query));
+    }
+    let documents = ["documents", "items", "texts", "text_2", "data_2"];
+    let documents = count_fields(tk, body, &documents);
+    if queries.count == 0 && documents.count == 0 {
+        return documents;
+    }
+    let pairs = queries.count.max(documents.count);
+    let each_query = match queries.count {
+        1 => queries.tokens.saturating_mul(pairs),
+        _ => queries.tokens,
+    };
+    let with_each = ["instruction", "instruct"]
+        .iter()
+        .filter_map(|name| body.get(*name))
+        .map(|text| count_item(tk, text))
+        .fold(0, u32::saturating_add)
+        // Printed by some chat templates and not by others.
+        .saturating_add(json_tokens(body, "chat_template_kwargs", 4));
+    Prompts {
+        tokens: each_query
+            .saturating_add(documents.tokens)
+            .saturating_add(with_each.saturating_mul(pairs)),
+        longest: queries.longest.saturating_add(documents.longest),
+        count: pairs,
+    }
 }
 
 /// The prompts of a `prompt` or `input` field: one string, a list of them, one
@@ -205,8 +267,9 @@ fn count_list<T: Tokenizer + ?Sized>(tk: &T, value: &Value) -> Prompts {
     prompts
 }
 
-/// One prompt: text, token ids at one token each, or an object with a `text`
-/// or a `content` of parts.
+/// One prompt: text, token ids at one token each, or an object with a `text`,
+/// a `content` of parts or an image. An object with none of them is a document
+/// of named fields, and its texts count.
 /// Parsed JSON is at most 128 levels deep, so the recursion is bounded.
 fn count_item<T: Tokenizer + ?Sized>(tk: &T, item: &Value) -> u32 {
     match item {
@@ -215,10 +278,23 @@ fn count_item<T: Tokenizer + ?Sized>(tk: &T, item: &Value) -> u32 {
             .iter()
             .map(|i| count_item(tk, i))
             .fold(0, u32::saturating_add),
-        Value::Object(part) => ["text", "content"]
-            .iter()
-            .find_map(|name| part.get(*name))
-            .map_or(0, |text| count_item(tk, text)),
+        Value::Object(part) => {
+            let text = ["text", "content"].iter().find_map(|name| part.get(*name));
+            let image = ["image_url", "image"]
+                .iter()
+                .any(|name| part.get(*name).is_some_and(|image| !image.is_null()));
+            if text.is_none() && !image {
+                return part
+                    .values()
+                    .filter_map(Value::as_str)
+                    // Media sent in place of a link to it is not text.
+                    .filter(|text| !text.starts_with("data:"))
+                    .map(|text| tk.count_text(text))
+                    .fold(0, u32::saturating_add);
+            }
+            text.map_or(0, |text| count_item(tk, text))
+                .saturating_add(if image { IMAGE_PART_TOKENS } else { 0 })
+        }
         Value::Null => 0,
         Value::Number(_) | Value::Bool(_) => 1,
     }
@@ -395,6 +471,41 @@ fn count_content<T: Tokenizer + ?Sized>(tk: &T, content: &Value) -> u32 {
             .fold(0, u32::saturating_add),
         _ => 0,
     }
+}
+
+/// The most output tokens a request allows one answer, for a bill that has only
+/// the answer's text to go by. Servers differ in which of several limits they
+/// honour and in what they read a malformed one as, and to go by one that was
+/// not honoured would bill less than was written. So it is the larger of the
+/// two OpenAI names, and none at all when one of them is not a plain positive
+/// number or a server's own name for it is there as well.
+pub fn stated_limit(body: &Value) -> Option<u32> {
+    let given = |name: &str| body.get(name).filter(|value| !value.is_null());
+    if [
+        "n_predict",
+        "max_new_tokens",
+        "max_output_tokens",
+        "max_length",
+    ]
+    .iter()
+    .any(|name| given(name).is_some())
+    {
+        return None;
+    }
+    let mut limit = None;
+    for value in ["max_tokens", "max_completion_tokens"]
+        .into_iter()
+        .filter_map(given)
+    {
+        let tokens = value.as_u64().filter(|tokens| *tokens > 0)?;
+        limit = limit.max(Some(u32::try_from(tokens).unwrap_or(u32::MAX)));
+    }
+    limit
+}
+
+/// [`stated_limit`] for all the answers a chat asks for.
+pub fn chat_output_limit(body: &Value) -> Option<u32> {
+    stated_limit(body).map(|each| each.saturating_mul(asked_for(body, "n")))
 }
 
 /// The output tokens to assume for one answer, and whether the request left
@@ -680,7 +791,7 @@ mod tests {
             );
             // An embedding has no output, whatever the body asks for.
             let embedding = estimate(
-                RequestKind::Embedding,
+                RequestKind::Reading,
                 json!({"input": value, "max_tokens": 10, "n": 9}),
             );
             assert_eq!(parts(embedding), (tokens, longest, 0, false), "{value}");
@@ -688,10 +799,10 @@ mod tests {
         }
         // A server that embeds a conversation, and a body that has both.
         let messages = json!([{"role": "user", "content": k}]);
-        let est = estimate(RequestKind::Embedding, json!({"messages": messages}));
+        let est = estimate(RequestKind::Reading, json!({"messages": messages}));
         assert_eq!(parts(est), (1004, 1004, 0, false));
         for (kind, field) in [
-            (RequestKind::Embedding, "input"),
+            (RequestKind::Reading, "input"),
             (RequestKind::Completion, "prompt"),
         ] {
             let mut body = json!({"messages": [], "max_tokens": 1});
@@ -711,7 +822,143 @@ mod tests {
         assert_eq!(est.input_tokens, 3 + 4);
     }
 
-    /// Images, speech, moderation and the rest: `n` is pictures and `input` is
+    /// The limit a bill may stop at is only one that is beyond doubt: the
+    /// larger of the two names, and none where a server may read another.
+    #[test]
+    fn a_limit_is_stated_only_beyond_doubt() {
+        for (body, limit) in [
+            (json!({}), None),
+            (json!({"max_tokens": 64}), Some(64)),
+            (
+                json!({"max_completion_tokens": 64, "max_tokens": null}),
+                Some(64),
+            ),
+            (
+                json!({"max_tokens": 64, "max_completion_tokens": 100_000}),
+                Some(100_000),
+            ),
+            (json!({"max_tokens": u64::MAX}), Some(u32::MAX)),
+            // Some servers read these as numbers, and 0 or -1 as no limit.
+            (
+                json!({"max_tokens": 64, "max_completion_tokens": "9000"}),
+                None,
+            ),
+            (
+                json!({"max_tokens": 64, "max_completion_tokens": 9000.0}),
+                None,
+            ),
+            (json!({"max_tokens": 0}), None),
+            (json!({"max_tokens": -1}), None),
+            // llama.cpp goes by its own name before OpenAI's.
+            (json!({"max_tokens": 1, "n_predict": 9000}), None),
+            (json!({"max_tokens": 1, "max_new_tokens": 9000}), None),
+        ] {
+            assert_eq!(stated_limit(&body), limit, "{body}");
+        }
+        // For all the answers together, past the ceiling of the estimate.
+        let body = json!({"messages": [], "max_tokens": 9_000, "n": 3});
+        assert_eq!(chat_output_limit(&body), Some(27_000));
+        let est = estimate(RequestKind::Chat, body);
+        assert_eq!(est.output_limit, Some(27_000));
+        assert_eq!(est.estimated_output_tokens, 3 * MAX_OUTPUT_CEILING);
+        let list = json!({"prompt": ["a", "b"], "max_tokens": 10, "best_of": 2});
+        assert_eq!(
+            estimate(RequestKind::Completion, list).output_limit,
+            Some(40)
+        );
+    }
+
+    /// A reranker reads the query again with each document, whatever its
+    /// server calls the fields.
+    #[test]
+    fn a_query_counts_with_each_of_its_documents() {
+        let words = |tokens: usize| "abcd".repeat(tokens);
+        let (query, documents) = (words(10), vec![words(100), words(50), words(1)]);
+        let together = (151 + 3 * 10, 110, 0, false);
+        for body in [
+            json!({"query": query, "documents": documents}),
+            json!({"query": query, "texts": documents}),
+            json!({"query": query, "items": documents}),
+            json!({"text_1": query, "text_2": documents}),
+            json!({"data_1": [query], "data_2": documents}),
+            json!({"queries": query, "documents": documents}),
+            json!({"query": vec![7; 10], "items": [vec![7; 100], vec![7; 50], vec![7]]}),
+            json!({"query": [{"type": "text", "text": query}], "documents": documents}),
+            json!({"query": query, "documents":
+                [{"text": documents[0]}, {"title": words(20), "body": words(30)}, documents[2]]}),
+            json!({"query": {"content": [{"type": "text", "text": query}]},
+                   "documents": documents, "max_tokens": 5}),
+        ] {
+            let est = estimate(RequestKind::Pairs, body.clone());
+            assert_eq!(parts(est), together, "{body}");
+            assert_eq!(est.budget_hold(), 181, "{body}");
+        }
+        // One document, as text or in a list.
+        for documents in [json!(words(100)), json!([words(100)])] {
+            let est = estimate(
+                RequestKind::Pairs,
+                json!({"query": query, "documents": documents}),
+            );
+            assert_eq!(est.input_tokens, 110);
+        }
+        // Two lists are read side by side.
+        let lists = json!({"text_1": [words(5), words(6)], "text_2": [words(7), words(8)]});
+        assert_eq!(
+            parts(estimate(RequestKind::Pairs, lists)),
+            (26, 14, 0, false)
+        );
+        // What goes in front of each pair.
+        for beside in [
+            json!({"instruction": words(200)}),
+            json!({"instruct": words(200)}),
+            json!({"chat_template_kwargs": {"instruction": words(200)}}),
+        ] {
+            let mut body = beside;
+            body["query"] = json!(query);
+            body["documents"] = json!(documents);
+            let input = estimate(RequestKind::Pairs, body).input_tokens;
+            assert!((781..800).contains(&input), "{input}");
+        }
+        // An image costs what it does in a chat, not its address or bytes.
+        let image = json!({"type": "image_url", "image_url": {"url": words(9_000)}});
+        let body =
+            json!({"query": query, "documents": [{"content": [image]}, {"image": words(9)}]});
+        let input = estimate(RequestKind::Pairs, body).input_tokens;
+        assert_eq!(input, 20 + 2 * IMAGE_PART_TOKENS);
+        for nothing in [json!({}), json!({"query": null}), json!({"documents": []})] {
+            assert_eq!(
+                parts(estimate(RequestKind::Pairs, nothing)),
+                (0, 0, 0, false)
+            );
+        }
+    }
+
+    /// Moderation, classification and pooling read as embeddings do.
+    #[test]
+    fn what_is_read_without_an_answer_counts_as_input() {
+        let k = "abcd".repeat(1000);
+        let image = json!({"type": "image_url", "image_url": {"url": k}});
+        for (body, input) in [
+            (json!({"input": k}), 1000),
+            (json!({"input": [k, k]}), 2000),
+            (json!({"text": [k, k]}), 2000),
+            (json!({"input": [{"type": "text", "text": k}, image]}), 2500),
+            (json!({"messages": [{"role": "user", "content": k}]}), 1004),
+            (
+                json!({"input": null, "messages": [{"role": "user", "content": k}]}),
+                1004,
+            ),
+        ] {
+            let est = estimate(RequestKind::Reading, body.clone());
+            assert_eq!(
+                (est.input_tokens, est.estimated_output_tokens),
+                (input, 0),
+                "{body:.60}"
+            );
+        }
+    }
+
+    /// Images, speech and the rest: `n` is pictures and `input` is
     /// not counted, so the estimate stays what it always was, and with it what
     /// such a request is billed when its server reports no usage.
     #[test]
@@ -802,7 +1049,7 @@ mod tests {
         let est = estimate(RequestKind::Completion, body);
         assert_eq!(parts(est), (2003, 1002, 2, false));
         let input = json!([{"content": [{"type": "text", "text": k}]}]);
-        let est = estimate(RequestKind::Embedding, json!({"input": input}));
+        let est = estimate(RequestKind::Reading, json!({"input": input}));
         assert_eq!(parts(est), (1000, 1000, 0, false));
     }
 }
