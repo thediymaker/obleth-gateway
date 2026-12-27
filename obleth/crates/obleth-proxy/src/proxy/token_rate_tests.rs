@@ -399,7 +399,7 @@ async fn a_rerank_is_billed_what_was_read_of_it() {
     for (answer, window, billed) in [
         (vllm, 8_192, 700),
         (older, 8_192, 700),
-        // SGLang's list, and an answer cut to 40 tokens a document.
+        // SGLang's list, and a server that cuts each pair to 40 tokens.
         (results.clone(), 8_192, 20 * 45),
         (results, 40, 20 * 40),
     ] {

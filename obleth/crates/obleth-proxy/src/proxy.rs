@@ -43,7 +43,6 @@ pub(crate) use paths::*;
 pub(crate) use settle::*;
 pub(crate) use surfaces::looks_like_context_length_error;
 use surfaces::*;
-pub(crate) use usage_stream::written_tokens;
 use usage_stream::*;
 
 /// Largest request body any surface accepts: `/v1/chat/completions`, the
@@ -1386,7 +1385,7 @@ async fn run_pipeline(
     let reads_only = matches!(kind, RequestKind::Reading | RequestKind::Pairs);
     let window = route.as_deref().map_or(0, |r| r.context_window);
     let read_at_most = match u32::try_from(window) {
-        Ok(window) if reads_only && window > 0 && est.longest_prompt > window => {
+        Ok(window) if reads_only && window > 0 && est.input_tokens > window => {
             state.tokenizer.input_within(kind, &json, window)
         }
         _ => est.input_tokens,
@@ -2637,6 +2636,9 @@ async fn run_pipeline(
                     // A failed client-facing turn settles like a failed
                     // pass-through stream; a clean one with its usage, or the
                     // estimate when the upstream reported none.
+                    // Not told in how many pieces the text came, which would
+                    // say whether the request's limit was kept to.
+                    let uncapped = CostEstimate { output_limit: None, ..est };
                     let (ttft_ms, settled, spans) = {
                         let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
                         let usage = s.final_set.then(|| {
@@ -2644,7 +2646,7 @@ async fn run_pipeline(
                         });
                         (
                             s.ttft_ms,
-                            drained_settlement(status_code, s.failure, usage, StatedCounts::default(), s.failed_turn_chars, est),
+                            drained_settlement(status_code, s.failure, usage, StatedCounts::default(), s.failed_turn_chars, uncapped),
                             std::mem::take(&mut s.spans),
                         )
                     };
@@ -3143,7 +3145,8 @@ async fn run_pipeline(
             est.output_limit = est.output_limit.filter(|limit| answer.pieces() <= *limit as usize);
             let tail = answer.tail();
             if reads_only {
-                (answer.read_usage(), StatedCounts::default(), answer.chars())
+                // Its answer may repeat what it sent, which is no output.
+                (answer.read_usage(), StatedCounts::default(), 0)
             } else {
                 (extract_usage(&tail), stated_counts(&tail), answer.chars())
             }

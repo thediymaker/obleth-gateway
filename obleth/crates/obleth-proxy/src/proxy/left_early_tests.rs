@@ -25,6 +25,8 @@ struct Reply {
     content_type: &'static str,
     chunks: Vec<Bytes>,
     ends: bool,
+    /// The connection breaks after them.
+    breaks: bool,
 }
 
 impl Reply {
@@ -38,6 +40,7 @@ impl Reply {
             content_type,
             chunks: chunks.into_iter().map(Bytes::from).collect(),
             ends: false,
+            breaks: false,
         }
     }
 
@@ -95,7 +98,9 @@ async fn answer(State(up): State<Arc<Upstream>>) -> Response<Body> {
             yield Ok::<_, std::io::Error>(chunk);
             tokio::task::yield_now().await;
         }
-        if !reply.ends {
+        if reply.breaks {
+            yield Err(std::io::Error::other("the connection broke"));
+        } else if !reply.ends {
             std::future::pending::<()>().await;
         }
     };
@@ -382,6 +387,7 @@ async fn text_cut_anywhere_counts_whole() {
         content_type: SSE,
         chunks: pieces.collect(),
         ends: false,
+        breaks: false,
     };
     let Some(run) = run(LIMIT, vec![reply]).await else {
         return;
@@ -593,6 +599,31 @@ async fn an_answer_without_model_text_costs_the_prompt() {
         let speech = if uri.ends_with("speech") { 3.0 } else { 0.0 };
         assert_eq!(row["cost_usd"], speech, "{uri}");
     }
+}
+
+/// A rerank whose answer breaks off costs nothing, though it had begun to
+/// repeat the documents: they are not output.
+#[tokio::test]
+async fn a_rerank_that_breaks_off_has_no_output() {
+    let mut reply = Reply::raw(
+        JSON,
+        vec![r#"{"results":[{"document":{"text":"one two three"#.into()],
+    );
+    reply.breaks = true;
+    let Some(run) = run(LIMIT, vec![reply]).await else {
+        return;
+    };
+    run.model(|m| m.model_type = "rerank".into()).await;
+    let body = json!({"model": "m", "query": "q", "documents": ["one two three four"]});
+    let resp = run.send("/v1/rerank", &body).await;
+    let whole = axum::body::to_bytes(resp.into_body(), usize::MAX).await;
+    assert!(whole.is_err(), "the client is told");
+    let row = run.rows(1).await.remove(0);
+    assert_eq!(row["status_code"], 502);
+    assert_eq!(
+        (&row["input_tokens"], &row["output_tokens"]),
+        (&json!(0), &json!(0))
+    );
 }
 
 /// Responses and Messages wrap the chat pipeline: leaving them leaves it.

@@ -2215,7 +2215,7 @@ fn drive_stream(
         if !error_forwarded && (broke_off || (!done_seen && finish.is_none())) {
             let cont_out = match cont_usage {
                 Some(_) => cont.output,
-                None => crate::proxy::written_tokens(cont_chars, 0, output_limit),
+                None => obleth_tokenizer::output_tokens_from_chars(cont_chars),
             };
             if let Ok(mut st) = stats.lock() {
                 st.usage =
