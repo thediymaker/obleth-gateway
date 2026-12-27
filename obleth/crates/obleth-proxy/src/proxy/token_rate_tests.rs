@@ -26,6 +26,8 @@ struct Upstream {
     failures: AtomicU32,
     /// Never answer.
     hang: AtomicBool,
+    /// Report no usage.
+    silent: AtomicBool,
     /// Delete this Redis key when a request arrives.
     delete: std::sync::Mutex<Option<String>>,
     /// Redis runs what it is sent, but its answers wait, until a request
@@ -57,6 +59,9 @@ async fn answer(State(up): State<Arc<Upstream>>, Json(body): Json<Value>) -> Res
     let usage = json!({
         "prompt_tokens": used - 1, "completion_tokens": 1, "total_tokens": used,
     });
+    if up.silent.load(Ordering::SeqCst) {
+        return Json(json!({"object": "list", "data": [{"index": 0}]})).into_response();
+    }
     if body.get("input").is_some() {
         return Json(json!({
             "object": "list",
@@ -100,6 +105,15 @@ struct Run {
     tenant: Uuid,
 }
 
+/// A new key of a new tenant limited to [`LIMIT`] tokens a minute.
+fn limited_key() -> ResolvedKey {
+    let mut key = crate::boons::test_support::test_key();
+    key.key_id = Uuid::new_v4();
+    key.tenant_id = Uuid::new_v4();
+    key.tokens_per_minute = LIMIT;
+    key
+}
+
 /// A gateway, a model `m` and a tenant limited to [`LIMIT`] tokens a minute.
 async fn run(used: u64) -> Option<Run> {
     let gw = gateway().await?;
@@ -107,16 +121,16 @@ async fn run(used: u64) -> Option<Run> {
     up.used.store(used, Ordering::SeqCst);
     let app = Router::new()
         .route("/v1/chat/completions", post(answer))
+        .route("/v1/completions", post(answer))
         .route("/v1/embeddings", post(answer))
+        .route("/v1/images/generations", post(answer))
+        .route("/v1/audio/speech", post(answer))
         .with_state(up.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     gw.register(route("m", &base, Default::default())).await;
-    let mut key = crate::boons::test_support::test_key();
-    key.key_id = Uuid::new_v4();
-    key.tenant_id = Uuid::new_v4();
-    key.tokens_per_minute = LIMIT;
+    let key = limited_key();
     let (tenant, secret) = (key.tenant_id, format!("sk-rate-{}", Uuid::new_v4()));
     let hash = obleth_config::hash_api_key(&secret);
     gw.state.key_cache.insert(hash, Arc::new(key)).await;
@@ -197,8 +211,8 @@ async fn a_large_max_tokens_does_not_switch_the_limit_off() {
         (
             "/v1/embeddings",
             "embedding",
-            // An embedding's input is not in the estimate; `max_tokens` is.
-            json!({"model": "m", "input": "hi", "max_tokens": 131_072}),
+            // An embedding has no output: what makes it large is its input.
+            json!({"model": "m", "input": "word ".repeat(10_000)}),
         ),
     ];
     for (uri, model_type, body) in bodies {
@@ -225,6 +239,164 @@ async fn a_large_max_tokens_does_not_switch_the_limit_off() {
             assert_eq!(status, StatusCode::OK, "{text}");
         }
     }
+}
+
+/// The gaps: `n`, a list of prompts and what is to be embedded were not in the
+/// estimate, so requests worth many times the limit were admitted at once.
+/// While one runs, the bucket is short of all it asks for.
+#[tokio::test]
+async fn a_request_takes_what_it_asks_for() {
+    let words = |tokens: usize| "abcd".repeat(tokens);
+    let hi = json!([{"role": "user", "content": "hi"}]);
+    let cases = [
+        // The prompt is 5 tokens.
+        (
+            "/v1/chat/completions",
+            json!({"messages": hi, "max_tokens": 200, "n": 3}),
+            605,
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"messages": hi, "max_tokens": 300, "n": 100}),
+            30_005,
+        ),
+        // No output cap: a guess of 512, as before.
+        ("/v1/chat/completions", json!({"messages": hi}), 517),
+        (
+            "/v1/completions",
+            json!({"prompt": vec![words(50); 8], "max_tokens": 10, "best_of": 2}),
+            400 + 8 * 2 * 10,
+        ),
+        (
+            "/v1/completions",
+            json!({"prompt": vec![words(1000); 50], "max_tokens": 1}),
+            50_050,
+        ),
+        ("/v1/embeddings", json!({"input": words(600)}), 600),
+        (
+            "/v1/embeddings",
+            json!({"input": vec![vec![7; 200]; 3]}),
+            600,
+        ),
+        ("/v1/embeddings", json!({"input": words(40_000)}), 40_000),
+    ];
+    for (uri, mut body, estimate) in cases {
+        let Some(run) = run(1).await else { return };
+        run.up.hang.store(true, Ordering::SeqCst);
+        body["model"] = json!("m");
+        let mut first = std::pin::pin!(run.send(uri, &body));
+        while run.up.seen.load(Ordering::SeqCst) == 0 {
+            let gone = tokio::time::timeout(Duration::from_millis(10), &mut first).await;
+            assert!(gone.is_err(), "{uri}: the upstream never answers");
+        }
+        // One above the limit leaves a debt of at most the limit.
+        run.assert_bucket((LIMIT - estimate).max(-LIMIT)).await;
+        run.up.hang.store(false, Ordering::SeqCst);
+        let (status, text) = run.post(uri, &body).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}: {text}");
+        assert_eq!(run.up.seen.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Where the model server reports no usage, an embedding is billed its input
+/// and no output. An image or a speech request is billed what it always was,
+/// its prompt and one guess: `n` pictures and the text to speak are paid for
+/// by the picture and the character, not in tokens.
+#[tokio::test]
+async fn an_unreported_usage_is_billed_by_the_kind_of_request() {
+    let words = |tokens: usize| "abcd".repeat(tokens);
+    let cases = [
+        (
+            "/v1/embeddings",
+            "embedding",
+            json!({"input": vec![words(100); 3]}),
+            300,
+        ),
+        (
+            "/v1/images/generations",
+            "image",
+            json!({"prompt": words(10), "n": 10}),
+            10 + 512,
+        ),
+        (
+            "/v1/audio/speech",
+            "audio_speech",
+            json!({"input": words(5_000)}),
+            512,
+        ),
+    ];
+    for (uri, model_type, mut body, billed) in cases {
+        let Some(run) = run(1).await else { return };
+        run.up.silent.store(true, Ordering::SeqCst);
+        let mut m = route("m", &run.base, Default::default());
+        m.model_type = model_type.into();
+        run.gw.register(m).await;
+        body["model"] = json!("m");
+        let (status, text) = run.post(uri, &body).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+        run.assert_bucket(LIMIT - billed).await;
+    }
+}
+
+/// Each prompt of a list has a context window of its own: Auto does not take
+/// the list for one prompt that is too long for the model.
+#[tokio::test]
+async fn auto_fits_the_longest_prompt_of_a_list() {
+    let Some(run) = run(1).await else { return };
+    let mut m = route("m", &run.base, Default::default());
+    m.context_window = 500;
+    run.gw
+        .state
+        .model_registry
+        .store(vec![crate::router::Candidate {
+            model: Arc::new(m),
+            healthy: true,
+            levels: Vec::new(),
+        }]);
+    let list = |tokens: usize, prompts: usize| {
+        let prompt = vec!["abcd".repeat(tokens); prompts];
+        json!({"model": "auto", "prompt": prompt, "max_tokens": 1})
+    };
+    let (status, text) = run.post("/v1/completions", &list(600, 1)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{text}");
+    let (status, text) = run.post("/v1/completions", &list(100, 9)).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+}
+
+/// A request larger than a whole term budget is not refused for good: it is
+/// admitted while some of the budget is left and nothing else holds it.
+#[tokio::test]
+async fn a_request_larger_than_a_term_budget_is_admitted_once() {
+    let Some(run) = run(5_000).await else { return };
+    let mut key = limited_key();
+    key.tokens_per_minute = 0;
+    key.key_budget_tokens = Some(1_000);
+    let hash = obleth_config::hash_api_key(&run.secret);
+    run.gw.state.key_cache.insert(hash, Arc::new(key)).await;
+    let body = json!({"model": "m", "input": vec!["abcd".repeat(500); 10]});
+
+    run.up.hang.store(true, Ordering::SeqCst);
+    {
+        let mut first = std::pin::pin!(run.send("/v1/embeddings", &body));
+        while run.up.seen.load(Ordering::SeqCst) == 0 {
+            let gone = tokio::time::timeout(Duration::from_millis(10), &mut first).await;
+            assert!(gone.is_err(), "the upstream never answers");
+        }
+        run.up.hang.store(false, Ordering::SeqCst);
+        let (status, text) = run.post("/v1/embeddings", &body).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+        assert!(text.contains("held by requests in flight"), "{text}");
+    }
+    // Its client left and pays for the prompt, which spends the budget.
+    for _ in 0..200 {
+        let (status, text) = run.post("/v1/embeddings", &body).await;
+        if status == StatusCode::FORBIDDEN {
+            assert!(text.contains("term budget exhausted"), "{text}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the budget is still held");
 }
 
 /// A request that used nothing gets back all it took, and one tried twice

@@ -644,7 +644,8 @@ fn estimate(
 ) -> CostEstimate {
     let image_tokens = (images as u32).saturating_mul(obleth_tokenizer::IMAGE_PART_TOKENS);
     let system_tokens = tokenizer.count_text(system).saturating_add(image_tokens);
-    let input_tokens = users
+    // One prompt per question: the context window holds each on its own.
+    let prompts: Vec<u32> = users
         .iter()
         .map(|u| {
             tokenizer
@@ -652,11 +653,13 @@ fn estimate(
                 .saturating_add(system_tokens)
                 .saturating_add(8)
         })
-        .fold(0u32, u32::saturating_add);
+        .collect();
     CostEstimate {
-        input_tokens,
+        input_tokens: prompts.iter().copied().fold(0, u32::saturating_add),
         estimated_output_tokens: users.len() as u32,
         open_ended: false,
+        longest_prompt: prompts.iter().copied().max().unwrap_or(0),
+        answers: users.len() as u32,
     }
 }
 
@@ -893,7 +896,7 @@ async fn handler_inner(
             ]
         });
         let features =
-            crate::router::RequestFeatures::from_request(&pseudo, est.input_tokens as u64, 1);
+            crate::router::RequestFeatures::from_request(&pseudo, est.longest_prompt as u64, 1);
         let candidates = state.model_registry.load();
         let busyness = state.fairshare.model_load();
         let expected_output = state.output_stats.snapshot();
@@ -909,7 +912,7 @@ async fn handler_inner(
         let (intent, _) = derive_intent(
             &state,
             &pseudo,
-            est.input_tokens as u64,
+            est.longest_prompt as u64,
             &available_tags,
             &router_settings,
             effort_header,
@@ -2018,6 +2021,8 @@ mod tests {
         // Each question pays the state prefill again: 2 × (100 + 10 + 8).
         assert_eq!(est.input_tokens, 2 * (100 + 10 + 8));
         assert_eq!(est.estimated_output_tokens, 2);
+        // The model has to hold only one question at a time.
+        assert_eq!(est.longest_prompt, 100 + 10 + 8);
         // And the images, at the chat estimate's flat cost per image part.
         let est = estimate(&tokenizer, &system, &users, 2);
         let per_image = obleth_tokenizer::IMAGE_PART_TOKENS;
