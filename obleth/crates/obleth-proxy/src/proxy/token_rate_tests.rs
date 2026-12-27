@@ -272,6 +272,19 @@ async fn a_request_takes_what_it_asks_for() {
             json!({"prompt": vec![words(1000); 50], "max_tokens": 1}),
             50_050,
         ),
+        (
+            "/v1/completions",
+            json!({"prompt": "abcd", "suffix": words(600), "max_tokens": 1}),
+            602,
+        ),
+        // The file an agent wrote is in the arguments of its call.
+        (
+            "/v1/chat/completions",
+            json!({"messages": [hi[0], {"role": "assistant", "tool_calls": [
+                {"function": {"name": "write", "arguments": words(600)}}]}], "max_tokens": 1}),
+            // The call's name and frame are 9 or 10.
+            5 + 4 + 600 + 10 + 1,
+        ),
         ("/v1/embeddings", json!({"input": words(600)}), 600),
         (
             "/v1/embeddings",

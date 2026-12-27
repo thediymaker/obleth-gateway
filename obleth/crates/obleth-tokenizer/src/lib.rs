@@ -39,9 +39,9 @@ pub struct CostEstimate {
     /// The request named no output cap (`max_tokens`, `max_completion_tokens`),
     /// so `estimated_output_tokens` is a guess from its input, not a ceiling.
     pub open_ended: bool,
-    /// The longest single prompt. A list of prompts is many sequences, each
-    /// with a context window of its own, so this and not `input_tokens` is
-    /// what a window is compared with.
+    /// The longest single prompt, of what a server is sure to read. A list of
+    /// prompts is many sequences, each with a context window of its own, so
+    /// this and not `input_tokens` is what a window is compared with.
     pub longest_prompt: u32,
     /// How many answers the request asks for. 0 reads as 1.
     pub answers: u32,
@@ -161,9 +161,17 @@ fn count_prompts<T: Tokenizer + ?Sized>(tk: &T, kind: RequestKind, body: &Value)
     let Some(list) = list else {
         let mut one = Prompts::default();
         one.add(count_prompt_tokens(tk, body, body.get("prompt")));
+        one.tokens = one.tokens.saturating_add(maybe_read(tk, body));
         return one;
     };
     let mut prompts = count_list(tk, list);
+    // A completion's `suffix` is read with each of its prompts.
+    if let (RequestKind::Completion, Some(suffix)) = (kind, body.get("suffix")) {
+        let suffix = count_item(tk, suffix);
+        let each = suffix.saturating_mul(prompts.count);
+        prompts.tokens = prompts.tokens.saturating_add(each);
+        prompts.longest = prompts.longest.saturating_add(suffix);
+    }
     // Some servers also embed `messages`. Which field a server reads when a
     // body has both is its own choice, so both count, but as no more answers.
     let beside = count_prompt_tokens(tk, body, None);
@@ -197,7 +205,8 @@ fn count_list<T: Tokenizer + ?Sized>(tk: &T, value: &Value) -> Prompts {
     prompts
 }
 
-/// One prompt: text, token ids at one token each, or a part with a `text`.
+/// One prompt: text, token ids at one token each, or an object with a `text`
+/// or a `content` of parts.
 /// Parsed JSON is at most 128 levels deep, so the recursion is bounded.
 fn count_item<T: Tokenizer + ?Sized>(tk: &T, item: &Value) -> u32 {
     match item {
@@ -206,10 +215,10 @@ fn count_item<T: Tokenizer + ?Sized>(tk: &T, item: &Value) -> u32 {
             .iter()
             .map(|i| count_item(tk, i))
             .fold(0, u32::saturating_add),
-        Value::Object(part) => part
-            .get("text")
-            .and_then(Value::as_str)
-            .map_or(0, |s| tk.count_text(s)),
+        Value::Object(part) => ["text", "content"]
+            .iter()
+            .find_map(|name| part.get(*name))
+            .map_or(0, |text| count_item(tk, text)),
         Value::Null => 0,
         Value::Number(_) | Value::Bool(_) => 1,
     }
@@ -228,11 +237,11 @@ fn asked_for(body: &Value, name: &str) -> u32 {
     (asked.unwrap_or(1.0).ceil() as u32).max(1)
 }
 
-/// The input tokens of one prompt: message text with a small per-message
-/// overhead (or a `prompt`), plus the `tools` array and a flat cost per
-/// image part. Tools and images matter: an agent client's tool list alone can
-/// run 10-20k tokens, and an image part's few bytes of URL are nothing like
-/// its real cost once decoded.
+/// The input tokens of one prompt: message text and tool calls with a small
+/// per-message overhead (or a `prompt`), plus the `tools` array and a flat cost
+/// per image part. All of them matter: an agent client's tool list alone can
+/// run 10-20k tokens, the files it writes are in its calls' arguments, and an
+/// image part's few bytes of URL are nothing like its real cost once decoded.
 fn count_prompt_tokens<T: Tokenizer + ?Sized>(tk: &T, body: &Value, prompt: Option<&Value>) -> u32 {
     let text = if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         let mut total = 0u32;
@@ -240,6 +249,7 @@ fn count_prompt_tokens<T: Tokenizer + ?Sized>(tk: &T, body: &Value, prompt: Opti
             if let Some(content) = msg.get("content") {
                 total = total.saturating_add(count_content(tk, content));
             }
+            total = total.saturating_add(call_tokens(tk, msg));
             // small per-message overhead for role/formatting tokens
             total = total.saturating_add(4);
         }
@@ -247,20 +257,79 @@ fn count_prompt_tokens<T: Tokenizer + ?Sized>(tk: &T, body: &Value, prompt: Opti
     } else {
         prompt.map_or(0, |prompt| count_content(tk, prompt))
     };
-    text.saturating_add(tools_tokens(body))
+    // Tools are JSON schema: short, punctuation- and digit-heavy field names
+    // that tokenize denser than the 4 characters a token of prose. It only
+    // needs the right order of magnitude.
+    text.saturating_add(json_tokens(body, "tools", 3))
         .saturating_add(image_parts(body).saturating_mul(IMAGE_PART_TOKENS))
 }
 
-/// The `tools` array at about 3 characters a token, not the 4 of prose: it is
-/// JSON schema (short, punctuation- and digit-heavy field names), which
-/// tokenizes denser. It only needs the right order of magnitude.
-fn tools_tokens(body: &Value) -> u32 {
-    body.get("tools")
-        .map(|t| u32::try_from(serialized_len(t) / 3).unwrap_or(u32::MAX))
-        .unwrap_or(0)
+/// The tool calls of a message: each one's name and arguments, and a few
+/// tokens for the template's frame around them. Arguments are JSON in a string
+/// and read as such, so they are not counted with its quotes escaped.
+fn call_tokens<T: Tokenizer + ?Sized>(tk: &T, msg: &Value) -> u32 {
+    let listed = msg.get("tool_calls").and_then(Value::as_array);
+    let listed = listed.into_iter().flatten();
+    listed
+        .map(|call| call.get("function").unwrap_or(call))
+        .chain(msg.get("function_call").filter(|call| !call.is_null()))
+        .map(|call| {
+            let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+            let arguments = match call.get("arguments") {
+                Some(Value::String(s)) => tk.count_text(s),
+                Some(_) => json_tokens(call, "arguments", 4),
+                // A call of another shape.
+                None => u32::try_from(serialized_len(call) / 4).unwrap_or(u32::MAX),
+            };
+            arguments
+                .saturating_add(tk.count_text(name))
+                .saturating_add(8)
+        })
+        .fold(0, u32::saturating_add)
 }
 
-/// `image_url` parts across the chat messages.
+/// The JSON of `field` at `chars` characters a token; nothing when it is
+/// missing or `null`.
+fn json_tokens(object: &Value, field: &str, chars: usize) -> u32 {
+    object
+        .get(field)
+        .filter(|value| !value.is_null())
+        .map_or(0, |value| {
+            u32::try_from(serialized_len(value) / chars).unwrap_or(u32::MAX)
+        })
+}
+
+/// Tokens of a chat that some chat templates print and others leave out: the
+/// fields for documents and for the template itself, OpenAI's older name for
+/// `tools`, and the reasoning of the turns since the last user message (what
+/// is older is dropped). Reasoning under two names is the same text.
+fn maybe_read<T: Tokenizer + ?Sized>(tk: &T, body: &Value) -> u32 {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return 0;
+    };
+    let is_user = |msg: &&Value| msg.get("role").and_then(Value::as_str) == Some("user");
+    let reasoning = messages
+        .iter()
+        .rev()
+        .take_while(|msg| !is_user(msg))
+        .filter_map(|msg| {
+            ["reasoning_content", "reasoning"]
+                .iter()
+                .filter_map(|name| Some(tk.count_text(msg.get(*name)?.as_str()?)))
+                .max()
+        });
+    [
+        json_tokens(body, "functions", 3),
+        json_tokens(body, "documents", 4),
+        json_tokens(body, "chat_template_kwargs", 4),
+    ]
+    .into_iter()
+    .chain(reasoning)
+    .fold(0, u32::saturating_add)
+}
+
+/// `image_url` parts across the chat messages. Servers also take one that
+/// leaves its `type` out.
 fn image_parts(body: &Value) -> u32 {
     let Some(messages) = body.get("messages").and_then(Value::as_array) else {
         return 0;
@@ -269,7 +338,10 @@ fn image_parts(body: &Value) -> u32 {
         .iter()
         .filter_map(|m| m.get("content").and_then(Value::as_array))
         .flatten()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
+        .filter(|part| {
+            part.get("type").and_then(Value::as_str) == Some("image_url")
+                || part.get("image_url").is_some()
+        })
         .count();
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -303,14 +375,23 @@ pub fn output_tokens_from_chars(chars: usize) -> u32 {
 }
 
 /// A message's content: text, or a list of parts. A part is an object with a
-/// `text`, or, for servers that take it, the text itself.
+/// `text` (or a `refusal`, or `thinking`, which may be parts again), or, for
+/// servers that take it, the text itself.
 fn count_content<T: Tokenizer + ?Sized>(tk: &T, content: &Value) -> u32 {
     match content {
         Value::String(s) => tk.count_text(s),
         Value::Array(parts) => parts
             .iter()
-            .filter_map(|p| p.as_str().or_else(|| p.get("text")?.as_str()))
-            .map(|s| tk.count_text(s))
+            .map(|part| {
+                let text = ["text", "refusal", "thinking"]
+                    .iter()
+                    .find_map(|name| part.get(*name).filter(|text| !text.is_null()));
+                match (part, text) {
+                    (Value::String(s), _) => tk.count_text(s),
+                    (_, Some(text)) => count_content(tk, text),
+                    _ => 0,
+                }
+            })
             .fold(0, u32::saturating_add),
         _ => 0,
     }
@@ -647,5 +728,81 @@ mod tests {
             assert_eq!(parts(est), (input, input, DEFAULT_OUTPUT_CEILING, true));
             assert_eq!(est.budget_hold(), input + MAX_OUTPUT_CEILING);
         }
+    }
+
+    /// What a chat template prints besides the messages' text counts too: the
+    /// calls an agent made, what it thought in the turn it is in, and the
+    /// fields beside the messages. No window is compared with what only some
+    /// templates print. A `null` is nothing.
+    #[test]
+    fn all_a_chat_template_prints_counts() {
+        let k = "abcd".repeat(1000);
+        let chat = |assistant: Value, beside: Value| {
+            let mut body = beside;
+            body["messages"] = json!([
+                {"role": "user", "content": "abcd"}, assistant, {"role": "tool", "content": "abcd"},
+            ]);
+            let est = estimate(RequestKind::Chat, body);
+            (est.input_tokens, est.longest_prompt)
+        };
+        let nothing = chat(json!({"role": "assistant", "content": null}), json!({}));
+        assert_eq!(nothing, (2 + 3 * 4, 2 + 3 * 4));
+        let nulls = json!({"tool_calls": null, "function_call": null, "reasoning": null});
+        assert_eq!(chat(nulls, json!({"documents": null})), nothing);
+        let counts = |assistant: Value, beside: Value| {
+            let what = format!("{assistant:.60} {beside:.60}");
+            let (input, longest) = chat(assistant, beside);
+            assert!(
+                (1000..1400).contains(&(input - nothing.0)),
+                "{what}: {input}"
+            );
+            longest - nothing.1 > 0
+        };
+        let call = json!({"name": "write", "arguments": k});
+        for sure in [
+            json!({"tool_calls": [{"id": "a", "type": "function", "function": call}]}),
+            json!({"function_call": call}),
+            json!({"tool_calls": [{"function": {"name": "write", "arguments": {"text": k}}}]}),
+            json!({"tool_calls": [{"type": "custom", "custom": {"name": "write", "input": k}}]}),
+            json!({"content": [{"type": "refusal", "refusal": k}]}),
+            json!({"content": [{"type": "thinking", "thinking": [{"type": "text", "text": k}]}]}),
+        ] {
+            assert!(counts(sure, json!({})));
+        }
+        for beside in [
+            json!({"functions": [{"name": "f", "description": k}]}),
+            json!({"documents": [{"title": "t", "text": k}]}),
+            json!({"chat_template_kwargs": {"model_identity": k}}),
+        ] {
+            assert!(!counts(json!({}), beside));
+        }
+        assert!(!counts(json!({"reasoning_content": k}), json!({})));
+        assert!(!counts(
+            json!({"reasoning_content": k, "reasoning": k}),
+            json!({})
+        ));
+        // Thoughts older than the last user message are dropped.
+        let messages = json!([
+            {"role": "assistant", "content": "abcd", "reasoning_content": k},
+            {"role": "user", "content": "abcd"},
+        ]);
+        let est = estimate(RequestKind::Chat, json!({"messages": messages}));
+        assert_eq!(est.input_tokens, 2 + 2 * 4);
+        // An image part without its `type`.
+        let content = json!([{"image_url": {"url": "data:,"}}]);
+        let body = json!({"messages": [{"role": "user", "content": content}]});
+        let est = estimate(RequestKind::Chat, body);
+        assert_eq!(est.input_tokens, IMAGE_PART_TOKENS + 4);
+    }
+
+    #[test]
+    fn a_suffix_is_read_with_each_prompt() {
+        let k = "abcd".repeat(1000);
+        let body = json!({"prompt": ["abcd", "abcdabcd"], "suffix": k, "max_tokens": 1});
+        let est = estimate(RequestKind::Completion, body);
+        assert_eq!(parts(est), (2003, 1002, 2, false));
+        let input = json!([{"content": [{"type": "text", "text": k}]}]);
+        let est = estimate(RequestKind::Embedding, json!({"input": input}));
+        assert_eq!(parts(est), (1000, 1000, 0, false));
     }
 }
