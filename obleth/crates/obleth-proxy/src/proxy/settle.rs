@@ -1012,6 +1012,7 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 500,
             open_ended: false,
+            ..Default::default()
         };
         // Two content deltas reach the client, then the upstream errors with
         // no usage chunk ever sent.
@@ -1259,6 +1260,7 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 8192,
             open_ended: false,
+            ..Default::default()
         };
         // An error event after "Hello, world and more" (21 characters)
         // streamed, with no usage reported: the delivered text is billed.
@@ -1309,6 +1311,7 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 8192,
             open_ended: false,
+            ..Default::default()
         };
         let reported = UpstreamUsage::new(12, 7, 4);
         assert_eq!(

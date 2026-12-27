@@ -332,6 +332,7 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 8192,
             open_ended: false,
+            ..Default::default()
         };
         drained_settlement(200, None, extract_usage(tail), stated_counts(tail), 28, est).tokens
     }

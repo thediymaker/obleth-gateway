@@ -11,14 +11,39 @@
 
 use serde_json::Value;
 
+/// What a request asks for, as far as counting it goes. The same field means
+/// different work on different endpoints: `input` is text to embed or to
+/// speak, `n` is answers of a chat and pictures of an image request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    /// One conversation, answered `n` times.
+    Chat,
+    /// A `prompt` or a list of them, each answered `n` (or `best_of`) times.
+    Completion,
+    /// An `input` or a list of them, and no output tokens.
+    Embedding,
+    /// Everything else. Images, speech and video are billed by what they
+    /// make, so their `n` and `input` are not tokens. The estimate is one
+    /// prompt and one answer, whatever the body holds.
+    Other,
+}
+
 /// Estimated cost of a request, in tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CostEstimate {
+    /// Every prompt of the request together.
     pub input_tokens: u32,
+    /// Every answer of the request together.
     pub estimated_output_tokens: u32,
     /// The request named no output cap (`max_tokens`, `max_completion_tokens`),
     /// so `estimated_output_tokens` is a guess from its input, not a ceiling.
     pub open_ended: bool,
+    /// The longest single prompt. A list of prompts is many sequences, each
+    /// with a context window of its own, so this and not `input_tokens` is
+    /// what a window is compared with.
+    pub longest_prompt: u32,
+    /// How many answers the request asks for. 0 reads as 1.
+    pub answers: u32,
 }
 
 impl CostEstimate {
@@ -31,10 +56,12 @@ impl CostEstimate {
     /// Tokens to hold against a cumulative budget while the request runs. A
     /// request that names an output cap holds its estimate. One that names
     /// none may write as much as one naming the largest cap, so it holds as
-    /// much: its small guess let requests in parallel pass a cap together.
+    /// much for each answer: its small guess let requests in parallel pass a
+    /// cap together.
     pub fn budget_hold(&self) -> u32 {
         if self.open_ended {
-            self.input_tokens.saturating_add(MAX_OUTPUT_CEILING)
+            self.input_tokens
+                .saturating_add(MAX_OUTPUT_CEILING.saturating_mul(self.answers.max(1)))
         } else {
             self.total()
         }
@@ -45,14 +72,31 @@ impl CostEstimate {
 pub trait Tokenizer: Send + Sync {
     fn count_text(&self, text: &str) -> u32;
 
-    /// Estimate cost from a parsed OpenAI-style chat/completions body.
+    /// Estimate cost from a parsed OpenAI-style chat completions body.
     fn estimate_request(&self, body: &Value) -> CostEstimate {
-        let input_tokens = count_prompt_tokens(self, body);
-        let (estimated_output_tokens, open_ended) = estimate_output_tokens(body, input_tokens);
+        self.estimate(RequestKind::Chat, body)
+    }
+
+    /// Estimate cost from a parsed body of the given kind.
+    fn estimate(&self, kind: RequestKind, body: &Value) -> CostEstimate {
+        let prompts = count_prompts(self, kind, body);
+        let answers = match kind {
+            RequestKind::Chat => asked_for(body, "n"),
+            RequestKind::Completion => asked_for(body, "n")
+                .max(asked_for(body, "best_of"))
+                .saturating_mul(prompts.count.max(1)),
+            RequestKind::Embedding | RequestKind::Other => 1,
+        };
+        let (each, open_ended) = match kind {
+            RequestKind::Embedding => (0, false),
+            _ => estimate_output_tokens(body, prompts.longest),
+        };
         CostEstimate {
-            input_tokens,
-            estimated_output_tokens,
+            input_tokens: prompts.tokens,
+            estimated_output_tokens: each.saturating_mul(answers),
             open_ended,
+            longest_prompt: prompts.longest,
+            answers,
         }
     }
 }
@@ -88,13 +132,107 @@ const MAX_OUTPUT_CEILING: u32 = 8192;
 /// enough not to starve a single screenshot's request.
 pub const IMAGE_PART_TOKENS: u32 = 1500;
 
-/// The prompt's input tokens: message text with a small per-message overhead
-/// (or a completions `prompt`), plus the `tools` array and a flat cost per
+/// The prompts of a request: their tokens together, the longest one's, and
+/// how many there are.
+#[derive(Default)]
+struct Prompts {
+    tokens: u32,
+    longest: u32,
+    count: u32,
+}
+
+impl Prompts {
+    fn add(&mut self, tokens: u32) {
+        self.tokens = self.tokens.saturating_add(tokens);
+        self.longest = self.longest.max(tokens);
+        self.count = self.count.saturating_add(1);
+    }
+}
+
+/// Where the prompts of each kind are: `messages`, or the `prompt` or `input`
+/// of an endpoint that takes a list of them.
+fn count_prompts<T: Tokenizer + ?Sized>(tk: &T, kind: RequestKind, body: &Value) -> Prompts {
+    let list = match kind {
+        RequestKind::Completion => body.get("prompt"),
+        RequestKind::Embedding => body.get("input"),
+        RequestKind::Chat | RequestKind::Other => None,
+    };
+    let Some(list) = list else {
+        let mut one = Prompts::default();
+        one.add(count_prompt_tokens(tk, body, body.get("prompt")));
+        return one;
+    };
+    let mut prompts = count_list(tk, list);
+    // Some servers also embed `messages`. Which field a server reads when a
+    // body has both is its own choice, so both count, but as no more answers.
+    let beside = count_prompt_tokens(tk, body, None);
+    prompts.tokens = prompts.tokens.saturating_add(beside);
+    prompts.longest = prompts.longest.max(beside);
+    prompts
+}
+
+/// The prompts of a `prompt` or `input` field: one string, a list of them, one
+/// prompt as a list of token ids, or a list of such lists.
+fn count_list<T: Tokenizer + ?Sized>(tk: &T, value: &Value) -> Prompts {
+    let mut prompts = Prompts::default();
+    match value {
+        Value::Array(items) => {
+            let mut ids = 0u32;
+            for item in items {
+                match item {
+                    Value::String(_) | Value::Array(_) | Value::Object(_) => {
+                        prompts.add(count_item(tk, item));
+                    }
+                    // A bare id: the list itself is the prompt.
+                    _ => ids = ids.saturating_add(1),
+                }
+            }
+            if ids > 0 {
+                prompts.add(ids);
+            }
+        }
+        one => prompts.add(count_item(tk, one)),
+    }
+    prompts
+}
+
+/// One prompt: text, token ids at one token each, or a part with a `text`.
+/// Parsed JSON is at most 128 levels deep, so the recursion is bounded.
+fn count_item<T: Tokenizer + ?Sized>(tk: &T, item: &Value) -> u32 {
+    match item {
+        Value::String(s) => tk.count_text(s),
+        Value::Array(items) => items
+            .iter()
+            .map(|i| count_item(tk, i))
+            .fold(0, u32::saturating_add),
+        Value::Object(part) => part
+            .get("text")
+            .and_then(Value::as_str)
+            .map_or(0, |s| tk.count_text(s)),
+        Value::Null => 0,
+        Value::Number(_) | Value::Bool(_) => 1,
+    }
+}
+
+/// How many answers `name` (`n`, `best_of`) asks for, at least 1. A server
+/// may read `2.0` or `"2"` as 2, so they count as that; whatever is not a
+/// number of answers counts as one.
+fn asked_for(body: &Value, name: &str) -> u32 {
+    let asked = match body.get(name) {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().replace('_', "").parse().ok(),
+        _ => None,
+    };
+    // The cast saturates: negative and NaN are 0, anything huge is `u32::MAX`.
+    (asked.unwrap_or(1.0).ceil() as u32).max(1)
+}
+
+/// The input tokens of one prompt: message text with a small per-message
+/// overhead (or a `prompt`), plus the `tools` array and a flat cost per
 /// image part. Tools and images matter: an agent client's tool list alone can
 /// run 10-20k tokens, and an image part's few bytes of URL are nothing like
 /// its real cost once decoded.
-fn count_prompt_tokens<T: Tokenizer + ?Sized>(tk: &T, body: &Value) -> u32 {
-    // `messages` (chat) or `prompt` (completions).
+fn count_prompt_tokens<T: Tokenizer + ?Sized>(tk: &T, body: &Value, prompt: Option<&Value>) -> u32 {
     let text = if let Some(messages) = body.get("messages").and_then(Value::as_array) {
         let mut total = 0u32;
         for msg in messages {
@@ -105,10 +243,8 @@ fn count_prompt_tokens<T: Tokenizer + ?Sized>(tk: &T, body: &Value) -> u32 {
             total = total.saturating_add(4);
         }
         total
-    } else if let Some(prompt) = body.get("prompt") {
-        count_content(tk, prompt)
     } else {
-        0
+        prompt.map_or(0, |prompt| count_content(tk, prompt))
     };
     text.saturating_add(tools_tokens(body))
         .saturating_add(image_parts(body).saturating_mul(IMAGE_PART_TOKENS))
@@ -165,23 +301,22 @@ pub fn output_tokens_from_chars(chars: usize) -> u32 {
     u32::try_from(chars / 4).unwrap_or(u32::MAX).max(1)
 }
 
+/// A message's content: text, or a list of parts. A part is an object with a
+/// `text`, or, for servers that take it, the text itself.
 fn count_content<T: Tokenizer + ?Sized>(tk: &T, content: &Value) -> u32 {
     match content {
         Value::String(s) => tk.count_text(s),
         Value::Array(parts) => parts
             .iter()
-            .map(|p| {
-                p.get("text")
-                    .and_then(Value::as_str)
-                    .map(|s| tk.count_text(s))
-                    .unwrap_or(0)
-            })
-            .sum(),
+            .filter_map(|p| p.as_str().or_else(|| p.get("text")?.as_str()))
+            .map(|s| tk.count_text(s))
+            .fold(0, u32::saturating_add),
         _ => 0,
     }
 }
 
-/// The output tokens to assume, and whether the request left them open.
+/// The output tokens to assume for one answer, and whether the request left
+/// them open.
 fn estimate_output_tokens(body: &Value, input_tokens: u32) -> (u32, bool) {
     // A request may carry both names for the cap. Which one a model server
     // honours is its own choice, so the reservation covers the larger.
@@ -327,5 +462,189 @@ mod tests {
         let body = json!({"prompt": "x", "max_tokens": u32::MAX as u64 + 1});
         let est = tk.estimate_request(&body);
         assert_eq!(est.estimated_output_tokens, MAX_OUTPUT_CEILING);
+    }
+
+    fn estimate(kind: RequestKind, body: Value) -> CostEstimate {
+        HeuristicTokenizer::new().estimate(kind, &body)
+    }
+
+    /// (input, longest prompt, output, open-ended)
+    fn parts(est: CostEstimate) -> (u32, u32, u32, bool) {
+        (
+            est.input_tokens,
+            est.longest_prompt,
+            est.estimated_output_tokens,
+            est.open_ended,
+        )
+    }
+
+    #[test]
+    fn answers_multiply_the_output_and_not_the_input() {
+        let chat = |n: u32, max: u32| {
+            let messages = json!([{"role": "user", "content": "abcdabcd"}]);
+            let body = json!({"messages": messages, "max_tokens": max, "n": n, "best_of": 50});
+            parts(estimate(RequestKind::Chat, body))
+        };
+        assert_eq!(chat(1, 300), (6, 6, 300, false));
+        // `best_of` is a field of completions only.
+        assert_eq!(chat(100, 300), (6, 6, 30_000, false));
+        // The ceiling is each answer's.
+        assert_eq!(chat(3, 1_000_000), (6, 6, 3 * MAX_OUTPUT_CEILING, false));
+
+        let completion = |body| parts(estimate(RequestKind::Completion, body));
+        for (n, best_of) in [(2, 5), (5, 2)] {
+            let body = json!({"prompt": "abcd", "max_tokens": 10, "n": n, "best_of": best_of});
+            assert_eq!(completion(body), (1, 1, 50, false));
+        }
+    }
+
+    /// The hold and the guess of a request without an output cap are for each
+    /// answer. The guess goes by the length of a prompt, not of the list.
+    #[test]
+    fn an_open_ended_request_holds_the_ceiling_for_each_answer() {
+        let body = json!({"messages": [{"role": "user", "content": "hello"}], "n": 4});
+        let est = estimate(RequestKind::Chat, body);
+        assert_eq!(parts(est), (5, 5, 4 * DEFAULT_OUTPUT_CEILING, true));
+        assert_eq!(est.budget_hold(), 5 + 4 * MAX_OUTPUT_CEILING);
+        let prompt = "abcd".repeat(1000);
+        let est = estimate(
+            RequestKind::Completion,
+            json!({"prompt": [prompt, prompt, "x"], "n": 2}),
+        );
+        assert_eq!(parts(est), (2001, 1000, 6 * 1000, true));
+        assert_eq!(est.budget_hold(), 2001 + 6 * MAX_OUTPUT_CEILING);
+    }
+
+    /// No value of `n` panics, wraps, or makes a request cheaper than one
+    /// answer, and what a lenient server reads as a number counts as it.
+    #[test]
+    fn odd_answer_counts_never_make_a_request_cheaper() {
+        let output = |kind, n: &Value| {
+            let est = estimate(kind, json!({"prompt": "abcd", "max_tokens": 300, "n": n}));
+            assert!(est.total() >= 301 && est.budget_hold() >= 301, "{n}");
+            est.estimated_output_tokens
+        };
+        let one = [
+            json!(null),
+            json!(0),
+            json!(-1),
+            json!(i64::MIN),
+            json!(-2.5),
+            json!(0.1),
+            json!("-3"),
+            json!("nan"),
+            json!("many"),
+            json!(""),
+            json!(true),
+            json!([100]),
+            json!({"n": 100}),
+        ];
+        let more = [
+            (json!(2.0), 600),
+            (json!(1.5), 600),
+            (json!("2"), 600),
+            (json!(" 1_00 "), 30_000),
+            (json!(1u64 << 32), u32::MAX),
+            (json!(u64::MAX), u32::MAX),
+            (json!(1e300), u32::MAX),
+            (json!("1e999"), u32::MAX),
+        ];
+        for kind in [RequestKind::Chat, RequestKind::Completion] {
+            for n in &one {
+                assert_eq!(output(kind, n), 300, "{n}");
+            }
+            for (n, tokens) in &more {
+                assert_eq!(output(kind, n), *tokens, "{n}");
+            }
+        }
+        // Held open-ended, and with a list of prompts on top.
+        let est = estimate(
+            RequestKind::Completion,
+            json!({"prompt": ["a", "b", "c"], "n": u64::MAX}),
+        );
+        assert_eq!((est.total(), est.budget_hold()), (u32::MAX, u32::MAX));
+    }
+
+    /// Every shape OpenAI's `prompt` and `input` take, and some they do not.
+    #[test]
+    fn every_shape_of_a_list_of_prompts_is_counted() {
+        let k = "abcd".repeat(1000);
+        // (the field, tokens, the longest prompt, how many prompts)
+        let shapes = [
+            (json!(k), 1000, 1000, 1),
+            (json!([k]), 1000, 1000, 1),
+            (json!(vec![k.clone(); 50]), 50_000, 1000, 50),
+            (json!([k, "abcd"]), 1001, 1000, 2),
+            (json!(vec![7; 1000]), 1000, 1000, 1),
+            (json!([vec![7; 1000], vec![7; 10]]), 1010, 1000, 2),
+            (json!([{"text": k}, {"text": "abcd"}]), 1001, 1000, 2),
+            // Read as ids by a lenient server.
+            (json!([true, 1.0, null]), 3, 3, 1),
+            (json!([["abcd", {"text": "abcd"}, [1, 2]]]), 4, 4, 1),
+            (json!([]), 0, 0, 1),
+            (json!(""), 0, 0, 1),
+            (json!([""]), 0, 0, 1),
+            (json!({}), 0, 0, 1),
+        ];
+        for (value, tokens, longest, count) in shapes {
+            let completion = estimate(
+                RequestKind::Completion,
+                json!({"prompt": value, "max_tokens": 10}),
+            );
+            assert_eq!(
+                parts(completion),
+                (tokens, longest, 10 * count, false),
+                "{value}"
+            );
+            // An embedding has no output, whatever the body asks for.
+            let embedding = estimate(
+                RequestKind::Embedding,
+                json!({"input": value, "max_tokens": 10, "n": 9}),
+            );
+            assert_eq!(parts(embedding), (tokens, longest, 0, false), "{value}");
+            assert_eq!(embedding.budget_hold(), tokens);
+        }
+        // A server that embeds a conversation, and a body that has both.
+        let messages = json!([{"role": "user", "content": k}]);
+        let est = estimate(RequestKind::Embedding, json!({"messages": messages}));
+        assert_eq!(parts(est), (1004, 1004, 0, false));
+        for (kind, field) in [
+            (RequestKind::Embedding, "input"),
+            (RequestKind::Completion, "prompt"),
+        ] {
+            let mut body = json!({"messages": [], "max_tokens": 1});
+            body[field] = json!(k);
+            assert_eq!(estimate(kind, body).input_tokens, 1000, "{field}");
+        }
+    }
+
+    /// A content part may be the text itself.
+    #[test]
+    fn a_content_part_that_is_a_string_counts() {
+        let content = json!(["abcdabcd", {"type": "text", "text": "abcd"}, 5, null]);
+        let est = estimate(
+            RequestKind::Chat,
+            json!({"messages": [{"role": "user", "content": content}]}),
+        );
+        assert_eq!(est.input_tokens, 3 + 4);
+    }
+
+    /// Images, speech, moderation and the rest: `n` is pictures and `input` is
+    /// not counted, so the estimate stays what it always was, and with it what
+    /// such a request is billed when its server reports no usage.
+    #[test]
+    fn other_kinds_do_not_count_n_or_input() {
+        let long = "abcd".repeat(40_000);
+        for (body, input) in [
+            (json!({"prompt": "abcdabcd", "n": 10}), 2),
+            (json!({"prompt": "abcdabcd", "n": "10"}), 2),
+            (json!({"input": long, "voice": "a"}), 0),
+            (json!({"input": [long, long]}), 0),
+            (json!({"query": "q", "documents": [long]}), 0),
+        ] {
+            let est = estimate(RequestKind::Other, body);
+            assert_eq!(parts(est), (input, input, DEFAULT_OUTPUT_CEILING, true));
+            assert_eq!(est.budget_hold(), input + MAX_OUTPUT_CEILING);
+        }
     }
 }

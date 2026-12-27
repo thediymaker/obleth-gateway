@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use obleth_config::{
     Admission, KeyRejection, KeyRejectionReason, ResolvedKey, ResolvedModel, UsageRecord,
 };
-use obleth_tokenizer::{CostEstimate, Tokenizer};
+use obleth_tokenizer::{CostEstimate, RequestKind, Tokenizer};
 use tokio::time::timeout;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -766,7 +766,8 @@ async fn run_pipeline(
     // Cost estimate, computed once per request body. Re-estimated below only
     // when a boon actually rewrites the body; the later upstream model-name
     // swap does not affect it (the tokenizer ignores the `model` field).
-    let mut est = state.tokenizer.estimate_request(&json);
+    let kind = estimate_kind(&path);
+    let mut est = state.tokenizer.estimate(kind, &json);
 
     // The routed `auto` turn, stored once it is answered when stickiness is on.
     let mut sticky_turn: Option<crate::sticky::Turn> = None;
@@ -787,7 +788,7 @@ async fn run_pipeline(
         let max_tokens = json.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let features = crate::router::RequestFeatures::from_request(
             &json,
-            est.input_tokens as u64,
+            est.longest_prompt as u64,
             max_tokens,
         );
         let candidates = state.model_registry.load();
@@ -836,7 +837,7 @@ async fn run_pipeline(
             derive_intent(
                 &state,
                 &json,
-                est.input_tokens as u64,
+                est.longest_prompt as u64,
                 &available_tags,
                 &router_settings,
                 effort_header,
@@ -1373,7 +1374,7 @@ async fn run_pipeline(
         }
         // The body changed (e.g. images became text descriptions); the
         // admission estimate must reflect what is actually sent upstream.
-        est = state.tokenizer.estimate_request(&json);
+        est = state.tokenizer.estimate(kind, &json);
     }
     let boons_applied = boon_outcome.applied;
     // Compact compression summary for the `x-obleth-compression` response header,
@@ -1395,14 +1396,14 @@ async fn run_pipeline(
     if method == Method::POST && is_chat_path(&path) {
         if let Some(window) = route
             .as_deref()
-            .and_then(|r| sure_overflow(r.context_window, est.input_tokens))
+            .and_then(|r| sure_overflow(r.context_window, est.longest_prompt))
         {
             // vLLM's own opening, which clients that compact a conversation
             // on a context-length error already look for.
             let message = format!(
                 "This model's maximum context length is {window} tokens, and the prompt is \
                  about {} tokens. Shorten the prompt and retry.",
-                est.input_tokens
+                est.longest_prompt
             );
             req_meta.failure = Some(obleth_config::Failure::new(
                 obleth_config::ErrorClass::ClientInput,
@@ -1912,7 +1913,7 @@ async fn run_pipeline(
         &mut targets,
         pool,
         &req_meta.session_id,
-        est.input_tokens,
+        est.longest_prompt,
     );
 
     // The JSON body is rebuilt once and replayed on each attempt/endpoint.
@@ -3493,7 +3494,8 @@ pub(crate) struct TermHolds {
 
 /// What a request holds against a term budget while it runs, in tokens and
 /// USD: its admission estimate, or, when it named no output cap, its input
-/// and the largest output an estimate assumes (`CostEstimate::budget_hold`).
+/// and the largest output an estimate assumes for each answer it asks for
+/// (`CostEstimate::budget_hold`).
 /// Requests in parallel cannot then pass a cap together on a guess that was
 /// too small. The per-minute bucket still takes the estimate itself, so a
 /// token rate admits as many requests at once as before.
@@ -4823,8 +4825,9 @@ pub(crate) struct Admit<'a> {
     pub route: Option<&'a ResolvedModel>,
     pub weight: i64,
     pub cost: u32,
-    /// The prompt's estimated tokens (the input part of `cost`): background
-    /// work holds slots of the model in proportion to it.
+    /// The estimated tokens to read (the input part of `cost`), every prompt
+    /// of a list counted: background work holds slots of the model in
+    /// proportion to it, and a list is as much to prefill as one long prompt.
     pub prompt_tokens: u32,
     pub end_user: Option<&'a str>,
     /// A batch item's own share and wait; interactive work has none.
@@ -7398,6 +7401,7 @@ mod lifecycle_tests {
             input_tokens: 100,
             estimated_output_tokens: 50,
             open_ended: false,
+            ..Default::default()
         };
         let cost = estimated_cost(est, obleth_config::TokenRates::new(0.01, None, 0.02), 0.5);
         assert!((cost - (1.0 + 1.0 + 0.5)).abs() < 1e-9);
@@ -7417,6 +7421,7 @@ mod lifecycle_tests {
             input_tokens: 100,
             estimated_output_tokens: 300,
             open_ended: false,
+            ..Default::default()
         };
         let cost = estimated_cost(
             capped,
@@ -7431,6 +7436,7 @@ mod lifecycle_tests {
             input_tokens: 100,
             estimated_output_tokens: 512,
             open_ended: true,
+            ..Default::default()
         };
         let cost = estimated_cost(open, obleth_config::TokenRates::new(0.01, None, 0.02), 0.0);
         let hold = TermHold::of(open, cost, 0.02);
