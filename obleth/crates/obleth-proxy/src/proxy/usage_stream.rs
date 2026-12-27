@@ -182,12 +182,19 @@ pub(super) fn delta_text_chars(piece: &[u8]) -> usize {
     text_of(piece).chars()
 }
 
+/// More characters than this for each token a request allowed are not an answer
+/// of long words but one that went past the limit.
+const LIMIT_CHARS: usize = 8;
+
 /// The tokens of an answer still being written: about 4 characters each, and
 /// at least one for each piece it came in. Model servers send a token or more
 /// at a time, and digits or Chinese come to far less than 4 characters each.
 /// Long words come to more, so the characters count up to the `limit` the
-/// request set. More pieces than that say the server did not keep to it.
+/// request set, as long as they could fit in it at all. More text than that, or
+/// more pieces, say the server did not keep to it: proxies and servers have
+/// names of their own for a limit, and no list of them would be whole.
 pub(crate) fn written_tokens(chars: usize, pieces: usize, limit: Option<u32>) -> u32 {
+    let limit = limit.filter(|limit| chars / LIMIT_CHARS <= *limit as usize);
     obleth_tokenizer::output_tokens_from_chars(chars)
         .min(limit.unwrap_or(u32::MAX))
         .max(u32::try_from(pieces).unwrap_or(u32::MAX))
@@ -203,6 +210,9 @@ pub(super) struct Asked {
     pub(super) writes_text: bool,
     /// A completion that repeats its prompt before it goes on.
     pub(super) echo: bool,
+    /// The request is only read ([`RequestKind::Reading`], [`RequestKind::Pairs`]):
+    /// its usage is [`StatedForAll`]'s.
+    pub(super) reads_only: bool,
 }
 
 /// How much of an answer has arrived, whichever way it ends: the stream that
@@ -212,6 +222,7 @@ pub(super) struct Asked {
 pub(super) struct AnswerSoFar {
     tail: Vec<u8>,
     text: TextCounter,
+    stated: StatedForAll,
 }
 
 /// An [`AnswerSoFar`] in both hands. Never locked across an await, so the lock
@@ -229,6 +240,12 @@ impl AnswerSoFar {
     pub(super) fn push(&mut self, chunk: &[u8]) {
         append_tail(&mut self.tail, chunk);
         self.text.push(chunk);
+        self.stated.push(chunk);
+    }
+
+    /// What the answer to a request that is only read states of its usage.
+    pub(super) fn read_usage(&self) -> Option<UpstreamUsage> {
+        self.stated.usage
     }
 
     pub(super) fn tail(&self) -> std::borrow::Cow<'_, str> {
@@ -252,6 +269,10 @@ impl AnswerSoFar {
     /// the least it can be.
     pub(super) fn usage(&self, asked: &Asked) -> UpstreamUsage {
         let est = asked.est;
+        if asked.reads_only {
+            let counted = UpstreamUsage::uncached(est.input_tokens, 0);
+            return self.read_usage().unwrap_or(counted);
+        }
         let tail = self.tail();
         let one_of_many =
             |end: usize| asked.streamed && est.answers > 1 && !states_the_whole(&tail, end);
@@ -289,6 +310,93 @@ impl AnswerSoFar {
         };
         UpstreamUsage::new(input, output, cached)
     }
+}
+
+/// The usage a JSON answer states for the whole request, wherever it is: the
+/// `usage` beside the results. vLLM puts it before a rerank's results, which
+/// can be long, and SGLang gives each result a count of its own and the
+/// request none. Follows the JSON as it arrives, as [`TextCounter`] does.
+#[derive(Default)]
+struct StatedForAll {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// The last string of the answer's own object, up to one byte more than
+    /// the name looked for.
+    name: Vec<u8>,
+    /// Past a `usage` name and its colon.
+    named: bool,
+    /// The usage object being read.
+    object: Option<Vec<u8>>,
+    usage: Option<UpstreamUsage>,
+}
+
+/// The longest usage object read; servers' are a few hundred bytes.
+const USAGE_MAX: usize = 4 * 1024;
+
+impl StatedForAll {
+    fn push(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            if let Some(object) = self.object.as_mut() {
+                object.push(b);
+                if object.len() > USAGE_MAX {
+                    self.object = None;
+                }
+            }
+            if self.in_string {
+                match b {
+                    _ if self.escaped => self.escaped = false,
+                    b'\\' => self.escaped = true,
+                    b'"' => self.in_string = false,
+                    _ if self.depth == 1 && self.name.len() <= b"usage".len() => self.name.push(b),
+                    _ => {}
+                }
+                continue;
+            }
+            match b {
+                b'"' => {
+                    self.in_string = true;
+                    self.named = false;
+                    self.name.clear();
+                }
+                b':' if self.depth == 1 => self.named = self.name == b"usage",
+                b'{' | b'[' => {
+                    if b == b'{' && self.named {
+                        self.object = Some(vec![b]);
+                    }
+                    self.named = false;
+                    // What is in a list at the top is not about the request.
+                    self.depth += if b == b'[' && self.depth == 0 { 2 } else { 1 };
+                }
+                b'}' | b']' => {
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 1 {
+                        self.name.clear();
+                        if let Some(object) = self.object.take() {
+                            self.usage = usage_of_a_read(&object).or(self.usage);
+                        }
+                    }
+                }
+                b',' => self.named = false,
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The usage of a request that writes nothing: its prompt's count or, where a
+/// server gives only a total, that.
+fn usage_of_a_read(object: &[u8]) -> Option<UpstreamUsage> {
+    let usage: serde_json::Value = serde_json::from_slice(object).ok()?;
+    let count = |key: &str| u32::try_from(usage.get(key)?.as_u64()?).ok();
+    let prompt = count("prompt_tokens");
+    let input = prompt
+        .filter(|n| *n > 0)
+        .or(count("total_tokens"))
+        .or(prompt)?;
+    let output = count("completion_tokens").unwrap_or(0);
+    let cached = cached_prompt_tokens(&usage) as u32;
+    Some(UpstreamUsage::new(input, output, cached))
 }
 
 /// Whether the event around `at` is about no one answer: it lists no choices.
@@ -556,6 +664,7 @@ mod tests {
             streamed: true,
             writes_text: true,
             echo: false,
+            reads_only: false,
         }
     }
 
@@ -577,17 +686,23 @@ mod tests {
     fn text_counts_up_to_the_limit_of_the_request() {
         let mut limited = asked();
         limited.est.output_limit = Some(10);
-        let long = content_event(&"x".repeat(400));
+        let long = content_event(&"x".repeat(80));
         let short = content_event("x");
         let stated = |n: u32| {
             format!("data: {{\"usage\":{{\"prompt_tokens\":9,\"completion_tokens\":{n}}}}}\n\n")
         };
         for (wire, unlimited, output) in [
-            (long.clone(), 100, 10),
+            (long.clone(), 20, 10),
             (short.repeat(6), 6, 6),
             (short.repeat(25), 25, 25),
-            (format!("{}{long}", stated(4)), 104, 10),
-            (format!("{}{long}", stated(12)), 112, 13),
+            (
+                format!("{}{}", stated(4), content_event(&"x".repeat(40))),
+                14,
+                10,
+            ),
+            // More text than ten tokens could be, in one piece.
+            (content_event(&"x".repeat(32_000)), 8_000, 8_000),
+            (format!("{}{long}", stated(12)), 32, 32),
             (format!("{long}{}", stated(12)), 12, 12),
         ] {
             assert_eq!(so_far(&wire).output, unlimited, "{wire:.90}");
@@ -597,10 +712,49 @@ mod tests {
         limited.echo = true;
         let wire = format!("{}{long}", content_event(&"p".repeat(120)));
         assert_eq!(stops(&wire, &limited).output, 10);
-        // A limit of 1 beside a server's own word for it is not gone by.
-        limited.echo = false;
-        limited.est.output_limit = None;
-        assert_eq!(stops(&long, &limited).output, 100);
+    }
+
+    /// The usage of a request that is only read is the one beside the results,
+    /// before or after them, however long they are and however it is cut.
+    #[test]
+    fn a_request_that_is_only_read_takes_the_usage_beside_the_results() {
+        let mut read = asked();
+        read.streamed = false;
+        read.reads_only = true;
+        let result = serde_json::json!({
+            "document": {"text": "\"usage\":{\"prompt_tokens\":1} ".repeat(40)},
+            "usage": {"prompt_tokens": 3}, "meta_info": {"prompt_tokens": 5},
+        });
+        let results = serde_json::to_string(&vec![result; 40]).unwrap();
+        assert!(results.len() > 2 * TAIL_CAP);
+        let whole = r#""usage": {"prompt_tokens":5000,"total_tokens":5000}"#;
+        let total = r#""usage":{"total_tokens":5000}"#;
+        let zero = r#""usage":{"prompt_tokens":0,"total_tokens":5000,"completion_tokens":0}"#;
+        for (wire, input) in [
+            (format!(r#"{{"id":"a",{whole},"results":{results}}}"#), 5000),
+            (format!(r#"{{"id":"a",{total},"results":{results}}}"#), 5000),
+            (format!(r#"{{"results":{results},{zero}}}"#), 5000),
+            // Counts of single results only, and none.
+            (format!(r#"{{"results":{results}}}"#), 30),
+            (results.clone(), 30),
+            (r#"[{"usage":{"prompt_tokens":3}}]"#.into(), 30),
+            (
+                r#"{"usage":null,"object":"usage","x":{"prompt_tokens":3}}"#.into(),
+                30,
+            ),
+            (r#"{"usage":{"prompt_tokens":3"#.into(), 30),
+        ] {
+            for size in [1, 7, wire.len()] {
+                let mut answer = AnswerSoFar::default();
+                wire.as_bytes().chunks(size).for_each(|c| answer.push(c));
+                let usage = answer.usage(&read);
+                assert_eq!(
+                    usage,
+                    UpstreamUsage::uncached(input, 0),
+                    "{size} {wire:.70}"
+                );
+            }
+        }
     }
 
     #[test]

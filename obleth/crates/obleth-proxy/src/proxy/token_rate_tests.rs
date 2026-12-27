@@ -28,6 +28,8 @@ struct Upstream {
     hang: AtomicBool,
     /// Report no usage.
     silent: AtomicBool,
+    /// Answer this instead.
+    answer: std::sync::Mutex<Option<String>>,
     /// Delete this Redis key when a request arrives.
     delete: std::sync::Mutex<Option<String>>,
     /// Redis runs what it is sent, but its answers wait, until a request
@@ -54,6 +56,9 @@ async fn answer(State(up): State<Arc<Upstream>>, Json(body): Json<Value>) -> Res
         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     if failing.is_ok() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    if let Some(answer) = up.answer.lock().unwrap().clone() {
+        return ([(header::CONTENT_TYPE, "application/json")], answer).into_response();
     }
     let used = up.used.load(Ordering::SeqCst);
     let usage = json!({
@@ -372,6 +377,41 @@ async fn an_unreported_usage_is_billed_by_the_kind_of_request() {
         body["model"] = json!("m");
         let (status, text) = run.post(uri, &body).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {text}");
+        run.assert_bucket(LIMIT - billed).await;
+    }
+}
+
+/// A rerank costs what its server states for the whole request, wherever in the
+/// answer that is, and otherwise what was sent of it, up to what the model's
+/// window lets it read. The count of a single result is not the request's.
+#[tokio::test]
+async fn a_rerank_is_billed_what_was_read_of_it() {
+    let words = |tokens: usize| "abcd".repeat(tokens);
+    let result = |i: usize| {
+        json!({"index": i, "document": {"text": words(300)}, "relevance_score": 0.5,
+               "meta_info": {"prompt_tokens": 5}})
+    };
+    let results = json!((0..20).map(result).collect::<Vec<_>>()).to_string();
+    let vllm = format!(
+        r#"{{"id":"r","model":"m","usage":{{"prompt_tokens":700,"total_tokens":700}},"results":{results}}}"#
+    );
+    let older = format!(r#"{{"id":"r","usage":{{"total_tokens":700}},"results":{results}}}"#);
+    for (answer, window, billed) in [
+        (vllm, 8_192, 700),
+        (older, 8_192, 700),
+        // SGLang's list, and an answer cut to 40 tokens a document.
+        (results.clone(), 8_192, 20 * 45),
+        (results, 40, 20 * 40),
+    ] {
+        let Some(run) = run(1).await else { return };
+        *run.up.answer.lock().unwrap() = Some(answer);
+        let mut m = route("m", &run.base, Default::default());
+        m.model_type = "rerank".into();
+        m.context_window = window;
+        run.gw.register(m).await;
+        let body = json!({"model": "m", "query": words(5), "documents": vec![words(40); 20]});
+        let (status, text) = run.post("/v1/rerank", &body).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
         run.assert_bucket(LIMIT - billed).await;
     }
 }

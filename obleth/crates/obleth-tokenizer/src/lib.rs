@@ -53,6 +53,8 @@ pub struct CostEstimate {
     /// `estimated_output_tokens` stops at a ceiling and this does not. `None`
     /// when it states no limit, or none to rely on (see [`stated_limit`]).
     pub output_limit: Option<u32>,
+    /// How many prompts the request holds.
+    pub prompts: u32,
 }
 
 impl CostEstimate {
@@ -60,6 +62,17 @@ impl CostEstimate {
     pub fn total(&self) -> u32 {
         self.input_tokens
             .saturating_add(self.estimated_output_tokens)
+    }
+
+    /// No more input than a model with this context window can read of the
+    /// prompts: a server cuts off or refuses what goes past it. 0 is a window
+    /// nobody has set.
+    pub fn within_window(mut self, window: i64) -> Self {
+        if let Some(window) = u32::try_from(window).ok().filter(|window| *window > 0) {
+            let most = window.saturating_mul(self.prompts.max(1));
+            self.input_tokens = self.input_tokens.min(most);
+        }
+        self
     }
 
     /// Tokens to hold against a cumulative budget while the request runs. A
@@ -107,6 +120,7 @@ pub trait Tokenizer: Send + Sync {
             longest_prompt: prompts.longest,
             answers,
             output_limit: stated_limit(body).map(|each| each.saturating_mul(answers)),
+            prompts: prompts.count,
         }
     }
 }
@@ -165,13 +179,24 @@ impl Prompts {
     }
 }
 
+/// A body without a prompt in it may be this long, in bytes.
+const SETTINGS_MAX: usize = 1024;
+
 /// Where the prompts of each kind are: `messages`, or the fields of an endpoint
 /// that takes a list of them. Servers name those differently, and which one a
 /// server reads when a body has several is its own choice, so all count.
 fn count_prompts<T: Tokenizer + ?Sized>(tk: &T, kind: RequestKind, body: &Value) -> Prompts {
     let mut prompts = match kind {
         RequestKind::Completion => count_fields(tk, body, &["prompt"]),
-        RequestKind::Reading => count_fields(tk, body, &["input", "text"]),
+        RequestKind::Reading => {
+            let mut prompts = count_fields(tk, body, &["input", "text"]);
+            // What a vLLM plugin reads, in a shape of its own.
+            let data = json_tokens(body, "data", 4);
+            if data > 0 {
+                prompts.add(data);
+            }
+            prompts
+        }
         RequestKind::Pairs => count_pairs(tk, body),
         RequestKind::Chat | RequestKind::Other => Prompts::default(),
     };
@@ -179,6 +204,14 @@ fn count_prompts<T: Tokenizer + ?Sized>(tk: &T, kind: RequestKind, body: &Value)
         let mut one = Prompts::default();
         one.add(count_prompt_tokens(tk, body, body.get("prompt")));
         one.tokens = one.tokens.saturating_add(maybe_read(tk, body));
+        // Text under a name not known here is somewhere in the body, when that
+        // is longer than settings are.
+        if one.tokens == 0 && matches!(kind, RequestKind::Reading | RequestKind::Pairs) {
+            let length = serialized_len(body);
+            if length > SETTINGS_MAX {
+                one.tokens = u32::try_from(length / 4).unwrap_or(u32::MAX);
+            }
+        }
         return one;
     }
     // A completion's `suffix` is read with each of its prompts.
@@ -216,8 +249,23 @@ fn count_pairs<T: Tokenizer + ?Sized>(tk: &T, body: &Value) -> Prompts {
     if let Some(query) = body.get("query").filter(|query| !query.is_null()) {
         queries.add(count_item(tk, query));
     }
-    let documents = ["documents", "items", "texts", "text_2", "data_2"];
-    let documents = count_fields(tk, body, &documents);
+    let names = ["documents", "items", "texts", "text_2", "data_2"];
+    let mut documents = count_fields(tk, body, &names);
+    // Cohere's list of the fields of each document to read: all of them count.
+    if body
+        .get("rank_fields")
+        .is_some_and(|fields| !fields.is_null())
+    {
+        for document in body
+            .get("documents")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let beside = named_texts(tk, document, &["text"]);
+            documents.tokens = documents.tokens.saturating_add(beside);
+        }
+    }
     if queries.count == 0 && documents.count == 0 {
         return documents;
     }
@@ -279,25 +327,56 @@ fn count_item<T: Tokenizer + ?Sized>(tk: &T, item: &Value) -> u32 {
             .map(|i| count_item(tk, i))
             .fold(0, u32::saturating_add),
         Value::Object(part) => {
-            let text = ["text", "content"].iter().find_map(|name| part.get(*name));
-            let image = ["image_url", "image"]
-                .iter()
-                .any(|name| part.get(*name).is_some_and(|image| !image.is_null()));
-            if text.is_none() && !image {
-                return part
-                    .values()
-                    .filter_map(Value::as_str)
-                    // Media sent in place of a link to it is not text.
-                    .filter(|text| !text.starts_with("data:"))
-                    .map(|text| tk.count_text(text))
-                    .fold(0, u32::saturating_add);
+            let given = |name: &&str| part.get(*name).filter(|value| !value.is_null());
+            let known = MEDIA_FIELDS.iter().any(|name| given(name).is_some())
+                || ["text", "content"].iter().any(|name| given(name).is_some());
+            if !known {
+                return named_texts(tk, item, &[]);
             }
-            text.map_or(0, |text| count_item(tk, text))
-                .saturating_add(if image { IMAGE_PART_TOKENS } else { 0 })
+            let media = MEDIA_FIELDS.iter().filter_map(given).count();
+            // Which of the two a server reads is its own choice, so both count.
+            ["text", "content"]
+                .iter()
+                .filter_map(given)
+                .map(|text| count_item(tk, text))
+                .fold(0, u32::saturating_add)
+                .saturating_add((media as u32).saturating_mul(IMAGE_PART_TOKENS))
         }
         Value::Null => 0,
         Value::Number(_) | Value::Bool(_) => 1,
     }
+}
+
+/// The fields that hold a picture, a video or a sound, or their link: a flat
+/// amount each, as for an image of a chat, whatever their length.
+const MEDIA_FIELDS: [&str; 8] = [
+    "image_url",
+    "image",
+    "image_embeds",
+    "video_url",
+    "video",
+    "audio_url",
+    "audio",
+    "input_audio",
+];
+
+/// The texts of a document made of named fields, but for `except` and media
+/// sent in place of a link to it.
+fn named_texts<T: Tokenizer + ?Sized>(tk: &T, document: &Value, except: &[&str]) -> u32 {
+    let is_media = |text: &str| {
+        text.split_once(',')
+            .is_some_and(|(kind, _)| kind.starts_with("data:") && kind.ends_with(";base64"))
+    };
+    let Some(fields) = document.as_object() else {
+        return 0;
+    };
+    fields
+        .iter()
+        .filter(|(name, _)| !except.contains(&name.as_str()))
+        .filter_map(|(_, value)| value.as_str())
+        .filter(|text| !is_media(text))
+        .map(|text| tk.count_text(text))
+        .fold(0, u32::saturating_add)
 }
 
 /// How many answers `name` (`n`, `best_of`) asks for, at least 1. A server
@@ -925,12 +1004,66 @@ mod tests {
             json!({"query": query, "documents": [{"content": [image]}, {"image": words(9)}]});
         let input = estimate(RequestKind::Pairs, body).input_tokens;
         assert_eq!(input, 20 + 2 * IMAGE_PART_TOKENS);
-        for nothing in [json!({}), json!({"query": null}), json!({"documents": []})] {
-            assert_eq!(
-                parts(estimate(RequestKind::Pairs, nothing)),
-                (0, 0, 0, false)
-            );
+        // Text beside an empty field, in the fields to rank by, or that only
+        // looks like media.
+        let content = json!([{"type": "text", "text": words(100)}]);
+        for (beside, document) in [
+            (json!({}), json!({"text": null, "content": content})),
+            (json!({}), json!({"text": "", "content": content})),
+            (
+                json!({"rank_fields": ["body"]}),
+                json!({"text": "", "body": words(100)}),
+            ),
+            (json!({}), json!({"body": format!("data: {}", words(98))})),
+        ] {
+            let mut body = beside;
+            body["query"] = json!(query);
+            body["documents"] = json!([document]);
+            let input = estimate(RequestKind::Pairs, body).input_tokens;
+            assert!((109..112).contains(&input), "{input}: {document:.60}");
         }
+        // Media is a flat amount each, by whatever name.
+        for part in [
+            json!({"type": "video_url", "video_url": {"url": "https://example.com/a.mp4"}}),
+            json!({"type": "image_embeds", "image_embeds": words(9_000)}),
+        ] {
+            let body = json!({"query": query, "documents": [{"content": [part]}]});
+            let input = estimate(RequestKind::Pairs, body).input_tokens;
+            assert_eq!(input, 10 + IMAGE_PART_TOKENS);
+        }
+        let inline = format!("data:image/png;base64,{}", words(9_000));
+        let body = json!({"query": query, "documents": [{"picture": inline}]});
+        assert_eq!(estimate(RequestKind::Pairs, body).input_tokens, 10);
+    }
+
+    /// Text a request sends under a name nobody here knows still counts.
+    #[test]
+    fn unknown_fields_of_a_request_that_is_only_read_count() {
+        let k = "abcd".repeat(1000);
+        for (kind, body) in [
+            (RequestKind::Reading, json!({"data": {"text": k}})),
+            (
+                RequestKind::Reading,
+                json!({"input": "a", "data": {"text": k}}),
+            ),
+            (RequestKind::Reading, json!({"passages": [k]})),
+            (RequestKind::Pairs, json!({"passages": [k]})),
+        ] {
+            let input = estimate(kind, body.clone()).input_tokens;
+            assert!((1000..1010).contains(&input), "{input}: {body:.60}");
+        }
+    }
+
+    /// A server cuts each prompt to the model's window, or refuses it.
+    #[test]
+    fn no_more_counts_than_a_window_holds() {
+        let words = |tokens: usize| "abcd".repeat(tokens);
+        let body = json!({"query": words(30), "texts": vec![words(4_000); 20]});
+        let est = estimate(RequestKind::Pairs, body);
+        assert_eq!(est.input_tokens, 80_600);
+        assert_eq!(est.within_window(512).input_tokens, 20 * 512);
+        assert_eq!(est.within_window(8_192).input_tokens, 80_600);
+        assert_eq!(est.within_window(0).input_tokens, 80_600);
     }
 
     /// Moderation, classification and pooling read as embeddings do.

@@ -41,9 +41,9 @@ pub(crate) use discovery::*;
 use multipart::*;
 pub(crate) use paths::*;
 pub(crate) use settle::*;
-pub(crate) use usage_stream::written_tokens;
 pub(crate) use surfaces::looks_like_context_length_error;
 use surfaces::*;
+pub(crate) use usage_stream::written_tokens;
 use usage_stream::*;
 
 /// Largest request body any surface accepts: `/v1/chat/completions`, the
@@ -1379,6 +1379,10 @@ async fn run_pipeline(
         // admission estimate must reflect what is actually sent upstream.
         est = state.tokenizer.estimate(kind, &json);
     }
+    // A long text to embed or to rank is cut to the model's window.
+    if matches!(kind, RequestKind::Reading | RequestKind::Pairs) {
+        est = est.within_window(route.as_deref().map_or(0, |r| r.context_window));
+    }
     let boons_applied = boon_outcome.applied;
     // Compact compression summary for the `x-obleth-compression` response header,
     // so a back-to-back A/B client can diff savings without reading traces.
@@ -2694,6 +2698,7 @@ async fn run_pipeline(
             streamed: false,
             writes_text: true,
             echo: false,
+            reads_only: false,
         };
         accounting.arm_buffering(&mut settle_guard, move |_| {
             answer_so_far.lock().usage(&asked)
@@ -3001,11 +3006,13 @@ async fn run_pipeline(
     // JSON answer to anything but a completion need not be the model's: a
     // rerank repeats the documents it was sent.
     let so_far = SharedAnswer::default();
+    let reads_only = matches!(kind, RequestKind::Reading | RequestKind::Pairs);
     let asked = Asked {
         est,
         streamed: accounting.meta.streamed,
         writes_text: expect_end || accounting.meta.streamed,
         echo,
+        reads_only,
     };
     let answer_so_far = so_far.clone();
     accounting.arm_answering(&mut settle_guard, move |_| {
@@ -3123,7 +3130,11 @@ async fn run_pipeline(
         let (usage, stated, streamed_chars) = {
             let answer = so_far.lock();
             let tail = answer.tail();
-            (extract_usage(&tail), stated_counts(&tail), answer.chars())
+            if reads_only {
+                (answer.read_usage(), StatedCounts::default(), answer.chars())
+            } else {
+                (extract_usage(&tail), stated_counts(&tail), answer.chars())
+            }
         };
         let total_ms = request_start.elapsed().as_millis() as u32;
         let finished = output_monitor.map(crate::output_monitor::OutputMonitor::finish);
