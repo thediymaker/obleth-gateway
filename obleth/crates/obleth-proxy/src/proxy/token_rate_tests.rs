@@ -291,6 +291,7 @@ async fn a_request_takes_what_it_asks_for() {
         }
         // One above the limit leaves a debt of at most the limit.
         run.assert_bucket((LIMIT - estimate).max(-LIMIT)).await;
+        run.up.hang.store(false, Ordering::SeqCst);
         let (status, text) = run.post(uri, &body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}: {text}");
         assert_eq!(run.up.seen.load(Ordering::SeqCst), 1);
@@ -381,6 +382,7 @@ async fn a_request_larger_than_a_term_budget_is_admitted_once() {
             let gone = tokio::time::timeout(Duration::from_millis(10), &mut first).await;
             assert!(gone.is_err(), "the upstream never answers");
         }
+        run.up.hang.store(false, Ordering::SeqCst);
         let (status, text) = run.post("/v1/embeddings", &body).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
         assert!(text.contains("held by requests in flight"), "{text}");
