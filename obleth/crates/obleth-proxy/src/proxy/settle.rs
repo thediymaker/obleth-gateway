@@ -340,32 +340,58 @@ pub(crate) struct RunningUsage {
     /// The prompt's count, with its cached part.
     input: Option<(u32, u32)>,
     output: u32,
-    /// Characters written since `output` was reported.
+    /// Characters written since `output` was reported, and the events they
+    /// came in.
     chars: usize,
+    pieces: usize,
+    /// All characters and events, the reported ones included.
+    written: (usize, usize),
+    /// The answer has more than one choice.
+    many: bool,
+    /// `output` was reported on an event of one choice.
+    of_one: bool,
 }
 
 impl RunningUsage {
     /// Take in one event: the usage it reports, if any, which covers the
     /// `chars` of text beside it. A 0 is a placeholder some servers send until
-    /// they know.
-    pub(crate) fn add(&mut self, reported: Option<UpstreamUsage>, chars: usize) {
+    /// they know. `choice` is the index of the choice the event is about.
+    pub(crate) fn add(
+        &mut self,
+        reported: Option<UpstreamUsage>,
+        chars: usize,
+        choice: Option<u64>,
+    ) {
         let reported = reported.unwrap_or_default();
+        let piece = usize::from(chars > 0);
+        self.written.0 += chars;
+        self.written.1 += piece;
+        self.many |= choice > Some(0);
         if reported.input > 0 {
             self.input = Some((reported.input, reported.cached));
         }
         if reported.output > 0 {
             self.output = reported.output;
-            self.chars = 0;
+            self.of_one = choice.is_some();
+            (self.chars, self.pieces) = (0, 0);
         } else {
             self.chars += chars;
+            self.pieces += piece;
         }
     }
 
     /// The usage so far; `prompt` stands in for a prompt not reported yet.
     pub(crate) fn tokens(&self, prompt: u32) -> UpstreamUsage {
         let (input, cached) = self.input.unwrap_or((prompt, 0));
-        let since = obleth_tokenizer::output_tokens_from_chars(self.chars);
-        UpstreamUsage::new(input, self.output.saturating_add(since), cached)
+        let since = written_tokens(self.chars, self.pieces);
+        let stated = self.output.saturating_add(since);
+        // Usage on a chunk of one choice is that choice's alone (vLLM's is).
+        let output = if self.many && self.of_one {
+            stated.max(written_tokens(self.written.0, self.written.1))
+        } else {
+            stated
+        };
+        UpstreamUsage::new(input, output, cached)
     }
 }
 
@@ -1434,5 +1460,17 @@ mod tests {
             .is_some();
         assert!(drop_impl, "an armed hold must release itself on drop");
         assert!(src.contains("fnhand_off(mutself){self.armed=false;}"));
+    }
+
+    #[test]
+    fn usage_of_one_choice_among_several_is_not_the_whole() {
+        let mut running = RunningUsage::default();
+        for choice in 0..3 {
+            let reported = Some(UpstreamUsage::uncached(10, 100));
+            running.add(reported, 400, Some(choice));
+        }
+        assert_eq!(running.tokens(5), UpstreamUsage::uncached(10, 300));
+        running.add(Some(UpstreamUsage::uncached(10, 290)), 0, None);
+        assert_eq!(running.tokens(5), UpstreamUsage::uncached(10, 290));
     }
 }

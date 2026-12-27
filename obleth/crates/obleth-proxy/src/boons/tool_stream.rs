@@ -870,7 +870,8 @@ impl Turn {
         let chars = content.chars().count() + reasoning.chars().count();
         written += chars;
         self.written += written;
-        self.running.add(reported, written);
+        let choice = value.pointer("/choices/0/index").and_then(Value::as_u64);
+        self.running.add(reported, written, choice);
         if text {
             self.chars += chars;
             if self.tools.is_some() {

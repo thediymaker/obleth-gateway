@@ -333,7 +333,9 @@ async fn leaving_after_a_few_words_costs_a_few_words() {
         return;
     };
     run.leave_after(CHAT, &chat(Some(100_000)), "there").await;
-    assert_eq!(run.left().await, (prompt(), 3));
+    let row = run.rows(1).await.remove(0);
+    assert_eq!(run.assert_left(&row).await, (prompt(), 3));
+    assert_eq!(row["streamed"], true, "{row}");
 }
 
 /// An answer that has started without a word yet costs its prompt.
@@ -447,6 +449,51 @@ async fn usage_stated_on_the_way_is_what_a_client_that_leaves_pays() {
         body["stream_options"] = json!({"include_usage": true});
         run.leave_after(CHAT, &body, "end").await;
         assert_eq!(run.left().await, billed, "{events:?}");
+    }
+}
+
+/// vLLM states usage on each chunk when the client asks for it, and then only
+/// of the one answer the chunk is about: leaving a hundred answers at the last
+/// word costs all of them, and a list of prompts all its prompts.
+#[tokio::test]
+async fn usage_stated_for_one_answer_is_not_the_bill_of_all() {
+    let stated = |mut event: Value, input: u32, output: u32| {
+        event["usage"] = json!({"prompt_tokens": input, "completion_tokens": output});
+        event
+    };
+    let answers = (0..100).map(|index| {
+        let delta = json!({"content": "word ".repeat(80)});
+        stated(
+            json!({"choices": [{"index": index, "delta": delta}]}),
+            9,
+            100,
+        )
+    });
+    let answers: Vec<Value> = answers.chain([says("end")]).collect();
+    let mut chat = chat(Some(100));
+    chat["n"] = json!(100);
+    let prompts = (0..20).map(|index| {
+        stated(
+            json!({"choices": [{"index": index, "text": "yes"}]}),
+            100,
+            1,
+        )
+    });
+    let prompts: Vec<Value> = prompts
+        .chain([json!({"choices": [{"index": 19, "text": "end"}]})])
+        .collect();
+    let list = json!({"model": "m", "stream": true, "max_tokens": 2,
+                      "prompt": vec!["abcd".repeat(100); 20]});
+    for (uri, mut body, events, billed) in [
+        (CHAT, chat, answers, (9, 10_000)),
+        ("/v1/completions", list, prompts, (2_000, 21)),
+    ] {
+        let Some(run) = run(40_000, vec![Reply::stream(&events)]).await else {
+            return;
+        };
+        body["stream_options"] = json!({"continuous_usage_stats": true});
+        run.leave_after(uri, &body, "end").await;
+        assert_eq!(run.left().await, billed, "{uri}");
     }
 }
 

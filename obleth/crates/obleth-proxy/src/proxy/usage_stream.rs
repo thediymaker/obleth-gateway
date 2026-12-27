@@ -35,6 +35,10 @@ pub(super) struct TextCounter {
     escape: Escape,
     /// Characters by field, as in [`TEXT_FIELDS`].
     chars: [usize; TEXT_FIELDS.len()],
+    /// Texts that were not empty, by field.
+    pieces: [usize; TEXT_FIELDS.len()],
+    /// The field's characters before the text being read.
+    before: usize,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -65,8 +69,17 @@ impl TextCounter {
     /// under `reasoning_content` and `reasoning`, and some once more as the
     /// `text` of its details, so only the fullest of the three counts.
     pub(super) fn chars(&self) -> usize {
-        let [content, arguments, reasoning_content, reasoning, text] = self.chars;
+        Self::total(self.chars)
+    }
+
+    fn total(by_field: [usize; TEXT_FIELDS.len()]) -> usize {
+        let [content, arguments, reasoning_content, reasoning, text] = by_field;
         content + arguments + reasoning_content.max(reasoning).max(text)
+    }
+
+    /// The tokens the text came to (see [`written_tokens`]).
+    fn tokens(&self) -> u32 {
+        written_tokens(self.chars(), Self::total(self.pieces))
     }
 
     pub(super) fn push(&mut self, chunk: &[u8]) {
@@ -105,6 +118,7 @@ impl TextCounter {
                 }
                 Place::Value(field) if b == b'"' => {
                     self.place = Place::Text(field);
+                    self.before = self.chars[field];
                     i += 1;
                 }
                 // Not a name after all, or `null` or another value.
@@ -145,16 +159,46 @@ impl TextCounter {
                     .position(|field| *field == name)
                     .map_or(Place::Between, Place::Named);
             }
-            _ => self.place = Place::Between,
+            (_, place) => {
+                if let Place::Text(field) = place {
+                    self.pieces[field] += usize::from(self.chars[field] > self.before);
+                }
+                self.place = Place::Between;
+            }
         }
     }
 }
 
-/// Characters of generated text in one piece of a response.
-pub(super) fn delta_text_chars(piece: &[u8]) -> usize {
+/// The text of one piece of a response.
+fn text_of(piece: &[u8]) -> TextCounter {
     let mut counter = TextCounter::default();
     counter.push(piece);
-    counter.chars()
+    counter
+}
+
+/// Characters of generated text in one piece of a response.
+#[cfg(test)]
+pub(super) fn delta_text_chars(piece: &[u8]) -> usize {
+    text_of(piece).chars()
+}
+
+/// The tokens of an answer still being written: about 4 characters each, and
+/// at least one for each piece it came in. Model servers send a token or more
+/// at a time, and digits or Chinese come to far less than 4 characters each.
+pub(crate) fn written_tokens(chars: usize, pieces: usize) -> u32 {
+    obleth_tokenizer::output_tokens_from_chars(chars).max(u32::try_from(pieces).unwrap_or(u32::MAX))
+}
+
+/// What of its request the bill of an answer that stops short depends on.
+#[derive(Clone, Copy)]
+pub(super) struct Asked {
+    pub(super) est: CostEstimate,
+    /// The answer comes as events.
+    pub(super) streamed: bool,
+    /// Text in the answer is the model's output.
+    pub(super) writes_text: bool,
+    /// A completion that repeats its prompt before it goes on.
+    pub(super) echo: bool,
 }
 
 /// How much of an answer has arrived, whichever way it ends: the stream that
@@ -195,30 +239,61 @@ impl AnswerSoFar {
     /// The usage of an answer that stops here. A count the upstream has
     /// stated stands, with the text written after it: servers that report
     /// usage as they go do so on every chunk, others only once at the start.
-    /// Without one, `prompt` stands in for the prompt and the text for the
-    /// output, where the answer `writes_text`.
-    pub(super) fn usage(&self, prompt: u32, writes_text: bool) -> UpstreamUsage {
+    /// Without one, the estimate stands in for the prompt and the text for the
+    /// output.
+    ///
+    /// Of several answers in one stream, vLLM's usage on each chunk states
+    /// only the one the chunk is about, and its prompt; only the usage at the
+    /// end is of them all. So before that one, what is stated is no more than
+    /// the least it can be.
+    pub(super) fn usage(&self, asked: &Asked) -> UpstreamUsage {
+        let est = asked.est;
         let tail = self.tail();
-        let (input, cached) = last_stated(&tail, "prompt_tokens")
-            .map_or((prompt, 0), |(n, usage, _)| {
-                (n, cached_prompt_tokens(&usage) as u32)
-            });
-        let counted = |chars| match writes_text {
-            true => obleth_tokenizer::output_tokens_from_chars(chars),
+        let one_of_many =
+            |end: usize| asked.streamed && est.answers > 1 && !states_the_whole(&tail, end);
+        let (input, cached) = match last_stated(&tail, "prompt_tokens") {
+            Some((n, usage, end)) => {
+                let list = one_of_many(end) && est.longest_prompt < est.input_tokens;
+                let input = if list { n.max(est.input_tokens) } else { n };
+                (input, cached_prompt_tokens(&usage) as u32)
+            }
+            None => (est.input_tokens, 0),
+        };
+        let counted = |text: &TextCounter| match asked.writes_text {
+            true => text.tokens(),
             false => 0,
         };
+        let echoed = if asked.echo { est.input_tokens } else { 0 };
+        let whole = counted(&self.text).saturating_sub(echoed);
         let output = match last_stated(&tail, "completion_tokens") {
             // The rest of its event is covered by the count.
             Some((n, _, end)) => {
                 let after = tail[end..]
                     .find('\n')
                     .map_or("", |line| &tail[end + line..]);
-                n.saturating_add(counted(delta_text_chars(after.as_bytes())))
+                let stated = n.saturating_add(counted(&text_of(after.as_bytes())));
+                if one_of_many(end) {
+                    stated.max(whole)
+                } else {
+                    stated
+                }
             }
-            None => counted(self.chars()),
+            None => whole,
         };
         UpstreamUsage::new(input, output, cached)
     }
+}
+
+/// Whether the event around `at` is about no one answer: it lists no choices.
+fn states_the_whole(tail: &str, at: usize) -> bool {
+    let start = tail[..at].rfind('\n').map_or(0, |line| line + 1);
+    let end = tail[at..].find('\n').map_or(tail.len(), |line| at + line);
+    let data = tail[start..end].trim();
+    let data = data.strip_prefix("data:").unwrap_or(data);
+    serde_json::from_str::<serde_json::Value>(data).is_ok_and(|event| {
+        let choices = event.get("choices").and_then(serde_json::Value::as_array);
+        choices.is_none_or(|choices| choices.is_empty())
+    })
 }
 
 /// The last count of `key` a response tail states, with the usage object it is
@@ -462,12 +537,30 @@ mod tests {
         }
     }
 
-    /// What an answer that stops after `wire` is billed, for a prompt
-    /// estimated at 30.
-    fn so_far(wire: &str) -> UpstreamUsage {
+    /// A streamed answer to a prompt estimated at 30.
+    fn asked() -> Asked {
+        Asked {
+            est: CostEstimate {
+                input_tokens: 30,
+                longest_prompt: 30,
+                answers: 1,
+                ..Default::default()
+            },
+            streamed: true,
+            writes_text: true,
+            echo: false,
+        }
+    }
+
+    /// What an answer that stops after `wire` is billed.
+    fn stops(wire: &str, asked: &Asked) -> UpstreamUsage {
         let mut answer = AnswerSoFar::default();
         wire.as_bytes().chunks(7).for_each(|c| answer.push(c));
-        answer.usage(30, true)
+        answer.usage(asked)
+    }
+
+    fn so_far(wire: &str) -> UpstreamUsage {
+        stops(wire, &asked())
     }
 
     #[test]
@@ -501,7 +594,55 @@ mod tests {
         // Where the text is not the model's.
         let mut rerank = AnswerSoFar::default();
         rerank.push(br#"{"results":[{"document":{"text":"one two"}}]"#);
-        assert_eq!(rerank.usage(30, false), UpstreamUsage::uncached(30, 0));
+        let no_text = Asked {
+            writes_text: false,
+            ..asked()
+        };
+        assert_eq!(rerank.usage(&no_text), UpstreamUsage::uncached(30, 0));
+    }
+
+    /// Three digits in three events are three tokens, though only three
+    /// characters; an empty text is none.
+    #[test]
+    fn each_piece_of_text_is_at_least_a_token() {
+        let events = |texts: &[&str]| texts.iter().map(|t| content_event(t)).collect::<String>();
+        assert_eq!(so_far(&events(&["1", "2", "", "3"])).output, 3);
+        assert_eq!(so_far(&events(&["", ""])).output, 0);
+        assert_eq!(so_far(&events(&["word word word word ", "x"])).output, 5);
+    }
+
+    /// Usage on a chunk of one answer among several is that answer's alone,
+    /// and so is the prompt of one in a list.
+    #[test]
+    fn usage_of_one_answer_among_many_is_not_the_whole() {
+        let event = |choices: serde_json::Value, input: u32, output: u32| {
+            sse(serde_json::json!({ "choices": choices, "usage": {
+                "prompt_tokens": input, "completion_tokens": output } }))
+        };
+        let answer = |index: u32| serde_json::json!([{ "index": index, "text": "x".repeat(400) }]);
+        let chunks: String = (0..3).map(|i| event(answer(i), 10, 100)).collect();
+        let mut three = asked();
+        three.est.answers = 3;
+        assert_eq!(stops(&chunks, &three), UpstreamUsage::uncached(10, 300));
+        // Three prompts of 10.
+        three.est.longest_prompt = 10;
+        assert_eq!(stops(&chunks, &three), UpstreamUsage::uncached(30, 300));
+        let whole = chunks.clone() + &event(serde_json::json!([]), 29, 290);
+        assert_eq!(stops(&whole, &three), UpstreamUsage::uncached(29, 290));
+        assert_eq!(stops(&chunks, &asked()), UpstreamUsage::uncached(10, 100));
+    }
+
+    /// A completion that repeats its prompt wrote only what comes after it.
+    #[test]
+    fn an_echoed_prompt_is_not_output() {
+        let echo = Asked {
+            echo: true,
+            ..asked()
+        };
+        let prompt = content_event(&"x".repeat(120));
+        assert_eq!(stops(&prompt, &echo), UpstreamUsage::uncached(30, 0));
+        let more = prompt + &content_event(&"y".repeat(40));
+        assert_eq!(stops(&more, &echo), UpstreamUsage::uncached(30, 10));
     }
 
     #[test]

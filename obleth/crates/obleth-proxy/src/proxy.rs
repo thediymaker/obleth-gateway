@@ -1928,6 +1928,8 @@ async fn run_pipeline(
     // Multipart bodies cannot be replayed, so they get a single attempt against
     // the first target only.
     let replayable = multipart_fields.is_none();
+    // A completion that repeats its prompt, read before the body is handed on.
+    let echo = json.get("echo") == Some(&serde_json::Value::Bool(true));
     // Streaming chat/completions always ask the upstream for a final usage
     // chunk, so billing never depends on whether the client happened to set
     // `stream_options.include_usage`. A client that did not ask for it never
@@ -2686,8 +2688,14 @@ async fn run_pipeline(
         // stays the bill of a client that leaves until the answer is sent.
         let so_far = SharedAnswer::default();
         let answer_so_far = so_far.clone();
-        accounting.arm_buffering(&mut settle_guard, move |prompt| {
-            answer_so_far.lock().usage(prompt, true)
+        let asked = Asked {
+            est,
+            streamed: false,
+            writes_text: true,
+            echo: false,
+        };
+        accounting.arm_buffering(&mut settle_guard, move |_| {
+            answer_so_far.lock().usage(&asked)
         });
         // Buffer the upstream body, recording TTFT at the first byte for
         // metric continuity with the streaming path.
@@ -2992,10 +3000,15 @@ async fn run_pipeline(
     // JSON answer to anything but a completion need not be the model's: a
     // rerank repeats the documents it was sent.
     let so_far = SharedAnswer::default();
-    let writes_text = expect_end || accounting.meta.streamed;
+    let asked = Asked {
+        est,
+        streamed: accounting.meta.streamed,
+        writes_text: expect_end || accounting.meta.streamed,
+        echo,
+    };
     let answer_so_far = so_far.clone();
-    accounting.arm_answering(&mut settle_guard, move |prompt| {
-        answer_so_far.lock().usage(prompt, writes_text)
+    accounting.arm_answering(&mut settle_guard, move |_| {
+        answer_so_far.lock().usage(&asked)
     });
 
     // ---- stream back, inspecting for actual usage, then reconcile ----

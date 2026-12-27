@@ -2168,7 +2168,7 @@ fn drive_stream(
                     // Some upstreams send the same reasoning under both names.
                     let reasoning = field("reasoning_content").or_else(|| field("reasoning"));
                     let text = [reasoning, field("content")].into_iter().flatten().collect::<String>();
-                    cont_so_far.add(counts, text.chars().count());
+                    cont_so_far.add(counts, text.chars().count(), Some(0));
                     let cont = cont_so_far.tokens(prefix);
                     set_so_far(&stats, UpstreamUsage {
                         output: (released as u32).saturating_add(cont.output),
