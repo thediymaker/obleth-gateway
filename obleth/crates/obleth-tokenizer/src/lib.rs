@@ -7,7 +7,8 @@
 //! The default [`HeuristicTokenizer`] needs no model files and is dependency
 //! light: ~4 chars/token, which is close enough for budget *reservation*. The
 //! true cost is always reconciled from the upstream's reported usage afterward,
-//! so estimation error only affects admission ordering, never billing accuracy.
+//! so estimation error only affects admission, not billing. An upstream that
+//! reports no usage is the exception: then the estimate is what is billed.
 
 use serde_json::Value;
 
