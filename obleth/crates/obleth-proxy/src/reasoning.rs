@@ -426,6 +426,26 @@ pub(crate) mod pipeline {
                 .await;
         }
 
+        /// The ledger rows written so far. The sink spills to segment files in
+        /// its own directory under `<wal>.segments/`.
+        pub(crate) fn wal_rows(&self) -> Vec<Value> {
+            let Ok(entries) = std::fs::read_dir(self.wal_dir.join("usage.wal.segments")) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|e| std::fs::read_dir(e.path()).ok())
+                .flatten()
+                .flatten()
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .flat_map(|text| {
+                    text.lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
+        }
+
         async fn key(&self) -> String {
             let mut key = crate::boons::test_support::test_key();
             key.key_id = Uuid::new_v4();
@@ -595,26 +615,12 @@ pub(crate) mod pipeline {
             before + 1,
             "one row for the refusal"
         );
-        // The sink spills to segment files in its own directory under
-        // `<wal>.segments/`.
-        let segments = gw.wal_dir.join("usage.wal.segments");
         let mut row = None;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let Ok(entries) = std::fs::read_dir(&segments) else {
-                continue;
-            };
-            row = entries
-                .flatten()
-                .filter_map(|e| std::fs::read_dir(e.path()).ok())
-                .flatten()
-                .flatten()
-                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-                .flat_map(|text| {
-                    text.lines()
-                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                        .collect::<Vec<_>>()
-                })
+            row = gw
+                .wal_rows()
+                .into_iter()
                 .find(|v| v["request_id"] == request_id.as_str());
             if row.is_some() {
                 break;

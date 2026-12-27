@@ -250,7 +250,7 @@ async fn a_failed_request_costs_nothing_and_a_retried_one_is_settled_once() {
 }
 
 /// A client that leaves before the answer pays for its prompt; one that
-/// leaves during it pays the estimate, as before, which here is a whole debt.
+/// leaves during it pays what the answer had come to, not its estimate.
 #[tokio::test]
 async fn a_client_that_leaves_settles_against_what_was_taken() {
     let Some(run) = run(900).await else { return };
@@ -282,7 +282,7 @@ async fn a_client_that_leaves_settles_against_what_was_taken() {
     let mut stream = resp.into_body().into_data_stream();
     assert!(stream.next().await.is_some());
     drop(stream);
-    run.assert_bucket(-LIMIT).await;
+    run.assert_bucket(100).await;
 }
 
 /// Failing open, a request Redis could not take a reservation for took

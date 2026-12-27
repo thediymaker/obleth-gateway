@@ -2245,7 +2245,7 @@ mod pipeline {
     }
 
     #[tokio::test]
-    async fn a_client_that_leaves_mid_answer_settles_once_for_the_estimate() {
+    async fn a_client_that_leaves_mid_answer_settles_once_for_what_was_written() {
         use futures_util::StreamExt;
         let Some(gw) = gateway().await else { return };
         let events = [delta("Hello"), delta(" world")].map(|v| sse_event(&v));
@@ -2264,14 +2264,17 @@ mod pipeline {
         assert_eq!(resp.status(), StatusCode::OK);
         let mut body = resp.into_body().into_data_stream();
         let first = body.next().await.expect("a chunk").expect("readable");
-        assert!(String::from_utf8_lossy(&first).contains("Hello"));
+        let first = String::from_utf8_lossy(&first).into_owned();
+        assert!(first.contains("Hello"));
         drop(body);
 
         settled_reaches(&gw, 1).await;
         assert_eq!(gw.requests_with_status("4xx"), 1, "a client cancel");
         assert_eq!(gw.settled(), 1);
-        // Billed the estimate: the answer was under way, its length unknown.
-        assert!((gw.spent(&key).await - 8192.0 * OUTPUT_RATE).abs() < 1e-6);
+        // Billed "Hello", and " world" had it come by then, not the 8192
+        // tokens the request allowed.
+        let written = if first.contains("world") { 2.0 } else { 1.0 };
+        assert!((gw.spent(&key).await - written * OUTPUT_RATE).abs() < 1e-9);
     }
 
     /// A request waiting for a slot holds none of its tenant's budget: it is

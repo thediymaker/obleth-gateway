@@ -333,6 +333,42 @@ impl UpstreamUsage {
     }
 }
 
+/// The usage of an answer still being written, event by event: the last counts
+/// the upstream reported, and the text it has written since.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RunningUsage {
+    /// The prompt's count, with its cached part.
+    input: Option<(u32, u32)>,
+    output: u32,
+    /// Characters written since `output` was reported.
+    chars: usize,
+}
+
+impl RunningUsage {
+    /// Take in one event: the usage it reports, if any, which covers the
+    /// `chars` of text beside it. A 0 is a placeholder some servers send until
+    /// they know.
+    pub(crate) fn add(&mut self, reported: Option<UpstreamUsage>, chars: usize) {
+        let reported = reported.unwrap_or_default();
+        if reported.input > 0 {
+            self.input = Some((reported.input, reported.cached));
+        }
+        if reported.output > 0 {
+            self.output = reported.output;
+            self.chars = 0;
+        } else {
+            self.chars += chars;
+        }
+    }
+
+    /// The usage so far; `prompt` stands in for a prompt not reported yet.
+    pub(crate) fn tokens(&self, prompt: u32) -> UpstreamUsage {
+        let (input, cached) = self.input.unwrap_or((prompt, 0));
+        let since = obleth_tokenizer::output_tokens_from_chars(self.chars);
+        UpstreamUsage::new(input, self.output.saturating_add(since), cached)
+    }
+}
+
 /// `prompt_tokens_details.cached_tokens` of an OpenAI-style `usage` object,
 /// never more than its `prompt_tokens`. Missing or `null` details count as 0.
 pub(crate) fn cached_prompt_tokens(usage: &serde_json::Value) -> u64 {
@@ -485,33 +521,24 @@ impl StreamAccounting {
         }
     }
 
-    /// Cancellation fallback settling as status 499. `tokens` is `None` before
-    /// the request has gone to a model server (nothing run, billed nothing),
-    /// the prompt alone once it has (the server read it, and with a
-    /// non-streaming request may have written the whole answer before its
-    /// first byte comes back), and the estimate once the answer has started.
-    /// Runtime shutdown remains best-effort, just like the asynchronous
-    /// telemetry sink; a partial answer is never cached.
-    fn on_cancel(&self, tokens: Option<UpstreamUsage>) -> impl FnOnce() + Send + 'static {
-        let reason = match &tokens {
-            None => "client disconnected before the request reached the model",
-            Some(tokens) if tokens.output == 0 => "client disconnected before the model answered",
-            Some(_) => "client disconnected while the answer was being sent",
-        };
-        self.on_cancel_saying(tokens, reason)
-    }
-
-    /// [`Self::on_cancel`] with the reason the request log gives.
-    fn on_cancel_saying(
+    /// Cancellation fallback settling as status 499. What `billed` says is
+    /// worked out when the client leaves: `None` before the request has gone to
+    /// a model server (nothing run, billed nothing), the prompt alone once it
+    /// has (the server read it, and with a non-streaming request may have
+    /// written the whole answer before its first byte comes back), and what
+    /// the answer has come to once it has started. Runtime shutdown remains
+    /// best-effort, just like the asynchronous telemetry sink; a partial
+    /// answer is never cached.
+    fn on_cancel(
         &self,
-        tokens: Option<UpstreamUsage>,
+        billed: impl FnOnce() -> Option<UpstreamUsage> + Send + 'static,
         reason: &'static str,
     ) -> impl FnOnce() + Send + 'static {
         let mut accounting = self.clone();
         move || {
             let elapsed = accounting.request_start.elapsed().as_millis() as u32;
             accounting.fail(obleth_config::ErrorClass::ClientCancel, reason);
-            let (tokens, billed) = match tokens {
+            let (tokens, billed) = match billed() {
                 Some(tokens) => (tokens, true),
                 None => (UpstreamUsage::default(), false),
             };
@@ -520,7 +547,10 @@ impl StreamAccounting {
     }
 
     pub(crate) fn unbilled_guard(&self) -> crate::completion::CompletionGuard {
-        crate::completion::CompletionGuard::new(self.on_cancel(None))
+        crate::completion::CompletionGuard::new(self.on_cancel(
+            || None,
+            "client disconnected before the request reached the model",
+        ))
     }
 
     /// From the moment a request goes to a model server, a client that
@@ -528,24 +558,52 @@ impl StreamAccounting {
     /// the connection just before the answer would otherwise make the work
     /// free. A request the gateway itself fails or times out is still unbilled.
     pub(crate) fn arm_dispatched(&self, guard: &mut crate::completion::CompletionGuard) {
-        guard.rearm(self.on_cancel(Some(UpstreamUsage::uncached(self.est.input_tokens, 0))));
+        let prompt = UpstreamUsage::uncached(self.est.input_tokens, 0);
+        guard.rearm(self.on_cancel(
+            move || Some(prompt),
+            "client disconnected before the model answered",
+        ));
     }
 
     /// While a request waits to be tried again after every upstream so far
     /// refused it: a client that leaves now is billed nothing, as it would be
     /// had it waited for the refusal.
     pub(super) fn arm_refused(&self, guard: &mut crate::completion::CompletionGuard) {
-        guard.rearm(self.on_cancel_saying(
-            None,
+        guard.rearm(self.on_cancel(
+            || None,
             "client disconnected while the request waited to be tried again",
         ));
     }
 
-    pub(super) fn arm_estimate(&self, guard: &mut crate::completion::CompletionGuard) {
-        guard.rearm(self.on_cancel(Some(UpstreamUsage::uncached(
-            self.est.input_tokens,
-            self.est.estimated_output_tokens,
-        ))));
+    /// While the answer is sent: a client that leaves is billed what had been
+    /// written by then, which `so_far` tells from the prompt's estimate. The
+    /// admission estimate does not cap it: a request that names no
+    /// `max_tokens` is admitted on a small guess, and leaving just before the
+    /// end would be a way to pay no more than that.
+    pub(super) fn arm_answering(
+        &self,
+        guard: &mut crate::completion::CompletionGuard,
+        so_far: impl FnOnce(u32) -> UpstreamUsage + Send + 'static,
+    ) {
+        let prompt = self.est.input_tokens;
+        guard.rearm(self.on_cancel(
+            move || Some(so_far(prompt)),
+            "client disconnected while the answer was being sent",
+        ));
+    }
+
+    /// While the gateway reads or finishes an answer it sends in one piece:
+    /// as [`Self::arm_answering`], though the client has nothing of it yet.
+    pub(super) fn arm_buffering(
+        &self,
+        guard: &mut crate::completion::CompletionGuard,
+        so_far: impl FnOnce(u32) -> UpstreamUsage + Send + 'static,
+    ) {
+        let prompt = self.est.input_tokens;
+        guard.rearm(self.on_cancel(
+            move || Some(so_far(prompt)),
+            "client disconnected before the answer was sent",
+        ));
     }
 
     pub(crate) async fn settle(

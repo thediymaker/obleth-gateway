@@ -1120,7 +1120,7 @@ async fn handler_inner(
     };
 
     // Every exit from here settles through `settle_guard` exactly once; a
-    // client that leaves mid fan-out settles as unbilled 499 and refunds.
+    // client that leaves settles as a 499, unbilled until the fan-out starts.
     let mut accounting = proxy::StreamAccounting {
         state: state.clone(),
         pardon: permit.pardon(),

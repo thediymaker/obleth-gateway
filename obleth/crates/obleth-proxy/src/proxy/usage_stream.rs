@@ -1,81 +1,245 @@
-//! Reading usage out of a relayed stream: the bounded tail kept for the final
-//! usage chunk, and the visible-text counts that stand in when no usage comes.
+//! Reading usage out of a relayed answer: the bounded tail kept for the final
+//! usage chunk, the count of the text written that stands in when no usage
+//! comes, and what the answer has come to when its client leaves.
 
 use super::*;
 
 pub(super) const TAIL_CAP: usize = 16 * 1024;
 
-/// Characters of generated text in one raw response chunk: the string values
-/// of `content`, `reasoning_content`, `reasoning` and `text` fields. A byte
-/// scan rather than a JSON parse so it can run on every streamed chunk; a
-/// string split across two chunks is only partly counted, which errs low.
-///
-/// Some upstreams mirror the same reasoning text under both
-/// `reasoning_content` and `reasoning` in one delta; counting both would
-/// double the estimate, so `reasoning` is only counted when the chunk has no
-/// `reasoning_content` text of its own. A tool call's arguments are output
-/// like any other text.
-pub(super) fn delta_text_chars(chunk: &[u8]) -> usize {
-    let content = field_text_chars(chunk, b"\"content\"");
-    let reasoning_content = field_text_chars(chunk, b"\"reasoning_content\"");
-    let reasoning = if reasoning_content > 0 {
-        0
-    } else {
-        field_text_chars(chunk, b"\"reasoning\"")
-    };
-    let text = field_text_chars(chunk, b"\"text\"");
-    let arguments = field_text_chars(chunk, b"\"arguments\"");
-    content + reasoning_content + reasoning + text + arguments
+/// The fields whose string values are generated text. A tool call's arguments
+/// are output like any other text.
+const TEXT_FIELDS: [&[u8]; 5] = [
+    b"content",
+    b"arguments",
+    b"reasoning_content",
+    b"reasoning",
+    b"text",
+];
+
+/// The longest name in [`TEXT_FIELDS`].
+const NAME_MAX: usize = 17;
+
+/// Counts the characters of generated text in a response as it arrives,
+/// however the network cuts it: a string, a name or an escape may go on in the
+/// next chunk. It follows the JSON's strings rather than parsing it, so it can
+/// run on every streamed chunk. A line ending, which no JSON string holds,
+/// starts it afresh, so a line that is not JSON costs only itself.
+#[derive(Default)]
+pub(super) struct TextCounter {
+    place: Place,
+    /// The start of the string being read, which may name a field.
+    name: [u8; NAME_MAX],
+    /// Its length; past `NAME_MAX` it names no field.
+    name_len: usize,
+    /// Bytes of an escape still to come: its letter, then a `u`'s digits.
+    escape: Escape,
+    /// Characters by field, as in [`TEXT_FIELDS`].
+    chars: [usize; TEXT_FIELDS.len()],
 }
 
-/// Characters in every string value that follows `key` in the chunk.
-fn field_text_chars(chunk: &[u8], key: &[u8]) -> usize {
-    let skip_spaces = |mut i: usize| {
-        while i < chunk.len() && chunk[i] == b' ' {
-            i += 1;
-        }
-        i
-    };
-    let mut total = 0;
-    let mut from = 0;
-    while let Some(at) = crate::sse::find_bytes(&chunk[from..], key) {
-        let mut i = skip_spaces(from + at + key.len());
-        if i >= chunk.len() || chunk[i] != b':' {
-            from = i;
-            continue;
-        }
-        i = skip_spaces(i + 1);
-        if i >= chunk.len() || chunk[i] != b'"' {
-            // `null` or a non-string value.
-            from = i;
-            continue;
-        }
-        i += 1;
-        while i < chunk.len() {
-            match chunk[i] {
-                b'"' => {
-                    i += 1;
-                    break;
-                }
-                b'\\' => {
-                    total += 1;
-                    i += if chunk.get(i + 1) == Some(&b'u') {
-                        6
-                    } else {
-                        2
+#[derive(Clone, Copy, Default)]
+enum Place {
+    /// Outside any string.
+    #[default]
+    Between,
+    /// In a string that may name a field.
+    Name,
+    /// Past a text field's name.
+    Named(usize),
+    /// Past its colon.
+    Value(usize),
+    /// In its text.
+    Text(usize),
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Escape {
+    #[default]
+    None,
+    Letter,
+    Digits(u8),
+}
+
+impl TextCounter {
+    /// The characters counted so far. Upstreams mirror the same reasoning
+    /// under `reasoning_content` and `reasoning`, and some once more as the
+    /// `text` of its details, so only the fullest of the three counts.
+    pub(super) fn chars(&self) -> usize {
+        let [content, arguments, reasoning_content, reasoning, text] = self.chars;
+        content + arguments + reasoning_content.max(reasoning).max(text)
+    }
+
+    pub(super) fn push(&mut self, chunk: &[u8]) {
+        let mut i = 0;
+        while let Some(&b) = chunk.get(i) {
+            match self.place {
+                Place::Between => {
+                    let Some(quote) = memchr::memchr(b'"', &chunk[i..]) else {
+                        return;
                     };
+                    i += quote + 1;
+                    self.place = Place::Name;
+                    self.name_len = 0;
                 }
-                // UTF-8 continuation bytes belong to the character before.
-                b if b & 0xC0 == 0x80 => i += 1,
-                _ => {
-                    total += 1;
+                Place::Name | Place::Text(_) if self.escape != Escape::None => {
+                    self.escape = match self.escape {
+                        Escape::Letter if b == b'u' => Escape::Digits(4),
+                        Escape::Digits(n @ 2..) => Escape::Digits(n - 1),
+                        _ => Escape::None,
+                    };
                     i += 1;
                 }
+                Place::Name | Place::Text(_) => {
+                    let rest = &chunk[i..];
+                    let end = memchr::memchr3(b'"', b'\\', b'\n', rest);
+                    let run = &rest[..end.unwrap_or(rest.len())];
+                    self.read(run);
+                    let Some(end) = end else { return };
+                    self.end_run(rest[end]);
+                    i += end + 1;
+                }
+                Place::Named(_) | Place::Value(_) if b == b' ' => i += 1,
+                Place::Named(field) if b == b':' => {
+                    self.place = Place::Value(field);
+                    i += 1;
+                }
+                Place::Value(field) if b == b'"' => {
+                    self.place = Place::Text(field);
+                    i += 1;
+                }
+                // Not a name after all, or `null` or another value.
+                Place::Named(_) | Place::Value(_) => self.place = Place::Between,
             }
         }
-        from = i.min(chunk.len());
     }
-    total
+
+    /// Part of a string, free of quotes and escapes.
+    fn read(&mut self, run: &[u8]) {
+        if let Place::Text(field) = self.place {
+            // UTF-8 continuation bytes belong to the character before.
+            self.chars[field] += run.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+            return;
+        }
+        let end = self.name_len + run.len();
+        if let Some(to) = self.name.get_mut(self.name_len..end) {
+            to.copy_from_slice(run);
+        }
+        self.name_len = end;
+    }
+
+    /// What ends a run of a string: its quote, an escape, or a line ending.
+    fn end_run(&mut self, by: u8) {
+        match (by, self.place) {
+            (b'\\', place) => {
+                self.escape = Escape::Letter;
+                match place {
+                    Place::Text(field) => self.chars[field] += 1,
+                    // No text field's name has an escape in it.
+                    _ => self.name_len = NAME_MAX + 1,
+                }
+            }
+            (b'"', Place::Name) => {
+                let name = self.name.get(..self.name_len).unwrap_or_default();
+                self.place = TEXT_FIELDS
+                    .iter()
+                    .position(|field| *field == name)
+                    .map_or(Place::Between, Place::Named);
+            }
+            _ => self.place = Place::Between,
+        }
+    }
+}
+
+/// Characters of generated text in one piece of a response.
+pub(super) fn delta_text_chars(piece: &[u8]) -> usize {
+    let mut counter = TextCounter::default();
+    counter.push(piece);
+    counter.chars()
+}
+
+/// How much of an answer has arrived, whichever way it ends: the stream that
+/// relays it adds each chunk, and the settlement of a client that leaves
+/// reads what there is by then.
+#[derive(Default)]
+pub(super) struct AnswerSoFar {
+    tail: Vec<u8>,
+    text: TextCounter,
+}
+
+/// An [`AnswerSoFar`] in both hands. Never locked across an await, so the lock
+/// is free whenever the stream is dropped.
+#[derive(Clone, Default)]
+pub(super) struct SharedAnswer(Arc<std::sync::Mutex<AnswerSoFar>>);
+
+impl SharedAnswer {
+    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, AnswerSoFar> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl AnswerSoFar {
+    pub(super) fn push(&mut self, chunk: &[u8]) {
+        append_tail(&mut self.tail, chunk);
+        self.text.push(chunk);
+    }
+
+    pub(super) fn tail(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.tail)
+    }
+
+    /// Characters of generated text so far.
+    pub(super) fn chars(&self) -> usize {
+        self.text.chars()
+    }
+
+    /// The usage of an answer that stops here. A count the upstream has
+    /// stated stands, with the text written after it: servers that report
+    /// usage as they go do so on every chunk, others only once at the start.
+    /// Without one, `prompt` stands in for the prompt and the text for the
+    /// output, where the answer `writes_text`.
+    pub(super) fn usage(&self, prompt: u32, writes_text: bool) -> UpstreamUsage {
+        let tail = self.tail();
+        let (input, cached) = last_stated(&tail, "prompt_tokens")
+            .map_or((prompt, 0), |(n, usage, _)| {
+                (n, cached_prompt_tokens(&usage) as u32)
+            });
+        let counted = |chars| match writes_text {
+            true => obleth_tokenizer::output_tokens_from_chars(chars),
+            false => 0,
+        };
+        let output = match last_stated(&tail, "completion_tokens") {
+            // The rest of its event is covered by the count.
+            Some((n, _, end)) => {
+                let after = tail[end..]
+                    .find('\n')
+                    .map_or("", |line| &tail[end + line..]);
+                n.saturating_add(counted(delta_text_chars(after.as_bytes())))
+            }
+            None => counted(self.chars()),
+        };
+        UpstreamUsage::new(input, output, cached)
+    }
+}
+
+/// The last count of `key` a response tail states, with the usage object it is
+/// in and where that ends. Past an event cut off at the end of the tail to the
+/// one before it. A 0 is a placeholder some servers send until they know.
+fn last_stated(tail: &str, key: &str) -> Option<(u32, serde_json::Value, usize)> {
+    let quoted = format!("\"{key}\"");
+    let mut end = tail.len();
+    while let Some(at) = tail[..end].rfind(&quoted) {
+        let stated = enclosing_json_object(tail, at).and_then(|object| {
+            let usage: serde_json::Value = serde_json::from_str(object).ok()?;
+            let count = u32::try_from(usage.get(key)?.as_u64()?).ok()?;
+            let object_end = object.as_ptr() as usize - tail.as_ptr() as usize + object.len();
+            (count > 0).then_some((count, usage, object_end))
+        });
+        if stated.is_some() {
+            return stated;
+        }
+        end = at;
+    }
+    None
 }
 
 /// Append a chunk to the rolling response tail, keeping only the last
@@ -267,6 +431,77 @@ mod tests {
             "choices": [{ "delta": { "reasoning": "thinking" } }],
         }));
         assert_eq!(delta_text_chars(fallback.as_bytes()), 8);
+    }
+
+    /// A stream counts the same however the network cuts it.
+    #[test]
+    fn text_counts_whole_wherever_it_is_cut() {
+        let events = [
+            serde_json::json!({ "choices": [{ "index": 1, "delta": {
+                "content": "a\"b\\\né \u{1f600}", "reasoning": null } }] }),
+            serde_json::json!({ "choices": [{ "delta": {
+                "reasoning_content": "hmm", "reasoning": "hmm" } }] }),
+            serde_json::json!({ "choices": [{ "delta": { "tool_calls": [{ "function": {
+                "name": "content", "arguments": "{\"content\": \"x\"}" } }] } }] }),
+            serde_json::json!({ "choices": [{ "text": "text" }] }),
+        ];
+        let mut wire: String = events.iter().map(|e| sse(e.clone())).collect();
+        // Python's spacing and escapes; and a comment with an odd quote.
+        wire.push_str(": it\"s alive\n\n");
+        wire.push_str(
+            "data: {\"choices\": [{\"delta\": {\"content\": \"\\u00e9\\\"ok\"}}]}\r\n\r\n",
+        );
+        // a " b \ \n é space and the emoji; the mirrored reasoning is
+        // shorter than the "text"; the arguments; é " o k.
+        let chars = 8 + 4 + 16 + 4;
+        assert_eq!(delta_text_chars(wire.as_bytes()), chars);
+        for size in 1..60 {
+            let mut counter = TextCounter::default();
+            wire.as_bytes().chunks(size).for_each(|c| counter.push(c));
+            assert_eq!(counter.chars(), chars, "in pieces of {size}");
+        }
+    }
+
+    /// What an answer that stops after `wire` is billed, for a prompt
+    /// estimated at 30.
+    fn so_far(wire: &str) -> UpstreamUsage {
+        let mut answer = AnswerSoFar::default();
+        wire.as_bytes().chunks(7).for_each(|c| answer.push(c));
+        answer.usage(30, true)
+    }
+
+    #[test]
+    fn an_answer_that_stops_takes_the_last_whole_count_and_the_text_after_it() {
+        let text = content_event(&"x".repeat(40));
+        let counted = r#"data: {"choices":[{"delta":{"content":"yyyy"}}],"usage":{"prompt_tokens":9,"completion_tokens":3}}"#;
+        assert_eq!(so_far(&text), UpstreamUsage::uncached(30, 10));
+        assert_eq!(so_far(counted), UpstreamUsage::uncached(9, 3));
+        assert_eq!(
+            so_far(&format!("{text}{counted}\n\n{text}")),
+            UpstreamUsage::uncached(9, 13)
+        );
+        // The last event is cut off in its usage: the one before it, and the
+        // text of the one cut off.
+        assert_eq!(
+            so_far(&format!("{counted}\n\n{}", &counted[..counted.len() - 4])),
+            UpstreamUsage::uncached(9, 4)
+        );
+        // Each count on its own.
+        let prompt = r#"data: {"usage":{"prompt_tokens":12}}"#;
+        assert_eq!(
+            so_far(&format!("{prompt}\n\n{text}")),
+            UpstreamUsage::uncached(12, 10)
+        );
+        // Usage that has left the tail no longer counts; all the text does.
+        let long = content_event(&"x".repeat(2 * TAIL_CAP));
+        assert_eq!(
+            so_far(&format!("{counted}\n\n{long}")),
+            UpstreamUsage::uncached(30, (2 * TAIL_CAP as u32 + 4) / 4)
+        );
+        // Where the text is not the model's.
+        let mut rerank = AnswerSoFar::default();
+        rerank.push(br#"{"results":[{"document":{"text":"one two"}}]"#);
+        assert_eq!(rerank.usage(30, false), UpstreamUsage::uncached(30, 0));
     }
 
     #[test]

@@ -27,6 +27,8 @@ use crate::state::AppState;
 pub(crate) use obleth_admin::{build_targets, UpstreamTarget as Target};
 
 mod discovery;
+#[cfg(test)]
+mod left_early_tests;
 mod multipart;
 mod paths;
 mod settle;
@@ -1688,8 +1690,8 @@ async fn run_pipeline(
     // on every path — including a client that disconnects before the request
     // is sent upstream, which settles as nothing run (zero tokens, 499).
     // `arm_dispatched` switches that fallback to the prompt once the request
-    // goes to a model server, and `arm_estimate` to the admission estimate
-    // once an answer starts.
+    // goes to a model server, and `arm_answering` to what the answer has come
+    // to once one starts.
     let mut accounting = StreamAccounting {
         state: state.clone(),
         pardon: permit.pardon(),
@@ -1810,7 +1812,13 @@ async fn run_pipeline(
                     // Released to the client as it is produced, so the row is a
                     // stream and keeps its first-token time.
                     accounting.meta.streamed = true;
-                    accounting.arm_estimate(&mut settle_guard);
+                    let so_far = spec_stats.clone();
+                    accounting.arm_answering(&mut settle_guard, move |prompt| {
+                        so_far
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .so_far(prompt)
+                    });
                     let body_stream = async_stream::stream! {
                         futures_util::pin_mut!(driver);
                         // A continuation that stopped short ends with an error
@@ -2454,10 +2462,6 @@ async fn run_pipeline(
         );
     }
 
-    // The upstream has answered and is generating: from here a client that
-    // disconnects is billed the estimate, as usage will never be delivered.
-    accounting.arm_estimate(&mut settle_guard);
-
     // Cache only successful responses.
     let store_in_cache = cache_key.clone();
 
@@ -2565,6 +2569,13 @@ async fn run_pipeline(
                     upstream,
                     stats.clone(),
                 );
+                let so_far = stats.clone();
+                accounting.arm_answering(&mut settle_guard, move |prompt| {
+                    so_far
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .so_far(prompt)
+                });
                 // The loop's spans are known only once the stream ends, after
                 // the trace was sent; they follow it.
                 let late_spans = tracer.as_ref().map(crate::tracer::SpanRecorder::late);
@@ -2669,6 +2680,14 @@ async fn run_pipeline(
         if let Some(tool_loop) = plan.tool_loop.as_mut() {
             tool_loop.served_url = Some(upstream.url().to_string());
         }
+        // The body is turn 0, which is what this request settles with: the
+        // turns a tool loop adds are billed on their own as they end. So it
+        // stays the bill of a client that leaves until the answer is sent.
+        let so_far = SharedAnswer::default();
+        let answer_so_far = so_far.clone();
+        accounting.arm_buffering(&mut settle_guard, move |prompt| {
+            answer_so_far.lock().usage(prompt, true)
+        });
         // Buffer the upstream body, recording TTFT at the first byte for
         // metric continuity with the streaming path.
         let mut buf: Vec<u8> = Vec::new();
@@ -2683,6 +2702,7 @@ async fn run_pipeline(
                     if buf.is_empty() && !chunk.is_empty() {
                         ttft_ms = upstream_start.elapsed().as_millis() as u32;
                     }
+                    so_far.lock().push(&chunk);
                     if buf.len().saturating_add(chunk.len()) > BODY_LIMIT {
                         truncated = true;
                         break;
@@ -2967,12 +2987,21 @@ async fn run_pipeline(
             }
         });
 
+    // A client that leaves is billed for the text written by then. Text in a
+    // JSON answer to anything but a completion need not be the model's: a
+    // rerank repeats the documents it was sent.
+    let so_far = SharedAnswer::default();
+    let writes_text = expect_end || accounting.meta.streamed;
+    let answer_so_far = so_far.clone();
+    accounting.arm_answering(&mut settle_guard, move |prompt| {
+        answer_so_far.lock().usage(prompt, writes_text)
+    });
+
     // ---- stream back, inspecting for actual usage, then reconcile ----
     let body_stream = async_stream::stream! {
         let mut byte_stream = upstream.bytes_stream();
         let mut first = true;
         let mut ttft_ms = 0u32;
-        let mut tail: Vec<u8> = Vec::with_capacity(TAIL_CAP.min(4 * 1024));
         let mut full: Vec<u8> = Vec::new();
         let mut cacheable = store_in_cache.is_some();
         // Drops the usage chunk the gateway asked for on the client's behalf;
@@ -2983,9 +3012,6 @@ async fn run_pipeline(
             expect_end && status_code == 200 && accounting.energy_on(),
         );
         let mut broke_off = false;
-        // Characters of generated text delivered so far, for billing a stream
-        // the upstream breaks off before reporting usage.
-        let mut streamed_chars: usize = 0;
         // The last bytes sent, so an event the gateway adds starts on an
         // event boundary.
         let mut sent_tail: Vec<u8> = Vec::with_capacity(8);
@@ -2997,10 +3023,11 @@ async fn run_pipeline(
                         ttft_ms = upstream_start.elapsed().as_millis() as u32;
                         first = false;
                     }
-                    // Usage is read from the raw upstream bytes, before the
-                    // gateway-requested usage chunk is filtered out.
-                    append_tail(&mut tail, &chunk);
-                    streamed_chars += delta_text_chars(&chunk);
+                    // Usage and text are read from the raw upstream bytes,
+                    // before the gateway-requested usage chunk is filtered
+                    // out, and before they are sent: whatever a client has
+                    // received is counted when it leaves.
+                    so_far.lock().push(&chunk);
                     if let Some(watch) = failure_watch.as_mut() { watch.push(&chunk); }
                     let crate::sse::Rewritten { client, unstamped } = match usage.as_mut() {
                         Some(usage) => usage.push(chunk, || accounting.energy_now()),
@@ -3078,9 +3105,10 @@ async fn run_pipeline(
         // shrink effective concurrency whenever Redis is slow.
         drop(permit);
 
-        let (usage, stated) = {
-            let tail = String::from_utf8_lossy(&tail);
-            (extract_usage(&tail), stated_counts(&tail))
+        let (usage, stated, streamed_chars) = {
+            let answer = so_far.lock();
+            let tail = answer.tail();
+            (extract_usage(&tail), stated_counts(&tail), answer.chars())
         };
         let total_ms = request_start.elapsed().as_millis() as u32;
         let finished = output_monitor.map(crate::output_monitor::OutputMonitor::finish);
@@ -3177,8 +3205,8 @@ async fn run_pipeline(
                     );
                 }
             }
-            // Text is counted event by event; a body in one piece spans chunks
-            // and would be counted short.
+            // Only a stream's text stands in for usage it did not report; the
+            // estimate stands in for a body in one piece.
             let counted_chars = match &failure_watch {
                 Some(watch) if watch.is_sse() || failure.is_some() => streamed_chars,
                 _ => 0,

@@ -13,9 +13,9 @@ impl CompletionGuard {
     }
 
     /// Replace the cancellation callback without running the old one, so the
-    /// fallback can track what is known as the request progresses (before
-    /// upstream headers nothing was generated; after them, the estimate
-    /// stands in for undelivered usage). Still runs at most once.
+    /// fallback can follow the request as it progresses (from nothing run, to
+    /// the prompt read, to what the answer has come to). Still runs at most
+    /// once.
     pub(crate) fn rearm(&mut self, on_cancel: impl FnOnce() + Send + 'static) {
         self.on_cancel = Some(Box::new(on_cancel));
     }

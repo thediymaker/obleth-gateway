@@ -48,7 +48,7 @@ use obleth_config::{ResolvedKey, ResolvedModel, SpeculationBoonSettings};
 use serde_json::{json, Value};
 
 use super::tool_stream::{chunk_usage, content_chunk, done, finish_chunk, usage_chunk};
-use crate::proxy::UpstreamUsage;
+use crate::proxy::{RunningUsage, UpstreamUsage};
 use crate::state::AppState;
 use crate::upstream_failure::{stream_cut_error, DEFAULT_FAILURE_STATUS};
 
@@ -113,7 +113,8 @@ pub struct SpecStats {
     pub ttft_ms: u32,
     /// What the request settles with once `final_set`: the target's own
     /// usage after an escalation (cached prompt tokens included), or the
-    /// gateway's count for a shipped draft.
+    /// gateway's count for a shipped draft. Until then, what a committed
+    /// stream has come to.
     pub usage: UpstreamUsage,
     pub final_set: bool,
     /// The status to record when the continuation failed: it broke off,
@@ -124,6 +125,24 @@ pub struct SpecStats {
     /// and escalate children), set when it ends: by [`run`] for an abstain
     /// or a non-streaming ship, by the stream once a committed stream ends.
     pub spans: Vec<crate::tracer::PendingSpan>,
+}
+
+impl SpecStats {
+    /// What a client that leaves now is billed; `prompt` stands in for the
+    /// scoring prefix's length until the stream has started.
+    pub(crate) fn so_far(&self, prompt: u32) -> UpstreamUsage {
+        match self.usage.input {
+            0 => UpstreamUsage::uncached(prompt, self.usage.output),
+            _ => self.usage,
+        }
+    }
+}
+
+/// The committed stream has come to `usage`.
+fn set_so_far(stats: &Mutex<SpecStats>, usage: UpstreamUsage) {
+    if let Ok(mut s) = stats.lock() {
+        s.usage = usage;
+    }
 }
 
 /// Times of the cascade's phases, for its trace spans.
@@ -1969,6 +1988,7 @@ fn drive_stream(
         // Scorings so far, for the trace should the verification task not
         // come back with the verifier.
         let committed_times = verifier.times;
+        let prefix = verifier.prefix_len();
         let mut pending: std::collections::VecDeque<String> =
             reader.deltas[..release_upto].iter().cloned().collect();
         let (tx, mut rx) = tokio::sync::mpsc::channel(VERIFIED_SPANS_BUFFERED);
@@ -2001,6 +2021,7 @@ fn drive_stream(
                         st.ttft_ms = started.elapsed().as_millis() as u32;
                     }
                 }
+                set_so_far(&stats, UpstreamUsage::uncached(prefix, released as u32));
                 yield Ok(Bytes::from(content_chunk(&id, &model_name, created, &d)));
                 released_text.push_str(&d);
                 let pace = if draft_done.load(Ordering::Relaxed) { s.pace_ms / 3 } else { s.pace_ms };
@@ -2036,6 +2057,8 @@ fn drive_stream(
         // the rest of it and close.
         if let Some(score) = ship {
             for d in tail {
+                released += 1;
+                set_so_far(&stats, UpstreamUsage::uncached(prefix, released as u32));
                 yield Ok(Bytes::from(content_chunk(&id, &model_name, created, &d)));
                 if s.pace_ms > 0 {
                     tokio::time::sleep(Duration::from_millis(s.pace_ms / 3)).await;
@@ -2100,6 +2123,7 @@ fn drive_stream(
         let mut failure: Option<u16> = None;
         let mut error_forwarded = false;
         let mut cont_chars = 0usize;
+        let mut cont_so_far = RunningUsage::default();
         let escalate_start = crate::tracer::now_ms();
         match dispatch_stream(&state, &route, &body, dispatch_timeout).await {
             Ok(resp) => {
@@ -2132,20 +2156,24 @@ fn drive_stream(
                     if let Some(status) = reported {
                         failure.get_or_insert(status);
                     }
-                    if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-                        cont_usage = Some(chunk_usage(u));
-                    }
-                    let Some(choice) = v.pointer("/choices/0") else { continue };
+                    let counts = v.get("usage").filter(|u| !u.is_null()).map(chunk_usage);
+                    cont_usage = counts.or(cont_usage);
+                    let choice = v.pointer("/choices/0").unwrap_or(&Value::Null);
                     if let Some(f) = choice.get("finish_reason").filter(|f| !f.is_null()) {
                         finish = Some(f.clone());
                     }
-                    let delta = choice.get("delta").unwrap_or(&Value::Null);
-                    let mut text = String::new();
-                    for k in ["reasoning", "reasoning_content", "content"] {
-                        if let Some(t) = delta.get(k).and_then(|t| t.as_str()) {
-                            text.push_str(t);
-                        }
-                    }
+                    let field = |k: &str| {
+                        choice.get("delta")?.get(k)?.as_str().filter(|t| !t.is_empty())
+                    };
+                    // Some upstreams send the same reasoning under both names.
+                    let reasoning = field("reasoning_content").or_else(|| field("reasoning"));
+                    let text = [reasoning, field("content")].into_iter().flatten().collect::<String>();
+                    cont_so_far.add(counts, text.chars().count());
+                    let cont = cont_so_far.tokens(prefix);
+                    set_so_far(&stats, UpstreamUsage {
+                        output: (released as u32).saturating_add(cont.output),
+                        ..cont
+                    });
                     if !text.is_empty() {
                         cont_chars += text.chars().count();
                         yield Ok(Bytes::from(content_chunk(&id, &model_name, created, &text)));
