@@ -354,9 +354,9 @@ impl Store {
         cluster.name = to.to_string();
         write_slurm_clusters(&mut tx, &clusters).await?;
         for table in ["managed_models", "model_replicas", "deployment_launches"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "update {table} set cluster = $2 where cluster = $1"
-            ))
+            )))
             .bind(from)
             .bind(to)
             .execute(&mut *tx)

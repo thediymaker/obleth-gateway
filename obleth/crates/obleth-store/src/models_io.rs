@@ -131,7 +131,7 @@ impl Store {
                  returning {MODEL_COLUMNS}, (xmax = 0) as inserted"
             );
 
-            let row = sqlx::query(&sql)
+            let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                 .bind(Uuid::new_v4())
                 .bind(&write.model_name)
                 .bind(&c.description)
@@ -226,7 +226,7 @@ impl Store {
                                 updated_at = now()
                              returning {ENDPOINT_COLUMNS}"
                         );
-                        let row = sqlx::query(&sql)
+                        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                             .bind(Uuid::new_v4())
                             .bind(model.id)
                             .bind(&e.name)

@@ -304,7 +304,9 @@ async fn apply_migrations(
         // so a failure part-way leaves no record and the next boot runs them
         // all again, as before versioning.
         for (version, sql) in files {
-            sqlx::raw_sql(sql).execute(&mut *conn).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+                .execute(&mut *conn)
+                .await?;
             applied.push(*version);
         }
         let versions: Vec<&str> = files.iter().map(|(v, _)| *v).collect();
@@ -324,7 +326,9 @@ async fn apply_migrations(
         // The file and its record commit together, so a file that fails is
         // neither half-applied nor recorded.
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("insert into schema_migrations (version) values ($1)")
             .bind(version)
             .execute(&mut *tx)
@@ -633,13 +637,16 @@ mod tests {
             .unwrap();
         for deadlock_timeout in ["1s", "2500ms"] {
             let mut tx = store.pool.begin().await.unwrap();
-            sqlx::raw_sql(&format!(
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "set local deadlock_timeout = '{deadlock_timeout}'"
-            ))
+            )))
             .execute(&mut *tx)
             .await
             .unwrap();
-            sqlx::raw_sql(sql).execute(&mut *tx).await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
             let longer: bool = sqlx::query_scalar(
                 "select current_setting('lock_timeout')::interval
                       > current_setting('deadlock_timeout')::interval",
@@ -665,7 +672,7 @@ mod tests {
         };
         let name = format!("obleth_test_mig_{}", Uuid::new_v4().simple());
         let admin = PgPool::connect(&url).await.expect("connect");
-        sqlx::query(&format!("create database {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
             .execute(&admin)
             .await
             .expect("create database");
@@ -772,7 +779,9 @@ mod tests {
             let sql = format!("drop database if exists {} with (force)", self.name);
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
-                    let _ = sqlx::query(&sql).execute(&self.admin).await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .execute(&self.admin)
+                        .await;
                 })
             });
         }

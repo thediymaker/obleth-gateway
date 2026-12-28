@@ -945,7 +945,7 @@ impl Store {
         // degraded endpoint — e.g. an id-format mismatch in /v1/models — can never
         // recover after one transient unhealthy read, and stays out of rotation
         // until a manual check). It still must not downgrade a confirmed `healthy`.
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update model_endpoints set
                 health_status = case
                     when $2 = 'skipped' then health_status
@@ -963,7 +963,7 @@ impl Store {
                 updated_at = now()
              where id = $1
              returning {ENDPOINT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(status)
         .bind(failure_delta)

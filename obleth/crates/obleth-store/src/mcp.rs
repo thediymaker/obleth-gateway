@@ -110,11 +110,11 @@ impl Store {
         .fetch_one(&mut *tx)
         .await?;
         let server = mcp_server_from_row(&row)?;
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models
                 set tool_servers = (tool_servers - $1) || jsonb_build_array($2::text), updated_at = now()
               where tool_servers ? $1
-             returning {MODEL_COLUMNS}"),
+             returning {MODEL_COLUMNS}")),
         )
         .bind(&old)
         .bind(new_name)
@@ -144,12 +144,12 @@ impl Store {
     /// server fails tool discovery on every request, and the dashboard can no
     /// longer show (or clear) it once the server's checkbox is gone.
     pub async fn strip_tool_server_grants(&self, server_name: &str) -> Result<Vec<ModelRoute>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models
                 set tool_servers = tool_servers - $1, updated_at = now()
               where tool_servers ? $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(server_name)
         .fetch_all(&self.pool)
         .await?;

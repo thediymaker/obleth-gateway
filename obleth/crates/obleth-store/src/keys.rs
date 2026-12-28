@@ -89,7 +89,7 @@ pub struct KeyStats {
 }
 
 /// The `and ...` predicates of `f`, onto a query over `api_keys k`.
-fn push_key_filter(qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>, f: &KeyListFilter) {
+fn push_key_filter(qb: &mut sqlx::QueryBuilder<sqlx::Postgres>, f: &KeyListFilter) {
     if let Some(t) = f.tenant_id {
         qb.push(" and k.tenant_id = ").push_bind(t);
     }
@@ -924,9 +924,9 @@ impl Store {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {KEY_COLS} from api_keys k where k.id = any($1)"
-        ))
+        )))
         .bind(ids)
         .fetch_all(&self.pool)
         .await?;
@@ -1057,11 +1057,11 @@ impl Store {
         on: bool,
     ) -> Result<(String, ApiKey, ResolvedKey)> {
         self.guard_reserved_key(id).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update api_keys k set {} = $2, updated_at = now() where k.id = $1
              returning k.key_hash, {KEY_COLS}",
             flag.column()
-        ))
+        )))
         .bind(id)
         .bind(on)
         .fetch_optional(&self.pool)
@@ -1078,10 +1078,10 @@ impl Store {
 
     pub async fn set_tenant_tracing(&self, id: Uuid, tracing_enabled: bool) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set tracing_enabled = $2, updated_at = now() where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(tracing_enabled)
         .fetch_optional(&self.pool)
@@ -1093,10 +1093,10 @@ impl Store {
     /// Mark a tenant as synthetic (benchmark/test traffic) or real.
     pub async fn set_tenant_synthetic(&self, id: Uuid, synthetic: bool) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set synthetic = $2, updated_at = now() where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(synthetic)
         .fetch_optional(&self.pool)
@@ -1117,20 +1117,24 @@ impl Store {
 
     /// Resolve a single key (joined with its tenant) by hash.
     pub async fn resolved_key_by_hash(&self, hash: &str) -> Result<Option<ResolvedKey>> {
-        let row = sqlx::query(&format!("{RESOLVED_KEY_SELECT} where k.key_hash = $1"))
-            .bind(hash)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{RESOLVED_KEY_SELECT} where k.key_hash = $1"
+        )))
+        .bind(hash)
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(resolved_from_row).transpose()
     }
 
     /// The resolved key with this id, for callers that act for a key later
     /// without its secret (the batch runner).
     pub async fn resolved_key_by_id(&self, id: Uuid) -> Result<Option<ResolvedKey>> {
-        let row = sqlx::query(&format!("{RESOLVED_KEY_SELECT} where k.id = $1"))
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "{RESOLVED_KEY_SELECT} where k.id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(resolved_from_row).transpose()
     }
 
@@ -1161,15 +1165,17 @@ impl Store {
                     .await?
             }
             KeyScope::Tenant(id) => {
-                sqlx::query(&format!("{RESOLVED_KEY_SELECT} where k.tenant_id = $1"))
-                    .bind(id)
-                    .fetch_all(&self.pool)
-                    .await?
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "{RESOLVED_KEY_SELECT} where k.tenant_id = $1"
+                )))
+                .bind(id)
+                .fetch_all(&self.pool)
+                .await?
             }
             KeyScope::Group(group) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "{RESOLVED_KEY_SELECT} where t.fairshare_group = $1"
-                ))
+                )))
                 .bind(group)
                 .fetch_all(&self.pool)
                 .await?

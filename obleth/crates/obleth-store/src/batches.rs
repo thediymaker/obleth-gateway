@@ -121,9 +121,9 @@ impl BatchWriter {
                 return Ok(Created::TooManyLines { stored });
             }
         }
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update batches set total = $2 where id = $1 returning {BATCH_COLUMNS}"
-        ))
+        )))
         .bind(&self.id)
         .bind(self.total)
         .fetch_one(&mut *self.tx)
@@ -565,10 +565,10 @@ impl Store {
 
     /// Finish an upload of `bytes`: the file becomes visible.
     pub async fn finish_batch_file(&self, id: &str, bytes: i64) -> Result<BatchFile> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update batch_files set bytes = $2, uploading = false
              where id = $1 and uploading returning {FILE_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(bytes)
         .fetch_one(&self.pool)
@@ -581,9 +581,12 @@ impl Store {
             "select {FILE_COLUMNS} from batch_files where id = $1 and not uploading{}",
             owner_clause(owner, 2)
         );
-        let row = bind_owner(sqlx::query(&sql).bind(id), owner)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = bind_owner(
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(id),
+            owner,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(row_to_file).transpose()
     }
 
@@ -612,7 +615,7 @@ impl Store {
             n += 1;
         }
         sql.push_str(&format!(" order by created_at desc, id desc limit ${n}"));
-        let mut q = bind_owner(sqlx::query(&sql), owner);
+        let mut q = bind_owner(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), owner);
         if let Some(p) = purpose {
             q = q.bind(p);
         }
@@ -640,12 +643,12 @@ impl Store {
             .bind(id)
             .execute(&mut *tx)
             .await?;
-        let done = sqlx::query(&format!(
+        let done = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update batch_files set cleanup_at = now()
              where id = $1
                and not exists (select 1 from batches
                                where input_file_id = $1 and status in {ACTIVE})"
-        ))
+        )))
         .bind(id)
         .execute(&mut *tx)
         .await?;
@@ -713,13 +716,13 @@ impl Store {
         batch: &NewBatch<'_>,
         errors: &str,
     ) -> Result<BatchRecord> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into batches (id, tenant_id, key_id, model, endpoint, input_file_id,
                                   completion_window, deadline_at, status, metadata, errors,
                                   failed_at)
              values ($1, $2, $3, $4, $5, $6, $7, $8, 'failed', $9::jsonb, $10::jsonb, now())
              returning {BATCH_COLUMNS}"
-        ))
+        )))
         .bind(batch.id)
         .bind(batch.tenant_id)
         .bind(batch.key_id)
@@ -740,9 +743,12 @@ impl Store {
             "select {BATCH_COLUMNS} from batches where id = $1{}",
             owner_clause(owner, 2)
         );
-        let row = bind_owner(sqlx::query(&sql).bind(id), owner)
-            .fetch_optional(&self.pool)
-            .await?;
+        let row = bind_owner(
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(id),
+            owner,
+        )
+        .fetch_optional(&self.pool)
+        .await?;
         row.as_ref().map(row_to_batch).transpose()
     }
 
@@ -766,7 +772,7 @@ impl Store {
             n += 1;
         }
         sql.push_str(&format!(" order by created_at desc, id desc limit ${n}"));
-        let mut q = bind_owner(sqlx::query(&sql), owner);
+        let mut q = bind_owner(sqlx::query(sqlx::AssertSqlSafe(sql.as_str())), owner);
         if let Some(a) = after {
             q = q.bind(a);
         }
@@ -777,10 +783,10 @@ impl Store {
     /// How many batches a key has that are still working. The tenant is
     /// passed so the count reads `batches_owner_idx` (tenant, key, ...).
     pub async fn active_batch_count(&self, tenant_id: Uuid, key_id: Uuid) -> Result<i64> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select count(*) as n from batches
              where tenant_id = $1 and key_id = $2 and status in {ACTIVE}"
-        ))
+        )))
         .bind(tenant_id)
         .bind(key_id)
         .fetch_one(&self.pool)
@@ -796,9 +802,9 @@ impl Store {
 
     /// A batch by id, whoever owns it (the admin API).
     pub async fn get_batch_any(&self, id: &str) -> Result<Option<BatchRecord>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {BATCH_COLUMNS} from batches where id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?;
@@ -860,7 +866,7 @@ impl Store {
         sql.push_str(&format!(
             " order by b.created_at desc, b.id desc limit ${n}"
         ));
-        let mut q = sqlx::query(&sql);
+        let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()));
         if let Some(s) = filter.status.filter(|s| *s != "active") {
             q = q.bind(s);
         }
@@ -926,9 +932,12 @@ impl Store {
              returning id",
             owner_clause(owner, 2)
         );
-        let moved = bind_owner(sqlx::query(&sql).bind(id), owner)
-            .fetch_optional(&mut *tx)
-            .await?;
+        let moved = bind_owner(
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(id),
+            owner,
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
         if moved.is_some() {
             sqlx::query(
                 "update batch_items set status = 'cancelled', finished_at = now()
@@ -959,10 +968,13 @@ impl Store {
             "select id from batches where id = $1 and status = 'in_progress'{} for update",
             owner_clause(owner, 2)
         );
-        let running = bind_owner(sqlx::query(&sql).bind(id), owner)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
+        let running = bind_owner(
+            sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(id),
+            owner,
+        )
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some();
         let mut retried = 0;
         if running {
             retried = sqlx::query(
@@ -990,10 +1002,10 @@ impl Store {
 
     /// The answers a batch stored.
     pub async fn batch_result_objects(&self, batch_id: &str) -> Result<Vec<StoredAnswer>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select line, attempts, {ANSWER_RUN} from batch_items
              where batch_id = $1 and response_bytes is not null order by line"
-        ))
+        )))
         .bind(batch_id)
         .fetch_all(&self.pool)
         .await?;
@@ -1036,7 +1048,7 @@ impl Store {
         stale_upload_secs: i64,
         limit: i64,
     ) -> Result<Vec<SpentFile>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update batch_files f set cleanup_at = now()
              where f.id in (
                  select id from batch_files g
@@ -1059,7 +1071,7 @@ impl Store {
                  limit $3
                  for update skip locked)
              returning f.id, f.bytes, f.uploading"
-        ))
+        )))
         .bind(retention_secs as f64)
         .bind(stale_upload_secs as f64)
         .bind(limit.max(0))
@@ -1085,7 +1097,7 @@ impl Store {
         retention_secs: i64,
         limit: i64,
     ) -> Result<Vec<String>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update batches b set cleanup_at = now()
              where b.id in (
                  select id from batches c
@@ -1098,7 +1110,7 @@ impl Store {
                  limit $2
                  for update skip locked)
              returning b.id"
-        ))
+        )))
         .bind(retention_secs as f64)
         .bind(limit.max(0))
         .bind(CLEANUP_CLAIM_SECS)
@@ -1578,11 +1590,11 @@ impl Store {
             _ => "completed_at",
         };
         let failed: i32 = sizes.try_get("failed")?;
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "update batches set status = $2, output_file_id = $3, error_file_id = $4,
                  completed = $5, failed = $6, finalizing_at = now(), {stamp} = now()
              where id = $1"
-        ))
+        )))
         .bind(id)
         .bind(final_status)
         .bind(&output)
@@ -1611,7 +1623,7 @@ impl Store {
             BatchOutput::Output => "status = 'succeeded'",
             BatchOutput::Error => "status in ('failed', 'expired', 'cancelled')",
         };
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select line, custom_id, status, response_status, attempts,
                     case when response_status is not null then response_bytes end as response_bytes,
                     {ANSWER_RUN}, error::text as error, request_id,
@@ -1619,7 +1631,7 @@ impl Store {
              from batch_items
              where batch_id = $1 and line > $2 and {filter}
              order by line limit $3"
-        ))
+        )))
         .bind(batch_id)
         .bind(after_line)
         .bind(limit.clamp(1, 10_000))
@@ -1844,15 +1856,16 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        let plan: Vec<String> = sqlx::query_scalar(&format!("explain {CLAIM_ITEMS_SQL}"))
-            .bind([&batch.id])
-            .bind("gw-a")
-            .bind(64_i64)
-            .bind(60.0_f64)
-            .bind(64 * CLAIM_SPARE)
-            .fetch_all(&store.pool)
-            .await
-            .unwrap();
+        let plan: Vec<String> =
+            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("explain {CLAIM_ITEMS_SQL}")))
+                .bind([&batch.id])
+                .bind("gw-a")
+                .bind(64_i64)
+                .bind(60.0_f64)
+                .bind(64 * CLAIM_SPARE)
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
         let plan = plan.join("\n");
         assert!(plan.contains("batch_items_pending_line_idx"), "{plan}");
         assert!(!plan.contains("Seq Scan on batch_items"), "{plan}");

@@ -83,7 +83,7 @@ impl Store {
                    where tenant_id = $2 and issuer = $6 and subject = $7 for share) m
              returning {OWNED_KEY_COLUMNS}"
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(Uuid::new_v4())
             .bind(tenant_id)
             .bind(name)
@@ -108,7 +108,7 @@ impl Store {
                and ($2::text is null or (owner_issuer = $2 and owner_subject = $3))
              order by created_at"
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(tenant_id)
             .bind(owner.map(|o| o.0))
             .bind(owner.map(|o| o.1))

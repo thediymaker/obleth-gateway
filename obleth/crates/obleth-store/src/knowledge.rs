@@ -89,10 +89,10 @@ impl Store {
         description: &str,
         embedding_model: &str,
     ) -> Result<KnowledgeCollection> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into knowledge_collections (id, name, description, embedding_model)
              values ($1, $2, $3, $4) returning {COLLECTION_COLS}"
-        ))
+        )))
         .bind(Uuid::new_v4())
         .bind(name)
         .bind(description)
@@ -103,18 +103,18 @@ impl Store {
     }
 
     pub async fn list_collections(&self) -> Result<Vec<KnowledgeCollection>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {COLLECTION_COLS} from knowledge_collections order by name"
-        ))
+        )))
         .fetch_all(self.pool())
         .await?;
         Ok(rows.iter().map(row_to_collection).collect())
     }
 
     pub async fn get_collection(&self, id: Uuid) -> Result<KnowledgeCollection> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {COLLECTION_COLS} from knowledge_collections where id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(self.pool())
         .await?
@@ -131,12 +131,12 @@ impl Store {
         chunk_tokens: i32,
         chunk_overlap_tokens: i32,
     ) -> Result<KnowledgeCollection> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update knowledge_collections
                 set name = $2, description = $3, embedding_model = $4,
                     chunk_tokens = $5, chunk_overlap_tokens = $6, updated_at = now()
               where id = $1 returning {COLLECTION_COLS}"
-        ))
+        )))
         .bind(id)
         .bind(name)
         .bind(description)
@@ -157,11 +157,11 @@ impl Store {
         model: &str,
         dim: i32,
     ) -> Result<KnowledgeCollection> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update knowledge_collections
                 set indexed_embedding_model = $2, embedding_dim = $3, updated_at = now()
               where id = $1 returning {COLLECTION_COLS}"
-        ))
+        )))
         .bind(id)
         .bind(model)
         .bind(dim)
@@ -357,7 +357,7 @@ impl Store {
         content: &str,
     ) -> Result<KnowledgeDocument> {
         let hash = content_hash(content);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into knowledge_documents
                  (id, collection_id, title, filename, content_type, content,
                   content_hash, byte_size, status)
@@ -385,7 +385,7 @@ impl Store {
                              end,
                      reindex_requested = (knowledge_documents.status = 'indexing')
              returning {DOC_COLS}"
-        ))
+        )))
         .bind(Uuid::new_v4())
         .bind(collection_id)
         .bind(title)
@@ -400,10 +400,10 @@ impl Store {
     }
 
     pub async fn list_documents(&self, collection_id: Uuid) -> Result<Vec<KnowledgeDocument>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {DOC_COLS} from knowledge_documents
               where collection_id = $1 order by created_at desc"
-        ))
+        )))
         .bind(collection_id)
         .fetch_all(self.pool())
         .await?;
@@ -436,7 +436,7 @@ impl Store {
         &self,
         stale_after_secs: i64,
     ) -> Result<Option<(KnowledgeDocument, String)>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update knowledge_documents
                 set status = 'indexing', indexing_started_at = now()
               where id = (
@@ -452,7 +452,7 @@ impl Store {
                    for update skip locked
                    limit 1
               ) returning {DOC_COLS}, content"
-        ))
+        )))
         .bind(stale_after_secs)
         .fetch_optional(self.pool())
         .await?;
@@ -1056,7 +1056,7 @@ impl Store {
     /// Leaves `status` alone if it is currently `indexing` and sets
     /// `reindex_requested` instead — see `upsert_document` for why.
     pub async fn reindex_document(&self, id: Uuid) -> Result<KnowledgeDocument> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update knowledge_documents
                 set status = case when status = 'indexing' then status else 'pending' end,
                     error = case when status = 'indexing' then error else null end,
@@ -1067,7 +1067,7 @@ impl Store {
                     reindex_requested = (status = 'indexing')
               where id = $1
               returning {DOC_COLS}"
-        ))
+        )))
         .bind(id)
         .fetch_optional(self.pool())
         .await?

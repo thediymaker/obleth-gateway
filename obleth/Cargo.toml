@@ -44,7 +44,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 
 # datastores
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "uuid", "chrono", "json", "macros", "migrate"] }
 # TLS through rustls with ring and the Mozilla roots, the stack reqwest and sqlx
 # already link: an https:// ClickHouse works, a private CA does not.
 clickhouse = { version = "0.13", features = ["uuid", "rustls-tls-ring", "rustls-tls-webpki-roots"] }
@@ -66,7 +66,7 @@ opentelemetry-otlp = { version = "0.32", default-features = false, features = ["
 tracing-opentelemetry = "0.33"
 
 # openapi
-utoipa = { version = "4", features = ["axum_extras", "uuid", "chrono"] }
+utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono"] }
 
 # misc
 uuid = { version = "1", features = ["v4", "serde"] }

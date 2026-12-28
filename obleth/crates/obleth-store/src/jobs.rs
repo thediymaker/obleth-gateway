@@ -123,10 +123,10 @@ impl Store {
     ) -> Result<Option<JobRecord>> {
         let row = match owner.key_id {
             Some(key_id) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where job_id = $1 and kind = $2 and tenant_id = $3 and key_id = $4"
-                ))
+                )))
                 .bind(job_id)
                 .bind(kind)
                 .bind(owner.tenant_id)
@@ -135,10 +135,10 @@ impl Store {
                 .await?
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where job_id = $1 and kind = $2 and tenant_id = $3"
-                ))
+                )))
                 .bind(job_id)
                 .bind(kind)
                 .bind(owner.tenant_id)
@@ -161,11 +161,11 @@ impl Store {
     ) -> Result<Vec<JobRecord>> {
         let rows = match owner.key_id {
             Some(key_id) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where tenant_id = $1 and key_id = $2 and kind = $3
                      order by created_at desc limit $4"
-                ))
+                )))
                 .bind(owner.tenant_id)
                 .bind(key_id)
                 .bind(kind)
@@ -174,11 +174,11 @@ impl Store {
                 .await?
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where tenant_id = $1 and kind = $2
                      order by created_at desc limit $3"
-                ))
+                )))
                 .bind(owner.tenant_id)
                 .bind(kind)
                 .bind(limit.max(1))

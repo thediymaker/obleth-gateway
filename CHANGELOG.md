@@ -36,6 +36,7 @@ The Overview shows how busy the hardware is, for the models and for the whole cl
 - **A key could exhaust the gateway's memory with batch metadata.** Metadata had no size limit, and every replica read all of it for every batch in progress once a second. It is now bounded, and the batch runner no longer reads it.
 - **An identity key signed in with never writes over an admin change** made while it was read, such as disabling or deleting the key.
 - **Dependencies are brought up to date,** among them the mail library `lettre` (0.11.27, with fixes for how it speaks to a mail server) and Next.js 16.5.3. The gateway, provisioner and benchmark backend are built with Rust 1.99.1 and run on Debian 13.
+- **The database and API description libraries are on their supported versions** (`sqlx` 0.9.1, `utoipa` 6). Among the fixes in `sqlx`: a request cancelled while its transaction began no longer leaves the transaction open, and an idle connection pool can no longer spin a CPU. `GET /api/v1/openapi.json` is now an OpenAPI 3.1 document, with the same paths and schemas; a field that may be null has `type: ["string", "null"]` instead of `nullable: true`. Generate clients from it with a tool that reads 3.1.
 
 **Gateway**
 
