@@ -53,7 +53,7 @@ async fn answer(State(up): State<Arc<Upstream>>, Json(body): Json<Value>) -> Res
     }
     let failing = up
         .failures
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
     if failing.is_ok() {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     }

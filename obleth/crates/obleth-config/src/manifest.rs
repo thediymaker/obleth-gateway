@@ -816,7 +816,7 @@ pub fn resolve_model(
     }
     if let Some(write) = &entry.upstream_headers {
         next.upstream_headers =
-            merge_upstream_headers(&current.upstream_headers, write).map_err(&reject)?;
+            merge_upstream_headers(&current.upstream_headers, write).map_err(reject)?;
     }
     if let Some(v) = &entry.model_type {
         let t = v.trim().to_ascii_lowercase();

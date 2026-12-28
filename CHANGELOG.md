@@ -32,8 +32,10 @@ The Overview shows how busy the hardware is, for the models and for the whole cl
 
 **Security**
 
+- **One request could crash the gateway.** v2.14.0 to v2.17.0 use a version of the JSON library `serde_json` that does not count the nesting in a certain form of raw JSON (RUSTSEC-2026-0650). One crafted request, sent with a valid API key, ran a worker out of stack and ended the whole process, with every request in flight on that replica. An answer of a model server could do the same. Such JSON is now refused with `400`. There is no setting that prevents it on those versions: upgrade.
 - **A key could exhaust the gateway's memory with batch metadata.** Metadata had no size limit, and every replica read all of it for every batch in progress once a second. It is now bounded, and the batch runner no longer reads it.
 - **An identity key signed in with never writes over an admin change** made while it was read, such as disabling or deleting the key.
+- **Dependencies are brought up to date,** among them the mail library `lettre` (0.11.27, with fixes for how it speaks to a mail server) and Next.js 16.5.3. The gateway, provisioner and benchmark backend are built with Rust 1.99.1 and run on Debian 13.
 
 **Gateway**
 

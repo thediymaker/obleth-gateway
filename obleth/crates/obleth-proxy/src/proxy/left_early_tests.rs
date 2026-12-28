@@ -167,12 +167,16 @@ impl Run {
     }
 
     async fn send(&self, uri: &str, body: &Value) -> Response<Body> {
+        self.send_text(uri, body.to_string()).await
+    }
+
+    async fn send_text(&self, uri: &str, body: String) -> Response<Body> {
         let req = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header(header::AUTHORIZATION, format!("Bearer {}", self.secret))
             .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.to_string()))
+            .body(Body::from(body))
             .unwrap();
         proxy_handler(State(self.gw.state.clone()), req).await
     }
@@ -864,4 +868,25 @@ async fn leaving_a_speculated_answer_costs_what_was_sent_of_it() {
         let rows = run.rows(1 + helpers).await;
         assert_eq!(run.assert_left(&rows[helpers]).await, billed, "{rows:?}");
     }
+}
+
+/// serde_json before 1.0.157 did not count the nesting inside the key it keeps
+/// raw JSON under, so one request could run a worker out of stack, which ends
+/// the whole process (RUSTSEC-2026-0650).
+#[tokio::test]
+async fn nesting_hidden_in_raw_json_is_refused() {
+    let Some(run) = run(0, vec![]).await else {
+        return;
+    };
+    let mut nested = "1".to_string();
+    for _ in 0..400 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    let messages = r#"[{"role":"user","content":"hi"}]"#;
+    let body = format!(r#"{{"model":"m","messages":{messages},"x":{nested}}}"#);
+    let resp = run.send_text(CHAT, body).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 }
