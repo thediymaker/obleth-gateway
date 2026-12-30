@@ -320,7 +320,7 @@ impl Scheduler {
             let room = self.replica_server_room(&key);
             if let Some(pool) = self.pools.get_mut(&key) {
                 pool.set_server_room(room);
-                pool.step_back();
+                pool.step_back(&mut self.next_op_id);
             }
             if self.ordered() && self.pools[&key].to_send() {
                 self.has_to_send(&key);

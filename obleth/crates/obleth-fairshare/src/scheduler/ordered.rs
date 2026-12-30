@@ -1089,17 +1089,27 @@ impl Scheduler {
             }
         }
         while self.may_call(now) && self.send_turn(now) {}
-        let held_up = !self.may_call(now);
+        let held_up = !self.may_call(now) && self.has_news();
         let Some(s) = self.shared.as_mut() else {
             return;
         };
-        let held_up = held_up && s.order.has_news();
         s.order.strain.holds_up(now, held_up);
         let may_leave = s.config.order_yields;
         if let Some(rate) = s.order.strain.too_much(now).filter(|_| may_leave) {
             self.leave_overloaded(now, rate);
             self.maybe_start_reconcile();
         }
+    }
+
+    /// Whether there is something to say, apart from who leaves the line.
+    /// Background work that waits for room on the servers is not: no call
+    /// would take it along.
+    fn has_news(&self) -> bool {
+        let Some(o) = self.shared.as_ref().map(|s| &s.order) else {
+            return false;
+        };
+        let could = |key| self.pools.get(key).is_some_and(Pool::could_send);
+        o.poll || o.poked.is_some() || !o.ended.is_empty() || o.to_send.iter().any(could)
     }
 
     /// Whether another call may be under way beside those that are.
@@ -1331,7 +1341,7 @@ impl Scheduler {
         let calls = o.open.values().filter(|call| call.epoch == o.epoch);
         let late = calls.map(|call| call.sent + o.patience());
         let late = late.filter(|t| *t > Instant::now()).min();
-        let late = late.filter(|_| o.has_news());
+        let late = late.filter(|_| self.has_news());
         let look = (self.queued_total > 0).then_some(s.order.next_look);
         let copy = (self.in_flight + self.queued_total > 0 && s.order.copies == 0)
             .then_some(s.order.next_copy);
@@ -1546,11 +1556,6 @@ impl OrderCtl {
         let rate = (self.ran - over.ended) as f64 / took.max(0.001);
         (over.looked, over.ended) = (now, self.ran);
         now < over.at_latest && rate > over.rate * LESS
-    }
-
-    /// Whether there is something to say, apart from who leaves the line.
-    fn has_news(&self) -> bool {
-        self.poll || self.poked.is_some() || !self.ended.is_empty() || !self.to_send.is_empty()
     }
 
     fn poll_pause(&self) -> Duration {

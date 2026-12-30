@@ -14,8 +14,8 @@ use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{OrderCaller, OrderEnd};
 use obleth_fairshare::shared::{OrderCall, ORDER_BATCH};
 use obleth_fairshare::{
-    AdmitRequest, FairShare, InMemoryCluster, OrderState, SharedSlotsConfig, SlotMode,
-    StaticCapacity, Stats,
+    AdmitRequest, FairShare, InMemoryCluster, OrderState, PoolKey, ServerLoad, SharedSlotsConfig,
+    SlotMode, StaticCapacity, Stats,
 };
 use uuid::Uuid;
 
@@ -540,6 +540,59 @@ async fn nobody_waits_for_a_lost_poke() {
         stop.store(true, Ordering::Relaxed);
         world.drained("no pokes", CAP).await;
     }
+}
+
+/// The model's servers are full for a moment: a background request leaves the
+/// line and comes back at once. The call that takes it out arrives after the
+/// one that puts it in again, and must not take it out a second time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_goodbye_does_not_hit_who_has_come_back() {
+    let world = World::apart(2, ms(0), config());
+    world.fleet(2);
+    world.all_on().await;
+    let background = || {
+        let request = AdmitRequest::new(Uuid::new_v4(), MODEL, 1).model_cap(1);
+        let pool = PoolKey::Background(MODEL.into());
+        (pool, request.background_share(1.0))
+    };
+    let room = |room| {
+        let load = ServerLoad {
+            room,
+            queueing: false,
+        };
+        let rooms = HashMap::from([(MODEL.to_string(), load)]);
+        let one = &world.gateways[1].fs;
+        one.set_server_room(rooms, Duration::from_secs(600));
+    };
+    let (pool, request) = background();
+    let slot = world.gateways[0].fs.admit_to(pool, request).await;
+    room(4);
+    let waiting = {
+        let ((pool, request), fs) = (background(), world.gateways[1].fs.clone());
+        tokio::spawn(async move { fs.admit_to(pool, request).await })
+    };
+    let count = |kind| {
+        let sent = world.gateways[1].sent.lock().unwrap();
+        sent.iter().filter(|(_, call)| is(call, kind)).count()
+    };
+    until("it is in line", || count("arrive") == 1).await;
+    tokio::time::sleep(ms(50)).await;
+    world.gateways[1]
+        .network
+        .rule(|call| match is(call, "leave") {
+            true => Fate::Overtaken(ms(200)),
+            false => Fate::Fine,
+        });
+    room(0);
+    until("it leaves", || count("leave") == 1).await;
+    room(4);
+    until("it is back", || count("arrive") == 2).await;
+    tokio::time::sleep(ms(400)).await;
+    drop(slot);
+    let served = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+    let served = served.expect("it has its place").unwrap();
+    assert!(served.is_some());
+    world.check_calls("a late goodbye");
 }
 
 /// The regular report overtakes the answer to a poll, which then no longer

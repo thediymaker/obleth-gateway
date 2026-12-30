@@ -2074,3 +2074,42 @@ fn leaving_the_order_does_not_pile_up_idle_keys() {
     }
     assert!(sim.pool.order.tenant(&busy).is_some(), "it still runs one");
 }
+
+/// Background work that waits for its model's servers is not held up by the
+/// calls of the cluster's order: one more call would not take it along.
+#[test]
+fn work_without_room_on_the_servers_is_not_held_up_by_calls() {
+    let mut sim = Sim::with(FairshareAlgorithm::Hierarchical, 8);
+    sim.pool.key = PoolKey::Background("m".into());
+    for i in 1..=3 {
+        sim.queue(Uuid::from_u128(i), Uuid::from_u128(i), 10);
+    }
+    let room = |left| {
+        let queueing = false;
+        Some(ServerRoom { left, queueing })
+    };
+    let mut next_id = 1;
+    sim.pool.enlist_all(&mut next_id);
+    assert!(sim.pool.could_send(), "nothing is known of the servers");
+    sim.pool.set_server_room(room(0));
+    assert!(
+        sim.pool.to_send() && !sim.pool.could_send(),
+        "they are full"
+    );
+    sim.pool.set_server_room(room(2));
+    assert!(sim.pool.could_send(), "they have room");
+    let sent = sim.pool.next_arrivals(8, Instant::now());
+    let sent: Vec<u64> = sent.iter().map(|w| w.id).collect();
+    assert_eq!(sent.len(), 2);
+    assert!(sim.pool.to_send() && !sim.pool.could_send(), "it is used");
+    // Who steps back is somebody new in the line.
+    sim.pool.lined_up(&sent, 1);
+    sim.pool.set_server_room(room(0));
+    sim.pool.step_back(&mut next_id);
+    assert_eq!(sim.pool.line.leaving.len(), 2);
+    assert!(!sim.pool.could_send());
+    sim.pool.set_server_room(room(2));
+    let again = sim.pool.next_arrivals(8, Instant::now());
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().all(|w| !sent.contains(&w.id)));
+}

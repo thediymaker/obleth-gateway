@@ -92,6 +92,9 @@ pub enum Fate {
     Unanswered,
     /// It gets there only after this long; nobody hears the answer.
     Late(Duration),
+    /// It takes this long to get there, so that later calls overtake it, and
+    /// is answered then.
+    Overtaken(Duration),
     /// It is applied at once and answered after this long.
     AnsweredLate(Duration),
     /// The script fails and changes nothing.
@@ -260,6 +263,10 @@ impl SharedSlots for Network {
                     });
                     this.way().await;
                     Err(failed("timed out"))
+                }
+                Fate::Overtaken(by_then) => {
+                    tokio::time::sleep(by_then).await;
+                    ask.order(by, call).await
                 }
                 Fate::AnsweredLate(by_then) => {
                     let answer = ask.order(by, call).await;

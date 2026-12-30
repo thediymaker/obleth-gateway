@@ -291,6 +291,12 @@ impl Pool {
         unsent > 0 && (self.line.urgent || unsent >= ORDER_BATCH || self.server_room.is_some())
     }
 
+    /// Whether nothing but a call holds up those to be sent: a background
+    /// pool may have to wait for room on its model's servers.
+    pub(crate) fn could_send(&self) -> bool {
+        self.to_send() && self.server_room.is_none_or(|r| self.line.slots < r.left)
+    }
+
     /// The next requests to send, at most `most`. A background pool sends no
     /// more than its model's servers have room for, and those first who have
     /// had the least here.
@@ -392,8 +398,10 @@ impl Pool {
     }
 
     /// The model's servers have less room than this pool has slots asked
-    /// for: the last in line step back.
-    pub(crate) fn step_back(&mut self) {
+    /// for: the last in line step back. Each gets a new ticket, from `next_id`
+    /// on: the call that takes the old one out of the line may arrive after
+    /// the one that puts the request in again.
+    pub(crate) fn step_back(&mut self, next_id: &mut u64) {
         let left = self.server_room.map_or(usize::MAX, |room| room.left);
         if self.line.slots <= left {
             return;
@@ -420,10 +428,14 @@ impl Pool {
             let queue = self.queues.get_mut(&tenant).expect("just seen");
             let w = &mut queue.keys.get_mut(&key).expect("just seen")[at];
             w.ticket.stand = Stand::Out(0);
+            w.ticket.id = *next_id;
+            *next_id += 1;
             self.line.slots -= w.ticket.slots;
             self.line.steps_out(&key);
+            self.line.tickets.remove(&id);
+            self.line.tickets.insert(w.ticket.id, key);
             self.line.leaving.push(id);
-            self.line.unsent.push_front((key, id));
+            self.line.unsent.push_front((key, w.ticket.id));
         }
     }
 
