@@ -66,6 +66,9 @@ const SWEEP_PER_CALL: usize = 16;
 const EXPIRED_PER_CALL: usize = 16;
 /// Counts changed by gateways that claim, taken in by one call.
 const OUTSIDE_PER_CALL: usize = 200;
+/// The most changes by gateways that claim that are noted for the order. If
+/// nobody looks for so long, it starts anew.
+const OUTSIDE_MOST: usize = 1_000;
 /// Finished sessions forgotten in one call.
 const FORGET_FINISHED_PER_CALL: usize = 64;
 /// Turns pools take in one round while the global ceiling is what holds them.
@@ -599,6 +602,8 @@ pub struct ClusterOrder {
     /// Counts of tenants and keys that gateways changed which claim their
     /// slots still, or again, since an order call last looked.
     outside: BTreeSet<String>,
+    /// There were more than are noted: none are any more.
+    outside_too_many: bool,
     /// Gateways to poke since [`ClusterOrder::take_pokes`], and the number of
     /// their latest offer.
     pokes: BTreeMap<String, u64>,
@@ -1860,8 +1865,16 @@ impl ClusterOrder {
     /// both, but the order also keeps how many run under each tenant and key
     /// it knows: every such change is noted while there is an order.
     pub(crate) fn changed_outside(&mut self, field: &str) {
-        if !self.pools.is_empty() && (field.starts_with("t|") || field.starts_with("k|")) {
+        if self.pools.is_empty() || self.outside_too_many {
+            return;
+        }
+        if field.starts_with("t|") || field.starts_with("k|") {
             self.outside.insert(field.to_string());
+            if self.outside.len() > OUTSIDE_MOST {
+                self.outside.clear();
+                self.outside_too_many = true;
+                self.mixed = true;
+            }
         }
     }
 
@@ -2081,6 +2094,7 @@ impl ClusterOrder {
         self.beat_at.clear();
         self.due.clear();
         self.outside.clear();
+        self.outside_too_many = false;
         self.pokes.clear();
     }
 }

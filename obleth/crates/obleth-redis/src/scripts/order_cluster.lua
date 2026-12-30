@@ -101,11 +101,16 @@ function O.count_live()
   O.live, O.ordering = live, ordering
   return caller_is_live
 end
+-- More has changed than was noted ('2'): no order to go on with.
+function O.take_shared(shared, outside)
+  O.shared, O.outside = O.unpack_shared(shared), outside
+  if outside == '2' then O.shared.mixed = true end
+end
 -- Read who calls; why it is refused, if it is.
 function O.enter()
   O.caller = ARGV[6]
   local found = call('HMGET', O.LINES, '#', '@' .. O.caller, '!')
-  O.shared, O.outside = O.unpack_shared(found[1]), found[3]
+  O.take_shared(found[1], found[3])
   local no_lines = O.lines
   if not O.count_live() then return NOT_LIVE end
   if (O.live > O.ordering or O.shared.mixed or O.shared.algorithm ~= ARGV[5]) and not O.all_take_part() then

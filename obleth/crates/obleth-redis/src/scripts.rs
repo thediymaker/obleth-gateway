@@ -415,17 +415,24 @@ local function now_ms()
 end
 -- While there is a cluster-wide order (see below), whose own call this is not:
 -- which counts of tenants and keys the call changes, for the order to take in.
--- `lines`, `pools` and `outside` are keys of the order.
-local order_lines, order_outside
+-- `lines`, `pools` and `outside` are keys of the order. It may be one that no
+-- gateway follows any more, so past a limit one mark stands for all changes:
+-- who takes the order up again starts anew.
+local order_lines, order_outside, order_told
 local function tell_order(lines, pools, outside)
-  if redis.call('EXISTS', pools) == 1 then order_lines, order_outside = lines, outside end
+  if redis.call('EXISTS', pools) == 1 then
+    order_lines, order_outside = lines, outside
+    order_told = redis.call('HGET', lines, '!') == '2'
+  end
 end
 local function changed(field)
-  if order_outside then
+  if order_outside and not order_told then
     local kind = string.sub(field, 1, 2)
     if kind == 't|' or kind == 'k|' then
       redis.call('ZADD', order_outside, 0, field)
-      redis.call('HSET', order_lines, '!', 1)
+      order_told = redis.call('ZCARD', order_outside) > 1000
+      if order_told then redis.call('DEL', order_outside) end
+      redis.call('HSET', order_lines, '!', order_told and 2 or 1)
     end
   end
 end

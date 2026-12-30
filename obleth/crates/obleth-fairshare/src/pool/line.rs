@@ -838,6 +838,9 @@ impl Pool {
                 }
             }
         }
+        // Every key known before was entered again, also those that were only
+        // kept for a lead which the cluster has forgotten.
+        self.order.forget_everyone_idle();
     }
 
     /// The pool is idle: nothing of the cluster's order is worth keeping.

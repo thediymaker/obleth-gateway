@@ -1441,6 +1441,69 @@ async fn many_that_come_once_are_not_all_remembered() {
     both.drop_keys().await;
 }
 
+/// The switch is turned off while the order is in use: the gateways that claim
+/// from then on note what they change for an order that does not come back. Past
+/// a limit there is one mark in place of the notes, and whoever takes the order
+/// up again starts anew.
+#[tokio::test]
+async fn an_order_nobody_follows_any_more_is_not_told_without_end() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let mut dice = Dice(11);
+    let mut both = Both::new(store, H).await;
+    both.heartbeat("gw-a").await;
+    let by = both.by("gw-a", 1);
+    both.reconcile(&by, &[], false).await.unwrap();
+    let config = OrderConfig {
+        cap: 50,
+        model_cap: 50,
+        global_cap: 5_000,
+        global_share: 5_000,
+        ..OrderConfig::default()
+    };
+    let waiter = measured(1, 1, &mut dice);
+    let reply = both.arrive(&by, "m:x", &config, &[waiter]).await;
+    assert_eq!(reply.unwrap().grants.len(), 1);
+
+    // Another without the order comes, and the first is gone.
+    both.old_heartbeat("gw-b").await;
+    both.heartbeat("gw-a").await;
+    both.deregister("gw-a").await;
+    let mut conn = both.store.conn.clone();
+    let outside = both.keys.order_keys()[2].clone();
+    let mut most = 0;
+    for _ in 0..3_000 {
+        let who = [uuid(&mut dice), uuid(&mut dice)];
+        assert!(both.claim("gw-b", "m:x", who, 1).await);
+        both.unclaim("gw-b", "m:x", who, 1).await;
+        let noted: usize = conn.zcard(&outside).await.unwrap();
+        most = most.max(noted);
+    }
+    assert!(most <= 1_000, "{most} changes noted for nobody");
+    both.compare().await;
+
+    // The switch is on again: an order that knows nothing of before.
+    let who = [uuid(&mut dice), uuid(&mut dice)];
+    assert!(both.claim("gw-b", "m:x", who, 1).await);
+    both.now += TTL + 1;
+    both.heartbeat("gw-c").await;
+    both.compare().await;
+    let by = both.by("gw-c", 1);
+    both.reconcile(&by, &[], false).await.unwrap();
+    let waiter = measured(2, 2, &mut dice);
+    let reply = both.arrive(&by, "m:x", &config, &[waiter]).await;
+    assert_eq!(reply.unwrap().grants.len(), 1);
+    // And it is told of changes as before.
+    assert!(both.claim("gw-c", "m:x", who, 1).await);
+    let noted: usize = conn.zcard(&outside).await.unwrap();
+    assert_eq!(noted, 2);
+    both.heartbeat("gw-c").await;
+    let kept = both.compare().await;
+    assert!(!kept.iter().any(|line| line.starts_with("outside")));
+    both.drop_keys().await;
+}
+
 /// Call a script of the order for `gw-a` with what it takes itself.
 async fn call_order(
     script: &redis::Script,

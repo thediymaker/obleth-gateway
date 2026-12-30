@@ -45,7 +45,7 @@ end
 -- Until when `gateway` is live: 0 for gone.
 function O.beat(gateway, till)
   local found = call('HMGET', O.LINES, '#', '!')
-  O.shared, O.outside = O.unpack_shared(found[1]), found[2]
+  O.take_shared(found[1], found[2])
   O.live_until = { [gateway] = till }
   -- A line whose gateway is in the set of the live no more, and was not
   -- taken off by an order's heartbeat: gateways without one have been here.

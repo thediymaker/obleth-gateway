@@ -62,7 +62,9 @@ end
 O.shared = O.unpack_shared(call('HGET', O.LINES, '#'))
 local outside = call('ZRANGE', O.ORDER .. 'outside', 0, -1)
 for _, field in ipairs(outside) do say('outside', field) end
-if (outside[1] ~= nil) ~= (call('HEXISTS', O.LINES, '!') == 1) then say('BAD: outside', #outside) end
+local noted = call('HGET', O.LINES, '!')
+if (outside[1] ~= nil) ~= (noted == '1') then say('BAD: outside', #outside) end
+if noted == '2' then O.shared.mixed = true end
 local function listed(names)
   local quoted = {}
   for i = 1, #names do quoted[i] = '"' .. names[i] .. '"' end

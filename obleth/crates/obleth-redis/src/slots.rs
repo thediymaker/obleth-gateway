@@ -60,8 +60,8 @@ pub const SLOT_CHAIN_KEY: &str = "obleth:fairshare:chain";
 pub const ORDERING_KEY: &str = "obleth:gateway:replicas:order";
 /// Where each gateway stands with the order (`@<instance>`, removed with its
 /// heartbeat), and in the field `#` what is one for all: the counter of lines
-/// and offers, which must never start again, so that one stays. `!` is there
-/// while `outside` is (below).
+/// and offers, which must never start again, so that one stays. `!` is 1
+/// while `outside` is there (below), and 2 when that was to grow too large.
 pub const ORDER_LINES_KEY: &str = "obleth:fairshare:lines";
 /// Prefix of the order's other keys, each gone when it is empty:
 /// - `pools`, the pools that have an order, `order:<pool>`, its records, and
@@ -75,7 +75,9 @@ pub const ORDER_LINES_KEY: &str = "obleth:fairshare:lines";
 ///   it collects them or after a quarter of a second, by any call;
 /// - `outside`, which counts of tenants and keys gateways changed that claim
 ///   their slots though there is an order: written only while there is one, and
-///   gone with the next call of it;
+///   gone with the next call of it. No call may ever come, when the order is
+///   switched off, so past 1,000 it goes for a mark in the lines (`!` = 2), and
+///   the order starts anew if it is followed again;
 /// - `prices`, what a pool's requests cost and how long they run, removed by
 ///   a heartbeat ten minutes after a pool without an order was last used;
 /// - `poke:<instance>` is no key but the channel a gateway is told of offers on.

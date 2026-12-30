@@ -1497,6 +1497,20 @@ impl PoolOrder {
         }
     }
 
+    /// The rules for keys and tenants, for all of them.
+    pub(crate) fn forget_everyone_idle(&mut self) {
+        for id in self.keys.keys().copied().collect::<Vec<_>>() {
+            if self.keys.contains_key(&id) {
+                self.forget_key(id);
+            }
+        }
+        for id in self.tenants.keys().copied().collect::<Vec<_>>() {
+            self.forget_tenant(id);
+        }
+        self.scan();
+        self.forget_empty_groups();
+    }
+
     /// Forget some of `tenant`'s idle keys that its key level has reached.
     fn forget_idle_keys(&mut self, tenant: Uuid) {
         let t = self.tenants.get_mut(&tenant).expect("its key was served");

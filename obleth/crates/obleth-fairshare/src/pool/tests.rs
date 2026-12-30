@@ -2043,3 +2043,34 @@ fn an_arrival_is_not_put_behind_a_backlogged_key_the_clock_has_passed() {
         );
     }
 }
+
+/// Leaving the cluster's order again and again: keys that only had their idle
+/// lead here, and that the cluster has forgotten, are not kept for good.
+#[test]
+fn leaving_the_order_does_not_pile_up_idle_keys() {
+    let mut sim = Sim::with(FairshareAlgorithm::Hierarchical, 4);
+    let (busy, tenant) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    for id in [busy, tenant] {
+        sim.pool.track_meta(&AdmitRequest::new(id, "m", 10));
+    }
+    // The pool is never idle.
+    sim.pool.occupy(busy, busy, 10, 1);
+    for round in 0..20u128 {
+        for i in 0..50 {
+            let key = Uuid::from_u128(1_000 + round * 1_000 + i);
+            let request = AdmitRequest::new(tenant, "m", 10).key(key, 100);
+            sim.pool.track_meta(&request);
+            sim.pool.occupy(tenant, key, 10, 1);
+            sim.pool.release(tenant, key, 1);
+        }
+        sim.pool.set_copy(crate::cluster::OrderUsage {
+            ledger: 7,
+            ..Default::default()
+        });
+        sim.pool.adopt_copy();
+        sim.pool.order.check();
+        let keys = sim.pool.order.keys.len();
+        assert!(keys <= 1, "{keys} keys after {} rounds", round + 1);
+    }
+    assert!(sim.pool.order.tenant(&busy).is_some(), "it still runs one");
+}
