@@ -15,6 +15,7 @@ use obleth_fairshare::cluster::{OrderCaller, OrderConfig, OrderEnd, OrderRelease
 use obleth_fairshare::shared::{AcquireOutcome, SharedSlots, SlotClaim, SlotDenial};
 use obleth_fairshare::{AdmitRequest, FairShare, SharedSlotsConfig, StaticCapacity, Stats};
 use obleth_redis::{RedisStore, SlotKeys};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::runtime::Runtime;
 use uuid::Uuid;
 
@@ -853,14 +854,26 @@ async fn a_gateway_of_v2_17_frees_what_was_on_offer() {
         .unwrap();
 }
 
-type Link = (u16, tokio::task::JoinHandle<()>);
+type Link = (String, tokio::task::JoinHandle<()>);
+
+/// The id Redis gave to a new connection.
+async fn client_id(redis: &mut tokio::net::TcpStream) -> Option<String> {
+    redis.write_all(b"CLIENT ID\r\n").await.ok()?;
+    let mut answer = String::new();
+    while !answer.ends_with("\r\n") {
+        answer.push(redis.read_u8().await.ok()?.into());
+    }
+    let id = answer.trim_end().strip_prefix(':');
+    Some(id.unwrap_or_else(|| panic!("{answer}")).to_string())
+}
 
 /// A TCP relay to Redis. It can be cut, and it can refuse to connect anew.
 struct Relay {
     port: u16,
     target: String,
     accept: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    /// Each connection, and the port it reaches Redis from.
+    /// Each connection, and the id Redis knows it by. Its address would not
+    /// do: Redis in a container may see another one.
     links: Arc<Mutex<Vec<Link>>>,
 }
 
@@ -888,11 +901,13 @@ impl Relay {
                 let Ok(mut outbound) = tokio::net::TcpStream::connect(&target).await else {
                     continue;
                 };
-                let port = outbound.local_addr().unwrap().port();
+                let Some(id) = client_id(&mut outbound).await else {
+                    continue;
+                };
                 let link = tokio::spawn(async move {
                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                 });
-                links.lock().unwrap().push((port, link));
+                links.lock().unwrap().push((id, link));
             }
         });
         *self.accept.lock().unwrap() = Some(accept);
@@ -1060,24 +1075,18 @@ async fn a_dropped_subscription_is_made_up_for() {
     let mut list = redis::cmd("CLIENT");
     list.arg("LIST").arg("TYPE").arg("pubsub");
     let list: String = list.query_async(&mut conn).await.unwrap();
-    let ours: Vec<u16> = {
+    let ours: Vec<String> = {
         let links = relay.links.lock().unwrap();
-        links.iter().map(|(port, _)| *port).collect()
+        links.iter().map(|(id, _)| id.clone()).collect()
     };
     let mut killed = 0;
     for line in list.lines() {
-        let addr = line
-            .split(" addr=")
-            .nth(1)
-            .unwrap()
-            .split(' ')
-            .next()
-            .unwrap();
-        let port: u16 = addr.rsplit(':').next().unwrap().parse().unwrap();
-        if ours.contains(&port) {
+        let id = line.split(' ').find_map(|part| part.strip_prefix("id="));
+        let id = id.unwrap().to_string();
+        if ours.contains(&id) {
             let mut kill = redis::cmd("CLIENT");
-            kill.arg("KILL").arg("ADDR").arg(addr);
-            killed += kill.query_async::<String>(&mut conn).await.map_or(0, |_| 1);
+            kill.arg("KILL").arg("ID").arg(id);
+            killed += kill.query_async::<usize>(&mut conn).await.unwrap_or(0);
         }
     }
     // Pokes and releases, on each.
