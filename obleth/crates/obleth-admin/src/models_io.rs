@@ -21,6 +21,7 @@ use obleth_store::ModelImportWrite;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 
+use crate::stored_secrets::{same_server, ModelSecrets};
 use crate::{sync_model_from, validate_capacity_fields, AdminError, AdminState, Result};
 
 #[derive(Debug, Deserialize, utoipa::IntoParams)]
@@ -208,6 +209,19 @@ pub(crate) async fn import_models(
 
         let mut changed_fields = resolved.changed_fields.clone();
         let warnings = resolved.warnings.clone();
+        // The stored key and header values this entry keeps, and who gets them.
+        let kept_secrets = current.map(|m| {
+            let stored = endpoints_of.get(&m.id).map_or(&[][..], Vec::as_slice);
+            ModelSecrets::of(m, stored)
+                .kept_by(entry.api_key.as_deref(), entry.upstream_headers.as_ref())
+        });
+        if let Some(Err(e)) = kept_secrets
+            .as_ref()
+            .map(|s| s.model(api_base, verify_api_base))
+        {
+            errors.push(format!("model '{name}': {e}"));
+            continue;
+        }
 
         let current_endpoints: Vec<ModelEndpoint> = current
             .and_then(|m| endpoints_of.remove(&m.id))
@@ -238,6 +252,30 @@ pub(crate) async fn import_models(
                                 errors.push(format!(
                                     "model '{name}': endpoint '{ep_name}' api_base {err}"
                                 ));
+                                failed = true;
+                                continue;
+                            }
+                            let stored = by_name.get(ep_name.as_str());
+                            let keeps_own_key = e.api_key.is_none()
+                                && stored.is_some_and(|s| {
+                                    s.api_key.as_deref().is_some_and(|k| !k.is_empty())
+                                        && !same_server(&s.api_base, &r.config.api_base)
+                                });
+                            let refused = if keeps_own_key {
+                                Some(
+                                    "api_base points at another server, and the endpoint's stored \
+                                     API key is only sent to the server it was entered for. Set \
+                                     api_key"
+                                        .to_string(),
+                                )
+                            } else {
+                                kept_secrets.as_ref().and_then(|s| {
+                                    let own_key = r.config.api_key.is_some();
+                                    s.endpoint(&r.config.api_base, own_key, false).err()
+                                })
+                            };
+                            if let Some(err) = refused {
+                                errors.push(format!("model '{name}': endpoint '{ep_name}': {err}"));
                                 failed = true;
                                 continue;
                             }

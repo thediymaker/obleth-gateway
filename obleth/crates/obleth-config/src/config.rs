@@ -187,6 +187,12 @@ pub struct Config {
     /// Egress checks for operator-registered URLs.
     pub ssrf: SsrfConfig,
 
+    /// Restore a backup's encrypted secrets even when nothing shows that they
+    /// belong to the addresses in the file
+    /// (`OBLETH_RESTORE_UNVERIFIED_BACKUPS`, default off). For backups of
+    /// releases before v2.18.0 on a new instance.
+    pub restore_unverified_backups: bool,
+
     /// How a request's client address and country are found
     /// (`OBLETH_TRUSTED_PROXIES`, `OBLETH_CLIENT_ADDRESS_HEADER`,
     /// `OBLETH_CLIENT_COUNTRY_HEADER`).
@@ -639,6 +645,7 @@ impl Config {
             crash_guard: r.flag("OBLETH_CRASH_GUARD", true),
             job_scope,
             ssrf: SsrfConfig::read(&mut r),
+            restore_unverified_backups: r.strict_flag("OBLETH_RESTORE_UNVERIFIED_BACKUPS", false),
             client_address: client_address(&mut r),
             compressor: CompressorConfig::read(&mut r),
             network_owners: NetworkOwnerSettings::read(&mut r),

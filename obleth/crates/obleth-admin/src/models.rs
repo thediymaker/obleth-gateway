@@ -1,6 +1,7 @@
 //! Models: request bodies, validation, handlers, families and status.
 
 use super::*;
+use crate::stored_secrets::ModelSecrets;
 use obleth_config::HardwareKind;
 
 #[derive(Debug, Deserialize, ToSchema)]
@@ -998,6 +999,16 @@ pub(crate) async fn update_model(
     if let Some(affinity) = &body.session_affinity {
         affinity.validate().map_err(AdminError::BadRequest)?;
     }
+    let endpoints = state.store.list_model_endpoints(id).await?;
+    ModelSecrets::of(&existing, &endpoints)
+        .kept_by(body.api_key.as_deref(), body.upstream_headers.as_ref())
+        .model(
+            &body.api_base,
+            body.verify_api_base
+                .as_deref()
+                .unwrap_or(&existing.verify_api_base),
+        )
+        .map_err(AdminError::BadRequest)?;
     let api_key = body.api_key.as_deref().or(existing.api_key.as_deref());
     let quantization = match body.quantization.as_deref() {
         Some(q) => validate_quantization(q)?,

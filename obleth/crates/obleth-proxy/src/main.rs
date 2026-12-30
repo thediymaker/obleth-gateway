@@ -772,6 +772,7 @@ async fn main() -> anyhow::Result<()> {
         health: health_runtime,
         usage_retention_default_days: cfg.usage_retention_days,
         ssrf: ssrf.clone(),
+        restore_unverified_backups: cfg.restore_unverified_backups,
         alerts: alerts.clone(),
         local_cache_tx: Some(local_cache_tx),
         output_stats: output_stats.clone(),

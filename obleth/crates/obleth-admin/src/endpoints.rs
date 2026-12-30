@@ -1,13 +1,23 @@
 //! Model endpoints.
 
 use super::*;
+use crate::stored_secrets::{repeats_headers, same_server, ModelSecrets};
+use obleth_config::UpstreamHeaders;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateModelEndpoint {
     pub name: String,
     pub api_base: String,
+    /// Omitted, the endpoint uses the model's key. Required when the model has
+    /// one stored and `api_base` is a server that does not receive it yet.
     #[serde(default)]
     pub api_key: Option<String>,
+    /// The model's stored upstream header values once more, by name. Required
+    /// when the model has any and `api_base` is a server that does not receive
+    /// them yet. Only compared, not stored.
+    #[serde(default)]
+    #[schema(value_type = Option<std::collections::BTreeMap<String, String>>)]
+    pub upstream_headers: Option<UpstreamHeaders>,
     #[serde(default = "default_endpoint_priority")]
     pub priority: i64,
     #[serde(default = "default_endpoint_weight")]
@@ -37,7 +47,13 @@ pub struct UpdateModelEndpoint {
     pub name: Option<String>,
     #[serde(default)]
     pub api_base: Option<String>,
-    /// Write-only. `null` or an empty string clears the stored key.
+    /// The model's stored upstream header values once more, needed as in
+    /// `CreateModelEndpoint` when `api_base` moves to another server.
+    #[serde(default)]
+    #[schema(value_type = Option<std::collections::BTreeMap<String, String>>)]
+    pub upstream_headers: Option<UpstreamHeaders>,
+    /// Write-only. `null` or an empty string clears the stored key. Required
+    /// when a key is stored and `api_base` moves to another server.
     #[serde(default, deserialize_with = "nullable")]
     #[schema(value_type = Option<String>)]
     pub api_key: Option<Option<String>>,
@@ -92,6 +108,27 @@ pub(crate) async fn list_all_endpoints(
     Ok(Json(views(state.store.all_model_endpoints().await?)))
 }
 
+/// Refuse an endpoint address that would be sent a stored secret of `model`
+/// it does not receive today. `launched` endpoints are let through only for a
+/// model the provisioner manages.
+async fn validate_endpoint_secrets(
+    state: &AdminState,
+    model: &ModelRoute,
+    endpoints: &[ModelEndpoint],
+    api_base: &str,
+    own_key: bool,
+    launched: bool,
+    headers: Option<&UpstreamHeaders>,
+) -> Result<()> {
+    let launched = launched && state.store.get_managed_model(model.id).await?.is_some();
+    // Repeating every value counts as sending the headers anew.
+    let repeated = repeats_headers(&model.upstream_headers, headers).then(Default::default);
+    ModelSecrets::of(model, endpoints)
+        .kept_by(None, repeated.as_ref())
+        .endpoint(api_base, own_key, launched)
+        .map_err(AdminError::BadRequest)
+}
+
 /// An endpoint's own context window, when given, is a positive token count.
 fn validate_endpoint_context_window(value: Option<i64>) -> Result<()> {
     match value {
@@ -130,6 +167,16 @@ pub(crate) async fn create_model_endpoint(
     validate_endpoint_context_window(body.context_window)?;
     let model = state.store.get_model(id).await?;
     validate_endpoint_write(&state, &model, None, body.max_in_flight).await?;
+    validate_endpoint_secrets(
+        &state,
+        &model,
+        &state.store.list_model_endpoints(id).await?,
+        &body.api_base,
+        body.api_key.is_some(),
+        body.launched,
+        body.upstream_headers.as_ref(),
+    )
+    .await?;
     let endpoint = state
         .store
         .create_model_endpoint(
@@ -191,15 +238,34 @@ pub(crate) async fn update_model_endpoint(
     let model = state.store.get_model(id).await?;
     // An id outside this model finds nothing here: a 404, like the scoped
     // update below would give.
-    let existing = state
-        .store
-        .list_model_endpoints(model.id)
-        .await?
-        .into_iter()
+    let endpoints = state.store.list_model_endpoints(model.id).await?;
+    let existing = endpoints
+        .iter()
         .find(|e| e.id == endpoint_id)
+        .cloned()
         .ok_or(obleth_store::StoreError::NotFound)?;
-    let api_base = body.api_base.unwrap_or(existing.api_base);
+    let api_base = body.api_base.unwrap_or_else(|| existing.api_base.clone());
     state.ssrf.validate(&api_base).await?;
+    let keeps_own_key =
+        body.api_key.is_none() && existing.api_key.as_deref().is_some_and(|k| !k.is_empty());
+    // The provisioner moves a replica it launched to the port it answers on.
+    if keeps_own_key && !existing.launched && !same_server(&api_base, &existing.api_base) {
+        return Err(AdminError::BadRequest(
+            "api_base points at another server, and the endpoint's stored API key is only sent to \
+             the server it was entered for. Enter the API key again"
+                .into(),
+        ));
+    }
+    validate_endpoint_secrets(
+        &state,
+        &model,
+        &endpoints,
+        &api_base,
+        body.api_key.is_some() || existing.api_key.is_some(),
+        existing.launched,
+        body.upstream_headers.as_ref(),
+    )
+    .await?;
     let max_in_flight = body.max_in_flight.unwrap_or(existing.max_in_flight);
     validate_endpoint_max_in_flight(max_in_flight)?;
     validate_endpoint_context_window(body.context_window.flatten())?;

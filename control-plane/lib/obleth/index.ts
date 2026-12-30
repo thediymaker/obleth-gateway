@@ -558,6 +558,8 @@ export const obleth = {
       weight?: number;
       enabled?: boolean;
       max_in_flight?: number | null;
+      /** The model's header values once more, for a server that does not get them yet. Never stored. */
+      upstream_headers?: Record<string, string | null>;
     },
     options?: AuditOptions,
   ) =>
@@ -577,6 +579,8 @@ export const obleth = {
       weight?: number;
       enabled?: boolean;
       max_in_flight?: number | null;
+      /** The model's header values once more, for a server that does not get them yet. Never stored. */
+      upstream_headers?: Record<string, string | null>;
     },
     options?: AuditOptions,
   ) =>

@@ -195,7 +195,7 @@ export function ServerSheet({ row, models, tenants = [], onClose, onCheck, onCha
           <Setting label="Upstream URL" hint="The server's streamable-HTTP endpoint." fields={["upstream_url"]} was={{ field: "upstream_url" }} className="px-6">
             <TextField name="upstream_url" label="Upstream URL" type="url" required defaultValue={s.upstream_url} mono />
           </Setting>
-          <Setting label="Authorization" hint={s.auth_header_set ? "Set. Type a new one to replace it; it's never shown." : "None. Sent to the server on every call."} fields={["auth_header", "clear_auth"]} className="px-6">
+          <Setting label="Authorization" hint={s.auth_header_set ? "Set. Type a new one to replace it, or when you move the URL to another server; it's never shown." : "None. Sent to the server on every call."} fields={["auth_header", "clear_auth"]} className="px-6">
             <TextField name="auth_header" label="Authorization" type="password" autoComplete="off" defaultValue="" placeholder={s.auth_header_set ? "•••••••• (set)" : "Bearer …"} />
             {s.auth_header_set && <Switch name="clear_auth" label="Remove the key" defaultChecked={false}>Remove the stored key</Switch>}
           </Setting>

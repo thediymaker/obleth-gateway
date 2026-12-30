@@ -41,6 +41,7 @@ mod settings;
 pub mod slurm_clusters;
 pub mod slurm_resources;
 pub mod ssrf;
+pub mod stored_secrets;
 mod sync;
 mod targets;
 mod tenants;
@@ -179,6 +180,8 @@ pub struct AdminState {
     pub usage_retention_default_days: i64,
     /// SSRF allowlist policy applied to admin-supplied upstream URLs.
     pub ssrf: ssrf::SsrfPolicy,
+    /// `OBLETH_RESTORE_UNVERIFIED_BACKUPS`.
+    pub restore_unverified_backups: bool,
     /// Runtime-reloadable alert dispatcher shared with the data plane.
     pub alerts: AlertDispatcher,
     /// Direct in-process moka cache invalidation. Set by the binary that owns

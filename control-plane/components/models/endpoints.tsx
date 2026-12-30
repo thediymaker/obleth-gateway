@@ -6,7 +6,7 @@ import { memo, useRef, useState, useTransition } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Plus, Trash2 } from "lucide-react";
 import { createModelEndpointAction, deleteModelEndpointAction, restartReplicaAction, updateModelEndpointAction, type ActionResult } from "@/app/actions";
-import { Field } from "@/components/models/fields";
+import { Field, TextArea } from "@/components/models/fields";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
 import type { ModelEndpoint, ModelReplica, ModelRoute } from "@/lib/obleth";
@@ -14,6 +14,7 @@ import { cn } from "@/lib/utils";
 import { formatNumber } from "@/lib/format";
 import { checkStatusLabel, endpointsDescription, STATUS_LABELS } from "@/lib/models-model";
 import { StatusText } from "@/components/ui/status";
+import { upstreamHeadersText } from "@/lib/upstream-headers";
 
 /**
  * The model's extra upstreams. Unlike the settings above it, every change
@@ -39,6 +40,7 @@ export const EndpointsSection = memo(function EndpointsSection({ model, endpoint
       return r.json();
     },
   });
+  const headerNames = model.upstream_header_names ?? [];
   const replicaByEndpoint = new Map((replicas ?? []).filter((r) => r.endpoint_id).map((r) => [r.endpoint_id as string, r]));
 
   const run = (task: () => Promise<ActionResult>) =>
@@ -127,12 +129,19 @@ export const EndpointsSection = memo(function EndpointsSection({ model, endpoint
           <div className="grid gap-3 md:grid-cols-2">
             <Field label="Name" name="name" placeholder="cluster-b" required />
             <Field label="API base URL" name="api_base" placeholder="http://cluster-b/v1" required className="[&_input]:font-mono" />
-            <Field label="API key" name="api_key" type="password" placeholder="Blank uses the model's key" autoComplete="new-password" />
+            <Field label="API key" name="api_key" type="password" placeholder={model.api_key_set ? "Blank uses the model's key" : "sk-…"} autoComplete="new-password" hint={model.api_key_set ? "Needed when this server is not one the model's key was entered for." : undefined} />
             <div className="grid grid-cols-3 gap-3">
               <Field label="Priority" name="priority" type="number" defaultValue="100" />
               <Field label="Weight" name="weight" type="number" defaultValue="100" />
               <Field label="Max in flight" name="max_in_flight" type="number" min={1} placeholder="model's" />
             </div>
+            {headerNames.length > 0 && (
+              <div className="space-y-1.5 md:col-span-2">
+                <span className="text-[12.5px] font-medium text-secondary-foreground">Upstream headers</span>
+                <TextArea name="upstream_headers" label="Upstream headers" rows={Math.min(4, headerNames.length)} defaultValue={upstreamHeadersText(headerNames)} />
+                <p className="text-[11.5px] leading-snug text-muted-foreground">The model&apos;s headers go to this endpoint too. On a server that does not get them yet, enter their values again.</p>
+              </div>
+            )}
           </div>
           <div className="mt-3 flex gap-2">
             <Button type="submit" size="sm" disabled={busy}>Add endpoint</Button>

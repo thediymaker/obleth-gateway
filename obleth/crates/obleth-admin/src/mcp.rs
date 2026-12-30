@@ -1,6 +1,7 @@
 //! MCP servers.
 
 use super::*;
+use crate::stored_secrets::same_server;
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateMcpServer {
@@ -163,7 +164,19 @@ pub(crate) async fn update_mcp_server(
     {
         Some(new) => Some(new),
         None if body.clear_auth => None,
-        None => existing.auth_header.as_deref(),
+        None => {
+            let stored = existing.auth_header.as_deref();
+            if stored.is_some_and(|a| !a.is_empty())
+                && !same_server(&body.upstream_url, &existing.upstream_url)
+            {
+                return Err(AdminError::BadRequest(
+                    "upstream_url points at another server, and the stored Authorization value is \
+                     only sent to the server it was entered for. Enter it again, or remove it"
+                        .into(),
+                ));
+            }
+            stored
+        }
     };
     let allowed = match body.allowed_tenants.clone() {
         Some(tenants) => mcp_tenants(&state, tenants).await?,

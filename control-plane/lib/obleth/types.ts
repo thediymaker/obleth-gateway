@@ -2341,6 +2341,8 @@ export interface ChannelResult {
 export interface BackupEncryptionInfo {
   cipher_enabled: boolean;
   key_check: string | null;
+  /** Which server each stored secret was entered for, sealed by the gateway. Send it back as it came. */
+  destinations?: string | null;
   api_key_pepper_set: boolean;
 }
 

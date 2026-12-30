@@ -43,6 +43,12 @@ pub struct BackupEncryption {
     /// opaque hashes; this flag lets restore at least warn about it.
     #[serde(default)]
     pub api_key_pepper_set: bool,
+    /// Which encrypted secret goes to which server, sealed with the exporter's
+    /// key. A restore checks the file against it, so an address edited in the
+    /// file cannot be sent a key it was not entered for. `None` when the
+    /// cipher was disabled and in backups of releases before v2.18.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destinations: Option<String>,
 }
 
 /// The configuration rows themselves, in foreign-key order (groups before

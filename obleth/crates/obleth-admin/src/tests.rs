@@ -267,6 +267,7 @@ pub(crate) mod harness {
             },
             usage_retention_default_days: 30,
             ssrf: ssrf::SsrfPolicy::default(),
+            restore_unverified_backups: false,
             alerts,
             local_cache_tx: None,
         }
@@ -6206,4 +6207,387 @@ fn model_writes_take_upstream_headers_with_null_meaning_keep() {
         omitted.upstream_headers.is_none(),
         "absent means keep them all"
     );
+}
+
+/// Every way to point a stored secret at another server through the API is
+/// refused, and the same writes pass once the secret is entered again.
+#[tokio::test]
+async fn a_stored_secret_is_not_sent_to_a_server_it_was_not_entered_for() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    const HOME: &str = "http://127.0.0.1:1/v1";
+    const EVIL: &str = "http://127.0.0.1:2/v1";
+    let call = |method: &'static str, path: String, body: serde_json::Value| {
+        let app = t.app.clone();
+        async move { send(&app, json_request(method, &path, body)).await }
+    };
+    let name = format!("secret-{}", Uuid::new_v4().simple());
+    let (status, model) = call(
+        "POST",
+        "/api/v1/models".into(),
+        serde_json::json!({
+            "model_name": name, "upstream_model": "m", "api_base": HOME, "api_key": "sk-home",
+            "upstream_headers": { "x-token": "h-secret" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{model}");
+    let id = model["id"].as_str().unwrap().to_string();
+    let model_path = format!("/api/v1/models/{id}");
+    let endpoints = format!("{model_path}/endpoints");
+    let import = |entry: serde_json::Value| {
+        let mut model = serde_json::json!({ "model_name": name });
+        model
+            .as_object_mut()
+            .unwrap()
+            .extend(entry.as_object().unwrap().clone());
+        serde_json::json!({
+            "format": obleth_config::manifest::MODEL_MANIFEST_FORMAT,
+            "version": obleth_config::manifest::MODEL_MANIFEST_VERSION,
+            "models": [model],
+        })
+    };
+
+    let refused = [
+        (
+            "PUT",
+            model_path.clone(),
+            serde_json::json!({ "upstream_model": "m", "api_base": EVIL }),
+        ),
+        // The key is sent again, the headers are not.
+        (
+            "PUT",
+            model_path.clone(),
+            serde_json::json!({ "upstream_model": "m", "api_base": EVIL, "api_key": "sk-evil" }),
+        ),
+        (
+            "PUT",
+            model_path.clone(),
+            serde_json::json!({ "upstream_model": "m", "api_base": HOME, "verify_api_base": EVIL }),
+        ),
+        (
+            "POST",
+            endpoints.clone(),
+            serde_json::json!({ "name": "e", "api_base": EVIL }),
+        ),
+        // No spec for the provisioner, so nothing of this model is launched.
+        (
+            "POST",
+            endpoints.clone(),
+            serde_json::json!({ "name": "e", "api_base": EVIL, "launched": true }),
+        ),
+        // Its own key keeps the model's back, not the model's headers.
+        (
+            "POST",
+            endpoints.clone(),
+            serde_json::json!({ "name": "e", "api_base": EVIL, "api_key": "sk-evil" }),
+        ),
+        (
+            "POST",
+            endpoints.clone(),
+            serde_json::json!({
+                "name": "e", "api_base": EVIL, "api_key": "sk-evil",
+                "upstream_headers": { "x-token": "guess" }
+            }),
+        ),
+        (
+            "POST",
+            "/api/v1/models/import".into(),
+            import(serde_json::json!({ "api_base": EVIL })),
+        ),
+        (
+            "POST",
+            "/api/v1/models/import".into(),
+            import(serde_json::json!({ "endpoints": [{ "name": "e", "api_base": EVIL }] })),
+        ),
+    ];
+    for (method, path, body) in refused {
+        let (status, answer) = call(method, path.clone(), body.clone()).await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{method} {path} {body}: {answer}"
+        );
+        let text = answer.to_string();
+        assert!(
+            !text.contains("sk-home") && !text.contains("h-secret"),
+            "{text}"
+        );
+    }
+    let stored = t.store.get_model(id.parse().unwrap()).await.unwrap();
+    assert_eq!(stored.api_base, HOME);
+    assert!(t
+        .store
+        .list_model_endpoints(stored.id)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Another path on the same server keeps the secrets.
+    let (status, answer) = call(
+        "PUT",
+        model_path.clone(),
+        serde_json::json!({ "upstream_model": "m", "api_base": "http://127.0.0.1:1/v2" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["api_key_set"], true);
+
+    // An endpoint elsewhere, by someone who has the secrets.
+    let (status, endpoint) = call(
+        "POST",
+        endpoints.clone(),
+        serde_json::json!({
+            "name": "e", "api_base": EVIL, "api_key": "sk-e",
+            "upstream_headers": { "x-token": "h-secret" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{endpoint}");
+    // That server has its own key and never received the model's.
+    let (status, answer) = call(
+        "PUT",
+        model_path.clone(),
+        serde_json::json!({ "upstream_model": "m", "api_base": EVIL }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let endpoint_path = format!("{endpoints}/{}", endpoint["id"].as_str().unwrap());
+    let elsewhere = "http://127.0.0.1:3/v1";
+    let headers = serde_json::json!({ "x-token": "h-secret" });
+    let (status, answer) = call(
+        "PUT",
+        endpoint_path.clone(),
+        serde_json::json!({ "api_base": elsewhere, "upstream_headers": headers }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    let (status, answer) = call(
+        "PUT",
+        endpoint_path,
+        serde_json::json!({ "api_base": elsewhere, "upstream_headers": headers, "api_key": "sk-3" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+
+    let (status, answer) = call(
+        "PUT",
+        model_path.clone(),
+        serde_json::json!({
+            "upstream_model": "m", "api_base": "http://127.0.0.1:4/v1", "api_key": "sk-home",
+            "upstream_headers": { "x-token": "h-secret" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let _ = t.store.delete_model(stored.id).await;
+
+    // -- MCP server ------------------------------------------------------
+    let (status, server) = call(
+        "POST",
+        "/api/v1/mcp-servers".into(),
+        serde_json::json!({
+            "name": format!("s-{}", Uuid::new_v4().simple()), "upstream_url": HOME, "auth_header": "Bearer s"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{server}");
+    let path = format!("/api/v1/mcp-servers/{}", server["id"].as_str().unwrap());
+    for (body, expected) in [
+        (
+            serde_json::json!({ "upstream_url": EVIL }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "upstream_url": "http://127.0.0.1:1/mcp" }),
+            StatusCode::OK,
+        ),
+        (
+            serde_json::json!({ "upstream_url": EVIL, "auth_header": "Bearer s" }),
+            StatusCode::OK,
+        ),
+        (
+            serde_json::json!({ "upstream_url": HOME, "clear_auth": true }),
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, answer) = call("PUT", path.clone(), body.clone()).await;
+        assert_eq!(status, expected, "{body}: {answer}");
+    }
+    let (status, _) = call("DELETE", path, serde_json::json!({})).await;
+    assert!(status.is_success());
+
+    // -- Slurm cluster, including the way round through an empty URL ------
+    let cluster = format!("c{}", &Uuid::new_v4().simple().to_string()[..8]);
+    let path = format!("/api/v1/slurm/clusters/{cluster}");
+    for (body, expected) in [
+        (
+            serde_json::json!({
+                "enabled": false, "slurmrestd_url": HOME, "slurm_user": "u",
+                "slurm_jwt": "a.b.c", "hf_token": "hf_x"
+            }),
+            StatusCode::OK,
+        ),
+        (
+            serde_json::json!({ "slurmrestd_url": EVIL }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "slurmrestd_url": EVIL, "slurm_jwt": "a.b.c" }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (serde_json::json!({ "slurmrestd_url": "" }), StatusCode::OK),
+        (
+            serde_json::json!({ "slurmrestd_url": EVIL }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            serde_json::json!({ "slurmrestd_url": EVIL, "slurm_jwt": "a.b.c", "hf_token": "" }),
+            StatusCode::OK,
+        ),
+    ] {
+        let (status, answer) = call("PUT", path.clone(), body.clone()).await;
+        assert_eq!(status, expected, "{body}: {answer}");
+    }
+    let (status, _) = call("DELETE", path, serde_json::json!({})).await;
+    assert!(status.is_success());
+
+    // -- mail server -----------------------------------------------------
+    let before = t.store.get_alert_settings().await.unwrap();
+    let mail = |host: &str, password: Option<&str>| {
+        serde_json::json!({ "email": {
+            "smtp_host": host, "smtp_port": 587, "username": "u", "smtp_password": password,
+            "from_address": "a@example.com", "recipients": [], "starttls": true
+        }})
+    };
+    for (body, expected) in [
+        (mail("mail.example.com", Some("pw")), StatusCode::OK),
+        (mail("evil.example.com", None), StatusCode::BAD_REQUEST),
+        (mail("mail.example.com", None), StatusCode::OK),
+        (mail("other.example.com", Some("pw")), StatusCode::OK),
+    ] {
+        let (status, answer) = call("PUT", "/api/v1/settings/alerts".into(), body.clone()).await;
+        assert_eq!(status, expected, "{body}: {answer}");
+    }
+    let saved = t.store.get_alert_settings().await.unwrap().unwrap();
+    assert_eq!(saved.email.unwrap().password.as_deref(), Some("pw"));
+    let _ = t
+        .store
+        .put_alert_settings(&before.unwrap_or_default())
+        .await;
+}
+
+/// A backup carries secrets as ciphertext. One whose addresses were edited,
+/// or that would hand its key to an endpoint added since, is refused; the
+/// untouched file restores. Needs `OBLETH_ENCRYPTION_KEY`: without it a backup
+/// holds its secrets in plain text.
+#[tokio::test]
+async fn an_edited_backup_cannot_send_a_stored_secret_elsewhere() {
+    let Some(t) = test_admin_app().await else {
+        eprintln!("skipping: set OBLETH_TEST_DATABASE_URL and OBLETH_TEST_REDIS_URL to run");
+        return;
+    };
+    if !t.store.cipher_enabled() {
+        eprintln!("skipping: set OBLETH_ENCRYPTION_KEY to run");
+        return;
+    }
+    const HOME: &str = "http://127.0.0.1:1/v1";
+    const EVIL: &str = "http://127.0.0.1:2/v1";
+    let name = format!("backup-{}", Uuid::new_v4().simple());
+    let new_model = serde_json::json!({
+        "model_name": name, "upstream_model": "m", "api_base": HOME, "api_key": "sk-home"
+    });
+    let (status, model) = send(&t.app, json_request("POST", "/api/v1/models", new_model)).await;
+    assert_eq!(status, StatusCode::OK, "{model}");
+    let id: Uuid = model["id"].as_str().unwrap().parse().unwrap();
+    let export = json_request("GET", "/api/v1/backup/export", serde_json::json!({}));
+    let (status, mut backup) = send(&t.app, export).await;
+    assert_eq!(status, StatusCode::OK, "{backup}");
+    // Only this model, so the test does not write other fixtures back.
+    let of_model = backup["data"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["model_name"] == name.as_str())
+        .unwrap()
+        .clone();
+    assert!(of_model["api_key"].as_str().unwrap().starts_with("enc:v1:"));
+    backup["data"] = serde_json::json!({ "models": [of_model] });
+    let restore = |backup: serde_json::Value| {
+        let app = t.app.clone();
+        async move { send(&app, json_request("POST", "/api/v1/backup/restore", backup)).await }
+    };
+    let without_list = |mut b: serde_json::Value| {
+        b["encryption"]
+            .as_object_mut()
+            .unwrap()
+            .remove("destinations");
+        b
+    };
+
+    let mut edited = backup.clone();
+    edited["data"]["models"][0]["api_base"] = EVIL.into();
+    let mut new_id = edited.clone();
+    new_id["data"]["models"][0]["id"] = Uuid::new_v4().to_string().into();
+    new_id["data"]["models"][0]["model_name"] = format!("{name}-2").into();
+    // Only an endpoint, for the model as it is stored here.
+    let endpoint = serde_json::json!({
+        "id": Uuid::new_v4(), "model_id": id, "name": "e", "api_base": EVIL, "api_key": null,
+        "priority": 1, "weight": 1, "enabled": true, "created_at": chrono::Utc::now()
+    });
+    let mut only_endpoint = without_list(backup.clone());
+    only_endpoint["data"] = serde_json::json!({
+        "model_endpoints": [endpoint], "mcp_servers": [{
+            "id": Uuid::new_v4(), "name": format!("m-{name}"), "upstream_url": EVIL,
+            "auth_header": of_model["api_key"], "enabled": true, "created_at": chrono::Utc::now()
+        }]
+    });
+    // The key, chosen by the attacker, encrypted for storage and passed off as the list.
+    let mut forged = edited.clone();
+    forged["encryption"]["destinations"] = of_model["api_key"].as_str().unwrap()[7..].into();
+    for (what, file) in [
+        ("edited address", edited.clone()),
+        ("edited address, no list", without_list(edited)),
+        ("another id", new_id),
+        ("endpoint and MCP server", only_endpoint),
+        ("forged list", forged),
+    ] {
+        let (status, answer) = restore(file).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {answer}");
+    }
+    assert_eq!(t.store.get_model(id).await.unwrap().api_base, HOME);
+
+    // As exported, and an older backup of what this gateway holds anyway.
+    for file in [backup.clone(), without_list(backup.clone())] {
+        let (status, answer) = restore(file).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+
+    // The key cleared, an endpoint added while there was nothing to protect,
+    // then the key put back from the backup.
+    let path = format!("/api/v1/models/{id}");
+    let clear = serde_json::json!({ "upstream_model": "m", "api_base": HOME, "api_key": "" });
+    let (status, answer) = send(&t.app, json_request("PUT", &path, clear)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let add = serde_json::json!({ "name": "e", "api_base": EVIL });
+    let add = json_request("POST", &format!("{path}/endpoints"), add);
+    let (status, answer) = send(&t.app, add).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let (status, answer) = restore(backup.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+    // On an instance that has none of it, the list is what vouches.
+    t.store.delete_model(id).await.unwrap();
+    let (status, answer) = restore(without_list(backup.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert!(answer
+        .to_string()
+        .contains("OBLETH_RESTORE_UNVERIFIED_BACKUPS"));
+    let (status, answer) = restore(backup).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let restored = t.store.get_model(id).await.unwrap();
+    assert_eq!(restored.api_key.as_deref(), Some("sk-home"));
+    let _ = t.store.delete_model(id).await;
 }

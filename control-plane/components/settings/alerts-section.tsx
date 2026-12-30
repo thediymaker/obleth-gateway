@@ -53,7 +53,7 @@ export function AlertsSection({ settings }: { settings: AlertSettingsView }) {
               <Switch name="alerts.starttls" label="STARTTLS" defaultChecked={email?.starttls ?? true}>STARTTLS</Switch>
             </div>
           </Setting>
-          <Setting label="Sign-in" hint={email?.password_set ? "A password is set. Type a new one to replace it." : "Leave blank if the server needs none."} fields={["alerts.smtp_username", "alerts.smtp_password", "alerts.clear_password"]}>
+          <Setting label="Sign-in" hint={email?.password_set ? "A password is set. Type a new one to replace it, or when you change the mail server or its port." : "Leave blank if the server needs none."} fields={["alerts.smtp_username", "alerts.smtp_password", "alerts.clear_password"]}>
             <div className="flex flex-wrap items-center gap-2">
               <TextField name="alerts.smtp_username" label="SMTP username" defaultValue={email?.username ?? ""} placeholder="Username" className="w-56" />
               <TextField name="alerts.smtp_password" label="SMTP password" type="password" autoComplete="off" defaultValue="" placeholder={email?.password_set ? "•••••••• (set)" : "Password"} className="w-56" />

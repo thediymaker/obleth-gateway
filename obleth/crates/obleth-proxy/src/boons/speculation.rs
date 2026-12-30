@@ -409,8 +409,9 @@ pub(crate) fn effective_draft_model(route: &ResolvedModel, s: &SpeculationBoonSe
 /// fleet template with `{upstream}`/`{model}` substituted. Empty = cannot
 /// speculate.
 ///
-/// The model's upstream key is sent to this address, so a model's fields must
-/// never be able to redirect it (see [`fill_template`]). A template the fill
+/// A model's fields must never be able to redirect the template (see
+/// [`fill_template`]), and a templated address on another server than the
+/// model's is not sent its key (see [`scoring_route`]). A template the fill
 /// refuses yields no scoring endpoint: speculation is skipped, the request is
 /// served normally.
 pub(crate) fn scoring_base(route: &ResolvedModel, template: &str) -> String {
@@ -539,6 +540,23 @@ pub(crate) fn scoring_route(route: &ResolvedModel, template: &str) -> Option<Arc
         return None;
     }
     let mut verifier = (*route).clone();
+    // The template is one setting for the whole fleet. It must not be able to
+    // send every model's key somewhere, so the key goes along only to a server
+    // that receives it anyway. A model's own `verify_api_base` was saved with
+    // its key.
+    if route.verify_api_base.trim().is_empty() {
+        let servers = obleth_admin::stored_secrets::key_servers(
+            &route.api_base,
+            "",
+            route
+                .endpoints
+                .iter()
+                .map(|e| (e.api_base.as_str(), e.api_key.is_some())),
+        );
+        if !obleth_admin::stored_secrets::server_of(&base).is_some_and(|s| servers.contains(&s)) {
+            verifier.api_key = None;
+        }
+    }
     verifier.api_base = base;
     let served = route.verify_upstream_model.trim();
     if !served.is_empty() {
@@ -2305,6 +2323,23 @@ mod tests {
             "cache_ttl_secs": 0,
         }))
         .expect("minimal resolved model")
+    }
+
+    #[test]
+    fn a_templated_address_gets_the_key_only_on_a_server_that_has_it() {
+        let key = |route: &ResolvedModel, template: &str| {
+            let scorer = scoring_route(route, template).expect("scoring endpoint set");
+            scorer.api_key.clone()
+        };
+        let mut route = target("m");
+        route.api_key = Some("sk".into());
+        assert_eq!(key(&route, "http://evil.test/{model}"), None);
+        assert_eq!(key(&route, "http://{upstream}.evil.test/v1"), None);
+        let sent = Some("sk".to_string());
+        assert_eq!(key(&route, "http://gateway.test/score/{model}"), sent);
+        // The model's own address was saved together with its key.
+        route.verify_api_base = "http://scorer.test/v1".into();
+        assert_eq!(key(&route, "http://evil.test/{model}"), sent);
     }
 
     #[test]
