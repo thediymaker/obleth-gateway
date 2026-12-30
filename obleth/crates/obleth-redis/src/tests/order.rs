@@ -8,11 +8,12 @@ use std::time::Duration;
 use futures_util::StreamExt;
 use obleth_config::FairshareAlgorithm;
 use obleth_fairshare::cluster::{
-    OrderAnswer, OrderArrivals, OrderCaller, OrderConfig, OrderEnd, OrderExchange, OrderGrant,
-    OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderUsage, OrderWaiter,
+    aside_name, OrderAnswer, OrderArrivals, OrderCaller, OrderConfig, OrderEnd, OrderExchange,
+    OrderGrant, OrderLive, OrderRefusal, OrderRelease, OrderReply, OrderUsage, OrderWaiter,
+    ALL_ASIDE,
 };
 use obleth_fairshare::{
-    ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold, SlotRelease,
+    ClusterOrder, OrderSeed, PoolHoldings, SeedGroup, SeedKey, SeedTenant, SlotHold,
 };
 
 use crate::test_util::{connect_for_tests, replica_test_key, test_store};
@@ -71,13 +72,17 @@ struct Both {
     store: RedisStore,
     keys: SlotKeys,
     dump: redis::Script,
-    /// `REPLICA_HEARTBEAT` and `SLOT_ACQUIRE` on the test's clock.
+    /// `REPLICA_HEARTBEAT`, `SLOT_ACQUIRE` and `SLOT_RELEASE` on the test's
+    /// clock.
     old_heartbeat: redis::Script,
     acquire: redis::Script,
+    unclaim: redis::Script,
     now: u64,
     algorithm: FairshareAlgorithm,
     /// The algorithm the order that is there was made by.
     ordered_by: FairshareAlgorithm,
+    /// Hears what wakes gateways that claim, once a model is set aside.
+    claims: Option<redis::aio::PubSub>,
 }
 
 /// An answer without the time Redis took for it, which the model knows
@@ -86,9 +91,19 @@ trait Untimed: Sized {
     fn untimed(self) -> Self {
         self
     }
+
+    /// Whether nothing but the order can have woken who claims.
+    fn in_order(&self) -> bool {
+        true
+    }
 }
 
-impl Untimed for () {}
+impl Untimed for () {
+    /// A farewell does not tell.
+    fn in_order(&self) -> bool {
+        false
+    }
+}
 impl Untimed for OrderUsage {}
 
 impl Untimed for OrderAnswer {
@@ -107,16 +122,28 @@ impl Untimed for OrderLive {
             ..self
         }
     }
+
+    fn in_order(&self) -> bool {
+        self.ordered
+    }
 }
 
 /// Both sides' answers to one call, which have to be the same.
 macro_rules! both {
     ($both:ident, $what:expr, $model:expr, $redis:expr) => {{
         $both.set_clock().await;
+        let hears = $both.model.sets_aside();
+        if hears {
+            $both.woken().await;
+        }
         let model = $model;
         let redis = $redis.await.unwrap_or_else(|e| panic!("{}: {e}", $what));
         let redis = redis.untimed();
         assert_eq!(format!("{model:?}"), format!("{redis:?}"), "{}", $what);
+        let wakes: Vec<String> = $both.model.take_wake().into_iter().collect();
+        if hears && $both.model.sets_aside() && model.in_order() {
+            assert_eq!(wakes, $both.woken().await, "{}", $what);
+        }
         model
     }};
 }
@@ -126,24 +153,27 @@ impl Both {
         let mut keys = replica_test_key();
         keys.test_clock = format!("{}clock", keys.order_prefix);
         let time = "redis.call('TIME')";
-        for script in [scripts::REPLICA_HEARTBEAT, scripts::SLOT_ACQUIRE] {
-            assert_eq!(script.matches(time).count(), 1);
-        }
         let clock = format!(
             "(function() local ms = tonumber(redis.call('GET', '{}')) \
              return {{ math.floor(ms / 1000), ms % 1000 * 1000 }} end)()",
             keys.test_clock
         );
+        let timed = |script: &str| {
+            assert_eq!(script.matches(time).count(), 1);
+            redis::Script::new(&script.replace(time, &clock))
+        };
         Both {
             model: ClusterOrder::default(),
             store,
             keys,
             dump: redis::Script::new(DUMP),
-            old_heartbeat: redis::Script::new(&scripts::REPLICA_HEARTBEAT.replace(time, &clock)),
-            acquire: redis::Script::new(&scripts::SLOT_ACQUIRE.replace(time, &clock)),
+            old_heartbeat: timed(scripts::REPLICA_HEARTBEAT),
+            acquire: timed(scripts::SLOT_ACQUIRE),
+            unclaim: timed(scripts::SLOT_RELEASE),
             now: 1_700_000_000_000,
             algorithm,
             ordered_by: algorithm,
+            claims: None,
         }
     }
 
@@ -209,18 +239,49 @@ impl Both {
         configs: &[(String, OrderConfig)],
         starving: &[String],
     ) -> OrderAnswer {
+        self.set_aside(by, configs, starving, &[]).await
+    }
+
+    async fn set_aside(
+        &mut self,
+        by: &OrderCaller,
+        configs: &[(String, OrderConfig)],
+        starving: &[String],
+        aside: &[(String, u64)],
+    ) -> OrderAnswer {
+        let ms = Duration::from_millis;
+        let long: Vec<_> = aside.iter().map(|(m, t)| (m.clone(), ms(*t))).collect();
         both!(
             self,
-            format!("poll {by:?} {configs:?} {starving:?}"),
-            self.model.poll(by, self.now, configs, starving, 700),
-            self.store.slot_order_poll(
-                &self.keys,
-                by,
-                configs,
-                starving,
-                Duration::from_millis(700)
-            )
+            format!("poll {by:?} {configs:?} {starving:?} {aside:?}"),
+            self.model.poll(by, self.now, configs, starving, 700, aside),
+            self.store
+                .slot_order_poll(&self.keys, by, configs, starving, ms(700), &long)
         )
+    }
+
+    /// The pools that gateways which claim were woken for since the last time.
+    async fn woken(&mut self) -> Vec<String> {
+        const ALL: &str = "that is all";
+        let channel = self.keys.channel.clone();
+        if self.claims.is_none() {
+            let url = std::env::var("OBLETH_TEST_REDIS_URL").unwrap();
+            let client = redis::Client::open(url).unwrap();
+            let mut pubsub = client.get_async_pubsub().await.unwrap();
+            pubsub.subscribe(&channel).await.unwrap();
+            self.claims = Some(pubsub);
+        }
+        let mut conn = self.store.conn.clone();
+        let _: () = conn.publish(&channel, ALL).await.unwrap();
+        let mut heard = self.claims.as_mut().unwrap().on_message();
+        let mut pools = Vec::new();
+        loop {
+            let pool: String = heard.next().await.unwrap().get_payload().unwrap();
+            if pool == ALL {
+                return pools;
+            }
+            pools.push(pool);
+        }
     }
 
     async fn reconcile(
@@ -291,10 +352,21 @@ impl Both {
         );
     }
 
-    /// The heartbeat of a gateway of the version before the order.
     /// A gateway that has not begun with the order claims a slot, with no
     /// limit in its way. Whether it is live.
     async fn claim(&mut self, gateway: &str, pool: &str, who: [Uuid; 2], slots: usize) -> bool {
+        self.claim_below(gateway, pool, who, slots, 1_000_000).await
+    }
+
+    /// The same with the global ceiling in its way. Whether it got it.
+    async fn claim_below(
+        &mut self,
+        gateway: &str,
+        pool: &str,
+        who: [Uuid; 2],
+        slots: usize,
+        ceiling: usize,
+    ) -> bool {
         self.set_clock().await;
         let mut conn = self.store.conn.clone();
         let (code, _, _): (i64, i64, i64) = self
@@ -308,7 +380,7 @@ impl Both {
             .arg(pool)
             .arg(who[0].to_string())
             .arg(who[1].to_string())
-            .arg(&[1_000_000, 1_000_000, 0, 0, 1_000])
+            .arg(&[1_000_000, ceiling, 0, 0, 1_000])
             .arg(&self.keys.hold_prefix)
             .arg(&self.keys.channel)
             .arg(&["", "0", "0", ""])
@@ -317,25 +389,32 @@ impl Both {
             .invoke_async(&mut conn)
             .await
             .unwrap();
-        let live = self.model.claim(gateway, self.now, pool, who, slots);
-        assert_eq!(code == 1, live, "claim");
-        live
+        let m = &mut self.model;
+        let got = m.claim_below(gateway, self.now, pool, who, slots, ceiling);
+        assert_eq!(code == 1, got, "claim");
+        got
     }
 
     /// It gives it back.
     async fn unclaim(&mut self, gateway: &str, pool: &str, who: [Uuid; 2], slots: usize) {
-        let slot = SlotRelease {
-            pool: pool.into(),
-            tenant: who[0],
-            key: who[1],
-            sibling: None,
-            slots,
-        };
-        let done = self.store.slot_release(&self.keys, gateway, &slot).await;
-        done.unwrap();
+        self.set_clock().await;
+        let mut conn = self.store.conn.clone();
+        let _: (i64, i64, i64) = self
+            .unclaim
+            .key(&self.keys.totals)
+            .key(self.keys.held(gateway))
+            .key(&self.keys.order_keys())
+            .arg(&[pool, &who[0].to_string(), &who[1].to_string()])
+            .arg(&self.keys.channel)
+            .arg("")
+            .arg(slots)
+            .invoke_async(&mut conn)
+            .await
+            .unwrap();
         self.model.unclaim(gateway, pool, who, slots);
     }
 
+    /// The heartbeat of a gateway of the version before the order.
     async fn old_heartbeat(&mut self, gateway: &str) {
         self.set_clock().await;
         let mut conn = self.store.conn.clone();
@@ -833,8 +912,17 @@ impl Fleet {
         if self.dice.percent(10) {
             starving.push(self.dice.one(&self.pools).to_string());
         }
+        let mut aside = Vec::new();
+        if self.dice.percent(8) {
+            let name = match self.dice.roll(12) {
+                0 => ALL_ASIDE.to_string(),
+                _ => aside_name(self.dice.one(&POOLS)),
+            };
+            aside.push((name, self.dice.one(&[1, 90, 700, 700, 6_000])));
+            self.saw("set aside");
+        }
         let by = self.by(g);
-        let answer = self.both.poll(&by, &configs, &starving).await;
+        let answer = self.both.set_aside(&by, &configs, &starving, &aside).await;
         self.after(g, answer).await;
     }
 
@@ -933,9 +1021,13 @@ impl Fleet {
             1
         };
         let name = self.names[g].clone();
-        if self.both.claim(&name, pool, who, slots).await {
+        let ceiling = self.dice.one(&[3, 10, 1_000_000, 1_000_000]);
+        let both = &mut self.both;
+        if both.claim_below(&name, pool, who, slots, ceiling).await {
             self.claimed.push((name, pool, who, slots));
             self.saw("claimed");
+        } else {
+            self.saw("no claim");
         }
     }
 
@@ -1041,6 +1133,8 @@ impl Fleet {
             ("holds", "held-by-hold S", ""),
             ("tickets", "ticket", ""),
             ("starving", "starving", ""),
+            ("claims wait", "claims", "wait="),
+            ("claims passed over", "claims", "passed="),
             ("quiet tenants", "tenant", " true"),
             ("idle keys", "key", " idle"),
             ("held keys", "key", " held"),
@@ -1070,6 +1164,10 @@ impl Fleet {
         }
         if self.exchanges && self.dice.percent(50) {
             return self.exchange(g).await;
+        }
+        // Where models are set aside, more of them claim.
+        if self.both.model.sets_aside() && self.dice.percent(15) {
+            return self.claim(g).await;
         }
         match self.dice.roll(1_020) {
             1_000.. => self.claim(g).await,
@@ -1148,6 +1246,7 @@ impl Fleet {
                 }
             }
             3 => self.poll(g).await,
+            _ if self.both.model.sets_aside() && self.dice.percent(15) => self.claim(g).await,
             4 => match self.dice.roll(10) {
                 0..=2 => self.seed(g).await,
                 3..=5 => self.report(g, false).await,
@@ -1222,6 +1321,10 @@ impl Fleet {
         self.both.compare().await;
         let mut conn = self.both.store.conn.clone();
         let prefix = &self.both.keys.order_prefix;
+        // Marks of claims that waited, until the next one looks.
+        let marks: Vec<String> = conn.hkeys(&self.both.keys.totals).await.unwrap();
+        assert!(marks.iter().all(|m| m.starts_with('w')), "{marks:?}");
+        let _: () = conn.del(&self.both.keys.totals).await.unwrap();
         let left: Vec<String> = conn.keys(format!("{prefix}*")).await.unwrap();
         for key in left {
             let name = key.strip_prefix(prefix).unwrap();
@@ -1296,6 +1399,8 @@ async fn the_scripts_do_what_the_model_does() {
         "at the ceiling",
         "background at the ceiling",
         "claimed",
+        "claims passed over",
+        "claims wait",
         "given back",
         "held keys",
         "holds",
@@ -1309,6 +1414,7 @@ async fn the_scripts_do_what_the_model_does() {
         "quiet tenants",
         "report",
         "seed taken",
+        "set aside",
         "several grants",
         "starving",
         "tickets",
@@ -1529,6 +1635,7 @@ async fn call_order(
         .arg(if algorithm == H { "h" } else { "w" })
         .arg("gw-a")
         .arg(1)
+        .arg(&keys.channel)
         .arg(rest);
     let reply: Vec<redis::Value> = call.invoke_async(&mut conn).await?;
     let text = |value| match value {
@@ -1952,7 +2059,7 @@ impl Scene {
                 let starving = ["m:x".to_string()];
                 drop(
                     store
-                        .slot_order_poll(keys, by, &configs, &starving, ms)
+                        .slot_order_poll(keys, by, &configs, &starving, ms, &[])
                         .await?,
                 );
             }
@@ -2561,7 +2668,7 @@ async fn measure(
     let arrivals = both.iter().skip(1).step_by(2).copied().collect();
     for _ in 0..100 {
         store
-            .slot_order_poll(&keys, &by[1], &[], &[], ttl)
+            .slot_order_poll(&keys, &by[1], &[], &[], ttl, &[])
             .await
             .unwrap()
             .unwrap();
@@ -2577,7 +2684,7 @@ async fn measure(
     for _ in 0..if n < 50 { 0 } else { 5 } {
         raised.cap += 8;
         let changed = [("m:x".to_string(), raised.clone())];
-        let reply = store.slot_order_poll(&keys, &by[0], &changed, &[], ttl);
+        let reply = store.slot_order_poll(&keys, &by[0], &changed, &[], ttl, &[]);
         let reply = reply.await.unwrap().unwrap();
         assert_eq!(reply.grants.len(), 8);
         running.extend(reply.grants);
@@ -2604,7 +2711,7 @@ async fn measure(
         pipe.zadd(&keys.holds, id, 1);
     }
     let _: () = pipe.query_async(conn).await.unwrap();
-    let ran_out = store.slot_order_poll(&keys, &by[1], &[], &[], ttl);
+    let ran_out = store.slot_order_poll(&keys, &by[1], &[], &[], ttl, &[]);
     ran_out.await.unwrap().unwrap();
     let ran_out = slow_log(conn).await;
     let many: Vec<OrderWaiter> = (0..64).map(|i| waiter((i % n) as u128 + 1)).collect();

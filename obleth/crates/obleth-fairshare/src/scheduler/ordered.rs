@@ -22,18 +22,17 @@
 //! replica as in any outage of the backend.
 //!
 //! # When it is too much
-//! The order costs the backend more than claims do. When slots stand empty
-//! because calls queue (see [`strain`](super::strain)), this replica leaves
-//! the order, says so with its next heartbeat, and the others follow with
-//! their next call. It comes back once requests end here half as often as
-//! then, and tries in any case after some time, in case it was the backend
-//! that was slow: later each time that repeats.
+//! The order costs the backend more than claims do. Models with requests so
+//! short and so many that slots stand empty because calls queue are left out
+//! of it for a while (see [`aside`](super::aside)): their requests make
+//! claims, and all others keep their places.
 //!
 //! # In and out
 //! The replica takes part while more than one replica is live and all of
 //! them do ([`FairShare::set_fleet`]). Into and out of it leads a report of
 //! what runs here, during which nothing is admitted, as into shared mode.
 
+use super::aside::Aside;
 use super::strain::Strain;
 use super::*;
 use crate::cluster::{
@@ -73,12 +72,7 @@ const OUTAGES_WITHIN: Duration = Duration::from_secs(60);
 /// this replica leaves it, and by how much longer it stays out at most when
 /// that repeats.
 const MAX_FAULTS: u32 = 3;
-const MAX_REST: u32 = 16;
-/// Out because it was more than the backend could do, a replica looks sooner
-/// by this factor whether that has changed: whether requests end this much
-/// less often here. After as many such looks it comes back whatever they say.
-const OVERLOAD_REST: u32 = 6;
-const LESS: f64 = 0.5;
+pub(super) const MAX_REST: u32 = 16;
 /// How often the cluster's standings are read, to go on from without it, when
 /// up to so many tenants and keys are here. With more it is that much longer,
 /// up to ten times: each of them takes Redis more than 10 us, on every replica.
@@ -178,17 +172,6 @@ struct Ending {
     arrived: Option<Instant>,
 }
 
-/// Out of the order because it was more than the backend could do.
-struct Overload {
-    /// How many requests ended here in a second then.
-    rate: f64,
-    /// When that was last looked at, and how many had ended by then.
-    looked: Instant,
-    ended: u64,
-    /// When to try again, however many there are.
-    at_latest: Instant,
-}
-
 /// The scheduler's side of the cluster's order.
 pub(super) struct OrderCtl {
     /// Whether this replica is configured to take part.
@@ -237,13 +220,10 @@ pub(super) struct OrderCtl {
     /// next time.
     out_until: Option<Instant>,
     rest: Duration,
-    /// Whether it is more than the backend can do, why this replica is out if
-    /// it was, and for how long that takes it out next time.
-    strain: Strain,
-    overload: Option<Overload>,
-    overload_rest: Duration,
-    /// Requests that ended here, in the order or not.
-    ran: u64,
+    /// Whether it is more than the backend can do, and the models that are
+    /// left out of it since it was.
+    pub(super) strain: Strain,
+    pub(super) aside: Aside,
     /// Since when the order decides, and when what runs was last reported.
     on_since: Instant,
     reported: Instant,
@@ -284,9 +264,7 @@ impl OrderCtl {
             out_until: None,
             rest: config.order_rest,
             strain: Strain::new(now),
-            overload: None,
-            overload_rest: config.order_rest / OVERLOAD_REST,
-            ran: 0,
+            aside: Aside::default(),
             on_since: now,
             reported: now,
             to_end: false,
@@ -307,6 +285,12 @@ impl OrderCtl {
         self.next_poll = None;
         self.muted_until = None;
         self.to_send.clear();
+        self.aside.stop(Instant::now());
+    }
+
+    /// With the next call.
+    pub(super) fn ask_now(&mut self) {
+        self.poll = true;
     }
 
     pub(super) fn idle(&self) -> bool {
@@ -340,13 +324,15 @@ impl Scheduler {
         self.replicas <= 1 && self.shared.as_ref().is_some_and(|s| s.order.to_end)
     }
 
-    /// Whether a slot that is given back now goes back to the order.
-    pub(super) fn releases_to_order(&self) -> bool {
-        self.ordered()
-            || self
-                .shared
-                .as_ref()
-                .is_some_and(|s| s.reconciling.is_some_and(|r| r.quiesced && r.order))
+    /// Whether a slot of `key`'s pool that is given back now goes back to the
+    /// order.
+    pub(super) fn releases_to_order(&self, key: &PoolKey) -> bool {
+        if self.ordered() {
+            return !self.is_aside(key);
+        }
+        let reporting = |r: &Reconciling| r.quiesced && r.order;
+        let s = self.shared.as_ref();
+        s.is_some_and(|s| s.reconciling.as_ref().is_some_and(reporting))
     }
 
     pub(super) fn set_fleet(&mut self, replicas: usize, ordered: bool) {
@@ -562,63 +548,24 @@ impl Scheduler {
             "the shared fairshare order keeps failing; this gateway leaves it and decides who \
              goes next among its own requests"
         );
-        self.stay_out(rest, None);
+        self.stay_out(rest);
     }
 
-    /// Every call is answered, but slots wait for them for too long: claims
-    /// cost the backend less. Its heartbeat says so at once, and all others
-    /// follow with their next call.
-    fn leave_overloaded(&mut self, now: Instant, rate: f64) {
-        let Some(s) = self.shared.as_mut() else {
-            return;
-        };
-        let first = s.config.order_rest / OVERLOAD_REST;
-        if now - s.order.on_since > first * 10 {
-            s.order.overload_rest = first;
-        }
-        let rest = s.order.overload_rest;
-        s.order.overload_rest = (rest * 2).min(first * MAX_REST);
-        let ended = s.order.ran;
-        self.stats.order.overloaded.fetch_add(1, Ordering::Relaxed);
-        tracing::warn!(
-            requests_per_sec = rate.round(),
-            look_again_in_secs = rest.as_secs(),
-            back_in_secs_at_most = rest.as_secs() * u64::from(OVERLOAD_REST),
-            "requests are too short and too many for the shared fairshare order: slots stand \
-             empty while the backend works it out; the gateways decide who goes next among \
-             their own requests until there are fewer"
-        );
-        let looked = now;
-        self.stay_out(
-            rest,
-            Some(Overload {
-                rate,
-                looked,
-                ended,
-                at_latest: now + rest * OVERLOAD_REST,
-            }),
-        );
-    }
-
-    /// Take no part for `rest`, or until what overloads the backend is less.
-    fn stay_out(&mut self, rest: Duration, overload: Option<Overload>) {
-        let why = match overload {
-            Some(_) => PartState::Overloaded,
-            None => PartState::Failing,
-        };
-        self.stats.order.part.store(why as u8, Ordering::Relaxed);
+    /// Take no part for `rest`.
+    fn stay_out(&mut self, rest: Duration) {
+        let part = PartState::Failing as u8;
+        self.stats.order.part.store(part, Ordering::Relaxed);
         if let Some(s) = self.shared.as_mut() {
             s.order.out_until = Some(Instant::now() + rest);
-            s.order.overload = overload;
         }
         self.stats.order.takes_part.store(false, Ordering::Relaxed);
         self.stats.order.changed.notify_one();
         self.back_to_claims();
     }
 
-    pub(super) fn count_ended(&mut self) {
+    pub(super) fn count_ended(&mut self, key: &PoolKey) {
         if let Some(s) = self.shared.as_mut() {
-            s.order.ran += 1;
+            s.order.aside.count_ended(key);
         }
     }
 
@@ -762,6 +709,7 @@ impl Scheduler {
         s.order.next_poll = None;
         s.order.more = 0;
         let slots = std::mem::take(&mut s.deferred);
+        let back = self.take_up_aside(&reply.aside, now);
         self.apply_mode();
         self.unblock_all();
         for slot in slots {
@@ -770,12 +718,15 @@ impl Scheduler {
         let ceiling = self.capacity.max_in_flight();
         let mut seeds = Vec::new();
         let mut to_send = Vec::new();
-        for (key, pool) in self.pools.iter_mut() {
+        let aside = self.shared.as_ref().map(|s| &s.order.aside);
+        let in_order = |key: &PoolKey| aside.is_none_or(|aside| !aside.has(key));
+        for (key, pool) in self.pools.iter_mut().filter(|(key, _)| in_order(key)) {
             pool.enlist_all(&mut self.next_op_id);
             if pool.to_send() {
                 to_send.push(key.clone());
             }
-            let standings = seed.then(|| pool.standings());
+            // A model that comes back has an order that begins anew.
+            let standings = (seed || back.contains(key)).then(|| pool.standings());
             if let Some(standings) = standings.filter(|s| !s.tenants.is_empty()) {
                 pool.line.seeding = true;
                 seeds.push((key.clone(), pool.order_config(ceiling), standings));
@@ -815,6 +766,7 @@ impl Scheduler {
         if !was_on {
             return;
         }
+        self.show_aside(Vec::new());
         // The next heartbeat finds out what comes next: all that keeps this
         // replica out may be that Redis forgot it.
         self.stats.order.changed.notify_one();
@@ -895,6 +847,10 @@ impl Scheduler {
                 self.line_is(line);
             }
         }
+        if let Some(s) = self.shared.as_mut() {
+            // A report settles which models are in the order and which are not.
+            s.want_reconcile |= s.order.aside.differs(&reply.aside, Instant::now());
+        }
         self.take_counts(&reply);
         self.take_grants(&reply, &arrivals);
         self.poll_if_more(&reply);
@@ -914,9 +870,10 @@ impl Scheduler {
 
     /// How full `key`'s pool is in the cluster, and who waits there.
     fn count(&mut self, key: &PoolKey, counts: &OrderCounts) {
+        let has_line = !self.is_aside(key);
         if let Some(pool) = self.pools.get_mut(key) {
             pool.cluster_in_flight = Some(counts.slots);
-            pool.line.queue = Some(ClusterQueue::of(counts));
+            pool.line.queue = has_line.then(|| ClusterQueue::of(counts));
             self.publish_model_load(key);
         }
     }
@@ -1079,7 +1036,7 @@ impl Scheduler {
             return;
         }
         let now = Instant::now();
-        let queued = self.queued_total > 0;
+        let queued = self.waits_in_order();
         if let Some(s) = self.shared.as_mut() {
             if s.order.muted_until.is_some_and(|t| t <= now) {
                 s.order.muted_until = None;
@@ -1094,10 +1051,9 @@ impl Scheduler {
             return;
         };
         s.order.strain.holds_up(now, held_up);
-        let may_leave = s.config.order_yields;
-        if let Some(rate) = s.order.strain.too_much(now).filter(|_| may_leave) {
-            self.leave_overloaded(now, rate);
-            self.maybe_start_reconcile();
+        let may_yield = s.config.order_yields;
+        if let Some(models) = s.order.strain.too_much(now).filter(|_| may_yield) {
+            self.set_models_aside(models, now);
         }
     }
 
@@ -1184,6 +1140,7 @@ impl Scheduler {
                     configs: Vec::new(),
                     starving: Vec::new(),
                     starving_for: STARVING_FOR,
+                    aside: Vec::new(),
                 }
             }
             (1, true, 0) => OrderCall::Release(Box::new(all.ended.remove(0))),
@@ -1304,7 +1261,11 @@ impl Scheduler {
         let ceiling = self.capacity.max_in_flight();
         let mut configs = Vec::new();
         let mut starving = Vec::new();
-        for (key, pool) in self.pools.iter_mut().filter(|(_, p)| p.queued_total > 0) {
+        let aside = self.shared.as_ref().map(|s| &s.order.aside);
+        let waits = |(key, pool): &(&PoolKey, &mut Pool)| {
+            pool.queued_total > 0 && aside.is_none_or(|aside| !aside.has(key))
+        };
+        for (key, pool) in self.pools.iter_mut().filter(waits) {
             let config = pool.order_config(ceiling);
             if pool.line.sent.as_ref().is_some_and(|sent| *sent != config) {
                 pool.line.sent = Some(config.clone());
@@ -1318,13 +1279,16 @@ impl Scheduler {
                 starving.push(key.slot_id());
             }
         }
+        let mut aside = Vec::new();
         if let Some(s) = self.shared.as_mut() {
             s.order.new_limits = false;
+            aside = s.order.aside.take_said();
         }
-        (configs.len() + starving.len() > 0).then_some(OrderCall::Poll {
+        (configs.len() + starving.len() + aside.len() > 0).then_some(OrderCall::Poll {
             configs,
             starving,
             starving_for: STARVING_FOR,
+            aside,
         })
     }
 
@@ -1345,7 +1309,8 @@ impl Scheduler {
         let look = (self.queued_total > 0).then_some(s.order.next_look);
         let copy = (self.in_flight + self.queued_total > 0 && s.order.copies == 0)
             .then_some(s.order.next_copy);
-        [back, poll, late, look, copy, s.order.muted_until]
+        let aside = o.aside.deadline();
+        [back, poll, late, look, copy, s.order.muted_until, aside]
             .into_iter()
             .flatten()
             .min()
@@ -1355,9 +1320,6 @@ impl Scheduler {
         let Some(s) = self.shared.as_mut() else {
             return;
         };
-        if s.order.out_until.is_some_and(|t| t <= now) && s.order.still_too_much(now) {
-            s.order.out_until = Some(now + s.config.order_rest / OVERLOAD_REST);
-        }
         if s.order.out_until.is_some_and(|t| t <= now) {
             s.order.out_until = None;
             let part = PartState::TakesPart as u8;
@@ -1385,6 +1347,7 @@ impl Scheduler {
         if copy {
             self.copy_standings(now);
         }
+        self.look_at_aside(now);
     }
 
     /// The regular look at those who wait: drop who has gone, and send who
@@ -1416,12 +1379,13 @@ impl Scheduler {
     /// asked for them.
     fn poll_unless_done(&mut self, now: Instant) {
         let ceiling = self.capacity.max_in_flight();
-        let news = self.pools.values().any(|p| {
+        let news = self.pools.iter().any(|(key, p)| {
             let sent = p.line.sent.as_ref();
             p.queued_total > 0
+                && !self.is_aside(key)
                 && (p.affinity.holds_on() || sent.is_some_and(|c| *c != p.order_config(ceiling)))
         });
-        let queued = self.queued_total > 0;
+        let queued = self.waits_in_order();
         let Some(s) = self.shared.as_mut() else {
             return;
         };
@@ -1446,7 +1410,7 @@ impl Scheduler {
         let mut keys: Vec<&PoolKey> = self
             .pools
             .iter()
-            .filter(|(_, p)| !p.is_idle())
+            .filter(|(key, p)| !p.is_idle() && !self.is_aside(key))
             .map(|(key, _)| key)
             .collect();
         keys.sort_unstable_by_key(|key| key.slot_id());
@@ -1474,6 +1438,8 @@ impl Scheduler {
     /// uses.
     pub(super) fn read_lines(&mut self, pools: Vec<PoolKey>) {
         if self.ordered() {
+            let in_order = |key: &PoolKey| !self.is_aside(key);
+            let pools: Vec<PoolKey> = pools.into_iter().filter(in_order).collect();
             for pool in pools.into_iter().take(COPIES) {
                 self.read_usage(pool, Vec::new(), Vec::new());
             }
@@ -1502,7 +1468,7 @@ impl Scheduler {
         pool: &PoolKey,
         usage: Result<Box<OrderUsage>, OrderError>,
     ) {
-        let on = self.ordered();
+        let on = self.ordered_in(pool);
         if let Some(s) = self.shared.as_mut() {
             s.order.copies = s.order.copies.saturating_sub(1);
         }
@@ -1544,18 +1510,6 @@ impl OrderCtl {
     /// How long a call may take before others no longer wait for it.
     fn patience(&self) -> Duration {
         PATIENCE.max(self.strain.usual() * 4)
-    }
-
-    /// Out of the order as it was too much for the backend: whether it would
-    /// be so again, going by how many requests have ended since the last look.
-    fn still_too_much(&mut self, now: Instant) -> bool {
-        let Some(over) = self.overload.as_mut() else {
-            return false;
-        };
-        let took = now.saturating_duration_since(over.looked).as_secs_f64();
-        let rate = (self.ran - over.ended) as f64 / took.max(0.001);
-        (over.looked, over.ended) = (now, self.ran);
-        now < over.at_latest && rate > over.rate * LESS
     }
 
     fn poll_pause(&self) -> Duration {
@@ -1611,7 +1565,7 @@ fn since(times: &mut VecDeque<Instant>, now: Instant, time: Duration) {
 }
 
 /// The tenant a request's slot counts for in the cluster.
-fn tenant_there(run: &Run) -> Uuid {
+pub(super) fn tenant_there(run: &Run) -> Uuid {
     run.given.as_ref().map_or(run.tenant, |given| given.tenant)
 }
 

@@ -705,8 +705,11 @@ impl FairShare {
     /// A slot may have been freed in the pool with this
     /// [`PoolKey::slot_id`], on any replica: if this replica has waiters
     /// refused a slot there, it retries once now. Unknown ids are ignored.
+    /// [`cluster::ALL_ASIDE`] stands for all.
     pub fn wake(&self, slot_id: &str) {
-        if let Some(pool) = PoolKey::from_slot_id(slot_id) {
+        if slot_id == cluster::ALL_ASIDE {
+            self.wake_all();
+        } else if let Some(pool) = PoolKey::from_slot_id(slot_id) {
             let _ = self.ctl.send(Ctl::Wake(Some(pool)));
         }
     }
@@ -777,8 +780,12 @@ impl FairShare {
         views.extend(peers.views.iter().map(|p| &p.view));
         let reporting = views.len();
         let known = self.stats.order_state();
+        let set_aside = match known {
+            OrderState::On => self.stats.order.models_aside(),
+            _ => Vec::new(),
+        };
         let usage = match known {
-            OrderState::On => self.order_usage(local.algorithm, &views).await,
+            OrderState::On => self.order_usage(local.algorithm, &views, &set_aside).await,
             _ => None,
         };
         let ordered = usage.is_some();
@@ -812,6 +819,7 @@ impl FairShare {
             max_age_ms: peers.views.iter().map(|p| p.age_ms).max().unwrap_or(0),
             order: view::order_state(known, local.algorithm, &peers),
             ordered,
+            set_aside,
         })
     }
 
@@ -821,11 +829,23 @@ impl FairShare {
         &self,
         algorithm: FairshareAlgorithm,
         views: &[&ReplicaView],
+        set_aside: &[String],
     ) -> Option<HashMap<String, OrderUsage>> {
+        let is_aside = |pool: &str| {
+            let model = PoolKey::from_slot_id(pool).map(|key| match key {
+                PoolKey::Model(model) | PoolKey::Background(model) => model,
+                PoolKey::Unrouted => UNROUTED_POOL.to_string(),
+            });
+            let named = |m: &String| m == cluster::ALL_ASIDE || Some(m) == model.as_ref();
+            set_aside.iter().any(named)
+        };
         let backend = self.shared_backend().ok()?;
         let read = async {
             let mut out = HashMap::new();
             for (pool, [tenants, keys]) in view::members(views) {
+                if is_aside(&pool) {
+                    continue;
+                }
                 let ask =
                     |tenants, keys| backend.order_usage(algorithm, pool.clone(), tenants, keys);
                 out.insert(pool.clone(), in_parts(tenants, keys, ask).await.ok()?);

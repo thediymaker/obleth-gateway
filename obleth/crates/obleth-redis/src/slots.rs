@@ -627,9 +627,10 @@ impl SharedSlots for RedisSlots {
                     configs,
                     starving,
                     starving_for,
+                    aside,
                 } => {
                     store
-                        .slot_order_poll(keys, &by, configs, starving, *starving_for)
+                        .slot_order_poll(keys, &by, configs, starving, *starving_for, aside)
                         .await
                 }
                 OrderCall::Reconcile { holdings, sole } => {

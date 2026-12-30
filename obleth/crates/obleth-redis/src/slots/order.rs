@@ -46,7 +46,8 @@ fn call<'a>(
         .arg(&keys.test_clock)
         .arg(letter(algorithm))
         .arg(gateway)
-        .arg(epoch);
+        .arg(epoch)
+        .arg(&keys.channel);
     call
 }
 
@@ -219,6 +220,7 @@ fn parse_answer(reply: Value, seeds: bool) -> crate::Result<OrderAnswer> {
             holds: row.next()?,
         })
     })?;
+    reply.aside = row.list(|row| Ok((row.next()?, row.next()?)))?;
     reply.tally = row.tally()?;
     reply.script_us = row.script_us()?;
     Ok(Ok(reply))
@@ -355,7 +357,8 @@ impl RedisStore {
         self.order_answer(c, false).await
     }
 
-    /// Collect what is on offer.
+    /// Collect what is on offer. Models are set aside by their
+    /// [`aside_name`](obleth_fairshare::cluster::aside_name).
     pub async fn slot_order_poll(
         &self,
         keys: &SlotKeys,
@@ -363,6 +366,7 @@ impl RedisStore {
         configs: &[(String, OrderConfig)],
         starving: &[String],
         starving_for: Duration,
+        aside: &[(String, Duration)],
     ) -> crate::Result<OrderAnswer> {
         let script = crate::order_poll_script();
         let mut c = call(script, keys, by.algorithm, &by.gateway, by.epoch);
@@ -373,6 +377,10 @@ impl RedisStore {
         }
         c.arg(starving.len()).arg(starving);
         c.arg(starving_for.as_millis() as u64);
+        c.arg(aside.len());
+        for (name, long) in aside {
+            c.arg(name).arg(long.as_millis() as u64);
+        }
         self.order_answer(c, false).await
     }
 
@@ -464,7 +472,7 @@ impl RedisStore {
         ttl: Duration,
     ) -> crate::Result<OrderLive> {
         let mut c = call(crate::order_heartbeat_script(), keys, algorithm, gateway, 0);
-        c.arg(&keys.channel).arg(ttl.as_millis().max(1) as u64);
+        c.arg(ttl.as_millis().max(1) as u64);
         let mut conn = self.conn.clone();
         let mut row = Row::of(c.invoke_async(&mut conn).await?)?;
         Ok(OrderLive {
@@ -496,7 +504,7 @@ impl RedisStore {
     ) -> crate::Result<()> {
         let script = crate::order_deregister_script();
         let mut c = call(script, keys, algorithm, gateway, 0);
-        c.key(keys.view(gateway)).arg(&keys.channel);
+        c.key(keys.view(gateway));
         let mut conn = self.conn.clone();
         let _: i64 = c.invoke_async(&mut conn).await?;
         Ok(())

@@ -159,11 +159,11 @@ hardened and made redundant):
 >   busy two thirds of the time instead of one third. When
 >   requests are so short and so many that slots would stand empty while Redis
 >   works (from some 1,000 requests a second on, when they run for less than a
->   tenth of a second), all replicas go over to deciding for themselves, and
->   come back when their number has halved, or to try again after a minute,
->   then two, up to sixteen. One such model takes the order from all of them,
->   so the shares of a slow chat model beside very busy embeddings are then
->   those without it. Leave it off where that is the usual state. A
+>   tenth of a second), the model with the most of them is set aside: each
+>   replica decides for itself who goes next there, as without the switch, and
+>   all other models keep the one order. A model comes back when its requests
+>   have halved, or to try again after a minute, then two, up to sixteen. The
+>   limits hold all the while. A
 >   Redis with an `allkeys-*` eviction policy may evict the order, which all
 >   replicas then start again; `volatile-lru`, as deployed here, does not.
 > - The Fairshare page says which order is in use, and why it is not the
@@ -173,7 +173,8 @@ hardened and made redundant):
 >   |---|---|
 >   | `obleth_fairshare_shared_order` | 1 on a replica that follows the shared order |
 >   | `obleth_fairshare_shared_order_listening` | 1 while the replica hears of slots on offer for it; at 0 for long, with the order on, it only finds them by asking |
->   | `obleth_fairshare_shared_order_events_total{event}` | `overloaded`: left the order because of too many short requests; `left`: because its calls kept failing; `restarted`: reported afresh after a call whose outcome it did not know; `returned`: gave back a slot whose request had gone |
+>   | `obleth_fairshare_shared_order_models_set_aside` | models left out of the order for now, the same on every replica; the log and `/fairshare/live` name them |
+>   | `obleth_fairshare_shared_order_events_total{event}` | `set_aside`: found requests too short and too many, and set a model aside; `left`: left the order because its calls kept failing; `restarted`: reported afresh after a call whose outcome it did not know; `returned`: gave back a slot whose request had gone |
 >   | `obleth_fairshare_shared_order_offers_total{event}` | slots that went to another replica than the one that freed them: `taken`, `lapsed` (not collected in time), `refunded` (the request or the replica had gone) |
 >   | `obleth_fairshare_shared_order_lines_voided_total` | times a replica lost its places in the order and lined up again |
 >   | `obleth_fairshare_shared_order_calls_total{call}` | calls to Redis: `turn`, `poll`, `report`, `seed`, `heartbeat` |

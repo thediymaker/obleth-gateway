@@ -32,6 +32,12 @@ end
 for _, r in ipairs(pairs_of('HGETALL', O.TOTALS)) do
   if sub(r[1], 1, 3) == 'wa|' then
     say('starving', sub(r[1], 4), r[2])
+  elseif r[1] == 'w' then
+    if tonumber(r[2]) > now then say('claims', 'wait=' .. r[2]) end
+  elseif r[1] == 'wc' then
+    say('claims', 'passed=' .. r[2])
+  elseif string.match(r[1], '^ws?|') then
+    -- Of claims alone.
   else
     say('total', r[1], r[2])
   end
@@ -73,11 +79,13 @@ end
 local voided = ''
 for _, line in ipairs(O.shared.voided) do voided = voided .. line[1] .. string.format('|%.0f,', line[2]) end
 local behind = {}
+local aside = ''
+for _, a in ipairs(O.shared.aside) do aside = aside .. a[1] .. string.format(':%.0f,', a[2]) end
 for i, b in ipairs(O.shared.behind) do behind[i] = b[1] .. string.format('<%.0f', b[2]) end
 say('shared turns=' .. string.format('%.0f ledger=%.0f', O.shared.turns, O.shared.ledger) .. ' mixed='
   .. tostring(O.shared.mixed) .. ' due=' .. listed(O.shared.due) .. ' interactive=' .. listed(O.shared.ceiling[1])
   .. ' background=' .. listed(O.shared.ceiling[2]) .. ' behind=' .. listed(behind) .. ' beat='
-  .. O.shared.beat_at .. ' voided=' .. voided)
+  .. O.shared.beat_at .. ' voided=' .. voided .. ' aside=' .. aside)
 for _, field in ipairs(call('HKEYS', O.LINES)) do
   if sub(field, 1, 1) == '@' then
     local l = O.line_of(sub(field, 2))

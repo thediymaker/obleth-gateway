@@ -1,5 +1,7 @@
 //! The serde snapshot types a fairshare view is reported in.
 
+use std::sync::Mutex;
+
 use super::*;
 use crate::cluster::{OrderLive, OrderTally};
 
@@ -28,7 +30,7 @@ pub struct Stats {
 pub struct OrderStats {
     /// It wants to take part, and its heartbeat should say so. Not without
     /// [`SharedSlotsConfig::shared_order`], nor for a while after calls kept
-    /// failing in the order itself or it was more than the backend could do.
+    /// failing in the order itself.
     pub takes_part: AtomicBool,
     /// Told when that changes, and when the order stops deciding here: the
     /// next heartbeat should not wait for its turn. While some replicas are
@@ -40,8 +42,12 @@ pub struct OrderStats {
     pub listening: AtomicBool,
     /// Times it left because calls kept failing in the order itself.
     pub left: AtomicU64,
-    /// Times it left because the order asked more than the backend could do.
-    pub overloaded: AtomicU64,
+    /// Times it set a model aside, whose requests were more than the backend
+    /// could keep in order.
+    pub times_set_aside: AtomicU64,
+    /// The models set aside now, by whichever replica, sorted: who goes next
+    /// there each replica decides by itself. `*` stands for all.
+    pub set_aside: Mutex<Vec<String>>,
     /// Times it was unsure whether a call was applied, and started over.
     pub restarts: AtomicU64,
     /// Slots given to a request that had gone, and given back.
@@ -108,8 +114,6 @@ impl OrderKind {
 pub enum PartState {
     #[default]
     TakesPart,
-    /// The order is more than the backend can do.
-    Overloaded,
     /// Calls kept failing in the order itself.
     Failing,
 }
@@ -131,8 +135,6 @@ pub enum OrderState {
     /// This many live replicas take no part: they are of an earlier release,
     /// have the order switched off or order by another algorithm.
     Waiting(usize),
-    /// A replica left the order since it is more than the backend can do.
-    Overloaded,
     /// A replica left the order since its calls kept failing.
     Failing,
     /// The shared backend does not answer.
@@ -147,7 +149,6 @@ impl OrderState {
             OrderState::On => "on",
             OrderState::Starting => "starting",
             OrderState::Waiting(_) => "waiting",
-            OrderState::Overloaded => "overloaded",
             OrderState::Failing => "failing",
             OrderState::Unavailable => "unavailable",
         }
@@ -178,13 +179,14 @@ impl OrderStats {
         self.answered(OrderKind::Heartbeat, &answer.tally, answer.script_us);
     }
 
+    /// The models that are left out of the order now.
+    pub fn models_aside(&self) -> Vec<String> {
+        self.set_aside.lock().unwrap().clone()
+    }
+
     /// Whether this replica takes part, if it is configured to.
     pub(crate) fn part(&self) -> Option<PartState> {
-        let states = [
-            PartState::TakesPart,
-            PartState::Overloaded,
-            PartState::Failing,
-        ];
+        let states = [PartState::TakesPart, PartState::Failing];
         let part = states[usize::from(self.part.load(Ordering::Relaxed))];
         self.wanted.load(Ordering::Relaxed).then_some(part)
     }
@@ -205,7 +207,6 @@ impl Stats {
             Some(_) if self.replicas.load(Ordering::Relaxed) <= 1 => OrderState::Alone,
             Some(_) if self.mode() != SlotMode::Shared => OrderState::Unavailable,
             Some(_) if self.order.on.load(Ordering::Relaxed) => OrderState::On,
-            Some(PartState::Overloaded) => OrderState::Overloaded,
             Some(PartState::Failing) => OrderState::Failing,
             Some(PartState::TakesPart) => OrderState::Starting,
         }

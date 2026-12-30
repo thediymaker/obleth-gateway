@@ -24,7 +24,8 @@ enum Ask {
     Arrive(usize, OrderConfig, Vec<OrderWaiter>),
     Release(OrderRelease),
     Leave(Vec<u64>),
-    Poll(Vec<(String, OrderConfig)>, Vec<String>),
+    /// With the models to set aside, and for how long.
+    Poll(Vec<(String, OrderConfig)>, Vec<String>, Vec<(String, u64)>),
     Seed(usize, OrderConfig, OrderSeed),
     Report(Vec<PoolHoldings>, bool),
     All(OrderExchange),
@@ -78,6 +79,8 @@ struct Node {
     /// Whether its last calls were carried out is not known.
     doubt: bool,
     muted_until: u64,
+    /// The models set aside, as of its last report.
+    aside: Vec<String>,
     waiting: BTreeMap<u64, Asked>,
     running: Vec<Running>,
 }
@@ -100,6 +103,8 @@ struct View {
     keys: BTreeMap<(String, Uuid), (u64, Uuid, f64, usize)>,
     prices: BTreeMap<String, [f64; 2]>,
     ledgers: BTreeMap<String, u64>,
+    /// The models set aside.
+    aside: Vec<String>,
 }
 
 /// What a grant was billed, as far as it is checked.
@@ -148,6 +153,12 @@ impl View {
                     held.insert(w[2].into(), n(3) as usize);
                 }
                 "held-by-hold" => *v.by_hold.entry(w[2].into()).or_default() += n(3) as usize,
+                "shared" => {
+                    let aside = named("aside");
+                    let names = aside.split_terminator(',');
+                    let names = names.map(|a| a.rsplit_once(':').unwrap().0.to_string());
+                    v.aside = names.collect();
+                }
                 "line" => {
                     v.lines.insert(w[1].into(), named("line").parse().unwrap());
                 }
@@ -351,6 +362,7 @@ impl Chaos {
             line: 0,
             doubt: true,
             muted_until: 0,
+            aside: Vec::new(),
             waiting: BTreeMap::new(),
             running: Vec::new(),
         });
@@ -386,7 +398,7 @@ impl Chaos {
             Ask::Arrive(p, config, waiters) => m.arrive(by, now, CHAOS_POOLS[*p], config, waiters),
             Ask::Release(r) => m.release(by, now, r),
             Ask::Leave(ids) => m.leave(by, now, ids),
-            Ask::Poll(configs, starving) => m.poll(by, now, configs, starving, 700),
+            Ask::Poll(configs, starving, aside) => m.poll(by, now, configs, starving, 700, aside),
             Ask::Seed(p, config, seed) => m.seed(by, now, CHAOS_POOLS[*p], config, seed),
             Ask::Report(holdings, sole) => m.reconcile(by, now, holdings, *sole),
             Ask::All(all) => m.exchange(by, now, all),
@@ -402,8 +414,11 @@ impl Chaos {
                 }
                 Ask::Release(r) => s.slot_order_release(k, by, r).await,
                 Ask::Leave(ids) => s.slot_order_leave(k, by, ids).await,
-                Ask::Poll(configs, starving) => {
-                    s.slot_order_poll(k, by, configs, starving, ms).await
+                Ask::Poll(configs, starving, aside) => {
+                    let long = aside.iter();
+                    let long = long.map(|(m, t)| (m.clone(), Duration::from_millis(*t)));
+                    let long: Vec<_> = long.collect();
+                    s.slot_order_poll(k, by, configs, starving, ms, &long).await
                 }
                 Ask::Seed(p, config, seed) => {
                     s.slot_order_seed(k, by, CHAOS_POOLS[*p], config, seed)
@@ -457,6 +472,10 @@ impl Chaos {
             }
             let Some([cap, model_cap, floor, global_cap, _]) = new.limits.get(*pool).copied()
             else {
+                if is_aside(&new.aside, pool) {
+                    // The last who waited there have been served.
+                    continue;
+                }
                 self.fail("slots without a pool");
             };
             if new.total("g") > global_cap && new.total("g") > old.total("g") {
@@ -758,11 +777,21 @@ impl Chaos {
             }
         };
         let now = self.now;
+        let aside: Vec<String> = reply.aside.into_iter().map(|(name, _)| name).collect();
+        if !aside.is_empty() {
+            self.saw("aside");
+        }
         let node = &mut self.nodes[g];
         for id in ask.arrived() {
-            node.waiting.get_mut(&id).unwrap().line = reply.line;
+            let asked = node.waiting.get_mut(&id).unwrap();
+            if !is_aside(&aside, CHAOS_POOLS[asked.pool]) {
+                asked.line = reply.line;
+            }
         }
+        // It takes up what was set aside, or has come back, with a report.
+        node.doubt |= aside != node.aside;
         if let Ask::Report(..) = ask {
+            node.aside = aside;
             node.doubt = false;
             self.miscounted.remove(&node.name);
         }
@@ -844,7 +873,7 @@ impl Chaos {
         if node.doubt || self.now < node.muted_until {
             return false;
         }
-        let out = |a: &&Asked| a.line != node.line;
+        let out = |a: &&Asked| a.line != node.line && !is_aside(&node.aside, CHAOS_POOLS[a.pool]);
         let Some(pool) = node.waiting.values().find(out).map(|a| a.pool) else {
             return false;
         };
@@ -1064,12 +1093,21 @@ impl Chaos {
         match self.dice.roll(1_000) {
             0..=329 => self.arrive(g).await,
             330..=669 => self.release(g).await,
-            670..=799 => self.send(g, Ask::Poll(vec![], vec![])).await,
+            670..=799 => self.send(g, Ask::Poll(vec![], vec![], vec![])).await,
             800..=829 => {
                 let pool = self.dice.one(&CHAOS_POOLS).to_string();
-                self.send(g, Ask::Poll(vec![], vec![pool])).await;
+                self.send(g, Ask::Poll(vec![], vec![pool], vec![])).await;
             }
-            830..=889 => drop(self.line_up(g).await),
+            830..=835 => {
+                let name = match self.dice.roll(12) {
+                    0 => ALL_ASIDE.to_string(),
+                    _ => aside_name(self.dice.one(&CHAOS_POOLS)),
+                };
+                let long = self.dice.one(&[1, 200, 1_500, 5_000]);
+                self.send(g, Ask::Poll(vec![], vec![], vec![(name, long)]))
+                    .await;
+            }
+            836..=889 => drop(self.line_up(g).await),
             890..=939 => {
                 let ids: Vec<u64> = self.nodes[g].waiting.keys().copied().collect();
                 if ids.is_empty() {
@@ -1133,7 +1171,7 @@ impl Chaos {
                         self.fail("there is always more to do");
                     }
                     let by = self.by(g);
-                    let ask = Ask::Poll(vec![], vec![]);
+                    let ask = Ask::Poll(vec![], vec![], vec![]);
                     let answer = self.call(&by, &ask).await;
                     let again = matches!(&answer, Ok(reply) if reply.more);
                     self.after(g, &ask, answer).await;
@@ -1250,6 +1288,12 @@ impl Chaos {
             self.fail("something is left");
         }
     }
+}
+
+fn is_aside(aside: &[String], pool: &str) -> bool {
+    aside
+        .iter()
+        .any(|a| a == ALL_ASIDE || *a == aside_name(pool))
 }
 
 fn requests_in(view: &View, pool: &str) -> usize {

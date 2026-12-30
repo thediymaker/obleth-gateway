@@ -49,7 +49,7 @@ use uuid::Uuid;
 
 use crate::cluster::{
     ClusterOrder, OrderAnswer, OrderCaller, OrderConfig, OrderExchange, OrderRelease, OrderUsage,
-    OrderWaiter,
+    OrderWaiter, CLAIM_WAITS_MS,
 };
 use crate::order::OrderSeed;
 use crate::view::{PeerView, PeerViews, ReplicaView};
@@ -249,6 +249,8 @@ pub enum OrderCall {
         configs: Vec<(String, OrderConfig)>,
         starving: Vec<String>,
         starving_for: Duration,
+        /// Models to set aside, and for how long at least.
+        aside: Vec<(String, Duration)>,
     },
     Reconcile {
         holdings: Vec<PoolHoldings>,
@@ -429,12 +431,14 @@ pub struct SharedSlotsConfig {
     /// its own.
     pub shared_order: bool,
     /// How long a replica whose calls of the order keep failing in the order
-    /// itself stays out of it; longer each time. One that left because it was
-    /// more than the backend could do looks after a sixth of that whether it
-    /// still would be, and tries again after the whole of it at the latest.
+    /// itself stays out of it; longer each time. A model whose requests are
+    /// more than the backend can keep in order is looked at after a sixth of
+    /// that, and comes back after the whole of it at the latest; that too is
+    /// longer each time.
     pub order_rest: Duration,
-    /// Leave the order to claims when requests are so short and so many that
-    /// slots stand empty for its calls. Off only to try the order itself.
+    /// Leave models out of the order for a while whose requests are so short
+    /// and so many that slots stand empty for its calls. Off only to try the
+    /// order itself.
     pub order_yields: bool,
 }
 
@@ -1008,6 +1012,9 @@ impl SharedSlots for InMemorySlots {
                 s.add(&self.instance, &requests_field(&claim.pool), 1);
             }
             s.add(&self.instance, &pf, slots as isize);
+            if !claim.background {
+                s.order.claims_passed = 0;
+            }
             AcquireOutcome::Granted
         };
         if let AcquireOutcome::Denied(denial) = outcome {
@@ -1015,6 +1022,9 @@ impl SharedSlots for InMemorySlots {
                 SlotDenial::Global if !claim.background => String::new(),
                 _ => claim.pool.clone(),
             };
+            if mark.is_empty() {
+                s.order.claims_wait = cluster_ms() + CLAIM_WAITS_MS;
+            }
             s.waiting.insert(mark, Instant::now() + WAIT_MARK);
             if claim.background {
                 s.waiting_slots.insert(claim.pool.clone(), slots);
@@ -1235,7 +1245,10 @@ impl SharedSlots for InMemorySlots {
         };
         let answer = s.order.call(&by, cluster_ms(), &call);
         let poked = s.poked();
+        let freed = s.order.take_wake().into_iter().collect();
+        let subs = s.subscribers.clone();
         drop(s);
+        wake_all(&subs, freed);
         poked.iter().for_each(|(poke, turn)| poke(*turn));
         Box::pin(async move { Ok(answer) })
     }
@@ -1272,7 +1285,12 @@ impl ClusterOrder {
                 configs,
                 starving,
                 starving_for,
-            } => self.poll(by, now, configs, starving, starving_for.as_millis() as u64),
+                aside,
+            } => {
+                let ms = |t: &Duration| t.as_millis() as u64;
+                let aside: Vec<_> = aside.iter().map(|(m, t)| (m.clone(), ms(t))).collect();
+                self.poll(by, now, configs, starving, ms(starving_for), &aside)
+            }
             OrderCall::Reconcile { holdings, sole } => self.reconcile(by, now, holdings, *sole),
             OrderCall::Seed { pool, config, seed } => self.seed(by, now, pool, config, seed),
         }

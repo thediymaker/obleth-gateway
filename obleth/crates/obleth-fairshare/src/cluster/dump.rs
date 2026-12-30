@@ -76,7 +76,7 @@ impl ClusterOrder {
         let behind = behind.map(|(pool, below)| format!("{pool}<{below}"));
         say(format!(
             "shared turns={} ledger={} mixed={} due={} interactive={} background={} behind={} \
-             beat={} voided={}",
+             beat={} voided={} aside={}",
             self.turns,
             self.last_ledger,
             self.mixed,
@@ -89,7 +89,17 @@ impl ClusterOrder {
                 .iter()
                 .map(|(gateway, line)| format!("{gateway}|{line},"))
                 .collect::<String>(),
+            self.aside
+                .iter()
+                .map(|(name, until)| format!("{name}:{until},"))
+                .collect::<String>(),
         ));
+        if self.claims_wait > now {
+            say(format!("claims wait={}", self.claims_wait));
+        }
+        if self.claims_passed > 0 {
+            say(format!("claims passed={}", self.claims_passed));
+        }
         for (gateway, l) in &self.lines {
             say(format!(
                 "line {gateway} epoch={} line={} seen={} strikes={} struck={} until={}",

@@ -25,6 +25,17 @@
 //! applied the gateway reports what it runs under a higher one
 //! ([`ClusterOrder::reconcile`]), and calls of an older one are refused.
 //!
+//! # Models set aside
+//! A model whose requests are more than the backend can keep in order is set
+//! aside for a while by a gateway that finds so ([`ClusterOrder::poll`]): its
+//! requests join no line, those that wait in one are served there or taken
+//! away by their gateways, and every reply names it. Each gateway then makes
+//! claims for that model as it would without an order, and all other models
+//! keep theirs. Both count the same slots. What they share is the global
+//! ceiling: while claims wait there they have their turn after the pools of
+//! the order that do ([`ClusterOrder::claims_turn`]), since what ends in the
+//! order would otherwise never come to them.
+//!
 //! # Gateways without an order
 //! While a gateway that does not take part is live, every call is refused
 //! ([`OrderRefusal::OldGateway`]) and all of them make claims as before. The
@@ -76,6 +87,9 @@ const CEILING_TURNS: usize = 32;
 /// Rounds of serving in one call: taking back a gateway's offers while
 /// serving one pool frees slots of others.
 const ROUNDS: usize = 4;
+/// How long a claim refused at the global ceiling counts as waiting there. It
+/// is made again well within that.
+pub(crate) const CLAIM_WAITS_MS: u64 = 1_000;
 /// As a pool's going rate on one gateway.
 const RATE_DECAY: f64 = 0.995;
 /// How long the rate of a pool nobody uses is kept.
@@ -84,6 +98,18 @@ const PRICE_TTL_MS: u64 = 600_000;
 /// the next heartbeat goes on with the next.
 const POOLS_PER_BEAT: usize = 32;
 const QUIET_PER_BEAT: usize = 512;
+
+/// The name under which all models are set aside.
+pub const ALL_ASIDE: &str = "*";
+
+/// The name under which the model of `pool` is set aside: its interactive
+/// pool's.
+pub fn aside_name(pool: &str) -> String {
+    match pool.strip_prefix("b:") {
+        Some(model) => format!("m:{model}"),
+        None => pool.to_string(),
+    }
+}
 
 /// Who calls.
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +262,8 @@ pub struct OrderReply {
     pub pools: Vec<OrderCounts>,
     /// A seed's answer: the pool's ledger, and whether it took the seed.
     pub seeded: Option<(u64, bool)>,
+    /// The models set aside, by [`aside_name`], and for how many ms still.
+    pub aside: Vec<(String, u64)>,
     pub tally: OrderTally,
     /// How long the backend worked on it, in µs, if it says.
     pub script_us: u64,
@@ -516,6 +544,8 @@ impl Room {
 struct Call {
     gateway: Option<String>,
     now: u64,
+    /// Requests that ran in all pools before it.
+    running: usize,
     grants: Vec<OrderGrant>,
     /// Gateways with a new offer.
     pokes: BTreeMap<String, u64>,
@@ -526,15 +556,18 @@ struct Call {
     grants_left: usize,
     drops_left: usize,
     more: bool,
+    /// A pool was kept from a slot since it is for a claim.
+    held_back: bool,
     seeded: Option<(u64, bool)>,
     tally: OrderTally,
 }
 
 impl Call {
-    fn new(gateway: Option<&str>, now: u64) -> Self {
+    fn new(gateway: Option<&str>, now: u64, running: usize) -> Self {
         Call {
             gateway: gateway.map(str::to_string),
             now,
+            running,
             grants: Vec::new(),
             pokes: BTreeMap::new(),
             touched: Vec::new(),
@@ -542,6 +575,7 @@ impl Call {
             grants_left: GRANTS_PER_CALL,
             drops_left: DROPS_PER_CALL,
             more: false,
+            held_back: false,
             seeded: None,
             tally: OrderTally::default(),
         }
@@ -604,6 +638,14 @@ pub struct ClusterOrder {
     outside: BTreeSet<String>,
     /// There were more than are noted: none are any more.
     outside_too_many: bool,
+    /// The models set aside, by [`aside_name`], and until when.
+    aside: Vec<(String, u64)>,
+    /// Until when a claim waits below the global ceiling, and how many slots
+    /// went to interactive requests in line since one had its turn there.
+    pub(crate) claims_wait: u64,
+    pub(crate) claims_passed: usize,
+    /// A slot is free that a claim may be waiting for: the pool to wake.
+    wake_claims: Option<String>,
     /// Gateways to poke since [`ClusterOrder::take_pokes`], and the number of
     /// their latest offer.
     pokes: BTreeMap<String, u64>,
@@ -667,7 +709,8 @@ impl ClusterOrder {
 
     /// Collect what is on offer. `configs` are pools whose limits changed;
     /// in the pools named by `starving` a request has waited too long to go
-    /// on yielding to held slots, for as long as `starving_ms`.
+    /// on yielding to held slots, for as long as `starving_ms`. The models in
+    /// `aside` are set aside for so many ms at least.
     pub fn poll(
         &mut self,
         by: &OrderCaller,
@@ -675,8 +718,12 @@ impl ClusterOrder {
         configs: &[(String, OrderConfig)],
         starving: &[String],
         starving_ms: u64,
+        aside: &[(String, u64)],
     ) -> OrderAnswer {
         let mut call = self.begin(by, now)?;
+        for (name, ms) in aside {
+            self.set_aside(name, now + ms, &mut call);
+        }
         for (pool, config) in configs {
             if let Some(p) = self.pools.get_mut(pool) {
                 p.config = config.clone();
@@ -711,7 +758,7 @@ impl ClusterOrder {
         if known.is_some_and(|l| by.epoch <= l.epoch) {
             return Err(OrderRefusal::StartOver);
         }
-        let mut call = Call::new(Some(&by.gateway), now);
+        let mut call = Call::new(Some(&by.gateway), now, self.counts.total(GLOBAL_FIELD));
         self.expire(&mut call);
         self.void(&by.gateway, false, &mut call);
         self.replace_holdings(&by.gateway, reported(holdings), &mut call);
@@ -893,6 +940,78 @@ impl ClusterOrder {
         }
     }
 
+    // ---- models set aside ---------------------------------------------------
+
+    fn set_aside(&mut self, name: &str, until: u64, call: &mut Call) {
+        match self.aside.iter_mut().find(|(known, _)| known == name) {
+            Some((_, at)) => *at = until.max(*at),
+            None => self.aside.push((name.to_string(), until)),
+        }
+        // What is left of its order goes as soon as nobody waits there. Those
+        // of all models are looked at some at a time, by the heartbeats.
+        for pool in [Some(name.to_string()), sibling(name)]
+            .into_iter()
+            .flatten()
+        {
+            if self.pools.contains_key(&pool) {
+                call.touch(&pool);
+            }
+        }
+    }
+
+    fn is_aside(&self, pool: &str) -> bool {
+        !self.aside.is_empty() && {
+            let name = aside_name(pool);
+            let set = |(known, _): &(String, u64)| *known == name || known == ALL_ASIDE;
+            self.aside.iter().any(set)
+        }
+    }
+
+    /// Whether a claim for a model set aside waits below the global ceiling.
+    fn claims_wait(&self, now: u64) -> bool {
+        !self.aside.is_empty() && self.claims_wait > now
+    }
+
+    /// Whether the next slot below the global ceiling is for a claim and not
+    /// for `pool`: every other pool that waits there has had one since, and
+    /// so has this.
+    fn claims_turn(&self, pool: &str, now: u64) -> bool {
+        let others = self.at_ceiling[0].iter().filter(|p| *p != pool);
+        self.claims_wait(now) && self.claims_passed > others.count()
+    }
+
+    /// The global ceiling as it is for `pool` now.
+    fn ceiling_of(&self, pool: &str, now: u64) -> usize {
+        let ceiling = self.pools[pool].config.global_cap;
+        ceiling.saturating_sub(usize::from(self.claims_turn(pool, now)))
+    }
+
+    /// An interactive request in line got a slot that a claim could have had.
+    fn pass_claims(&mut self, pool: &str, now: u64) {
+        if !is_background(pool) && self.claims_wait(now) {
+            self.claims_passed += 1;
+        }
+    }
+
+    /// Set a model aside, or all, though no gateway has asked for it.
+    #[cfg(test)]
+    pub(crate) fn put_aside(&mut self, name: &str, until: u64) {
+        self.set_aside(name, until, &mut Call::new(None, 0, 0));
+    }
+
+    /// Whether any model is set aside. For tests.
+    #[doc(hidden)]
+    pub fn sets_aside(&self) -> bool {
+        !self.aside.is_empty()
+    }
+
+    /// The pool in which claims are to be woken, as a slot below the global
+    /// ceiling may be for one. Redis publishes it.
+    #[doc(hidden)]
+    pub fn take_wake(&mut self) -> Option<String> {
+        self.wake_claims.take()
+    }
+
     // ---- the frame of a call ------------------------------------------------
 
     fn is_live(&self, gateway: &str, now: u64) -> bool {
@@ -925,6 +1044,7 @@ impl ClusterOrder {
         if !self.all_take_part(by.algorithm, now) {
             return Err(OrderRefusal::OldGateway);
         }
+        self.aside.retain(|(_, until)| *until > now);
         Ok(())
     }
 
@@ -934,7 +1054,7 @@ impl ClusterOrder {
             Some(line) if line.epoch == by.epoch => line.seen = now,
             _ => return Err(OrderRefusal::StartOver),
         }
-        let mut call = Call::new(Some(&by.gateway), now);
+        let mut call = Call::new(Some(&by.gateway), now, self.counts.total(GLOBAL_FIELD));
         self.expire(&mut call);
         Ok(call)
     }
@@ -948,7 +1068,7 @@ impl ClusterOrder {
         }
         for _ in 0..ROUNDS {
             self.touch_those_behind(&mut call);
-            let left_over = !self.due.is_empty() || self.next_at_ceiling().is_some();
+            let left_over = !self.due.is_empty() || self.next_at_ceiling(call.now).is_some();
             if call.touched.is_empty() && !left_over {
                 break;
             }
@@ -963,6 +1083,10 @@ impl ClusterOrder {
             call.more = true;
         }
         self.pokes.append(&mut call.pokes);
+        let running = self.counts.total(GLOBAL_FIELD);
+        if self.claims_wait(call.now) && (running < call.running || call.held_back) {
+            self.wake_claims = Some(self.aside[0].0.clone());
+        }
         let line = call.gateway.as_ref().map(|g| &self.lines[g]);
         OrderReply {
             line: line.map_or(0, |l| l.line),
@@ -974,6 +1098,11 @@ impl ClusterOrder {
             pools: call.told.iter().map(|p| self.counts_of(p)).collect(),
             grants: call.grants,
             seeded: call.seeded,
+            aside: self
+                .aside
+                .iter()
+                .map(|(name, until)| (name.clone(), until - call.now))
+                .collect(),
             tally: call.tally,
             script_us: 0,
         }
@@ -1021,6 +1150,9 @@ impl ClusterOrder {
         call: &mut Call,
     ) {
         call.touch(pool);
+        if self.is_aside(pool) {
+            return;
+        }
         self.pool_mut(pool, by.algorithm, call.now).config = config.clone();
         for w in waiters {
             self.join(&by.gateway, w, pool, call);
@@ -1130,13 +1262,14 @@ impl ClusterOrder {
             return;
         }
         let at_cap = |running: usize, cap: usize| cap > 0 && running >= cap;
-        let below = p.config.global_cap;
-        if p.order.waiting() == 0
-            && self.counts.total(GLOBAL_FIELD) < below
+        let nobody_waits = p.order.waiting() == 0;
+        if nobody_waits
+            && self.counts.total(GLOBAL_FIELD) < self.ceiling_of(pool, call.now)
             && !at_cap(running[0], w.tenant_cap)
             && !at_cap(running[1], w.key_cap)
-            && self.room(pool).fits(w.slots)
+            && self.room(pool, call.now).fits(w.slots)
         {
+            self.pass_claims(pool, call.now);
             let p = self.pools.get_mut(pool).expect("made for the call");
             let charged = p.order.serve_now(w.tenant, w.key, w.cost);
             self.hand_out(gateway, grant(charged), None, call);
@@ -1334,7 +1467,8 @@ impl ClusterOrder {
             .pools
             .get(&r.pool)
             .is_some_and(|p| p.order.waiting() > 0)
-            || self.at_ceiling.iter().any(|pools| !pools.is_empty());
+            || self.at_ceiling.iter().any(|pools| !pools.is_empty())
+            || self.claims_wait(now);
         let starving = self.starving.get(&r.pool).is_some_and(|until| *until > now);
         if !starving {
             self.starving.remove(&r.pool);
@@ -1593,7 +1727,7 @@ impl ClusterOrder {
 
     /// What `pool` may fill now (the rules of `Pool::effective_with`,
     /// with real queues in place of marks).
-    fn room(&mut self, pool: &str) -> Room {
+    fn room(&mut self, pool: &str, now: u64) -> Room {
         let used = self.counts.total(&pool_field(pool));
         let config = self.pools[pool].config.clone();
         let Some(other) = sibling(pool) else {
@@ -1622,7 +1756,7 @@ impl ClusterOrder {
         } else {
             0
         };
-        if self.waits(&other) || !self.at_ceiling[0].is_empty() {
+        if self.waits(&other) || !self.at_ceiling[0].is_empty() || self.claims_wait(now) {
             return Room {
                 slots: used.max(floor),
                 alone: false,
@@ -1672,7 +1806,7 @@ impl ClusterOrder {
     /// Whether other models' work is what keeps the background pool `pool`
     /// from its next slot. Nothing that ends there touches the pool, so it is
     /// noted when to look again.
-    fn note_if_behind(&mut self, pool: &str) {
+    fn note_if_behind(&mut self, pool: &str, now: u64) {
         let Some(other) = sibling(pool).filter(|_| is_background(pool)) else {
             return;
         };
@@ -1682,7 +1816,7 @@ impl ClusterOrder {
         let config = &self.pools[pool].config;
         let (share, cap) = (config.global_share, config.cap);
         let running = self.counts.total(GLOBAL_FIELD);
-        let below = if self.at_ceiling[0].is_empty() {
+        let below = if self.at_ceiling[0].is_empty() && !self.claims_wait(now) {
             let used = self.counts.total(&pool_field(pool));
             let room = cap.saturating_sub(self.counts.total(&pool_field(&other)));
             if used + share.saturating_sub(running) >= room {
@@ -1696,7 +1830,7 @@ impl ClusterOrder {
     }
 
     fn touch_those_behind(&mut self, call: &mut Call) {
-        if !self.at_ceiling[0].is_empty() {
+        if !self.at_ceiling[0].is_empty() || self.claims_wait(call.now) {
             return;
         }
         let running = self.counts.total(GLOBAL_FIELD);
@@ -1756,7 +1890,7 @@ impl ClusterOrder {
             if call.grants_left == 0 {
                 break;
             }
-            let Some(pool) = self.next_at_ceiling() else {
+            let Some(pool) = self.next_at_ceiling(call.now) else {
                 return;
             };
             self.leave_ceiling(&pool);
@@ -1764,15 +1898,14 @@ impl ClusterOrder {
                 self.wait_for_ceiling(&pool);
             }
         }
-        call.more |= self.next_at_ceiling().is_some();
+        call.more |= self.next_at_ceiling(call.now).is_some();
     }
 
     /// The pool whose turn it is below its ceiling.
-    fn next_at_ceiling(&self) -> Option<String> {
+    fn next_at_ceiling(&self, now: u64) -> Option<String> {
         let running = self.counts.total(GLOBAL_FIELD);
         let below = |pool: &&String| {
-            let p = self.pools.get(*pool);
-            p.is_none_or(|p| running < p.config.global_cap)
+            !self.pools.contains_key(*pool) || running < self.ceiling_of(pool, now)
         };
         self.at_ceiling.iter().flatten().find(below).cloned()
     }
@@ -1792,14 +1925,15 @@ impl ClusterOrder {
                 return served;
             }
             let running = self.counts.total(GLOBAL_FIELD);
-            let ceiling = self.pools[pool].config.global_cap;
+            let ceiling = self.ceiling_of(pool, call.now);
             if running >= ceiling {
+                call.held_back |= running < self.pools[pool].config.global_cap;
                 self.wait_for_ceiling(pool);
                 return served;
             }
-            let room = self.room(pool);
+            let room = self.room(pool, call.now);
             if !room.fits(1) {
-                self.note_if_behind(pool);
+                self.note_if_behind(pool, call.now);
                 return served;
             }
             let p = self.pools.get_mut(pool).expect("someone waits");
@@ -1832,9 +1966,10 @@ impl ClusterOrder {
             let line = (ticket.gateway.clone(), ticket.line);
             // It waits for all its slots rather than let smaller ones past.
             if !room.fits(self.waits[&line][&ticket.id].slots) {
-                self.note_if_behind(pool);
+                self.note_if_behind(pool, call.now);
                 return served;
             }
+            self.pass_claims(pool, call.now);
             let w = self
                 .take_waiting(&ticket.gateway, ticket.line, ticket.id)
                 .expect("just seen");
@@ -1868,7 +2003,10 @@ impl ClusterOrder {
         if self.pools.is_empty() || self.outside_too_many {
             return;
         }
-        if field.starts_with("t|") || field.starts_with("k|") {
+        let who = field.strip_prefix("t|").or(field.strip_prefix("k|"));
+        let pool = who.and_then(|who| who.rsplit_once('|')).map(|(p, _)| p);
+        // An order that is yet to be made reads the counts then.
+        if pool.is_some_and(|pool| self.pools.contains_key(pool)) {
             self.outside.insert(field.to_string());
             if self.outside.len() > OUTSIDE_MOST {
                 self.outside.clear();
@@ -1882,7 +2020,8 @@ impl ClusterOrder {
     /// is the order's to take back, if there is one.
     pub(crate) fn expired_holds(&self, now: u64) -> Vec<String> {
         let due = self.holds.iter().filter(|(id, until)| {
-            **until <= now && (self.pools.is_empty() || !id.starts_with("offer:"))
+            let there_is_one = !self.pools.is_empty() || !self.lines.is_empty();
+            **until <= now && !(there_is_one && id.starts_with("offer:"))
         });
         due.map(|(id, _)| id.clone()).collect()
     }
@@ -1898,6 +2037,21 @@ impl ClusterOrder {
         [tenant, key]: [Uuid; 2],
         slots: usize,
     ) -> bool {
+        self.claim_below(gateway, now, pool, [tenant, key], slots, usize::MAX)
+    }
+
+    /// [`ClusterOrder::claim`] with the global ceiling in its way, which it
+    /// then waits for.
+    #[doc(hidden)]
+    pub fn claim_below(
+        &mut self,
+        gateway: &str,
+        now: u64,
+        pool: &str,
+        [tenant, key]: [Uuid; 2],
+        slots: usize,
+        ceiling: usize,
+    ) -> bool {
         if !self.is_live(gateway, now) {
             return false;
         }
@@ -1907,9 +2061,21 @@ impl ClusterOrder {
                 self.changed_outside(&field);
             }
         }
+        if is_background(pool) && self.claims_wait > now {
+            return false;
+        }
+        if self.counts.total(GLOBAL_FIELD) >= ceiling {
+            if !is_background(pool) {
+                self.claims_wait = now + CLAIM_WAITS_MS;
+            }
+            return false;
+        }
         for (field, n) in taken(pool, &tenant, &key, slots) {
             self.counts.add(gateway, &field, n as isize);
             self.changed_outside(&field);
+        }
+        if !is_background(pool) {
+            self.claims_passed = 0;
         }
         true
     }
@@ -1998,7 +2164,7 @@ impl ClusterOrder {
         if !ordered {
             self.old_beat(now);
         } else {
-            let mut call = Call::new(None, now);
+            let mut call = Call::new(None, now, self.counts.total(GLOBAL_FIELD));
             self.expire(&mut call);
             for gone in self.expired(now) {
                 if self.lines.contains_key(&gone) {
@@ -2008,6 +2174,7 @@ impl ClusterOrder {
                 self.replace_holdings(&gone, Vec::new(), &mut call);
                 self.forget_gateway(&gone);
             }
+            self.aside.retain(|(_, until)| *until > now);
             self.look_after_pools(&mut call);
             tally = self.end(call).tally;
             let pools = &self.pools;
@@ -2067,9 +2234,10 @@ impl ClusterOrder {
     }
 
     /// With nothing waiting or running in a pool nobody is ahead of anyone,
-    /// and its order can go.
+    /// and its order can go. That of a model set aside goes when nobody waits.
     fn drop_if_idle(&mut self, pool: &str) {
-        if !self.waits(pool) && self.counts.total(&pool_field(pool)) == 0 {
+        let runs = self.counts.total(&pool_field(pool)) > 0;
+        if !self.waits(pool) && (!runs || self.is_aside(pool)) {
             self.pools.remove(pool);
             self.starving.remove(pool);
             self.behind_others.retain(|(p, _)| p != pool);
@@ -2095,6 +2263,7 @@ impl ClusterOrder {
         self.due.clear();
         self.outside.clear();
         self.outside_too_many = false;
+        self.aside.clear();
         self.pokes.clear();
     }
 }

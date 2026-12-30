@@ -361,7 +361,8 @@ return { tokens, cost }
 //   background pool also counts its requests in `n|<pool>`, since each runs
 //   as one sequence on the model's servers whatever slots it holds;
 //   plus wait markers (`w|<pool>`, and `w` for the global ceiling) holding
-//   the Redis time until which some replica is waiting for a slot there,
+//   the Redis time until which some replica is waiting for a slot there
+//   (`wc`: how many slots the order gave while one waited at the ceiling),
 //   with `ws|<pool>` the slots of the last background request refused there,
 //   and starving markers (`wa|<pool>`) until which a request there has
 //   waited too long for slots to be held;
@@ -418,17 +419,26 @@ end
 -- `lines`, `pools` and `outside` are keys of the order. It may be one that no
 -- gateway follows any more, so past a limit one mark stands for all changes:
 -- who takes the order up again starts anew.
-local order_lines, order_outside, order_told
+--
+-- Only counts of pools that have an order now matter to it: it reads those of
+-- others when it makes theirs. A model set aside has none.
+local order_lines, order_outside, order_pools, order_told
+local in_order = {}
 local function tell_order(lines, pools, outside)
-  if redis.call('EXISTS', pools) == 1 then
-    order_lines, order_outside = lines, outside
-    order_told = redis.call('HGET', lines, '!') == '2'
+  if redis.call('EXISTS', lines, pools) > 0 then
+    order_lines, order_pools, order_outside = lines, pools, outside
   end
 end
 local function changed(field)
   if order_outside and not order_told then
-    local kind = string.sub(field, 1, 2)
-    if kind == 't|' or kind == 'k|' then
+    local pool = string.match(field, '^[tk]|(.*)|[^|]*$')
+    if pool and in_order[pool] == nil then
+      in_order[pool] = redis.call('SISMEMBER', order_pools, pool) == 1
+    end
+    if pool and in_order[pool] and order_told == nil then
+      order_told = redis.call('HGET', order_lines, '!') == '2'
+    end
+    if pool and in_order[pool] and not order_told then
       redis.call('ZADD', order_outside, 0, field)
       order_told = redis.call('ZCARD', order_outside) > 1000
       if order_told then redis.call('DEL', order_outside) end
@@ -676,7 +686,7 @@ if ARGV[14] == '1' then
   redis.call('HSET', totals, 'wa|' .. pool, now + tonumber(ARGV[9]))
   free_pool_holds(totals, KEYS[4], ARGV[10], ARGV[11], now, pool, ARGV[12])
 end
-local c = redis.call('HMGET', totals, 'g', pf, tf, kf, 'n|' .. pool)
+local c = redis.call('HMGET', totals, 'g', pf, tf, kf, 'n|' .. pool, 'wc')
 local g, p = tonumber(c[1]) or 0, tonumber(c[2]) or 0
 local tn, kn = tonumber(c[3]) or 0, tonumber(c[4]) or 0
 local pn = tonumber(c[5]) or p
@@ -754,6 +764,8 @@ for _, f in ipairs(counted) do
 end
 redis.call('HINCRBY', totals, pf, slots)
 redis.call('HINCRBY', held, pf, slots)
+-- It has had its turn at the global ceiling (`O.ceiling_of`).
+if c[6] and not background then redis.call('HDEL', totals, 'wc') end
 return { 1, p + slots, g + 1 }
 "#
 );

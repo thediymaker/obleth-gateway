@@ -5,8 +5,8 @@
 -- KEYS: replicas, ordering, totals, holds, recent, chain, lines
 -- ARGV: 1 prefix of the order's own keys, 2 prefix of holdings, 3 prefix of
 -- held slots, 4 key of a clock that only tests set ('' for Redis' own),
--- 5 the algorithm, 'h' or 'w', 6 the gateway, 7 its epoch, 8.. what the
--- script takes
+-- 5 the algorithm, 'h' or 'w', 6 the gateway, 7 its epoch, 8 the channel that
+-- wakes who waits for a slot without the order, 9.. what the script takes
 --
 -- Functions, and what a call keeps, are fields of one table: Lua finds each
 -- outer variable of each function by walking the list of all of them, at
@@ -21,7 +21,7 @@ local O = {
   CHAIN = KEYS[6], LINES = KEYS[7],
   ORDER = ARGV[1], HELD = ARGV[2], HOLD = ARGV[3], BY_GROUP = ARGV[5] == 'h', epoch = tonumber(ARGV[7]),
   -- The argument read last.
-  arg_at = 7,
+  arg_at = 8,
   -- Counts by key and field, as far as known, and which of them have changed.
   counts = {}, recounted = {},
   -- Pools by name, false for none.
@@ -45,6 +45,10 @@ local O = {
   -- table takes as long as a function.
   indexes = false, holds = false, waits = false, offers = false, dropped = false, commands = false,
   live_until = false, offers_changed = false, pokes = false,
+  -- Whether a pool was kept from a slot since it is for a claim.
+  held_back = false,
+  -- Requests that ran in all pools before the call, while that may matter.
+  running = 0,
 }
 
 -- Redis runs all of a script at every call, and a function costs about as much

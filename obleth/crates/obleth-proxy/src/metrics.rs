@@ -53,6 +53,7 @@ pub struct Metrics {
 struct SharedOrder {
     on: IntGauge,
     listening: IntGauge,
+    set_aside: IntGauge,
     events: IntCounterVec,
     offers: IntCounterVec,
     voided: IntCounter,
@@ -79,14 +80,22 @@ impl SharedOrder {
                  while it has to ask for them, or the order is switched off",
             ))
             .unwrap(),
+            set_aside: IntGauge::with_opts(opts(
+                "_models_set_aside",
+                "Models left out of the shared order for now since their requests are too short \
+                 and too many for it: this replica decides by its own queues who goes next for \
+                 them. The same on every replica, so take the maximum. The log and \
+                 /fairshare/live name them",
+            ))
+            .unwrap(),
             events: IntCounterVec::new(
                 opts(
                     "_events_total",
                     "What the shared order of waiting requests did on this replica: left (calls \
                      kept failing in the order itself and this replica went back to its own \
-                     queues), overloaded (requests were so short and so many that slots stood \
-                     empty for it, and this replica went back to its own queues until there are \
-                     fewer), restarted (it was unsure whether a call was applied and reported \
+                     queues), set_aside (requests were so short and so many that slots stood \
+                     empty for it, and a model with the most of them was left out until there \
+                     are fewer), restarted (it was unsure whether a call was applied and reported \
                      afresh) or returned (a slot for a request that had gone was given back)",
                 ),
                 &["event"],
@@ -137,9 +146,10 @@ impl SharedOrder {
             ))
             .unwrap(),
         };
-        let all: [Box<dyn Collector>; 8] = [
+        let all: [Box<dyn Collector>; 9] = [
             Box::new(this.on.clone()),
             Box::new(this.listening.clone()),
+            Box::new(this.set_aside.clone()),
             Box::new(this.events.clone()),
             Box::new(this.offers.clone()),
             Box::new(this.voided.clone()),
@@ -158,6 +168,7 @@ impl SharedOrder {
         use std::sync::atomic::Ordering::Relaxed;
         self.on.set(i64::from(order.on.load(Relaxed)));
         self.listening.set(i64::from(order.listening.load(Relaxed)));
+        self.set_aside.set(order.models_aside().len() as i64);
         let up_to = |counter: &IntCounter, total: &AtomicU64| {
             counter.inc_by(total.load(Relaxed).saturating_sub(counter.get()));
         };
@@ -166,7 +177,7 @@ impl SharedOrder {
         };
         for (event, total) in [
             ("left", &order.left),
-            ("overloaded", &order.overloaded),
+            ("set_aside", &order.times_set_aside),
             ("restarted", &order.restarts),
             ("returned", &order.returned),
         ] {
@@ -860,15 +871,17 @@ mod tests {
         order.left.store(2, Ordering::Relaxed);
         m.set_shared_order(&order);
         order.restarts.store(3, Ordering::Relaxed);
-        order.overloaded.store(4, Ordering::Relaxed);
+        order.times_set_aside.store(4, Ordering::Relaxed);
+        *order.set_aside.lock().unwrap() = vec!["embeddings".into(), "rerank".into()];
         m.set_shared_order(&order);
         let text = m.encode();
         assert!(text.contains("obleth_fairshare_shared_order 1"));
+        assert!(text.contains("obleth_fairshare_shared_order_models_set_aside 2"));
         let events = "obleth_fairshare_shared_order_events_total";
         assert!(text.contains(&format!("{events}{{event=\"left\"}} 2")));
         assert!(text.contains(&format!("{events}{{event=\"restarted\"}} 3")));
         assert!(text.contains(&format!("{events}{{event=\"returned\"}} 0")));
-        assert!(text.contains(&format!("{events}{{event=\"overloaded\"}} 4")));
+        assert!(text.contains(&format!("{events}{{event=\"set_aside\"}} 4")));
     }
 
     #[test]

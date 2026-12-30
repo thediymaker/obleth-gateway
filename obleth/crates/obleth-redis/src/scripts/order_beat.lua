@@ -1,5 +1,5 @@
 -- What the heartbeat and the farewell of a gateway have in common.
-local CHANNEL, POOLS_PER_BEAT, QUIET_PER_BEAT = O.args('t'), 32, 512
+local CHANNEL, POOLS_PER_BEAT, QUIET_PER_BEAT = ARGV[8], 32, 512
 -- Housekeeping: `PoolOrder::forget_quiet_tenants`.
 local function forget_quiet_tenants(p)
   O.scan(p)
@@ -63,6 +63,7 @@ function O.beat(gateway, till)
   end
 
   if ordered then
+    O.note_running()
     O.expire()
     for _, name in ipairs(gone) do
       if O.line_of(name) then
@@ -72,6 +73,7 @@ function O.beat(gateway, till)
       end
       O.replace_holdings(name, {}, {})
     end
+    O.drop_past_aside()
     look_after_pools()
     O.finish()
     local rates = call('HGETALL', O.ORDER .. 'prices')

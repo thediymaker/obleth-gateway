@@ -20,16 +20,19 @@ local NOT_LIVE, OLD_GATEWAY, START_OVER = -4, -2, -5
 function O.unpack_shared(s)
   local x = {}
   if s then
-    x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided, x.beat_at = unpack_all(s)
+    x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided, x.beat_at, x.aside =
+      unpack_all(s)
+    -- A record of a gateway that knows of none.
+    x.aside = x.aside or {}
   else
     x.turns, x.ledger, x.mixed, x.algorithm = 0, 0, false, false
-    x.due, x.ceiling, x.behind, x.voided, x.beat_at = {}, { {}, {} }, {}, {}, ''
+    x.due, x.ceiling, x.behind, x.voided, x.beat_at, x.aside = {}, { {}, {} }, {}, {}, '', {}
   end
   return x
 end
 function O.pack_shared()
   local x = O.shared
-  return pack(x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided, x.beat_at)
+  return pack(x.turns, x.ledger, x.mixed, x.algorithm, x.due, x.ceiling, x.behind, x.voided, x.beat_at, x.aside)
 end
 
 -- `s`: its record, if that was read already.
@@ -68,6 +71,31 @@ function O.with_sibling(pool, fields)
     fields[#fields + 1] = 'n|' .. (O.is_background(pool) and pool or other)
   end
   return fields
+end
+
+-- ---- models set aside: pairs of a name, the interactive pool's or `*` for
+-- all of them, and until when
+
+function O.is_aside(pool)
+  local aside = O.shared.aside
+  if not aside[1] then return false end
+  local name = O.is_background(pool) and 'm:' .. sub(pool, 3) or pool
+  for i = 1, #aside do
+    if aside[i][1] == name or aside[i][1] == '*' then return true end
+  end
+  return false
+end
+-- Whether a claim for one of them waits below the global ceiling.
+function O.claims_wait() return O.shared.aside[1] and O.count(O.TOTALS, 'w') > now or false end
+-- How many requests run in all pools before the call, if it may matter.
+function O.note_running()
+  if O.shared.aside[1] then O.running = O.count(O.TOTALS, 'g') end
+end
+function O.drop_past_aside()
+  local aside = O.shared.aside
+  for i = #aside, 1, -1 do
+    if aside[i][2] <= now then table.remove(aside, i) end
+  end
 end
 
 -- ---- who holds how much
@@ -118,6 +146,8 @@ function O.enter()
   end
   -- A wipe has taken it along.
   if O.lines == no_lines then O.line_of(O.caller, found[2]) end
+  if O.shared.aside[1] then O.drop_past_aside() end
+  O.note_running()
 end
 -- The same for a call that has to know its line. Then held slots that ran out
 -- are freed.
@@ -149,7 +179,8 @@ end
 function O.is_calm(name, p)
   local x = O.shared
   if p and (p.waiting > 0 or p.changed_t or p.changed_g) or sub(name, 1, 2) == 'b:' or x.voided[1] or x.due[1]
-    or x.behind[1] or x.ceiling[1][1] or x.ceiling[2][1] then
+    or x.behind[1] or x.ceiling[1][1] or x.ceiling[2][1]
+    or x.aside[1] and (O.is_aside(name) or O.claims_wait()) then
     return false
   end
   local other = O.sibling(name)
@@ -265,6 +296,8 @@ function O.flush()
   for _, p in pairs(O.pools) do
     if p then O.flush_pool(p) end
   end
+  -- A slot below the global ceiling may be for a claim.
+  local freed = O.claims_wait() and (O.held_back or O.count(O.TOTALS, 'g') < O.running)
   for pool in pairs(O.dropped or {}) do
     call('UNLINK', O.ORDER .. 'order:' .. pool, O.ORDER .. 'index:' .. pool)
     call('SREM', O.ORDER .. 'pools', pool)
@@ -274,6 +307,7 @@ function O.flush()
   for gateway, turn in pairs(O.pokes or {}) do
     call('PUBLISH', O.channel_of(gateway), string.format('%.0f', turn))
   end
+  if freed then call('PUBLISH', ARGV[8], O.shared.aside[1][1]) end
 end
 
 function O.exact(x) return string.format('%.17g', x) end
@@ -305,6 +339,14 @@ function O.answer(seeded, took)
     out[n + 3], out[n + 4] = p and p.waiting or 0, p and p.waiting_keys or 0
     out[n + 5], out[n + 6] = O.exact(r[3]), O.exact(r[4])
     n = n + 6
+  end
+  -- What a wipe that follows takes along is none.
+  local aside = O.caller and O.shared.aside or {}
+  out[n + 1] = #aside
+  n = n + 1
+  for i = 1, #aside do
+    out[n + 1], out[n + 2] = aside[i][1], aside[i][2] - now
+    n = n + 2
   end
   out[n + 1], out[n + 2], out[n + 3], out[n + 4] = O.taken, O.lapsed, O.refunded, O.voided
   return out
@@ -351,10 +393,11 @@ O.section('rules', function()
     local p = O.pool_of(pool)
     return p and p.waiting > 0
   end
-  -- With nothing waiting or running nobody is ahead of anyone.
+  -- With nothing waiting or running nobody is ahead of anyone. The order of a
+  -- model set aside goes when nobody waits.
   function O.drop_if_idle(pool)
     local p = O.pool_of(pool)
-    if p and p.waiting == 0 and O.count(O.TOTALS, 'p|' .. pool) == 0 then
+    if p and p.waiting == 0 and (O.count(O.TOTALS, 'p|' .. pool) == 0 or O.is_aside(pool)) then
       O.pools[pool] = false
       O.dropped = O.dropped or {}
       O.dropped[pool] = true
@@ -460,9 +503,25 @@ O.section('placing', function()
     end
     local interactive = O.count(O.TOTALS, 'p|' .. other)
     local least = O.count(O.TOTALS, 'n|' .. pool) + interactive < p.model_cap and p.floor or 0
-    if O.waits_in(other) or O.shared.ceiling[1][1] then return max(used, least), false, used end
+    if O.waits_in(other) or O.shared.ceiling[1][1] or O.claims_wait() then
+      return max(used, least), false, used
+    end
     local global = max(p.global_share - O.count(O.TOTALS, 'g'), 0)
     return max(min(max(p.cap - interactive, 0), used + global), least), true, used
+  end
+  -- The global ceiling as it is for the pool now. The next slot below it is for
+  -- a claim, if one waits, when every pool that waits there has had one since.
+  function O.ceiling_of(p)
+    if not O.claims_wait() then return p.global_cap end
+    local passed, others, list = O.count(O.TOTALS, 'wc'), 0, O.shared.ceiling[1]
+    for i = 1, #list do
+      if list[i] ~= p.name then others = others + 1 end
+    end
+    return passed > others and max(p.global_cap - 1, 0) or p.global_cap
+  end
+  -- An interactive request in line gets a slot that a claim could have had.
+  function O.pass_claims(p)
+    if not O.is_background(p.name) and O.claims_wait() then O.change(O.TOTALS, 'wc', 1) end
   end
   function O.fits(slots, room, alone, used)
     return used + slots <= room or (alone and used == 0 and room > 0)
@@ -549,7 +608,7 @@ O.section('serving', function()
     if not O.is_background(pool) then return end
     local other, running, below = O.sibling(pool), O.count(O.TOTALS, 'g'), p.global_share
     if O.waits_in(other) then return end
-    if not O.shared.ceiling[1][1] then
+    if not O.shared.ceiling[1][1] and not O.claims_wait() then
       local room = max(p.cap - O.count(O.TOTALS, 'p|' .. other), 0)
       if O.count(O.TOTALS, 'p|' .. pool) + max(below - running, 0) >= room then return end
       below = min(below, running)
@@ -567,8 +626,9 @@ O.section('serving', function()
         O.leave_for_later(pool)
         return served
       end
-      local running = O.count(O.TOTALS, 'g')
-      if running >= p.global_cap then
+      local running, ceiling = O.count(O.TOTALS, 'g'), O.ceiling_of(p)
+      if running >= ceiling then
+        if running < p.global_cap then O.held_back = true end
         O.wait_for_ceiling(pool)
         return served
       end
@@ -577,7 +637,7 @@ O.section('serving', function()
         O.note_if_behind(p)
         return served
       end
-      local k = O.pick(p, min(room, used + p.global_cap - running))
+      local k = O.pick(p, min(room, used + ceiling - running))
       if not k then return served end
       local place, ticket = O.head(p, k)
       local gateway, line, id = O.ticket_parts(ticket)
@@ -602,6 +662,7 @@ O.section('serving', function()
           O.note_if_behind(p)
           return served
         end
+        O.pass_claims(p)
         local w = O.take_waiting(of, id)
         O.forget_ticket(w.hold, ticket)
         O.hand_out(gateway, id, pool, w.slots, O.serve(p, k, place, ticket, w.cost))
@@ -962,9 +1023,10 @@ O.section('arriving', function()
       O.hand_out(O.caller, w.id, pool, 1, at, O.HOLD .. w.hold)
       return
     end
-    if p.waiting == 0 and O.count(O.TOTALS, 'g') < p.global_cap
+    if p.waiting == 0 and O.count(O.TOTALS, 'g') < O.ceiling_of(p)
       and (w.tenant_cap == 0 or tenant_runs < w.tenant_cap)
       and (w.key_cap == 0 or key_runs < w.key_cap) and O.fits(w.slots, O.room_of(p)) then
+      O.pass_claims(p)
       O.hand_out(O.caller, w.id, pool, w.slots, O.serve_now(p, t, k, w.cost))
       return
     end
@@ -979,6 +1041,7 @@ O.section('arriving', function()
   end
   -- From the one at `first` on, if not all.
   function O.take_in(a, first)
+    if O.is_aside(a.pool) then return end
     local p, line = O.make_pool(a.pool, a.limits), O.line_of(O.caller).line
     local here = O.waits_of(O.caller, line)
     for i = first or 1, #a.waiters do O.join(p, here, line, a.waiters[i]) end
@@ -1035,6 +1098,7 @@ O.section('holding', function()
     local chained = finished and max(now - r.arrived_ago, 0) <= finished + r.ttl
     local run = finished and O.count(O.CHAIN, hold_id) or 0
     local waited = (p and p.waiting > 0) or O.shared.ceiling[1][1] or O.shared.ceiling[2][1]
+      or O.claims_wait()
     local starving = O.count(O.TOTALS, 'wa|' .. pool)
     if starving <= now then O.set_count(O.TOTALS, 'wa|' .. pool, 0) end
     local held = 'h|' .. pool
@@ -1056,6 +1120,20 @@ O.section('holding', function()
 end)
 
 O.section('seldom', function()
+  function O.set_aside(name, till)
+    local aside, known = O.shared.aside, false
+    for i = 1, #aside do
+      if aside[i][1] == name then
+        aside[i][2], known = max(aside[i][2], till), true
+      end
+    end
+    if not known then aside[#aside + 1] = { name, till } end
+    -- What is left of its order goes as soon as nobody waits there. Those of
+    -- all models are looked at some at a time, by the heartbeats.
+    for _, pool in ipairs({ name, O.sibling(name) }) do
+      if O.pool_of(pool) then O.touch(pool) end
+    end
+  end
   -- The callers of these waiting requests have gone.
   function O.let_go(ids)
     local line = O.line_of(O.caller).line
@@ -1248,7 +1326,7 @@ O.section('seldom', function()
     for i = 1, 2 do
       for _, pool in ipairs(O.shared.ceiling[i]) do
         local p = O.pool_of(pool)
-        if not p or running < p.global_cap then return pool end
+        if not p or running < O.ceiling_of(p) then return pool end
       end
     end
   end
@@ -1276,7 +1354,7 @@ O.section('seldom', function()
     end
   end
   function O.touch_those_behind()
-    if not O.shared.behind[1] or O.shared.ceiling[1][1] then return end
+    if not O.shared.behind[1] or O.shared.ceiling[1][1] or O.claims_wait() then return end
     local running = O.count(O.TOTALS, 'g')
     for _, b in ipairs(O.shared.behind) do
       if running < b[2] then O.touch(b[1]) end

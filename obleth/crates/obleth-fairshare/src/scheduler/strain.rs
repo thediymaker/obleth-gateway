@@ -1,8 +1,9 @@
 //! Whether the cluster's order asks more than the backend can do. It has all
 //! calls of all replicas run one after the other, so when requests are short
 //! and many, slots stand empty while the calls that give them back queue.
-//! Claims cost it less: each replica then decides by its own queues again,
-//! and what that is short of in fairness is less than what the slots lose.
+//! Claims cost it less: each replica then decides by its own queues again for
+//! the models with most of the requests, and what that is short of in fairness
+//! is less than what the slots lose.
 //!
 //! What this replica sees of it is how long its own calls take, for whatever
 //! reason. It counts as too much when, a second long, both of these hold:
@@ -10,7 +11,7 @@
 //! and slots given back stood empty for a good part of the time they had been
 //! in use. A model with long requests has so much slot time that what short
 //! ones beside it lose would not show, so each pool is also looked at by
-//! itself. More has to be lost then, since all others lose the order too.
+//! itself. More has to be lost then, since it is not lost by most.
 //! How long the quickest call took does not count, since that is the
 //! way there and back, and claims take it too. Long requests lose little by
 //! waiting for a call, and few short ones do not wait: neither is too much.
@@ -95,6 +96,13 @@ impl Strain {
         Duration::from_secs_f64(self.usual / 1e3)
     }
 
+    /// Begin anew, but for what is known of the way there.
+    pub(super) fn restart(&mut self, now: Instant) {
+        (self.since, self.held_up, self.held_up_since) = (now, Duration::ZERO, None);
+        self.given.clear();
+        self.strained = 0;
+    }
+
     /// A request that ran for `ran` ms in so many slots of `pool` ended so
     /// long ago, and the backend knows now.
     pub(super) fn given_back(&mut self, pool: PoolKey, ran: f64, slots: usize, ago: Duration) {
@@ -105,9 +113,12 @@ impl Strain {
         given.ended += 1;
     }
 
-    /// Once a window is over: how many requests ended in a second, if it has
-    /// been too much.
-    pub(super) fn too_much(&mut self, now: Instant) -> Option<f64> {
+    /// Once a window is over, if it has been too much: the models with the most
+    /// requests, that make up half of all, and how many of each ended in a
+    /// second. It is their number that costs the backend its time, whichever
+    /// model has the slots that stand empty. If it is still too much without
+    /// them, the next ones follow.
+    pub(super) fn too_much(&mut self, now: Instant) -> Option<Vec<(PoolKey, f64)>> {
         let took = now.saturating_duration_since(self.since);
         if took < WINDOW {
             return None;
@@ -129,13 +140,40 @@ impl Strain {
         // Not one that began long before anything happened.
         let counts = took < 4.0 * WINDOW.as_secs_f64();
         let strained = counts && held_up >= HELD_UP && (hurts(&all, TOO_MUCH) || one);
-        self.given.clear();
-        let rate = all.ended as f64 / took;
+        let given = std::mem::take(&mut self.given);
         self.strained = if strained { self.strained + 1 } else { 0 };
         (self.since, self.held_up) = (now, Duration::ZERO);
         self.holds_up(now, waits);
-        (self.strained >= WINDOWS).then_some(rate)
+        (self.strained >= WINDOWS).then(|| most_of(given, all.ended, took))
     }
+}
+
+/// The models that have half of all `ended` requests, those with the most
+/// first: by their interactive pools, and how many ended in a second.
+fn most_of(given: HashMap<PoolKey, Given>, ended: usize, took: f64) -> Vec<(PoolKey, f64)> {
+    let mut models: HashMap<PoolKey, usize> = HashMap::new();
+    for (pool, of) in given {
+        let model = match pool {
+            PoolKey::Background(model) => PoolKey::Model(model),
+            pool => pool,
+        };
+        *models.entry(model).or_default() += of.ended;
+    }
+    let mut models: Vec<(PoolKey, usize)> = models.into_iter().collect();
+    models.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| a.0.slot_id().cmp(&b.0.slot_id()))
+    });
+    let mut some = 0;
+    models
+        .into_iter()
+        .take_while(|(_, n)| {
+            let more = 2 * some < ended;
+            some += n;
+            more
+        })
+        .map(|(model, n)| (model, n as f64 / took))
+        .collect()
 }
 
 #[cfg(test)]
@@ -164,8 +202,12 @@ mod tests {
                 strain.given_back(pool("m"), ran, 1, ms(1.0 + late));
             }
             now += WINDOW;
-            if let Some(rate) = strain.too_much(now) {
-                return Some((window, rate));
+            if let Some(models) = strain.too_much(now) {
+                let [(model, rate)] = &models[..] else {
+                    panic!("{models:?}");
+                };
+                assert_eq!(*model, pool("m"));
+                return Some((window, *rate));
             }
         }
         None
@@ -211,11 +253,41 @@ mod tests {
             }
             found
         };
-        assert_eq!(beside(435, 64.0, 13.0, 0.7), [None, Some(900.0)]);
-        // Too little for all to lose the order over it, which it would be if
-        // there was nothing else.
+        // It is the short ones that are set aside.
+        let embeddings = vec![(pool("embeddings"), 870.0)];
+        assert_eq!(beside(435, 64.0, 13.0, 0.7), [None, Some(embeddings)]);
+        // Too little beside them, which it would not be if there was nothing
+        // else.
         assert_eq!(beside(100, 40.0, 6.0, 0.35), [None, None]);
         assert_eq!(found(2, 100, 40.0, 6.0, 0.35), Some((1, 200.0)));
+    }
+
+    #[test]
+    fn those_with_the_most_requests_go_first() {
+        let background = PoolKey::Background("c".into());
+        let of = |all: &[(PoolKey, usize)]| {
+            let mut now = Instant::now();
+            let mut strain = Strain::new(now);
+            strain.answered(ms(1.0));
+            loop {
+                strain.holds_up(now, true);
+                for (pool, n) in all {
+                    for _ in 0..*n {
+                        strain.given_back(pool.clone(), 5.0, 1, ms(9.0));
+                    }
+                }
+                now += WINDOW;
+                if let Some(models) = strain.too_much(now) {
+                    break models;
+                }
+            }
+        };
+        let (a, b, c) = (pool("a"), pool("b"), pool("c"));
+        let all = [(a.clone(), 100), (b.clone(), 40), (c.clone(), 40)];
+        assert_eq!(of(&all), [(a.clone(), 200.0)]);
+        // A model's background work counts for it.
+        let all = [(a.clone(), 50), (b, 40), (c.clone(), 20), (background, 40)];
+        assert_eq!(of(&all), [(c, 120.0), (a, 100.0)]);
     }
 
     #[test]

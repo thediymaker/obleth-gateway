@@ -145,7 +145,11 @@ impl Odd {
             }
             _ => {
                 let pool = self.dice.one(&ODD_POOLS).to_string();
-                self.both.poll(&by, &[], &[pool]).await
+                let mut aside = Vec::new();
+                if self.dice.percent(5) {
+                    aside.push((aside_name(self.dice.one(&ODD_POOLS)), 40));
+                }
+                self.both.set_aside(&by, &[], &[pool], &aside).await
             }
         };
         self.took(g, answer.unwrap());
@@ -372,7 +376,7 @@ impl Plant {
         if !self.gateways[g].lost {
             let by = self.by(g);
             let ms = Duration::from_millis(700);
-            let answer = store.slot_order_poll(&keys, &by, &[], &[], ms).await;
+            let answer = store.slot_order_poll(&keys, &by, &[], &[], ms, &[]).await;
             self.took(g, answer);
         }
     }

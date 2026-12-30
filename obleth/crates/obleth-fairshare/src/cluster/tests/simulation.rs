@@ -271,7 +271,7 @@ impl Net {
                 answer
             }
             Ask::Leave(id) => self.c.leave(&by, now, &[*id]),
-            Ask::Poll => self.c.poll(&by, now, &[], &[], 0),
+            Ask::Poll => self.c.poll(&by, now, &[], &[], 0, &[]),
             Ask::Report(holdings) => self.c.reconcile(&by, now, holdings, false),
         };
         self.c.check();

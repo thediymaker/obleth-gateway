@@ -217,6 +217,9 @@ pub struct ClusterSnapshot {
     /// The pools' figures are the cluster's order's own. Not while each
     /// replica decides for itself, nor if they could not be read.
     pub ordered: bool,
+    /// The models that are left out of the order, whose figures are added up
+    /// from the views; `*` for all.
+    pub set_aside: Vec<String>,
 }
 
 /// Which order this replica and those behind `peers` are served in. `known` is
@@ -233,7 +236,6 @@ pub(crate) fn order_state(
     let any = |state| parts().flatten().any(|part| part.state == state);
     let without = parts().filter(|part| part.is_none_or(|p| p.algorithm != algorithm));
     match without.count() {
-        _ if any(PartState::Overloaded) => OrderState::Overloaded,
         _ if any(PartState::Failing) => OrderState::Failing,
         0 => known,
         n => OrderState::Waiting(n),
@@ -941,16 +943,11 @@ mod tests {
         assert_eq!(state(starting, &[in_it, None]), OrderState::Waiting(1));
         let weighted = part(Weighted, PartState::TakesPart);
         assert_eq!(state(starting, &[weighted, None]), OrderState::Waiting(2));
-        let overloaded = part(Hierarchical, PartState::Overloaded);
         let failing = part(Hierarchical, PartState::Failing);
-        assert_eq!(
-            state(starting, &[in_it, overloaded]),
-            OrderState::Overloaded
-        );
         assert_eq!(state(starting, &[failing, in_it]), OrderState::Failing);
         // What it knows by itself wins.
         for known in [OrderState::On, OrderState::Off, OrderState::Unavailable] {
-            assert_eq!(state(known, &[overloaded, None]), known);
+            assert_eq!(state(known, &[failing, None]), known);
         }
     }
 

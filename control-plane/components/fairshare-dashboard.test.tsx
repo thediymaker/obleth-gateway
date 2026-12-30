@@ -251,12 +251,22 @@ describe("gateway modes", () => {
     const note = (state: SharedOrderState, waiting_for = 0) => orderNote({ ...base, shared_order: { state, waiting_for, figures: false } });
     expect(note("waiting", 2)).toContain("starts once 2 gateways without it are gone");
     expect(note("starting")).toContain("until the shared order starts");
-    expect(note("overloaded")).toContain("more short requests than Redis can keep in one order");
     expect(note("failing")).toContain("the gateway's log says why");
     for (const state of ["alone", "unavailable"] as const) expect(note(state)).toBe("");
     const off = { state: "off" as const, waiting_for: 0, figures: false };
     expect(orderNote({ mode: "local", replicas: 1, shared_order: off })).toBe("");
     expect(orderNote({ mode: "split", replicas: 3, shared_order: off })).toBe("");
+  });
+
+  it("names the models that are left out of the shared order for now", () => {
+    const view = (set_aside?: string[]): FairshareLiveView => ({ ...mocks.view!, mode: "shared", replicas: 3, replicas_reporting: 3, scope: "cluster", shared_order: { state: "on", waiting_for: 0, set_aside, figures: true } });
+    expect(orderNote(view([]))).toBe("One order for all 3 gateways decides who goes next.");
+    expect(orderNote(view())).toBe(orderNote(view([])));
+    expect(orderNote(view(["embed"]))).toBe("One order for all 3 gateways decides who goes next, except for embed: with more short requests than Redis can keep in one order, each gateway serves its own queue there until there are fewer.");
+    expect(limitsNote(view(["embed", "rerank"]))).toContain("one order for all of them decides who goes next, except for embed and rerank.");
+    expect(orderNote(view(["a", "b", "c", "d", "e"]))).toContain("except for a, b, c and 2 other models:");
+    expect(orderNote(view(["*"]))).toContain("Each gateway picks who goes next from its own queue for now, for every model");
+    expect(limitsNote(view(["*"]))).toContain("each gateway still picks who goes next from its own queue.");
   });
 
   it("says so when the other gateways' queues could not be read", () => {

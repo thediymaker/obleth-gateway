@@ -18,7 +18,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 use super::*;
-use crate::cluster::{OrderAnswer, OrderRefusal, OrderUsage};
+use crate::cluster::{OrderAnswer, OrderRefusal, OrderUsage, ALL_ASIDE};
 use crate::shared::{InMemorySlots, OrderBy, OrderCall, OrderFuture};
 use crate::view::PeerViews;
 
@@ -83,6 +83,8 @@ struct Plan {
     /// The room on the models' servers changes all the time, so background
     /// requests step back from the line and return.
     rooms: bool,
+    /// Now and then a model is set aside, or all are, and come back.
+    asides: bool,
 }
 
 impl Plan {
@@ -113,6 +115,7 @@ impl Plan {
             busy: 0,
             grid: 0,
             rooms: false,
+            asides: false,
         }
     }
 
@@ -123,6 +126,7 @@ impl Plan {
         self.busy = [0, 0, 300, 1_000, 3_000][dice.roll(5) as usize];
         self.grid = [0, 0, 20, 60][dice.roll(4) as usize];
         self.rooms = self.background && dice.percent(50);
+        self.asides = dice.percent(50);
         if self.rooms && self.is_clean() {
             // No report puts right what gets lost on the way.
             self.reconcile = Duration::from_secs(600);
@@ -137,6 +141,7 @@ impl Plan {
         (self.faults, self.mixed, self.wild) = (0, false, false);
         (self.trip, self.callers) = (self.trip.max(10), self.callers.max(20));
         self.reconcile = Duration::from_secs(600);
+        self.asides = false;
         self
     }
 
@@ -520,7 +525,10 @@ impl World {
         // then the arrivals, each a call of its own, and the first waits for
         // the claims that are under way.
         let moving = 4 * 2 * (self.plan.trip + self.plan.far);
-        let decided = |fs: &FairShare| fs.stats.order.on.load(Ordering::Relaxed);
+        let decided = |fs: &FairShare| {
+            let order = &fs.stats.order;
+            (order.on.load(Ordering::Relaxed), order.models_aside())
+        };
         let (mut on, mut moved) = (Vec::new(), None::<Instant>);
         let longest = match (self.plan.faults, self.plan.mixed || self.plan.wild) {
             // Those on claims, after they left the order, ask for one slot at a
@@ -534,7 +542,7 @@ impl World {
             tokio::time::sleep(Duration::from_millis(1)).await;
             let now = Instant::now();
             self.note_rough();
-            let on_now: Vec<bool> = self.gateways.iter().map(decided).collect();
+            let on_now: Vec<(bool, Vec<String>)> = self.gateways.iter().map(decided).collect();
             if on != on_now {
                 (on, moved) = (on_now, Some(now));
             }
@@ -623,6 +631,21 @@ impl World {
             }
             // From when it is over.
             self.books.lock().unwrap().rough_for(Duration::from_secs(4));
+        }
+    }
+
+    /// Models are set aside, for less time than it takes to hear of it or for
+    /// longer, and some again before they are back.
+    async fn set_asides(self, until: Instant) {
+        while Instant::now() < until {
+            tokio::time::sleep(self.dice.ms(1_500)).await;
+            let name = ["m:a", "m:a", "m:b", ALL_ASIDE][self.dice.roll(4) as usize];
+            let long = [10, 300, 3_000][self.dice.roll(3) as usize];
+            let long = self.dice.ms(long).as_millis() as u64;
+            self.log(format!("{name} is set aside for {long} ms"));
+            self.cluster
+                .with_order(|o| o.put_aside(name, unix_ms() + long));
+            self.books.lock().unwrap().saw("set aside");
         }
     }
 
@@ -854,7 +877,7 @@ impl World {
         // What stays for good: who is live, their lines, prices.
         let dump = self.cluster.with_order(|o| o.dump(unix_ms()));
         let stays = [
-            "shared", "line ", "price", "live", "ordering", "replica", "recent", "chain",
+            "shared", "line ", "price", "live", "ordering", "replica", "recent", "chain", "claims",
         ];
         let stays = |line: &String| stays.iter().any(|kind| line.starts_with(kind));
         left.extend(dump.into_iter().filter(|line| !stays(line)));
@@ -875,6 +898,9 @@ impl World {
         for _ in 0..self.plan.callers {
             let person = people[self.dice.roll(people.len() as u64) as usize].clone();
             callers.spawn(self.clone().caller(person, until));
+        }
+        if self.plan.asides {
+            callers.spawn(self.clone().set_asides(until));
         }
         if self.plan.rooms {
             callers.spawn(self.clone().read_rooms(until));
@@ -945,9 +971,9 @@ impl World {
                 .filter(|cost| !books.settled.contains_key(&u64::from(**cost)))
                 .collect();
             // On claims for a while nobody bills in the order.
-            let overloaded = |fs: &FairShare| fs.stats().order.overloaded.load(Ordering::Relaxed);
-            let left = self.gateways.iter().any(|fs| overloaded(fs) > 0);
-            if self.plan.is_clean() && !left && !not.is_empty() {
+            let times = |fs: &FairShare| fs.stats().order.times_set_aside.load(Ordering::Relaxed);
+            let left = self.gateways.iter().any(|fs| times(fs) > 0);
+            if self.plan.is_clean() && !left && !self.plan.asides && !not.is_empty() {
                 wrong.push(format!(
                     "{} of {} not billed: {not:?}",
                     not.len(),
@@ -1006,7 +1032,7 @@ fn one_with(
             ("served", books.served.len()),
             ("gave up", books.gave_up),
             ("left the order", total(|o| &o.left)),
-            ("more than it could do", total(|o| &o.overloaded)),
+            ("more than it could do", total(|o| &o.times_set_aside)),
             ("started over", total(|o| &o.restarts)),
             ("returned", total(|o| &o.returned)),
         ] {
@@ -1153,12 +1179,13 @@ async fn an_order_that_stays_too_much_is_tried_less_and_less_often() {
     }
     tokio::time::sleep(Duration::from_secs(4)).await;
     let left = || -> u64 {
-        let one = |fs: &FairShare| fs.stats().order.overloaded.load(Ordering::Relaxed);
+        let one = |fs: &FairShare| fs.stats().order.times_set_aside.load(Ordering::Relaxed);
         world.gateways.iter().map(one).sum()
     };
     let all_on = || {
         let on = |fs: &FairShare| fs.stats().order.on.load(Ordering::Relaxed);
-        world.gateways.iter().all(on)
+        let whole = |fs: &FairShare| fs.stats().order.models_aside().is_empty();
+        world.gateways.iter().all(|fs| on(fs) && whole(fs))
     };
     let people = world.people();
     let load = |callers: usize, secs: u64| {

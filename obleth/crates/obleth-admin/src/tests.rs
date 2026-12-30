@@ -5300,7 +5300,7 @@ async fn fairshare_live_reports_cluster_wide_counts_in_shared_mode() {
     assert!(body["scope_reason"].is_null());
     assert_eq!(
         body["shared_order"],
-        serde_json::json!({"state": "off", "waiting_for": 0, "figures": false})
+        serde_json::json!({"state": "off", "waiting_for": 0, "set_aside": [], "figures": false})
     );
     assert_eq!(
         (pool["in_flight"].clone(), pool["queued"].clone()),
@@ -5410,7 +5410,7 @@ async fn fairshare_live_reads_its_figures_from_the_shared_order() {
     .await;
     assert_eq!(
         body["shared_order"],
-        serde_json::json!({"state": "on", "waiting_for": 0, "figures": true})
+        serde_json::json!({"state": "on", "waiting_for": 0, "set_aside": [], "figures": true})
     );
     assert_eq!(
         (&body["scope"], &body["mode"]),

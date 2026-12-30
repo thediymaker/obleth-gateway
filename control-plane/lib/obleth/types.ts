@@ -1593,16 +1593,18 @@ export interface FairshareLiveView {
  * Whether one order decides for all gateways who goes next (`on`,
  * OBLETH_FAIRSHARE_SHARED_ORDER), or each serves its own queue: the switch is
  * `off`, the gateway is `alone`, the order is `starting`, is `waiting` for
- * gateways that take no part, was left since Redis cannot keep up
- * (`overloaded`) or since its calls fail (`failing`), or Redis does not answer
- * (`unavailable`).
+ * gateways that take no part, was left since its calls fail (`failing`), or
+ * Redis does not answer (`unavailable`).
  */
-export type SharedOrderState = "off" | "alone" | "on" | "starting" | "waiting" | "overloaded" | "failing" | "unavailable";
+export type SharedOrderState = "off" | "alone" | "on" | "starting" | "waiting" | "failing" | "unavailable";
 
 export interface SharedOrderView {
   state: SharedOrderState;
   /** `waiting`: how many live gateways take no part; 0 otherwise. */
   waiting_for: number;
+  /** `on`: models with too many short requests for the order, for which each
+   *  gateway serves its own queue for now; `*` is every model. */
+  set_aside?: string[];
   /** The figures were read from the order, so every gateway gives the same. */
   figures: boolean;
 }

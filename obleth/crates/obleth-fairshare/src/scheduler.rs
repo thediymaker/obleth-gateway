@@ -5,6 +5,7 @@ use super::*;
 use crate::cluster::{OrderAnswer, OrderEnd, OrderUsage};
 use crate::shared::OrderError;
 
+mod aside;
 mod ordered;
 #[cfg(test)]
 mod storm;
@@ -494,7 +495,7 @@ impl Scheduler {
                     let of = req.key;
                     pool.enqueue(req, respond, enqueued, fast);
                     self.queued_total += 1;
-                    if self.ordered() {
+                    if self.ordered_in(&key) {
                         self.enlist(&key, of);
                     }
                     self.dispatch_all();
@@ -521,14 +522,18 @@ impl Scheduler {
                 run,
             } => {
                 let mut run = self.pools.get_mut(&pool_key).and_then(|p| p.end_run(run));
-                self.count_ended();
+                self.count_ended(&pool_key);
+                // Whom the slot counts for in the cluster, where the last
+                // report went to its order.
+                let there = run.as_ref().filter(|_| self.ordered());
+                let there = there.map_or(tenant, ordered::tenant_there);
                 // The pool's order may have started over since.
                 let charged = charged.map(|c| run.as_ref().map_or(c, |run| run.charged.clone()));
                 let mut bill = None;
                 if let Some(pool) = self.pools.get_mut(&pool_key) {
                     bill = pool.settle(charged.as_ref(), held, slots);
                 }
-                let mut ended = match run.take().filter(|_| self.releases_to_order()) {
+                let mut ended = match run.take().filter(|_| self.releases_to_order(&pool_key)) {
                     Some(run) => {
                         let held_ms = held.as_secs_f64() * 1000.0;
                         let cost = run.charged.cost;
@@ -548,7 +553,7 @@ impl Scheduler {
                 // there, where the session's next step can take it from any
                 // replica. Not while a quiesced reconcile holds releases back.
                 let hold_in = match self.mode {
-                    SlotMode::Shared if self.ordered() => HoldIn::Backend,
+                    SlotMode::Shared if self.ordered_in(&pool_key) => HoldIn::Backend,
                     SlotMode::Shared if self.quiesced_reconcile_running() => HoldIn::Nowhere,
                     SlotMode::Shared => HoldIn::Backend,
                     // Its release is on the way into the order.
@@ -571,9 +576,12 @@ impl Scheduler {
                             .map(|hold| (hold, arrived));
                         self.finish(&pool_key, ended);
                     }
-                    StepEnd::Release => self.release_slot(&pool_key, tenant, key, slots),
+                    StepEnd::Release => {
+                        self.release_slot_of(&pool_key, [tenant, there], key, slots)
+                    }
                     StepEnd::HoldInBackend { session, arrived } => {
-                        self.hold_in_backend(&pool_key, tenant, key, &session, arrived)
+                        let tenants = [tenant, there];
+                        self.hold_in_backend(&pool_key, tenants, key, &session, arrived)
                     }
                 }
                 self.dispatch_all();
@@ -726,7 +734,8 @@ impl Scheduler {
                 self.publish_stats();
             }
             Ctl::Wake(pool) => {
-                if self.mode != SlotMode::Shared || self.ordered() {
+                let claims = !self.ordered() || self.some_aside();
+                if self.mode != SlotMode::Shared || !claims {
                     return;
                 }
                 match pool {
@@ -779,13 +788,25 @@ impl Scheduler {
     /// Give back one request's `slots` of `tenant` and `key` in `pool_key`:
     /// locally, and to the shared backend when it records them.
     fn release_slot(&mut self, pool_key: &PoolKey, tenant: Uuid, key: Uuid, slots: usize) {
+        self.release_slot_of(pool_key, [tenant; 2], key, slots);
+    }
+
+    /// The same where the slot counts for one tenant here and maybe for
+    /// another, whose the key was before, in the cluster.
+    fn release_slot_of(
+        &mut self,
+        pool_key: &PoolKey,
+        [tenant, there]: [Uuid; 2],
+        key: Uuid,
+        slots: usize,
+    ) {
         self.in_flight = self.in_flight.saturating_sub(1);
         if let Some(pool) = self.pools.get_mut(pool_key) {
             pool.release(tenant, key, slots);
             pool.settle_idle();
         }
         if self.mode == SlotMode::Shared || self.quiesced_reconcile_running() {
-            self.release_shared(SlotRelease::of(pool_key, tenant, key, slots));
+            self.release_shared(SlotRelease::of(pool_key, there, key, slots));
         } else {
             self.note_unrecorded();
         }
@@ -800,14 +821,14 @@ impl Scheduler {
     fn hold_in_backend(
         &mut self,
         pool_key: &PoolKey,
-        tenant: Uuid,
+        [tenant, there]: [Uuid; 2],
         key: Uuid,
         session: &str,
         arrived: Instant,
     ) {
         let hold = self.slot_hold(pool_key, session, arrived);
         let (Some(hold), Some(pool)) = (hold, self.pools.get_mut(pool_key)) else {
-            self.release_slot(pool_key, tenant, key, 1);
+            self.release_slot_of(pool_key, [tenant, there], key, 1);
             return;
         };
         pool.release(tenant, key, 1);
@@ -818,7 +839,7 @@ impl Scheduler {
             return;
         };
         s.ops += 1;
-        let slot = SlotRelease::of(pool_key, tenant, key, 1);
+        let slot = SlotRelease::of(pool_key, there, key, 1);
         let fut = s.backend.hold(slot, hold);
         let pool = pool_key.clone();
         spawn_op(&self.ctl_tx, s.config.op_timeout, fut, move |result| {
@@ -1116,6 +1137,8 @@ impl Scheduler {
         // Wait out a full ceiling; only claims on held slots go meanwhile.
         let global_blocked = s.global_blocked;
         let max_pending = s.config.max_pending_per_pool.max(1);
+        // While there is an order only the pools that are left out of it.
+        let makes_claims = |this: &Self, key: &PoolKey| !this.ordered_in(key);
         let global_cap = self.capacity.max_in_flight();
         let n = self.pool_order.len();
         if n == 0 {
@@ -1140,7 +1163,7 @@ impl Scheduler {
                     let limit = if pool.probing { 1 } else { max_pending };
                     pool.queued_total > 0 && !pool.blocked && pool.pending.len() < limit
                 });
-                if !ready {
+                if !ready || !makes_claims(self, key) {
                     continue;
                 }
                 let headroom = ceiling.saturating_sub(self.in_flight);
@@ -1194,6 +1217,9 @@ impl Scheduler {
         // replica while the step before it ran on another: each such queued
         // request tries once for the held slot alone, out of queue order.
         for key in self.pool_order.iter() {
+            if !makes_claims(self, key) {
+                continue;
+            }
             let sibling_floor = self.sibling_claim_floor(key);
             let Some(pool) = self.pools.get_mut(key).filter(|p| p.affinity.holds_on()) else {
                 continue;
@@ -1633,7 +1659,8 @@ impl Scheduler {
             if self.ordered() {
                 // When everything that has come by now is taken in.
                 self.order_due = true;
-            } else {
+            }
+            if !self.ordered() || self.some_aside() {
                 self.dispatch_shared();
             }
             return;
@@ -1814,9 +1841,9 @@ impl Scheduler {
         let pools = self
             .pool_order
             .iter()
-            .filter_map(|key| self.pools.get(key))
-            .filter(|pool| !pool.is_idle())
-            .map(|pool| pool.view(&mut budget, self.ordered()))
+            .filter_map(|key| self.pools.get(key).map(|pool| (key, pool)))
+            .filter(|(_, pool)| !pool.is_idle())
+            .map(|(key, pool)| pool.view(&mut budget, self.ordered_in(key)))
             .collect();
         let algorithm = self.algorithm;
         let part = self.stats.order.part();

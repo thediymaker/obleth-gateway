@@ -286,14 +286,18 @@ pub struct SharedOrderView {
     /// - `waiting`: for replicas that take no part (`waiting_for`): they are
     ///   of an earlier release, have the switch off or rank by the other
     ///   algorithm. It begins once they are gone.
-    /// - `overloaded`: requests are too short and too many for Redis to keep
-    ///   one order. The replicas return to it by themselves.
     /// - `failing`: a replica left it since its calls kept failing, and will
     ///   try again.
     /// - `unavailable`: Redis does not answer (`mode` is `fallback`).
     pub state: String,
     /// `waiting`: how many live replicas take no part. 0 otherwise.
     pub waiting_for: usize,
+    /// `on`: the models left out of the order for now, since their requests
+    /// are too short and too many for Redis to keep in it. For these each
+    /// replica serves its own queue until there are fewer; all others keep
+    /// the one order. `*` stands for every model.
+    #[serde(default)]
+    pub set_aside: Vec<String>,
     /// The figures of the pools, groups, tenants and keys were read from the
     /// order, so every replica gives the same ones. Only in `cluster` scope
     /// while the order is `on`.
@@ -310,6 +314,7 @@ impl SharedOrderView {
                 obleth_fairshare::OrderState::Waiting(replicas) => replicas,
                 _ => 0,
             },
+            set_aside: cluster.map_or_else(|| stats.order.models_aside(), |c| c.set_aside.clone()),
             figures: cluster.is_some_and(|c| c.ordered),
         }
     }

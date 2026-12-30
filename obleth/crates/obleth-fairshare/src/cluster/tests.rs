@@ -219,7 +219,7 @@ fn play(seed: u64, gateways: u64) -> Vec<(String, u64)> {
             .collect();
         for (poked, _) in c.take_pokes() {
             let g = poked[2..].parse().unwrap();
-            let answer = c.poll(&by(g), now, &[], &[], 0).unwrap();
+            let answer = c.poll(&by(g), now, &[], &[], 0, &[]).unwrap();
             grants.extend(answer.grants.into_iter().map(|grant| (g, grant)));
         }
         // By their place in the history: with one gateway the grants of a
@@ -370,7 +370,7 @@ impl Scene {
     }
 
     fn poll(&mut self, g: &str) -> OrderReply {
-        let answer = self.c.poll(&by(g, 1), self.now, &[], &[], 0);
+        let answer = self.c.poll(&by(g, 1), self.now, &[], &[], 0, &[]);
         self.c.check();
         answer.unwrap()
     }
@@ -554,7 +554,7 @@ fn a_request_that_changes_lines_keeps_its_place_if_that_is_known() {
     let old = s.poll("b").line;
     s.now += 50;
     // Nobody is served, so nothing but the sweep of this call drops places.
-    let mut call = Call::new(None, s.now);
+    let mut call = Call::new(None, s.now, 0);
     s.c.void("b", false, &mut call);
     s.c.check();
     let place = |s: &Scene, line: u64, id: u64| {
@@ -595,7 +595,7 @@ fn a_report_raises_the_epoch_and_cancels_offers() {
     assert_eq!(s.c.counts.held("b", &pool_field(POOL)), 1);
     assert_eq!(s.running(POOL), 2);
     // Calls of the old epoch come too late, the report's too.
-    let late = s.c.poll(&by("b", 1), s.now, &[], &[], 0);
+    let late = s.c.poll(&by("b", 1), s.now, &[], &[], 0, &[]);
     assert_eq!(late, Err(OrderRefusal::StartOver));
     assert_eq!(s.report("b", 2, &[]), Err(OrderRefusal::StartOver));
     assert_eq!(s.running(POOL), 2);
@@ -626,7 +626,7 @@ fn a_dead_gateways_slots_and_places_go_to_the_others() {
     s.c.check();
     assert_eq!(ids(&s.poll("b")), [3]);
     // It is not live, and once it is it has to report before anything else.
-    let call = |s: &mut Scene| s.c.poll(&by("a", 1), s.now, &[], &[], 0);
+    let call = |s: &mut Scene| s.c.poll(&by("a", 1), s.now, &[], &[], 0, &[]);
     assert_eq!(call(&mut s), Err(OrderRefusal::NotLive));
     s.c.heartbeat("a", H, s.now, 60_000);
     assert_eq!(call(&mut s), Err(OrderRefusal::StartOver));
@@ -650,7 +650,7 @@ fn an_old_gateway_stops_the_order_and_its_end_starts_a_new_one() {
     s.arrive("b", 2);
     s.end("a", &running);
     s.c.old_heartbeat("old", s.now, 1_000);
-    let refused = s.c.poll(&by("b", 1), s.now, &[], &[], 0);
+    let refused = s.c.poll(&by("b", 1), s.now, &[], &[], 0, &[]);
     assert_eq!(refused, Err(OrderRefusal::OldGateway));
     let refused = s.report("b", 2, &[]);
     assert_eq!(refused, Err(OrderRefusal::OldGateway));
@@ -661,7 +661,7 @@ fn an_old_gateway_stops_the_order_and_its_end_starts_a_new_one() {
     assert_eq!(s.running(POOL), 0);
     s.now += 1_000;
     assert!(s.c.heartbeat("b", H, s.now, 60_000).ordered);
-    let refused = s.c.poll(&by("b", 1), s.now, &[], &[], 0);
+    let refused = s.c.poll(&by("b", 1), s.now, &[], &[], 0, &[]);
     assert_eq!(refused, Err(OrderRefusal::StartOver), "everyone reports");
     assert!(s.c.pools.is_empty() && s.c.waits.is_empty() && s.c.offers.is_empty());
     s.report("b", 1, &[]).unwrap();
@@ -672,7 +672,7 @@ fn gateways_that_disagree_on_the_algorithm_share_no_order() {
     let mut s = Scene::new(&["a", "b"], 1);
     s.c.deregister("b", H, s.now);
     assert!(!s.c.heartbeat("b", W, s.now, 60_000).ordered);
-    let refused = s.c.poll(&by("a", 1), s.now, &[], &[], 0);
+    let refused = s.c.poll(&by("a", 1), s.now, &[], &[], 0, &[]);
     assert_eq!(refused, Err(OrderRefusal::OldGateway));
     s.c.deregister("a", H, s.now);
     assert!(s.c.heartbeat("b", W, s.now, 60_000).ordered);
@@ -829,7 +829,7 @@ fn a_held_slot_runs_out_or_gives_way() {
         s.arrive("b", 2);
         if starving {
             let pools = [POOL.to_string()];
-            let answer = s.c.poll(&by("b", 1), s.now, &[], &pools, 1_000);
+            let answer = s.c.poll(&by("b", 1), s.now, &[], &pools, 1_000, &[]);
             assert_eq!(answer.unwrap().grants.len(), 1);
         } else {
             s.now += 199;
@@ -1005,14 +1005,14 @@ fn one_call_gives_so_many_slots_and_asks_for_another() {
     };
     let configs = [(POOL.to_string(), raised)];
     let mut got = Vec::new();
-    let mut reply = s.c.poll(&caller, s.now, &configs, &[], 0).unwrap();
+    let mut reply = s.c.poll(&caller, s.now, &configs, &[], 0, &[]).unwrap();
     loop {
         s.c.check();
         got.push(reply.grants.len());
         if !reply.more {
             break;
         }
-        reply = s.c.poll(&caller, s.now, &[], &[], 0).unwrap();
+        reply = s.c.poll(&caller, s.now, &[], &[], 0, &[]).unwrap();
     }
     assert_eq!(got, [GRANTS_PER_CALL; 5]);
 }
