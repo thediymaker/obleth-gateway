@@ -579,9 +579,13 @@ redis:
   # (`openssl rand -hex 32`).
   password: ""
   # Container resources for the bundled Redis. Override to size for load.
+  # Every request makes several calls to Redis, and while it is held back at
+  # its CPU limit all gateways wait. It runs commands on one core and writes
+  # to disk on another, so more than 2 is no use. With an external Redis, give
+  # it a whole core too.
   resources:
     requests: { cpu: "100m", memory: "128Mi" }
-    limits: { cpu: "200m", memory: "512Mi" }
+    limits: { cpu: "2", memory: "512Mi" }
   # Redis's own memory ceiling (--maxmemory). Keep it at about 80% of
   # resources.limits.memory so Redis evicts before the kernel OOM-kills it.
   # Eviction is volatile-lru: only entries with a TTL are evicted (response
