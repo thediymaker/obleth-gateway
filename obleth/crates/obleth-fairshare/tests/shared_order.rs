@@ -253,6 +253,10 @@ const LIGHT: Scenario = Scenario {
     callers: |a, b| vec![callers(0, a, 120), callers(0, b, 1)],
 };
 
+/// Before a share is measured. The first slots go to whoever is there first,
+/// whatever the weights: over 3 s that takes up to a point off a share.
+const WARM_UP: Duration = Duration::from_millis(500);
+
 /// Run `scenario` for `secs`: A's share in percent, and the part of the
 /// pool's slot time that was used.
 async fn share_of_a(scenario: &Scenario, who: Deciding, secs: u64) -> (f64, f64) {
@@ -263,12 +267,16 @@ async fn share_of_a(scenario: &Scenario, who: Deciding, secs: u64) -> (f64, f64)
         .iter()
         .map(|c| (c.tenant, start(&fleet, c, CAP, &stop)))
         .collect();
+    tokio::time::sleep(WARM_UP).await;
+    let before: Vec<f64> = got.iter().map(|(_, g)| g.slot_ms()).collect();
     tokio::time::sleep(Duration::from_secs(secs)).await;
+    let after: Vec<f64> = got.iter().map(|(_, g)| g.slot_ms()).collect();
     stop.store(true, Ordering::Relaxed);
     let sum = |tenant: Uuid| -> f64 {
-        got.iter()
-            .filter(|(t, _)| *t == tenant)
-            .map(|(_, g)| g.slot_ms())
+        let spans = got.iter().zip(before.iter().zip(&after));
+        spans
+            .filter(|((t, _), _)| *t == tenant)
+            .map(|(_, (before, after))| after - before)
             .sum()
     };
     let total = sum(a) + sum(b);
