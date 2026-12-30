@@ -1502,6 +1502,8 @@ impl Scheduler {
         let Some(s) = self.shared.as_mut() else {
             return;
         };
+        // Put off by a report that was called off, and not in `holdings`.
+        s.deferred.clear();
         s.want_reconcile = false;
         s.reconciling = Some(Reconciling {
             quiesced: multi && !s.failing,

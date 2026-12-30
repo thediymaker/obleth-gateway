@@ -641,6 +641,7 @@ impl Scheduler {
 
     fn reported(&mut self, kinds: Kinds, answer: Result<OrderAnswer, OrderError>) {
         let multi = self.replicas > 1;
+        let wanted = self.order_wanted();
         let Some(s) = self.shared.as_mut() else {
             return;
         };
@@ -690,6 +691,12 @@ impl Scheduler {
             // answers, a quiesced one settles it.
             s.want_reconcile = true;
             return;
+        }
+        if !wanted {
+            // It was heard since the report was sent that not all take part.
+            // The order knows this replica now, so alone it has it to end.
+            s.order.to_end = true;
+            return self.back_to_claims();
         }
         s.synced = true;
         let entering = !s.order.on;

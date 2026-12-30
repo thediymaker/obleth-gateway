@@ -716,6 +716,101 @@ async fn a_sessions_step_that_ends_on_the_way_in_is_billed() {
     world.drained("a session on the way in", 4).await;
 }
 
+/// A gateway that takes no part comes while another is on its way into the
+/// order. It is told so once, and does not go in when its report is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn who_hears_on_the_way_in_that_not_all_take_part_stays_out() {
+    let world = World::apart(2, ms(100), config());
+    world.fleet(2);
+    for g in &world.gateways {
+        until("it reports", || count(&g.sent) > 0).await;
+        g.fs.set_fleet(2, false);
+    }
+    let stays_out = || {
+        let mut all = world.gateways.iter().map(|g| g.fs.stats());
+        all.all(|s| !s.order.on.load(Ordering::Relaxed) && s.mode() != SlotMode::Fallback)
+    };
+    stays("each has its own order", ms(400), stays_out).await;
+    // By claims, and the cluster counts them.
+    let request = || AdmitRequest::new(Uuid::new_v4(), MODEL, 0).model_cap(1);
+    let slot = world.admit(0, request()).await;
+    assert_eq!(world.cluster.held("gw-0", &format!("m:{MODEL}")), 1);
+    let caller = world.caller(1);
+    let other = tokio::spawn(async move { caller.admit(request()).await.is_some() });
+    tokio::time::sleep(ms(300)).await;
+    assert!(!other.is_finished(), "there is one slot");
+    drop(slot);
+    let served = tokio::time::timeout(ms(2_000), other).await;
+    assert!(served.expect("its slot is free").unwrap());
+
+    world.fleet(2);
+    world.all_on().await;
+    world.drained("not all took part", 1).await;
+}
+
+/// A slot of a model that is set aside is given back while a report is under
+/// way, and the order ends before the answer: what is counted next is without
+/// that slot, which is not given back once more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slot_put_off_by_a_report_is_given_back_once() {
+    let config = SharedSlotsConfig {
+        // A report every 12 of them.
+        reconcile_interval: ms(50),
+        ..config()
+    };
+    let world = World::apart(2, ms(0), config);
+    world.fleet(2);
+    world.all_on().await;
+    let g = &world.gateways[0];
+    let pool = format!("m:{MODEL}");
+    // Of one tenant, or the second release would find nothing to give back.
+    let tenant = Uuid::new_v4();
+    let request = || AdmitRequest::new(tenant, MODEL, 0).model_cap(4);
+    let stays_here = world.admit(0, request()).await;
+    let ends = world.admit(0, request()).await;
+    world.cluster.with_order(|order| {
+        let by = OrderCaller {
+            gateway: "gw-0".into(),
+            algorithm: ALGORITHM,
+            epoch: g.sent.lock().unwrap().last().unwrap().0,
+        };
+        let aside = [(pool.clone(), 60_000)];
+        order.poll(&by, unix_ms(), &[], &[], 0, &aside).unwrap();
+    });
+    g.fs.report_again();
+    let stats = [g.fs.stats()];
+    until("it is set aside", || {
+        aside(&stats).is_some_and(|models| models == [MODEL])
+    })
+    .await;
+
+    let late = |call: &OrderCall| match is(call, "reconcile") {
+        true => Fate::AnsweredLate(ms(200)),
+        false => Fate::Fine,
+    };
+    g.network.rule(late);
+    let reports = || {
+        let sent = g.sent.lock().unwrap();
+        sent.iter().filter(|(_, c)| is(c, "reconcile")).count()
+    };
+    let before = reports();
+    until("it reports", || reports() > before).await;
+    drop(ends);
+    tokio::time::sleep(ms(50)).await;
+    g.fs.set_fleet(2, false);
+    // Looked at all the time, as the next count makes up for it.
+    for _ in 0..400 {
+        tokio::time::sleep(ms(1)).await;
+        assert!(world.cluster.held("gw-0", &pool) > 0, "one still runs");
+    }
+    assert_eq!(world.cluster.held("gw-0", &pool), 1);
+    drop(stays_here);
+    until("it is given back", || {
+        world.cluster.held("gw-0", &pool) == 0
+    })
+    .await;
+}
+
 /// Whatever a gateway of that name sent before, its successor is heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn epochs_rise_over_a_restart() {
