@@ -308,6 +308,17 @@ toggles in `values.yaml`, on by sensible defaults.
   SSO) `DASHBOARD_ADMIN_EMAIL`, `BETTER_AUTH_URL`, `OIDC_PROVIDERS` and,
   to skip the approval step, `OIDC_AUTO_APPROVE`. See
   [`values-production.yaml`](obleth/examples/values-production.yaml).
+- **A database login of the dashboard's own.** On the bundled Postgres the
+  dashboard signs in as `obleth_dashboard`, which can use the four sign-in
+  tables and nothing else: not provider keys, API key hashes or settings. The
+  pod's `database-login` init container creates it and is the only part of the
+  dashboard that is given the gateway's login. With an external Postgres or
+  `controlPlane.existingSecret`, put a user of its own in `DATABASE_URL`
+  (`postgres://obleth_dashboard:...`, the same database). The init container
+  creates it when the gateway's user may create roles; otherwise run
+  `create role obleth_dashboard login password '...'` first. It makes the grants
+  either way. While `DATABASE_URL` still names the gateway's user, the init
+  container logs a warning and changes nothing.
 - **Spread + disruption protection.** `affinity.antiAffinity` (`soft`/`hard`)
   spreads obleth replicas across nodes; `podDisruptionBudget` keeps a minimum
   available during drains/upgrades (rendered only when the minimum replica

@@ -159,6 +159,23 @@ postgres://{{ .Values.postgres.user }}:{{ required "postgres.password is require
 {{- end -}}
 
 {{/*
+The dashboard's own login on the bundled Postgres, limited to its sign-in
+tables; the control-plane pod's init container creates it. Its password is
+derived from the gateway's, one way, so there is no second value to set and
+the dashboard cannot work back to the gateway's. An external Postgres keeps
+the gateway's URL until controlPlane.databaseUrl names another user: the chart
+cannot know that its user may create roles.
+*/}}
+{{- define "obleth.dashboardDatabaseUrl" -}}
+{{- if .Values.postgres.enabled -}}
+{{- $owner := required "postgres.password is required" .Values.postgres.password -}}
+postgres://obleth_dashboard:{{ derivePassword 1 "maximum" $owner "obleth_dashboard" .Release.Name | sha256sum }}@{{ .Release.Name }}-postgres:5432/{{ .Values.postgres.db }}
+{{- else -}}
+{{ include "obleth.databaseUrl" . }}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The bundled Redis always requires AUTH, so its URL carries the password. This
 helper is only rendered into the obleth Secret, never a plain env value.
 */}}

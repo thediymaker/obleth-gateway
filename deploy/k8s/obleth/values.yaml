@@ -81,6 +81,11 @@ obleth:
     maxBypassSecs: 30
     maxHeldPercent: 25
   failOpen: true
+  # Restore a backup's encrypted secrets even when the file does not show which
+  # servers they were entered for: backups made before v2.18.0, restored on an
+  # instance that does not have those secrets. Set it for that one restore only,
+  # and check the addresses in the file first: the secrets are sent to them.
+  restoreUnverifiedBackups: false
   # true: apply no Postgres schema files at start, and refuse to start while
   # the database is missing any (for a role without DDL, or migrations run out
   # of band). Default: apply the files schema_migrations does not record.
@@ -781,9 +786,13 @@ controlPlane:
   existingSecret: ""
   # Auth DB + OIDC (better-auth / SSO). BETTER_AUTH_SECRET reuses
   # dashboardSessionSecret — no additional secret required.
-  # databaseUrl: full Postgres URL for the auth tables. Defaults to the bundled
-  # Postgres using the same credentials as the gateway.
-  databaseUrl: ""   # e.g. postgres://obleth:pass@my-pg:5432/obleth
+  # databaseUrl: full Postgres URL for the auth tables, in the gateway's
+  # database. Empty on the bundled Postgres: a login of its own,
+  # obleth_dashboard, that can use the sign-in tables and nothing else. Empty on
+  # an external one: the gateway's URL, which can read everything. Name a user
+  # of its own there. The pod creates it at start when the gateway's user may
+  # create roles, else create it first; the grants are made either way.
+  databaseUrl: ""   # e.g. postgres://obleth_dashboard:pass@my-pg:5432/obleth
   # External base URL of the dashboard (used for OIDC redirect URIs).
   betterAuthUrl: ""   # e.g. https://dashboard.example.com
   # The gateway address callers use, shown in the code snippets of the portal

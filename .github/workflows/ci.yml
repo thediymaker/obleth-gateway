@@ -19,6 +19,8 @@ jobs:
         run: bash scripts/check-clickhouse-config.sh
       - name: Check the telemetry WAL volume renders writable and unshared
         run: bash scripts/check-wal-volume.sh
+      - name: dashboard database login
+        run: bash scripts/check-dashboard-login.sh
 
   rust:
     runs-on: ubuntu-latest
