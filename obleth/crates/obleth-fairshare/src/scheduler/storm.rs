@@ -80,6 +80,9 @@ struct Plan {
     busy: u64,
     /// Requests end together, at the next multiple of so many ms.
     grid: u64,
+    /// The room on the models' servers changes all the time, so background
+    /// requests step back from the line and return.
+    rooms: bool,
 }
 
 impl Plan {
@@ -109,6 +112,7 @@ impl Plan {
             far: 0,
             busy: 0,
             grid: 0,
+            rooms: false,
         }
     }
 
@@ -118,6 +122,21 @@ impl Plan {
         self.far = [0, 0, 0, 25, 90][dice.roll(5) as usize];
         self.busy = [0, 0, 300, 1_000, 3_000][dice.roll(5) as usize];
         self.grid = [0, 0, 20, 60][dice.roll(4) as usize];
+        self.rooms = self.background && dice.percent(50);
+        if self.rooms && self.is_clean() {
+            // No report puts right what gets lost on the way.
+            self.reconcile = Duration::from_secs(600);
+        }
+        self
+    }
+
+    /// Background work beside other work, over a way long enough for calls to
+    /// overtake each other, on servers whose room changes.
+    fn with_rooms(mut self) -> Self {
+        (self.background, self.rooms) = (true, true);
+        (self.faults, self.mixed, self.wild) = (0, false, false);
+        (self.trip, self.callers) = (self.trip.max(10), self.callers.max(20));
+        self.reconcile = Duration::from_secs(600);
         self
     }
 
@@ -379,9 +398,9 @@ struct Person {
 }
 
 impl World {
-    fn start(seed: u64) -> World {
+    fn start(seed: u64, change: fn(Plan) -> Plan) -> World {
         let dice = Dice::new(seed);
-        let plan = Plan::new(&dice).strained(seed);
+        let plan = change(Plan::new(&dice).strained(seed));
         World::of(dice, plan)
     }
 
@@ -604,6 +623,24 @@ impl World {
             }
             // From when it is over.
             self.books.lock().unwrap().rough_for(Duration::from_secs(4));
+        }
+    }
+
+    /// Each gateway reads the servers' room for itself, now and then.
+    async fn read_rooms(self, until: Instant) {
+        while Instant::now() < until {
+            tokio::time::sleep(self.dice.ms(150)).await;
+            let load = |cap: usize| ServerLoad {
+                room: self.dice.roll(2) as usize * self.dice.roll(2 * cap as u64 + 1) as usize,
+                queueing: self.dice.percent(30),
+            };
+            let rooms = ["a", "b"].iter().zip(self.plan.caps);
+            let rooms = rooms.map(|(model, cap)| (model.to_string(), load(cap)));
+            let g = self.dice.roll(self.plan.gateways as u64) as usize;
+            self.gateways[g].set_server_room(rooms.collect(), Duration::from_secs(60));
+        }
+        for fs in &self.gateways {
+            fs.set_server_room(HashMap::new(), Duration::from_secs(60));
         }
     }
 
@@ -839,6 +876,9 @@ impl World {
             let person = people[self.dice.roll(people.len() as u64) as usize].clone();
             callers.spawn(self.clone().caller(person, until));
         }
+        if self.plan.rooms {
+            callers.spawn(self.clone().read_rooms(until));
+        }
         tokio::time::sleep_until(until).await;
         self.log("no more requests".into());
         events.abort();
@@ -926,6 +966,13 @@ fn size(name: &str, otherwise: u64) -> u64 {
 
 /// The plan, what went wrong and what was seen on the way.
 fn one(seed: u64) -> (String, Vec<String>, BTreeMap<&'static str, usize>) {
+    one_with(seed, |plan| plan)
+}
+
+fn one_with(
+    seed: u64,
+    change: fn(Plan) -> Plan,
+) -> (String, Vec<String>, BTreeMap<&'static str, usize>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -946,7 +993,7 @@ fn one(seed: u64) -> (String, Vec<String>, BTreeMap<&'static str, usize>) {
         }
     }
     runtime.block_on(async move {
-        let world = World::start(seed);
+        let world = World::start(seed, change);
         let _tell = Tell(world.books.clone());
         let (plan, stats) = (world.plan.clone(), world.gateways.clone());
         let books = world.run().await;
@@ -1140,4 +1187,19 @@ async fn an_order_that_stays_too_much_is_tried_less_and_less_often() {
     let problems = &world.books.lock().unwrap().problems;
     assert!(problems.is_empty(), "{problems:?}");
     others.abort_all();
+}
+
+/// The servers' room changes all the time and nothing else goes wrong, so no
+/// report puts right what a call took out of the line too late.
+#[test]
+fn nobody_gets_lost_while_the_servers_room_changes() {
+    let first = size("STORM_FIRST_SEED", 0);
+    let mut bad = Vec::new();
+    for seed in first..first + size("STORM_ROOMS", 12) {
+        let (told, problems, _) = one_with(seed, Plan::with_rooms);
+        if !problems.is_empty() {
+            bad.push(told);
+        }
+    }
+    assert!(bad.is_empty(), "{}:\n{}", bad.len(), bad.join("\n"));
 }
