@@ -1,8 +1,9 @@
-//! Replica heartbeat: tells fairshare how many gateway replicas are live.
+//! This gateway's place among the live ones: its heartbeat, and what it
+//! hears from the others.
 //!
 //! Each process registers a heartbeat in Redis under a unique instance id and
 //! refreshes it every `interval`; the reply carries the number of unexpired
-//! heartbeats, which is handed to [`FairShare::set_replicas`]. With shared
+//! heartbeats, which is handed to [`FairShare::set_fleet`]. With shared
 //! slots on, more than one live replica switches admissions to cluster-wide
 //! slots; otherwise (and in fallback) the count divides the limits. The same
 //! script call reclaims the shared slots of any replica whose heartbeat has
@@ -11,13 +12,36 @@
 //! [`ReplicaTracker`]), so a Redis outage freezes the count instead of
 //! resizing pools, and a replica that never got a count acts as if it were
 //! alone.
+//!
+//! # The shared order
+//! With [`SharedSlotsConfig::shared_order`] the heartbeat also says that this
+//! gateway takes part in the one order of waiting requests, and its reply
+//! says whether all that are live do. Only then does the order decide. A
+//! gateway that does not (one of v2.17.0 or earlier, one with the switch off,
+//! one that ranks by the other algorithm) puts all of them on slot claims:
+//! the next call of the order is refused. Once the last such gateway is gone,
+//! each hears so from its next heartbeat, which until then comes every
+//! [`JOINING`]. A gateway that finds the order more than Redis can do takes no
+//! part for a while either, and says so with a heartbeat at once.
 
 use std::future::Future;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
-use obleth_fairshare::{FairShare, ReplicaTracker};
-use obleth_redis::RedisStore;
+use obleth_config::FairshareAlgorithm;
+use obleth_fairshare::cluster::OrderLive;
+use obleth_fairshare::{FairShare, ReplicaTracker, SharedSlotsConfig, Stats};
+use obleth_redis::{RedisError, RedisSlots, RedisStore, SlotKeys};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
+
+type RedisResult<T> = Result<T, RedisError>;
+
+/// How often a gateway beats, at least, while it could be in the shared
+/// order and is not. Those that are in it get every slot that comes free
+/// until all are.
+const JOINING: Duration = Duration::from_secs(1);
 
 /// This process's heartbeat identity, which is also its shared-slot holder
 /// id: the host name (the pod name under
@@ -34,58 +58,309 @@ pub(crate) fn instance_id() -> String {
     format!("{host}-{}", &suffix[..8])
 }
 
+/// What a gateway needs to take its place among the live ones.
+#[derive(Clone)]
+pub(crate) struct Fleet {
+    pub(crate) redis: RedisStore,
+    pub(crate) keys: SlotKeys,
+    pub(crate) instance: String,
+    pub(crate) interval: Duration,
+    pub(crate) ttl: Duration,
+    /// Takes part in the shared order, ranking by this.
+    pub(crate) order: Option<FairshareAlgorithm>,
+}
+
+impl Fleet {
+    /// Enforce the limits cluster-wide, and hear of slots that come free on
+    /// other gateways.
+    fn share_slots(&self, fairshare: &FairShare, config: SharedSlotsConfig) {
+        let config = SharedSlotsConfig {
+            shared_order: self.order.is_some(),
+            ..config
+        };
+        let (redis, instance) = (self.redis.clone(), self.instance.clone());
+        let backend = RedisSlots::with_keys(redis, instance, self.keys.clone());
+        fairshare.enable_shared_slots(Arc::new(backend), config);
+        tokio::spawn(listen_for_releases(self.clone(), fairshare.clone()));
+        if self.order.is_some() {
+            tokio::spawn(listen_for_pokes(self.clone(), fairshare.clone()));
+        }
+    }
+
+    /// Refresh this gateway's heartbeat. `part`: it can take part in the
+    /// shared order now. `registered`: when it last did this.
+    async fn beat(self, part: bool, registered: Option<Instant>) -> RedisResult<Beat> {
+        let Some(algorithm) = self.order else {
+            return Ok(Beat::of(self.beat_without_order().await?));
+        };
+        let lapsed = match registered {
+            None => false,
+            Some(at) if at.elapsed() >= self.ttl => true,
+            Some(_) => {
+                let still = self.redis.replica_registered_in(&self.keys, &self.instance);
+                !still.await?
+            }
+        };
+        let beat = match part {
+            true => self.beat_in_order(algorithm).await?,
+            false => Beat::of(self.beat_beside_order().await?),
+        };
+        Ok(Beat { lapsed, ..beat })
+    }
+
+    async fn beat_without_order(&self) -> RedisResult<usize> {
+        let beat = self
+            .redis
+            .replica_heartbeat_in(&self.keys, &self.instance, self.ttl);
+        beat.await
+    }
+
+    async fn beat_in_order(&self, by: FairshareAlgorithm) -> RedisResult<Beat> {
+        let beat = self
+            .redis
+            .slot_order_heartbeat(&self.keys, &self.instance, by, self.ttl);
+        match beat.await {
+            // Whatever is wrong with the order, this gateway is live.
+            Err(e) if obleth_redis::failed_in_script(&e) => Ok(Beat {
+                order: Some(Err(e.to_string())),
+                ..Beat::of(self.beat_beside_order().await?)
+            }),
+            beat => beat.map(|found| Beat {
+                ordered: found.ordered,
+                order: Some(Ok(found)),
+                ..Beat::of(found.live)
+            }),
+        }
+    }
+
+    /// Live, and no part of the order. Said every time, since a heartbeat
+    /// given up for lost may have been late.
+    async fn beat_beside_order(&self) -> RedisResult<usize> {
+        self.redis
+            .slot_order_step_out(&self.keys, &self.instance)
+            .await?;
+        self.beat_without_order().await
+    }
+
+    /// Take this gateway off, with every slot still on the books.
+    async fn leave(&self, part: bool) -> RedisResult<()> {
+        if let Some(algorithm) = self.order {
+            if part {
+                let gone = self
+                    .redis
+                    .slot_order_deregister(&self.keys, &self.instance, algorithm);
+                match gone.await {
+                    Err(e) if obleth_redis::failed_in_script(&e) => {}
+                    gone => return gone,
+                }
+            }
+            self.redis
+                .slot_order_step_out(&self.keys, &self.instance)
+                .await?;
+        }
+        self.redis
+            .replica_deregister_in(&self.keys, &self.instance)
+            .await
+    }
+}
+
+/// Deliver shared-slot release wakeups from other replicas to the scheduler,
+/// so a waiter here retries as soon as a slot frees anywhere. After a
+/// reconnect every pool is retried, since wakeups sent meanwhile are lost;
+/// the scheduler's own retry timer covers the gap either way.
+async fn listen_for_releases(fleet: Fleet, fairshare: FairShare) {
+    let woken = fairshare.clone();
+    let on_subscribed = move |reconnected| {
+        if reconnected {
+            fairshare.wake_all();
+        }
+    };
+    fleet
+        .redis
+        .run_slot_release_listener(&fleet.keys, move |pool| woken.wake(&pool), on_subscribed)
+        .await;
+}
+
+/// Tell the scheduler when a slot is on offer to this gateway. While that
+/// cannot be heard it asks by itself, more often.
+async fn listen_for_pokes(fleet: Fleet, fairshare: FairShare) {
+    let poked = fairshare.clone();
+    let on_listening = move |listening| {
+        fairshare.set_poke_listening(listening);
+        if listening {
+            // For what was offered meanwhile.
+            fairshare.poke();
+        }
+    };
+    let on_poke = move |turn| poked.poke_for(turn);
+    fleet
+        .redis
+        .run_poke_listener(&fleet.keys, &fleet.instance, on_poke, on_listening)
+        .await;
+}
+
+/// What a heartbeat found.
+#[derive(Debug, Clone)]
+struct Beat {
+    /// Live gateways, this one included.
+    live: usize,
+    /// All of them take part in the shared order.
+    ordered: bool,
+    /// This gateway had been live and Redis knew nothing of it any more, so
+    /// others may be missing from the count that have yet to say so too.
+    lapsed: bool,
+    /// What the heartbeat of the shared order answered, or why its script
+    /// failed; `None` for one that takes no part.
+    order: Option<Result<OrderLive, String>>,
+}
+
+impl Beat {
+    fn of(live: usize) -> Self {
+        Beat {
+            live,
+            ordered: false,
+            lapsed: false,
+            order: None,
+        }
+    }
+}
+
+/// What the heartbeats said so far.
+struct Heard {
+    tracker: ReplicaTracker,
+    /// When the last one that was answered was sent.
+    registered: Option<Instant>,
+    /// Until then a lower count is not believed.
+    doubt: Option<Instant>,
+    ttl: Duration,
+    /// The heartbeat of the shared order failed last time; logged once until
+    /// it works.
+    order_fails: bool,
+}
+
+impl Heard {
+    fn new(ttl: Duration) -> Self {
+        Heard {
+            tracker: ReplicaTracker::new(),
+            registered: None,
+            doubt: None,
+            ttl,
+            order_fails: false,
+        }
+    }
+
+    /// Why the shared order's heartbeat failed, if it worked the last time it
+    /// was made.
+    fn new_failure<'a>(
+        &mut self,
+        answer: Option<&'a Result<OrderLive, String>>,
+    ) -> Option<&'a String> {
+        let failed = answer?.as_ref().err();
+        let before = std::mem::replace(&mut self.order_fails, failed.is_some());
+        failed.filter(|_| !before)
+    }
+
+    /// Hand on what the heartbeat sent at `began` found.
+    fn hear<E: std::fmt::Display>(
+        &mut self,
+        began: Instant,
+        beat: Result<Beat, E>,
+        fairshare: &FairShare,
+    ) {
+        let known = self.tracker.count();
+        let result = beat.map(|mut beat| {
+            self.registered = Some(began);
+            if let Some(Ok(answer)) = &beat.order {
+                fairshare.stats().order.heartbeat(answer);
+            }
+            if let Some(e) = self.new_failure(beat.order.as_ref()) {
+                tracing::error!(
+                    error = %e,
+                    "the heartbeat of the shared fairshare order fails; every gateway decides \
+                     who goes next among its own requests until it works again"
+                );
+            }
+            if beat.lapsed {
+                // Those that were live count for as long as if they had only
+                // gone silent. Taken for alone, this gateway would use every
+                // limit by itself while the others come back.
+                self.doubt = Some(began + self.ttl);
+            }
+            if beat.live >= known || self.doubt.is_some_and(|until| until <= began) {
+                self.doubt = None;
+            }
+            if self.doubt.is_some() {
+                beat.live = known;
+            }
+            beat
+        });
+        let ordered = result.as_ref().is_ok_and(|beat| beat.ordered);
+        let forgotten = result.as_ref().is_ok_and(|beat| beat.lapsed);
+        let answered = result.is_ok();
+        let changed = self.tracker.observe(result.map(|beat| beat.live));
+        if let Some(replicas) = changed {
+            tracing::info!(
+                replicas,
+                "live gateway replica count changed; resizing fairshare"
+            );
+        }
+        // Every time: a call of the order may have told it otherwise since.
+        if answered {
+            fairshare.set_fleet(self.tracker.count(), ordered);
+        }
+        if forgotten {
+            fairshare.report_again();
+        }
+    }
+}
+
 /// A running heartbeat. [`ReplicaHeartbeat::stop`] ends it and removes this
 /// replica from the count, so the survivors grow at their next heartbeat
 /// rather than one TTL later.
 pub(crate) struct ReplicaHeartbeat {
-    redis: RedisStore,
-    instance: String,
+    fleet: Fleet,
+    stats: Arc<Stats>,
     task: JoinHandle<()>,
 }
 
 impl ReplicaHeartbeat {
     /// Heartbeat once before returning, so the scheduler is sized for the
     /// fleet before the first request, then keep heartbeating every
-    /// `interval` in the background. Returns the heartbeat and the replica
-    /// count the scheduler starts with.
+    /// `interval` in the background. With `slots` the limits are cluster-wide.
+    /// Returns the heartbeat and the replica count the scheduler starts with.
     pub(crate) async fn start(
-        redis: RedisStore,
+        fleet: Fleet,
         fairshare: FairShare,
-        instance: String,
-        interval: Duration,
-        ttl: Duration,
+        slots: Option<SharedSlotsConfig>,
     ) -> (Self, usize) {
-        let mut tracker = ReplicaTracker::new();
+        let began = Instant::now();
+        // The backend takes nothing from a gateway it does not know.
+        let first = fleet.clone().beat(fleet.order.is_some(), None).await;
+        if let Some(config) = slots {
+            fleet.share_slots(&fairshare, config);
+        }
+        let mut heard = Heard::new(fleet.ttl);
+        heard.hear(began, first, &fairshare);
+        let stats = fairshare.stats();
         let beat = {
-            let redis = redis.clone();
-            let instance = instance.clone();
-            move || {
-                let redis = redis.clone();
-                let instance = instance.clone();
-                async move { redis.replica_heartbeat(&instance, ttl).await }
+            let (fleet, stats) = (fleet.clone(), stats.clone());
+            move |registered| {
+                let part = stats.order.takes_part.load(Ordering::Relaxed);
+                fleet.clone().beat(part, registered)
             }
         };
-        if let Some(n) = tracker.observe(beat().await) {
-            fairshare.set_replicas(n);
-        }
-        let replicas = tracker.count();
+        let replicas = heard.tracker.count();
         tracing::info!(
-            instance = %instance,
+            instance = %fleet.instance,
             replicas,
-            known = tracker.known(),
-            interval_secs = interval.as_secs(),
-            ttl_secs = ttl.as_secs(),
+            known = heard.tracker.known(),
+            interval_secs = fleet.interval.as_secs(),
+            ttl_secs = fleet.ttl.as_secs(),
+            shared_order = fleet.order.is_some(),
             "gateway replica heartbeat started"
         );
-        let task = tokio::spawn(run_heartbeats(beat, fairshare, tracker, interval));
-        (
-            ReplicaHeartbeat {
-                redis,
-                instance,
-                task,
-            },
-            replicas,
-        )
+        let task = tokio::spawn(run_heartbeats(beat, fairshare, heard, fleet.interval));
+        (ReplicaHeartbeat { fleet, stats, task }, replicas)
     }
 
     /// Stop heartbeating and deregister, freeing any shared slot still on
@@ -94,39 +369,59 @@ impl ReplicaHeartbeat {
     pub(crate) async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
-        if let Err(e) = self.redis.replica_deregister(&self.instance).await {
+        let part = self.stats.order.takes_part.load(Ordering::Relaxed);
+        if let Err(e) = self.fleet.leave(part).await {
             tracing::warn!(error = %e, "replica deregister failed; the heartbeat expires on its own");
         }
     }
 }
 
-/// Heartbeat every `interval` forever, resizing the scheduler whenever the
-/// live count changes. The first tick fires one interval in, since
-/// [`ReplicaHeartbeat::start`] has just heartbeat.
+/// Heartbeat every `interval` forever, and at once when the scheduler asks
+/// for it, telling the scheduler of every answer. The first comes one
+/// interval in, since [`ReplicaHeartbeat::start`] has just heartbeat.
 async fn run_heartbeats<F, Fut, E>(
     mut beat: F,
     fairshare: FairShare,
-    mut tracker: ReplicaTracker,
+    mut heard: Heard,
     interval: Duration,
 ) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = Result<usize, E>>,
+    F: FnMut(Option<Instant>) -> Fut,
+    Fut: Future<Output = Result<Beat, E>>,
     E: std::fmt::Display,
 {
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
-    // Catching up on missed ticks would only fire back-to-back heartbeats.
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let stats = fairshare.stats();
+    let mut began = Instant::now();
     loop {
-        tick.tick().await;
-        if let Some(n) = tracker.observe(beat().await) {
-            tracing::info!(
-                replicas = n,
-                "live gateway replica count changed; resizing fairshare"
-            );
-            fairshare.set_replicas(n);
+        let order = &stats.order;
+        let joining = || {
+            heard.tracker.count() > 1
+                && order.takes_part.load(Ordering::Relaxed)
+                && !order.on.load(Ordering::Relaxed)
+        };
+        // Counted from the last one's start; a slow one does not bring the
+        // next forward, beyond it being due at once. Whether this gateway is
+        // still to join is looked at when that would be due: the scheduler
+        // has yet to hear what the last heartbeat found.
+        let due = async {
+            tokio::time::sleep_until(began + interval.min(JOINING)).await;
+            if !joining() {
+                tokio::time::sleep_until(began + interval).await;
+            }
+        };
+        tokio::select! {
+            _ = due => {}
+            _ = order.changed.notified() => {}
         }
+        began = Instant::now();
+        let found = beat(heard.registered).await;
+        heard.hear(began, found, &fairshare);
     }
 }
+
+#[cfg(test)]
+mod fleet_tests;
+#[cfg(test)]
+mod v2_17;
 
 #[cfg(test)]
 mod tests {
@@ -177,18 +472,18 @@ mod tests {
             let script = script.clone();
             let seen = seen.clone();
             let stats = fs.stats();
-            move || {
+            move |_| {
                 seen.lock()
                     .unwrap()
                     .push(stats.replicas.load(std::sync::atomic::Ordering::Relaxed));
                 let next = script.lock().unwrap().pop_front().unwrap_or(Ok(2));
-                async move { next }
+                async move { next.map(Beat::of) }
             }
         };
         let task = tokio::spawn(run_heartbeats(
             beat,
             fs.clone(),
-            ReplicaTracker::new(),
+            Heard::new(Duration::from_secs(15)),
             Duration::from_millis(10),
         ));
 
@@ -220,15 +515,15 @@ mod tests {
         let calls = Arc::new(Mutex::new(0usize));
         let beat = {
             let calls = calls.clone();
-            move || {
+            move |_| {
                 *calls.lock().unwrap() += 1;
-                async { Err::<usize, _>("connection refused") }
+                async { Err::<Beat, _>("connection refused") }
             }
         };
         let task = tokio::spawn(run_heartbeats(
             beat,
             fs.clone(),
-            ReplicaTracker::new(),
+            Heard::new(Duration::from_secs(15)),
             Duration::from_millis(5),
         ));
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -240,6 +535,60 @@ mod tests {
         .expect("heartbeats keep running");
         assert_eq!(replicas(&fs).await, 1);
         task.abort();
+    }
+
+    /// A gateway joining the shared order makes its next heartbeat early even
+    /// if the scheduler hears only after the last one that it takes part.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_pause_of_a_joining_gateway_is_short() {
+        let fs = FairShare::start(
+            Arc::new(StaticCapacity::new(64)),
+            FairshareAlgorithm::Weighted,
+            8,
+        );
+        let calls = Arc::new(Mutex::new(0usize));
+        let beat = {
+            let calls = calls.clone();
+            move |_| {
+                *calls.lock().unwrap() += 1;
+                async { Ok::<_, &str>(Beat::of(2)) }
+            }
+        };
+        let mut heard = Heard::new(Duration::from_secs(90));
+        heard.hear(Instant::now(), Ok::<_, &str>(Beat::of(2)), &fs);
+        let made = || *calls.lock().unwrap();
+        let interval = Duration::from_secs(30);
+        let task = tokio::spawn(run_heartbeats(beat, fs.clone(), heard, interval));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let order = &fs.stats().order;
+        order.takes_part.store(true, Ordering::Relaxed);
+        tokio::time::sleep(JOINING * 2 + JOINING / 2).await;
+        assert!((2..=3).contains(&made()), "{} heartbeats", made());
+
+        // In the order there is no hurry any more.
+        order.on.store(true, Ordering::Relaxed);
+        let before = made();
+        tokio::time::sleep(JOINING * 2).await;
+        assert!(made() <= before + 1, "{} after {before}", made());
+        task.abort();
+    }
+
+    /// What fails in Redis is an error once, not with every heartbeat, and
+    /// again after it worked in between.
+    #[test]
+    fn a_failing_order_is_logged_once() {
+        let mut heard = Heard::new(Duration::from_secs(15));
+        let fails = Some(Err("wrong type".to_string()));
+        let works = Some(Ok(OrderLive::default()));
+        let mut logged = |answer: &Option<_>| heard.new_failure(answer.as_ref()).is_some();
+        assert!(!logged(&works));
+        assert!(logged(&fails));
+        assert!(!logged(&fails));
+        // No part in the order says nothing about it.
+        assert!(!logged(&None));
+        assert!(!logged(&fails));
+        assert!(!logged(&works));
+        assert!(logged(&fails));
     }
 
     /// Two replicas against the test Redis: each sees the other, and when
@@ -264,13 +613,17 @@ mod tests {
         let ttl = Duration::from_millis(400);
         // Shares the live key with any other gateway pointed at this Redis;
         // compare against the count before this test's replicas joined.
-        let (a, _) =
-            ReplicaHeartbeat::start(redis.clone(), fs_a.clone(), instance_id(), interval, ttl)
-                .await;
+        let fleet = || Fleet {
+            redis: redis.clone(),
+            keys: SlotKeys::default(),
+            instance: instance_id(),
+            interval,
+            ttl,
+            order: None,
+        };
+        let (a, _) = ReplicaHeartbeat::start(fleet(), fs_a.clone(), None).await;
         let base = replicas(&fs_a).await;
-        let (b, n) =
-            ReplicaHeartbeat::start(redis.clone(), fs_b.clone(), instance_id(), interval, ttl)
-                .await;
+        let (b, n) = ReplicaHeartbeat::start(fleet(), fs_b.clone(), None).await;
         assert_eq!(n, base + 1);
         wait_for_replicas(&fs_a, base + 1).await;
 

@@ -1,13 +1,14 @@
 //! Cluster-wide admission slots shared by every gateway replica.
 //!
-//! Each replica keeps its own fair queue and decides locally which waiter goes
-//! next. With shared slots on, a waiter the local scheduler picks is admitted
-//! only once a [`SharedSlots`] backend (Redis in the gateway) has atomically
-//! taken a slot for it against the cluster-wide counters: the model's pool,
-//! the global ceiling, and the tenant's and key's caps in that pool. The caps
-//! passed are the configured values, never divided by the replica count, so
-//! one replica can use a model's whole pool while the others are idle and the
-//! fleet as a whole still never exceeds it.
+//! Unless the replicas share one order (below), each keeps its own fair
+//! queue and decides locally which waiter goes next. With shared slots on, a
+//! waiter the local scheduler picks is admitted only once a [`SharedSlots`]
+//! backend (Redis in the gateway) has atomically taken a slot for it against
+//! the cluster-wide counters: the model's pool, the global ceiling, and the
+//! tenant's and key's caps in that pool. The caps passed are the configured
+//! values, never divided by the replica count, so one replica can use a
+//! model's whole pool while the others are idle and the fleet as a whole
+//! still never exceeds it.
 //!
 //! The backend tracks what each replica holds, so a crashed replica's slots
 //! can be reclaimed once its heartbeat expires, and each replica periodically
@@ -16,10 +17,13 @@
 //! the per-replica split (`ceil(configured / replicas)`) until a reconcile
 //! succeeds again.
 //!
-//! Ordering is fair within a replica. Across replicas a freed slot goes to
-//! whichever replica acquires it first; releases wake the others promptly
-//! (see [`crate::FairShare::wake`]) and a short jittered retry covers a lost
-//! wakeup.
+//! Without a shared order, ordering is fair within a replica. Across
+//! replicas a freed slot goes to whichever replica acquires it first;
+//! releases wake the others promptly (see [`crate::FairShare::wake`]) and a
+//! short jittered retry covers a lost wakeup. With one
+//! ([`SharedSlots::order`]) no replica claims a slot: the backend keeps
+//! everyone waiting in one order and gives the slots out itself (see
+//! [`crate::cluster`]).
 //!
 //! With session affinity, a finished step's slot can be held for the
 //! session's next step ([`SharedSlots::hold`]). A hold leaves its replica's
@@ -37,13 +41,19 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
+use obleth_config::FairshareAlgorithm;
 use uuid::Uuid;
 
+use crate::cluster::{
+    ClusterOrder, OrderAnswer, OrderCaller, OrderConfig, OrderExchange, OrderRelease, OrderUsage,
+    OrderWaiter,
+};
+use crate::order::OrderSeed;
 use crate::view::{PeerView, PeerViews, ReplicaView};
-use crate::{FairShare, PoolKey};
+use crate::{FairShare, Instant, PoolKey};
 
 /// How long a refused claim marks its pool (or the ceiling) as waited on,
 /// as the Redis backend does.
@@ -213,6 +223,132 @@ pub enum ReconcileOutcome {
     NotRegistered,
 }
 
+/// Under which epoch a replica calls the cluster's order, and what it takes
+/// the order to be ordered by (see [`crate::cluster`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderBy {
+    pub algorithm: FairshareAlgorithm,
+    pub epoch: u64,
+}
+
+/// One call of the cluster's order: a method of [`ClusterOrder`], a script
+/// of the Redis backend.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OrderCall {
+    Arrive {
+        pool: String,
+        config: OrderConfig,
+        /// At most [`ORDER_BATCH`], as in `Leave`.
+        waiters: Vec<OrderWaiter>,
+    },
+    Release(Box<OrderRelease>),
+    Leave(Vec<u64>),
+    /// The three above together.
+    Exchange(Box<OrderExchange>),
+    Poll {
+        configs: Vec<(String, OrderConfig)>,
+        starving: Vec<String>,
+        starving_for: Duration,
+    },
+    Reconcile {
+        holdings: Vec<PoolHoldings>,
+        sole: bool,
+    },
+    Seed {
+        pool: String,
+        config: OrderConfig,
+        seed: OrderSeed,
+    },
+}
+
+impl OrderCall {
+    /// The requests that ended, as the call says.
+    pub fn ended(&self) -> &[OrderRelease] {
+        match self {
+            OrderCall::Release(r) => std::slice::from_ref(r),
+            OrderCall::Exchange(all) => &all.ended,
+            _ => &[],
+        }
+    }
+
+    /// Those who came.
+    pub fn arrived(&self) -> Vec<&OrderWaiter> {
+        match self {
+            OrderCall::Arrive { waiters, .. } => waiters.iter().collect(),
+            OrderCall::Exchange(all) => all.arrived.iter().flat_map(|a| &a.waiters).collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Those whose callers have gone.
+    pub fn gone(&self) -> &[u64] {
+        match self {
+            OrderCall::Leave(ids) => ids,
+            OrderCall::Exchange(all) => &all.gone,
+            _ => &[],
+        }
+    }
+}
+
+/// The most requests one call of the order may name: Redis does nothing else
+/// while it runs.
+pub const ORDER_BATCH: usize = 16;
+
+/// Why a call of the order has no answer. Either way it may have been
+/// applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OrderError {
+    /// The backend was not reached, did not answer in time or refuses to
+    /// work at the moment.
+    Backend(String),
+    /// It ran the call and failed at it: a fault of the order itself, which
+    /// trying again does not mend.
+    Script(String),
+}
+
+impl std::fmt::Display for OrderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OrderError::Backend(e) | OrderError::Script(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for OrderError {}
+
+/// A boxed, sendable future returned by the calls of the order.
+pub type OrderFuture<T> = Pin<Box<dyn Future<Output = Result<T, OrderError>> + Send + 'static>>;
+
+/// Tenants and keys the order is asked for in one call, together. Redis does
+/// nothing else meanwhile.
+const USAGE_IDS: usize = 100;
+
+/// Ask for tenants and keys of one pool some at a time, one call after the
+/// other, so that Redis has time for others between.
+pub(crate) async fn in_parts<E, F: Future<Output = Result<OrderUsage, E>>>(
+    mut tenants: Vec<Uuid>,
+    mut keys: Vec<Uuid>,
+    ask: impl Fn(Vec<Uuid>, Vec<Uuid>) -> F,
+) -> Result<OrderUsage, E> {
+    let mut all: Option<OrderUsage> = None;
+    loop {
+        let rest = tenants.split_off(tenants.len().min(USAGE_IDS));
+        let rest_keys = keys.split_off(keys.len().min(USAGE_IDS - tenants.len()));
+        let more = ask(tenants, keys).await?;
+        let known = match all.take() {
+            Some(mut known) => {
+                known.add(more);
+                known
+            }
+            None => more,
+        };
+        if rest.is_empty() && rest_keys.is_empty() {
+            return Ok(known);
+        }
+        (all, tenants, keys) = (Some(known), rest, rest_keys);
+    }
+}
+
 /// Cluster-wide slot accounting, one handle per replica.
 ///
 /// Implementations must make [`SharedSlots::acquire`] atomic across every
@@ -245,6 +381,19 @@ pub trait SharedSlots: Send + Sync + 'static {
     /// replicas are live. A replica that is no longer live is left out even
     /// while its view has not expired.
     fn peer_views(&self) -> SlotFuture<PeerViews>;
+    /// Call the cluster's order. An implementation must never send a call a
+    /// second time by itself: a release applied twice frees somebody else's
+    /// slot.
+    fn order(&self, by: OrderBy, call: OrderCall) -> OrderFuture<OrderAnswer>;
+    /// What the order of `pool` knows of these tenants and keys, a thousand
+    /// together at most. Changes nothing.
+    fn order_usage(
+        &self,
+        algorithm: FairshareAlgorithm,
+        pool: String,
+        tenants: Vec<Uuid>,
+        keys: Vec<Uuid>,
+    ) -> OrderFuture<OrderUsage>;
 }
 
 /// Tuning for shared slots. [`Default`] is what the gateway runs with, apart
@@ -266,12 +415,27 @@ pub struct SharedSlotsConfig {
     /// Claims one pool may have outstanding at once. After a refusal the pool
     /// sends one at a time until a claim succeeds.
     pub max_pending_per_pool: usize,
+    /// Calls of the cluster's order this replica has under way at once; what
+    /// there is to say meanwhile goes together with the next one.
+    pub order_calls: usize,
     /// In fallback mode, divide the limits across the live replicas (the
     /// split); otherwise each replica enforces them in full.
     pub split_on_fallback: bool,
     /// How often this replica publishes its [`ReplicaView`] while more than
     /// one replica is live. Each view lives for [`Self::view_ttl`].
     pub view_interval: Duration,
+    /// Let the cluster's order decide who goes next, once every live replica
+    /// does (see [`FairShare::set_fleet`]). Off: each replica decides among
+    /// its own.
+    pub shared_order: bool,
+    /// How long a replica whose calls of the order keep failing in the order
+    /// itself stays out of it; longer each time. One that left because it was
+    /// more than the backend could do looks after a sixth of that whether it
+    /// still would be, and tries again after the whole of it at the latest.
+    pub order_rest: Duration,
+    /// Leave the order to claims when requests are so short and so many that
+    /// slots stand empty for its calls. Off only to try the order itself.
+    pub order_yields: bool,
 }
 
 impl SharedSlotsConfig {
@@ -291,8 +455,12 @@ impl Default for SharedSlotsConfig {
             retry_max: Duration::from_millis(250),
             op_timeout: Duration::from_secs(1),
             max_pending_per_pool: 8,
+            order_calls: 2,
             split_on_fallback: true,
             view_interval: Duration::from_millis(500),
+            shared_order: false,
+            order_rest: Duration::from_secs(60),
+            order_yields: true,
         }
     }
 }
@@ -353,27 +521,27 @@ impl SlotMode {
 // In-process backend
 // ---------------------------------------------------------------------------
 
-fn pool_field(pool: &str) -> String {
+pub(crate) fn pool_field(pool: &str) -> String {
     format!("p|{pool}")
 }
-fn tenant_field(pool: &str, tenant: &Uuid) -> String {
+pub(crate) fn tenant_field(pool: &str, tenant: &Uuid) -> String {
     format!("t|{pool}|{tenant}")
 }
-fn key_field(pool: &str, key: &Uuid) -> String {
+pub(crate) fn key_field(pool: &str, key: &Uuid) -> String {
     format!("k|{pool}|{key}")
 }
-fn held_field(pool: &str) -> String {
+pub(crate) fn held_field(pool: &str) -> String {
     format!("h|{pool}")
 }
 /// A background pool's requests: each runs as one sequence on the model's
 /// servers, whatever slots its prompt takes in the pool.
-fn requests_field(pool: &str) -> String {
+pub(crate) fn requests_field(pool: &str) -> String {
     format!("n|{pool}")
 }
-const GLOBAL_FIELD: &str = "g";
+pub(crate) const GLOBAL_FIELD: &str = "g";
 
 /// The holdings owner a held slot is recorded under, beside the replicas.
-fn hold_owner(id: &str) -> String {
+pub(crate) fn hold_owner(id: &str) -> String {
     format!("hold:{id}")
 }
 
@@ -386,11 +554,10 @@ struct MemView {
 
 #[derive(Default)]
 struct MemState {
-    totals: HashMap<String, usize>,
-    held: HashMap<String, HashMap<String, usize>>,
+    /// The cluster's order. Its counts are the ones claims are checked
+    /// against too, as in Redis.
+    order: ClusterOrder,
     live: HashSet<String>,
-    /// Held slots by id, with when each runs out.
-    holds: HashMap<String, Instant>,
     /// When each session's step last finished, by hold id.
     recent: HashMap<String, Instant>,
     /// Holds in a row while the pool was waited on, by hold id.
@@ -404,41 +571,46 @@ struct MemState {
     /// be held there, by pool id.
     starving: HashMap<String, Instant>,
     views: HashMap<String, MemView>,
-    subscribers: Vec<FairShare>,
+    subscribers: Vec<Woken>,
+    /// The replicas that take part in the order, by instance.
+    members: HashMap<String, (Poke, FairshareAlgorithm)>,
     failing: bool,
 }
 
+/// Tells a replica that a slot is on offer to it.
+type Poke = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Tells a replica that a slot of this pool, or of any, came free.
+type Woken = Arc<dyn Fn(Option<&str>) + Send + Sync>;
+
 impl MemState {
+    /// Who has an offer to collect, and its number.
+    fn poked(&mut self) -> Vec<(Poke, u64)> {
+        let pokes = self.order.take_pokes().into_iter();
+        pokes
+            .filter_map(|(instance, turn)| Some((self.members.get(&instance)?.0.clone(), turn)))
+            .collect()
+    }
+
     fn add(&mut self, instance: &str, field: &str, n: isize) {
-        let held = self.held.entry(instance.to_string()).or_default();
-        let h = held.entry(field.to_string()).or_insert(0);
-        *h = (*h as isize + n).max(0) as usize;
-        if *h == 0 {
-            held.remove(field);
-        }
-        let t = self.totals.entry(field.to_string()).or_insert(0);
-        *t = (*t as isize + n).max(0) as usize;
-        if *t == 0 {
-            self.totals.remove(field);
-        }
+        self.order.counts.add(instance, field, n);
+        self.order.changed_outside(field);
     }
 
     fn count(&self, field: &str) -> usize {
-        self.totals.get(field).copied().unwrap_or(0)
+        self.order.counts.total(field)
+    }
+
+    fn held(&self, instance: &str, field: &str) -> usize {
+        self.order.counts.held(instance, field)
     }
 
     /// Free the holds that ran out; returns the pools freed in.
     fn purge_holds(&mut self) -> Vec<String> {
-        let now = Instant::now();
-        let expired: Vec<String> = self
-            .holds
-            .iter()
-            .filter(|(_, until)| **until <= now)
-            .map(|(id, _)| id.clone())
-            .collect();
+        let expired = self.order.expired_holds(cluster_ms());
         let mut freed = Vec::new();
         for id in expired {
-            self.holds.remove(&id);
+            self.order.holds.remove(&id);
             freed.extend(self.reclaim(&hold_owner(&id)));
         }
         freed
@@ -448,6 +620,7 @@ impl MemState {
     fn free_pool_holds(&mut self, pool: &str, keep: Option<&str>) -> Vec<String> {
         let lead = format!("{pool}|");
         let ids: Vec<String> = self
+            .order
             .holds
             .keys()
             .filter(|id| id.starts_with(&lead) && Some(id.as_str()) != keep)
@@ -455,7 +628,7 @@ impl MemState {
             .collect();
         let mut freed = Vec::new();
         for id in ids {
-            self.holds.remove(&id);
+            self.order.holds.remove(&id);
             freed.extend(self.reclaim(&hold_owner(&id)));
         }
         freed
@@ -464,33 +637,17 @@ impl MemState {
     /// Move everything `from` holds to `to`, apart from the held-slot count,
     /// which is dropped.
     fn take_over(&mut self, from: &str, to: &str) {
-        let Some(held) = self.held.get(from).cloned() else {
-            return;
-        };
-        for (field, n) in held {
-            self.add(from, &field, -(n as isize));
-            if !field.starts_with("h|") {
-                self.add(to, &field, n as isize);
-            }
-        }
-        self.held.remove(from);
+        self.order.counts.take_over(from, to);
     }
 
+    /// Free everything `instance` holds; the pools freed in.
     fn reclaim(&mut self, instance: &str) -> Vec<String> {
-        let mut freed = Vec::new();
-        if let Some(held) = self.held.remove(instance) {
-            for (field, n) in held {
-                if let Some(pool) = field.strip_prefix("p|") {
-                    freed.push(pool.to_string());
-                }
-                let t = self.totals.entry(field.clone()).or_insert(0);
-                *t = t.saturating_sub(n);
-                if *t == 0 {
-                    self.totals.remove(&field);
-                }
-            }
+        let freed = self.order.counts.reclaim(instance);
+        for (field, _) in &freed {
+            self.order.changed_outside(field);
         }
-        freed
+        let pools = freed.iter().filter_map(|(f, _)| f.strip_prefix("p|"));
+        pools.map(str::to_string).collect()
     }
 }
 
@@ -501,6 +658,8 @@ pub struct SlotCalls {
     pub release: AtomicUsize,
     pub reconcile: AtomicUsize,
     pub publish_view: AtomicUsize,
+    /// Calls of the order, whatever they ask.
+    pub order: AtomicUsize,
 }
 
 /// An in-process cluster of [`InMemorySlots`] handles with the same
@@ -530,16 +689,88 @@ impl InMemoryCluster {
 
     /// Deliver release wakeups to `fairshare`.
     pub fn subscribe(&self, fairshare: &FairShare) {
-        self.state
-            .lock()
-            .unwrap()
-            .subscribers
-            .push(fairshare.clone());
+        let fairshare = fairshare.clone();
+        self.subscribe_with(move |pool| match pool {
+            Some(pool) => fairshare.wake(pool),
+            None => fairshare.wake_all(),
+        });
+    }
+
+    /// [`InMemoryCluster::subscribe`] with `woken` to tell it of the pool
+    /// where a slot came free, or of all of them.
+    pub fn subscribe_with(&self, woken: impl Fn(Option<&str>) + Send + Sync + 'static) {
+        let mut s = self.state.lock().unwrap();
+        s.subscribers.push(Arc::new(woken));
+    }
+
+    /// `instance` takes part in the cluster's order from now on, and
+    /// `fairshare` is told when a slot is on offer to it: what its heartbeat
+    /// and its subscription do with Redis. Its heartbeat never expires;
+    /// [`InMemoryCluster::kill`] stands for that.
+    pub fn join_order(&self, instance: &str, algorithm: FairshareAlgorithm, fairshare: &FairShare) {
+        fairshare.set_poke_listening(true);
+        let fairshare = fairshare.clone();
+        self.join_order_with(instance, algorithm, move |turn| {
+            fairshare.poke_for(Some(turn))
+        });
+    }
+
+    /// [`InMemoryCluster::join_order`] with `poke` to tell it of the offer of
+    /// that number.
+    pub fn join_order_with(
+        &self,
+        instance: &str,
+        algorithm: FairshareAlgorithm,
+        poke: impl Fn(u64) + Send + Sync + 'static,
+    ) {
+        let mut s = self.state.lock().unwrap();
+        s.order.set_listening(instance, true);
+        let member: (Poke, _) = (Arc::new(poke), algorithm);
+        s.members.insert(instance.to_string(), member);
+        drop(s);
+        self.beat(instance);
+    }
+
+    /// The heartbeat of a replica that takes part in the order.
+    fn beat(&self, instance: &str) {
+        let mut s = self.state.lock().unwrap();
+        let Some(algorithm) = s.members.get(instance).map(|m| m.1) else {
+            return;
+        };
+        let now = cluster_ms();
+        s.order.heartbeat(instance, algorithm, now, now);
+        let poked = s.poked();
+        drop(s);
+        poked.iter().for_each(|(poke, turn)| poke(*turn));
+    }
+
+    /// The heartbeat of an `instance` that takes part in the order no more
+    /// and stays live; [`InMemoryCluster::revive`] takes it back.
+    pub fn step_out(&self, instance: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.order.step_out(instance);
+        let now = cluster_ms();
+        s.order.old_heartbeat(instance, now, now);
     }
 
     /// Make every call fail (a backend outage) or succeed again.
     pub fn set_failing(&self, failing: bool) {
         self.state.lock().unwrap().failing = failing;
+    }
+
+    /// The backend loses everything it knows, and its replicas beat again
+    /// next: a restart of Redis without its data.
+    pub fn forget(&self) {
+        let members: Vec<String> = {
+            let mut s = self.state.lock().unwrap();
+            s.order = ClusterOrder::default();
+            let members: Vec<String> = s.members.keys().cloned().collect();
+            for instance in &members {
+                s.order.set_listening(instance, true);
+            }
+            members
+        };
+        members.iter().for_each(|instance| self.beat(instance));
     }
 
     /// A replica's heartbeat expiring: it stops being live and everything it
@@ -548,18 +779,32 @@ impl InMemoryCluster {
         let (freed, subs) = {
             let mut s = self.state.lock().unwrap();
             s.live.remove(instance);
+            if let Some(algorithm) = s.members.get(instance).map(|m| m.1) {
+                s.order.set_listening(instance, false);
+                s.order.deregister(instance, algorithm, cluster_ms());
+                let (poked, subs) = (s.poked(), s.subscribers.clone());
+                drop(s);
+                subs.iter().for_each(|woken| woken(None));
+                return poked.iter().for_each(|(poke, turn)| poke(*turn));
+            }
             (s.reclaim(instance), s.subscribers.clone())
         };
         for pool in freed {
-            for fs in &subs {
-                fs.wake(&pool);
+            for woken in &subs {
+                woken(Some(&pool));
             }
         }
     }
 
     /// Mark a replica live again (a heartbeat after an expiry).
     pub fn revive(&self, instance: &str) {
-        self.state.lock().unwrap().live.insert(instance.to_string());
+        let mut s = self.state.lock().unwrap();
+        s.live.insert(instance.to_string());
+        if s.members.contains_key(instance) {
+            s.order.set_listening(instance, true);
+            drop(s);
+            self.beat(instance);
+        }
     }
 
     /// Cluster-wide occupancy of a pool.
@@ -594,13 +839,8 @@ impl InMemoryCluster {
 
     /// What `instance` is recorded as holding in a pool.
     pub fn held(&self, instance: &str, pool: &str) -> usize {
-        self.state
-            .lock()
-            .unwrap()
-            .held
-            .get(instance)
-            .and_then(|h| h.get(&pool_field(pool)).copied())
-            .unwrap_or(0)
+        let s = self.state.lock().unwrap();
+        s.held(instance, &pool_field(pool))
     }
 
     /// Record `n` extra slots for `instance` in a pool without a request
@@ -609,6 +849,11 @@ impl InMemoryCluster {
         let mut s = self.state.lock().unwrap();
         s.add(instance, &pool_field(pool), n as isize);
         s.add(instance, GLOBAL_FIELD, n as isize);
+    }
+
+    /// The cluster's order, for a call of one of its scripts.
+    pub fn with_order<T>(&self, call: impl FnOnce(&mut ClusterOrder) -> T) -> T {
+        call(&mut self.state.lock().unwrap().order)
     }
 
     pub fn calls(&self) -> &SlotCalls {
@@ -638,12 +883,22 @@ impl InMemoryCluster {
     }
 }
 
-fn wake_all(subscribers: &[FairShare], pools: Vec<String>) {
+fn wake_all(subscribers: &[Woken], pools: Vec<String>) {
     for pool in pools {
-        for fs in subscribers {
-            fs.wake(&pool);
+        for woken in subscribers {
+            woken(Some(&pool));
         }
     }
+}
+
+/// The cluster's time.
+fn cluster_ms() -> u64 {
+    if cfg!(test) {
+        return crate::unix_ms();
+    }
+    static BEGAN: OnceLock<(Instant, u64)> = OnceLock::new();
+    let (began, ms) = BEGAN.get_or_init(|| (Instant::now(), crate::unix_ms()));
+    ms + began.elapsed().as_millis() as u64
 }
 
 /// One replica's handle on an [`InMemoryCluster`].
@@ -686,7 +941,10 @@ impl SharedSlots for InMemorySlots {
                 .insert(claim.pool.clone(), Instant::now() + WAIT_MARK);
             freed.extend(s.free_pool_holds(&claim.pool, claim.hold.as_deref()));
         }
-        let held = claim.hold.as_ref().filter(|id| s.holds.contains_key(*id));
+        let held = claim
+            .hold
+            .as_ref()
+            .filter(|id| s.order.holds.contains_key(*id));
         // Background work steps aside while an interactive request waits on
         // its model or on the ceiling anywhere, as the Redis backend does.
         let now = Instant::now();
@@ -699,11 +957,9 @@ impl SharedSlots for InMemorySlots {
         // request's slots.
         let slots = claim.slots.max(1);
         let own = s.count(&pf);
-        let requests = |s: &MemState, pool: &str| {
-            s.totals
-                .get(&requests_field(pool))
-                .copied()
-                .unwrap_or_else(|| s.count(&pool_field(pool)))
+        let requests = |s: &MemState, pool: &str| match s.count(&requests_field(pool)) {
+            0 => s.count(&pool_field(pool)),
+            n => n,
         };
         let own_requests = requests(&s, &claim.pool);
         let (sib, sib_requests) = claim
@@ -731,7 +987,7 @@ impl SharedSlots for InMemorySlots {
         let outcome = if !live {
             AcquireOutcome::NotRegistered
         } else if let Some(id) = held {
-            s.holds.remove(id);
+            s.order.holds.remove(id);
             s.take_over(&hold_owner(id), &self.instance);
             AcquireOutcome::Redeemed
         } else if claim.redeem_only {
@@ -786,12 +1042,7 @@ impl SharedSlots for InMemorySlots {
             .is_some_and(|done| arrived.saturating_duration_since(done) <= hold.ttl);
         let pf = pool_field(&slot.pool);
         let hf = held_field(&slot.pool);
-        let mine = |s: &MemState, f: &str| {
-            s.held
-                .get(&self.instance)
-                .and_then(|h| h.get(f).copied())
-                .unwrap_or(0)
-        };
+        let mine = |s: &MemState, f: &str| s.held(&self.instance, f);
         let waited = [slot.pool.as_str(), ""]
             .iter()
             .any(|p| s.waiting.get(*p).is_some_and(|until| *until > now));
@@ -802,7 +1053,7 @@ impl SharedSlots for InMemorySlots {
             && !starving
             && (!waited || run < hold.max_run)
             && s.count(&hf) < hold.max_held
-            && !s.holds.contains_key(&hold.id)
+            && !s.order.holds.contains_key(&hold.id)
             && mine(&s, &pf) > 0;
         if !can {
             s.chain.remove(&hold.id);
@@ -833,7 +1084,8 @@ impl SharedSlots for InMemorySlots {
         } else {
             s.chain.remove(&hold.id);
         }
-        s.holds.insert(hold.id, Instant::now() + hold.ttl);
+        let until = cluster_ms() + hold.ttl.as_millis().max(1) as u64;
+        s.order.holds.insert(hold.id, until);
         let counts = ClusterCounts {
             pool: s.count(&pf),
             global: s.count(GLOBAL_FIELD),
@@ -859,11 +1111,7 @@ impl SharedSlots for InMemorySlots {
                 key_field(&slot.pool, &slot.key),
                 requests_field(&slot.pool),
             ] {
-                let held = s
-                    .held
-                    .get(&self.instance)
-                    .and_then(|h| h.get(&f).copied())
-                    .unwrap_or(0);
+                let held = s.held(&self.instance, &f);
                 let n = if f == pf { slot.slots.max(1) } else { 1 };
                 if held > 0 {
                     s.add(&self.instance, &f, -(n.min(held) as isize));
@@ -877,10 +1125,10 @@ impl SharedSlots for InMemorySlots {
                 s.subscribers.clone(),
             )
         };
-        for fs in subs {
-            fs.wake(&slot.pool);
+        for woken in subs {
+            woken(Some(&slot.pool));
             if let Some(sibling) = &slot.sibling {
-                fs.wake(sibling);
+                woken(Some(sibling));
             }
         }
         Box::pin(async move { Ok(counts) })
@@ -917,8 +1165,8 @@ impl SharedSlots for InMemorySlots {
             (freed, s.subscribers.clone())
         };
         for pool in freed {
-            for fs in &subs {
-                fs.wake(&pool);
+            for woken in &subs {
+                woken(Some(&pool));
             }
         }
         Box::pin(async { Ok(ReconcileOutcome::Synced) })
@@ -971,5 +1219,62 @@ impl SharedSlots for InMemorySlots {
             views,
         };
         Box::pin(async move { Ok(peers) })
+    }
+
+    fn order(&self, by: OrderBy, call: OrderCall) -> OrderFuture<OrderAnswer> {
+        self.cluster.calls.order.fetch_add(1, Ordering::Relaxed);
+        let mut s = self.cluster.state.lock().unwrap();
+        if s.failing {
+            let down = OrderError::Backend("backend unavailable".into());
+            return Box::pin(async { Err(down) });
+        }
+        let by = OrderCaller {
+            gateway: self.instance.clone(),
+            algorithm: by.algorithm,
+            epoch: by.epoch,
+        };
+        let answer = s.order.call(&by, cluster_ms(), &call);
+        let poked = s.poked();
+        drop(s);
+        poked.iter().for_each(|(poke, turn)| poke(*turn));
+        Box::pin(async move { Ok(answer) })
+    }
+
+    fn order_usage(
+        &self,
+        _algorithm: FairshareAlgorithm,
+        pool: String,
+        tenants: Vec<Uuid>,
+        keys: Vec<Uuid>,
+    ) -> OrderFuture<OrderUsage> {
+        let s = self.cluster.state.lock().unwrap();
+        if s.failing {
+            let down = OrderError::Backend("backend unavailable".into());
+            return Box::pin(async { Err(down) });
+        }
+        let usage = s.order.usage(cluster_ms(), &pool, &tenants, &keys);
+        Box::pin(async move { Ok(usage) })
+    }
+}
+
+impl ClusterOrder {
+    fn call(&mut self, by: &OrderCaller, now: u64, call: &OrderCall) -> OrderAnswer {
+        match call {
+            OrderCall::Arrive {
+                pool,
+                config,
+                waiters,
+            } => self.arrive(by, now, pool, config, waiters),
+            OrderCall::Release(r) => self.release(by, now, r),
+            OrderCall::Leave(ids) => self.leave(by, now, ids),
+            OrderCall::Exchange(all) => self.exchange(by, now, all),
+            OrderCall::Poll {
+                configs,
+                starving,
+                starving_for,
+            } => self.poll(by, now, configs, starving, starving_for.as_millis() as u64),
+            OrderCall::Reconcile { holdings, sole } => self.reconcile(by, now, holdings, *sole),
+            OrderCall::Seed { pool, config, seed } => self.seed(by, now, pool, config, seed),
+        }
     }
 }

@@ -1416,6 +1416,7 @@ async fn a_redis_outage_falls_back_to_the_split_and_recovers() {
 
 fn one_pool_view(model: &str, in_flight: usize, queued: usize) -> obleth_fairshare::ReplicaView {
     obleth_fairshare::ReplicaView {
+        order: None,
         version: obleth_fairshare::view::VIEW_VERSION,
         pools: vec![obleth_fairshare::ReplicaPoolView {
             pool: obleth_fairshare::PoolKey::Model(model.into()).slot_id(),

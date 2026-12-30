@@ -16,13 +16,19 @@
 //! `SET ... PX`, and a dashboard read fetches the other live replicas' views
 //! with one read-only script (`scripts::PEER_VIEWS`).
 
+mod order;
+
 use std::time::Duration;
 
+use obleth_config::FairshareAlgorithm;
+use obleth_fairshare::cluster::{OrderAnswer, OrderCaller, OrderUsage};
 use obleth_fairshare::{
-    AcquireOutcome, ClusterCounts, PeerView, PeerViews, PoolHoldings, ReconcileOutcome,
-    ReplicaView, SharedSlots, SlotClaim, SlotDenial, SlotError, SlotFuture, SlotHold, SlotRelease,
+    AcquireOutcome, ClusterCounts, OrderBy, OrderCall, OrderError, OrderFuture, PeerView,
+    PeerViews, PoolHoldings, ReconcileOutcome, ReplicaView, SharedSlots, SlotClaim, SlotDenial,
+    SlotError, SlotFuture, SlotHold, SlotRelease,
 };
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::{RedisError, RedisStore};
 
@@ -48,10 +54,39 @@ pub const SLOT_RECENT_KEY: &str = "obleth:fairshare:recent";
 /// Each session's holds in a row while its pool was waited on, by hold id.
 pub const SLOT_CHAIN_KEY: &str = "obleth:fairshare:chain";
 
+/// Live gateways that take part in the cluster-wide order: a sorted set of
+/// `<algorithm>|<instance>` scored as [`REPLICAS_KEY`] is, in step with it.
+/// Every order heartbeat removes the expired ones.
+pub const ORDERING_KEY: &str = "obleth:gateway:replicas:order";
+/// Where each gateway stands with the order (`@<instance>`, removed with its
+/// heartbeat), and in the field `#` what is one for all: the counter of lines
+/// and offers, which must never start again, so that one stays. `!` is there
+/// while `outside` is (below).
+pub const ORDER_LINES_KEY: &str = "obleth:fairshare:lines";
+/// Prefix of the order's other keys, each gone when it is empty:
+/// - `pools`, the pools that have an order, `order:<pool>`, its records, and
+///   `index:<pool>`, who is next in it. Removed by the call after which
+///   nothing waits or runs in the pool;
+/// - `waits:<instance>|<line>`, a gateway's waiting requests. Each goes when
+///   it is served or leaves, those of a line that ended by a sweep that is
+///   part of every call;
+/// - `tickets`, which of them a session's held slot is for, gone with it;
+/// - `offers:<instance>`, slots given to a gateway that did not ask, gone when
+///   it collects them or after a quarter of a second, by any call;
+/// - `outside`, which counts of tenants and keys gateways changed that claim
+///   their slots though there is an order: written only while there is one, and
+///   gone with the next call of it;
+/// - `prices`, what a pool's requests cost and how long they run, removed by
+///   a heartbeat ten minutes after a pool without an order was last used;
+/// - `poke:<instance>` is no key but the channel a gateway is told of offers on.
+pub const ORDER_PREFIX: &str = "obleth:fairshare:";
+
 /// How long a refused claim marks its pool as waited on. Every refusal
 /// renews it, and a waiter retries well inside it, so releases keep
 /// publishing for as long as anyone is still waiting.
 pub(crate) const WAIT_MARK_MS: u64 = 1_000;
+
+pub use obleth_fairshare::ORDER_BATCH;
 
 /// Where replica and slot state lives. [`Default`] is the gateway's layout;
 /// tests use their own so they cannot disturb, or be disturbed by, anything
@@ -67,6 +102,12 @@ pub struct SlotKeys {
     pub hold_prefix: String,
     pub recent: String,
     pub chain: String,
+    pub ordering: String,
+    pub lines: String,
+    pub order_prefix: String,
+    /// A key with the time in ms, for tests of the order; empty for Redis'
+    /// own clock.
+    pub test_clock: String,
 }
 
 impl Default for SlotKeys {
@@ -81,6 +122,10 @@ impl Default for SlotKeys {
             hold_prefix: SLOT_HOLD_PREFIX.into(),
             recent: SLOT_RECENT_KEY.into(),
             chain: SLOT_CHAIN_KEY.into(),
+            ordering: ORDERING_KEY.into(),
+            lines: ORDER_LINES_KEY.into(),
+            order_prefix: ORDER_PREFIX.into(),
+            test_clock: String::new(),
         }
     }
 }
@@ -98,6 +143,10 @@ impl SlotKeys {
             hold_prefix: format!("{prefix}:hold:"),
             recent: format!("{prefix}:recent"),
             chain: format!("{prefix}:chain"),
+            ordering: format!("{prefix}:replicas:order"),
+            lines: format!("{prefix}:lines"),
+            order_prefix: format!("{prefix}:"),
+            test_clock: String::new(),
         }
     }
 
@@ -107,6 +156,17 @@ impl SlotKeys {
 
     pub fn view(&self, instance: &str) -> String {
         format!("{}{instance}", self.view_prefix)
+    }
+
+    /// What a script that claims slots tells the order with (`tell_order`).
+    pub(crate) fn order_keys(&self) -> [String; 3] {
+        let of = |name| format!("{}{name}", self.order_prefix);
+        [self.lines.clone(), of("pools"), of("outside")]
+    }
+
+    /// The channel that tells `instance` a slot is on offer to it.
+    pub fn poke_channel(&self, instance: &str) -> String {
+        format!("{}poke:{instance}", self.order_prefix)
     }
 }
 
@@ -190,6 +250,42 @@ fn slot_error(e: RedisError) -> SlotError {
     SlotError(e.to_string())
 }
 
+fn order_error(e: RedisError) -> OrderError {
+    let text = e.to_string();
+    if failed_in_script(&e) {
+        OrderError::Script(text)
+    } else {
+        OrderError::Backend(text)
+    }
+}
+
+/// Whether a script itself failed, or answered what makes no sense, and not
+/// the Redis that was to run it. A Redis that is loading, full, read-only or
+/// busy says so in the script's error too.
+pub fn failed_in_script(e: &RedisError) -> bool {
+    const NOT_NOW: [&str; 8] = [
+        "OOM",
+        "BUSY",
+        "LOADING",
+        "MISCONF",
+        "READONLY",
+        "MASTERDOWN",
+        "NOREPLICAS",
+        "max number of clients",
+    ];
+    use redis::ErrorKind::{ExtensionError, ParseError, ResponseError, TypeError};
+    let ran = match e {
+        RedisError::Redis(e) => match e.kind() {
+            ResponseError | TypeError | ParseError => true,
+            ExtensionError => e.code() == Some("WRONGTYPE"),
+            _ => false,
+        },
+        RedisError::Serde(_) => true,
+    };
+    let text = e.to_string();
+    ran && !NOT_NOW.iter().any(|sign| text.contains(sign))
+}
+
 impl RedisStore {
     /// Take one cluster-wide slot for `claim` on behalf of `instance`.
     pub async fn slot_acquire(
@@ -204,6 +300,7 @@ impl RedisStore {
             .key(keys.held(instance))
             .key(&keys.replicas)
             .key(&keys.holds)
+            .key(&keys.order_keys())
             .arg(instance)
             .arg(&claim.pool)
             .arg(claim.tenant.to_string())
@@ -256,6 +353,7 @@ impl RedisStore {
         let (freed, pool, global): (i64, i64, i64) = crate::slot_release_script()
             .key(&keys.totals)
             .key(keys.held(instance))
+            .key(&keys.order_keys())
             .arg(&slot.pool)
             .arg(slot.tenant.to_string())
             .arg(slot.key.to_string())
@@ -294,6 +392,7 @@ impl RedisStore {
             .key(&keys.holds)
             .key(&keys.recent)
             .key(&keys.chain)
+            .key(&keys.order_keys())
             .arg(&slot.pool)
             .arg(slot.tenant.to_string())
             .arg(slot.key.to_string())
@@ -330,6 +429,7 @@ impl RedisStore {
             .key(&keys.totals)
             .key(keys.held(instance))
             .key(&keys.replicas)
+            .key(&keys.order_keys())
             .arg(instance)
             .arg(&keys.channel);
         for (field, n) in holding_fields(holdings) {
@@ -498,12 +598,96 @@ impl SharedSlots for RedisSlots {
                 .map_err(slot_error)?
         })
     }
+
+    fn order(&self, by: OrderBy, call: OrderCall) -> OrderFuture<OrderAnswer> {
+        let this = self.clone();
+        Box::pin(async move {
+            let by = OrderCaller {
+                gateway: this.instance,
+                algorithm: by.algorithm,
+                epoch: by.epoch,
+            };
+            let (store, keys) = (&this.store, &this.keys);
+            let answer = match &call {
+                OrderCall::Arrive {
+                    pool,
+                    config,
+                    waiters,
+                } => {
+                    store
+                        .slot_order_arrive(keys, &by, pool, config, waiters)
+                        .await
+                }
+                OrderCall::Release(r) => store.slot_order_release(keys, &by, r).await,
+                OrderCall::Leave(ids) => store.slot_order_leave(keys, &by, ids).await,
+                OrderCall::Exchange(all) => store.slot_order_exchange(keys, &by, all).await,
+                OrderCall::Poll {
+                    configs,
+                    starving,
+                    starving_for,
+                } => {
+                    store
+                        .slot_order_poll(keys, &by, configs, starving, *starving_for)
+                        .await
+                }
+                OrderCall::Reconcile { holdings, sole } => {
+                    store.slot_order_reconcile(keys, &by, holdings, *sole).await
+                }
+                OrderCall::Seed { pool, config, seed } => {
+                    store.slot_order_seed(keys, &by, pool, config, seed).await
+                }
+            };
+            answer.map_err(order_error)
+        })
+    }
+
+    fn order_usage(
+        &self,
+        algorithm: FairshareAlgorithm,
+        pool: String,
+        tenants: Vec<Uuid>,
+        keys: Vec<Uuid>,
+    ) -> OrderFuture<OrderUsage> {
+        let this = self.clone();
+        Box::pin(async move {
+            this.store
+                .slot_order_usage(&this.keys, algorithm, &pool, &tenants, &keys)
+                .await
+                .map_err(order_error)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use redis::Value;
+
+    /// Only the order's own failures count against it: a Redis that is away,
+    /// full or starting is not one.
+    #[test]
+    fn a_failed_script_is_told_from_a_redis_that_cannot_work() {
+        use redis::ErrorKind::*;
+        let of = |kind, text: &'static str| order_error(RedisError::Redis((kind, text).into()));
+        for (kind, text) in [
+            (
+                ResponseError,
+                "user_script:12: attempt to index a nil value",
+            ),
+            (TypeError, "unexpected reply to a script of the order"),
+        ] {
+            assert!(matches!(of(kind, text), OrderError::Script(_)), "{text}");
+        }
+        for (kind, text) in [
+            (IoError, "timed out"),
+            (BusyLoadingError, "loading the dataset in memory"),
+            (ReadOnly, "can't write against a read only replica"),
+            (ResponseError, "user_script:3: OOM command not allowed"),
+            (ExtensionError, "MISCONF errors writing to the disk"),
+        ] {
+            assert!(matches!(of(kind, text), OrderError::Backend(_)), "{text}");
+        }
+    }
 
     fn bulk(s: &str) -> Value {
         Value::BulkString(s.as_bytes().to_vec())
@@ -513,6 +697,7 @@ mod tests {
         serde_json::to_string(&StoredView {
             ttl_ms,
             view: ReplicaView {
+                order: None,
                 version: 1,
                 pools: Vec::new(),
             },

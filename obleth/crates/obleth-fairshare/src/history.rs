@@ -356,6 +356,7 @@ mod tests {
 
     fn replica(pools: Vec<PoolSpec>) -> ReplicaView {
         ReplicaView {
+            order: None,
             version: crate::view::VIEW_VERSION,
             pools: pools
                 .into_iter()
@@ -379,6 +380,7 @@ mod tests {
                     keys: Vec::new(),
                     omitted_tenants: 0,
                     omitted_keys: 0,
+                    unlined: None,
                 })
                 .collect(),
         }

@@ -26,8 +26,20 @@ obleth:
   # admitted and one when it finishes. With a single replica there is no
   # Redis call on the request path. Fairness (which waiting request goes
   # next) is decided on each replica; across replicas a freed slot goes to
-  # whichever replica claims it first.
+  # whichever replica claims it first, unless fairshareSharedOrder is on.
   fairshareSharedSlots: true
+  # Decide which waiting request goes next over all replicas together, in
+  # Redis, instead of on each replica, so a tenant's weighted share holds
+  # wherever its requests arrive. Needs fairshareSharedSlots, and counts only
+  # while every live replica has it on and ranks by the same algorithm; until
+  # then, as during a rollout, each replica decides for itself. Off by default:
+  # a request takes 0.5 to 1 ms of Redis' time instead of 0.35 ms. That costs
+  # next to nothing with requests of a second or more, and 1 to 4 % of the
+  # slots' time with requests of 100 ms. When requests are so short and so many
+  # that slots of a model would stand empty for it, the replicas decide for
+  # themselves until there are fewer, for all models. Setting it back to false
+  # is the way out; no request is lost over the rollout.
+  fairshareSharedOrder: false
   # When shared slots are off, or Redis is unreachable, divide the limits
   # across the live replicas instead: each enforces ceil(value / replicas),
   # which rounds the fleet up to one slot per replica over a limit and keeps

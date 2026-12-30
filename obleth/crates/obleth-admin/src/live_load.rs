@@ -415,6 +415,7 @@ mod tests {
         // view merges them: the waiting count is the fleet's.
         let (tenant, key) = (Uuid::new_v4(), Uuid::new_v4());
         let view = |in_flight: usize, queued: usize| obleth_fairshare::ReplicaView {
+            order: None,
             version: obleth_fairshare::view::VIEW_VERSION,
             pools: vec![obleth_fairshare::ReplicaPoolView {
                 pool: PoolKey::Model("big".into()).slot_id(),

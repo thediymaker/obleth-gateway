@@ -1,6 +1,8 @@
 //! Cluster-wide shared slots, with several schedulers in one process sharing
 //! an in-memory backend that follows the Redis backend's rules.
 
+mod common;
+
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,22 +37,13 @@ fn gateways(
     ceiling: usize,
     config: SharedSlotsConfig,
 ) -> Vec<FairShare> {
-    (0..n)
-        .map(|i| {
-            let fs = FairShare::start(
-                Arc::new(StaticCapacity::new(ceiling)),
-                FairshareAlgorithm::Hierarchical,
-                32,
-            );
-            fs.enable_shared_slots(
-                Arc::new(cluster.gateway(&format!("gw-{i}"))),
-                config.clone(),
-            );
-            fs.set_replicas(n);
-            cluster.subscribe(&fs);
-            fs
-        })
-        .collect()
+    common::fleet(
+        cluster,
+        n,
+        ceiling,
+        FairshareAlgorithm::Hierarchical,
+        &config,
+    )
 }
 
 async fn wait_until(what: &str, mut ok: impl FnMut() -> bool) {
@@ -489,8 +482,8 @@ async fn scaling_out_resyncs_before_sharing() {
         FairshareAlgorithm::Weighted,
         32,
     );
-    fs.enable_shared_slots(Arc::new(cluster.gateway("solo")), config());
-    cluster.subscribe(&fs);
+    let algorithm = FairshareAlgorithm::Weighted;
+    common::connect(&cluster, &fs, "solo", 1, algorithm, &config());
     wait_for_mode(&fs, SlotMode::Local).await;
     let mut permits = Vec::new();
     for _ in 0..5 {

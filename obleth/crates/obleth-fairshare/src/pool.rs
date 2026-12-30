@@ -1,20 +1,19 @@
-//! One pool's fair queueing: its tenants' and keys' queues, standing and
-//! clocks, and the waiters and grants it hands out.
+//! One pool: its waiting requests, its slots, and the grants it hands out.
+//! Who goes next, and what each is billed, is the pool's [`order`].
 
 use super::*;
+use crate::order::{Charged, Member, Place, PoolOrder};
+
+mod line;
+pub(crate) use line::{ClusterQueue, Given, Line, Run, Ticket};
 
 pub(crate) struct Waiter {
-    weight: i64,
-    key_weight: i64,
-    group: String,
-    group_weight: i64,
-    tenant_max_in_flight: Option<usize>,
-    key_max_in_flight: Option<usize>,
+    /// Its place in the pool's order.
+    place: Place,
     pub(crate) cost: u32,
     /// The pool slots it asks for; once taken, the slots it holds (capped
     /// by [`Pool::slots_for`]).
     pub(crate) slots: usize,
-    end_user: Option<EndUser>,
     pub(crate) session: Option<String>,
     /// Session affinity put it ahead of an older request when it was taken.
     pub(crate) jumped: bool,
@@ -27,14 +26,12 @@ pub(crate) struct Waiter {
     /// The local fast path would have admitted it on arrival; in shared mode
     /// it is still reported as fast if its first claim succeeds.
     pub(crate) fast: bool,
-    /// Shared mode: its key's move count (`Pool::key_moves`) when its local
-    /// slot was charged. A refused claim undoes the key's charge only if the
-    /// key has not moved since, because a move starts its standing again.
-    charged_moves: Option<u64>,
-    /// Shared mode: its tenant's rebase count (`Pool::tenant_rebases`) when
-    /// its local slot was charged. A rebase starts the tenant's standing
-    /// again, so a refused claim then undoes only the service it was billed.
-    charged_rebases: Option<u64>,
+    /// What its slot was billed when it was taken, and whether the shared
+    /// backend may yet refuse the slot.
+    pub(crate) charged: Option<Charged>,
+    claimed: bool,
+    /// Its place in the cluster's line.
+    ticket: Ticket,
     pub(crate) respond: oneshot::Sender<Admitted>,
 }
 
@@ -78,8 +75,10 @@ pub(crate) struct Grant {
     jumped: bool,
     /// The pool slots it holds.
     slots: usize,
-    /// The cost billed for it (see [`Pool::charge`]).
-    cost: u32,
+    /// What it was billed, to be settled when it ends.
+    charged: Option<Charged>,
+    /// What the cluster's order billed, if that gave the slot.
+    given: Option<Given>,
 }
 
 impl Grant {
@@ -90,12 +89,13 @@ impl Grant {
             session,
             jumped,
             slots: 1,
-            cost: 0,
+            charged: None,
+            given: None,
         }
     }
 
-    pub(crate) fn costing(mut self, cost: u32) -> Self {
-        self.cost = cost;
+    pub(crate) fn billed(mut self, charged: Option<Charged>) -> Self {
+        self.charged = charged;
         self
     }
 
@@ -125,18 +125,11 @@ impl TenantQueue {
         self.len == 0
     }
 
-    fn push(&mut self, key: Uuid, waiter: Waiter) {
-        self.keys.entry(key).or_default().push_back(waiter);
-        self.len += 1;
-    }
-
-    /// Put a waiter back in arrival order, e.g. after its claim was refused.
-    fn reinsert(&mut self, key: Uuid, waiter: Waiter) {
+    /// Put a waiter in line, by age: a new one goes last, one whose claim was
+    /// refused back to where it was.
+    fn insert(&mut self, key: Uuid, waiter: Waiter) {
         let queue = self.keys.entry(key).or_default();
-        let at = queue
-            .iter()
-            .position(|w| w.enqueued > waiter.enqueued)
-            .unwrap_or(queue.len());
+        let at = queue.partition_point(|w| w.place < waiter.place);
         queue.insert(at, waiter);
         self.len += 1;
     }
@@ -150,11 +143,10 @@ impl TenantQueue {
         self.len -= 1;
         Some(waiter)
     }
-
-    fn key_len(&self, key: &Uuid) -> usize {
-        self.keys.get(key).map(VecDeque::len).unwrap_or(0)
-    }
 }
+
+/// The next ledger's name (see [`Pool::new_order`]).
+static NEXT_LEDGER: AtomicU64 = AtomicU64::new(1);
 
 /// How much of the going rate each settled request keeps (see
 /// [`Pool::settle`]): the rate follows roughly the last few hundred requests.
@@ -162,6 +154,14 @@ const SETTLE_DECAY: f64 = 0.995;
 
 /// Finished requests before a pool's mean hold says anything ([`Pool::mean_hold`]).
 const MIN_HOLDS: i32 = 5;
+
+/// The mean of `n` holds of `ms` together, both decayed by [`SETTLE_DECAY`]
+/// with each finish, so [`MIN_HOLDS`] of them count for a little less than
+/// that many. `None` before there are as many.
+fn mean_hold(ms: f64, n: f64) -> Option<Duration> {
+    let enough = (1.0 - SETTLE_DECAY.powi(MIN_HOLDS)) / (1.0 - SETTLE_DECAY);
+    (n >= enough - 1e-9).then(|| Duration::from_secs_f64(ms / n / 1000.0))
+}
 
 /// What a model's other pool holds, waits for and keeps (see
 /// [`Pool::effective_with`]).
@@ -177,16 +177,11 @@ pub(crate) struct SiblingLoad {
     pub(crate) next: Option<usize>,
     /// Its floor here ([`Pool::floor_at`]).
     pub(crate) floor: usize,
-    /// Its floor in the whole model's pool, for claims on the shared
-    /// backend. `None`: the other pool does not exist on this replica,
-    /// though it may on another (see [`Pool::claim`]).
-    pub(crate) claim_floor: Option<usize>,
 }
 
 /// One model's scheduling pool: the group → tenant → key share tree.
 ///
-/// The key-level maps (`key_in_flight`, `key_served`, `key_weight`, `key_cap`,
-/// `key_tenant`) are keyed by key id alone, not by (tenant, key): that relies on
+/// Keys are known by their id alone, not by (tenant, key): that relies on
 /// `api_keys.id` being globally unique, which it is.
 pub(crate) struct Pool {
     key: PoolKey,
@@ -205,26 +200,13 @@ pub(crate) struct Pool {
     /// tenant and key limits count requests.
     pub(crate) slots: usize,
     pub(crate) queued_total: usize,
-    tenant_in_flight: HashMap<Uuid, usize>,
-    tenant_group: HashMap<Uuid, String>,
-    group_weight: HashMap<String, i64>,
-    tenant_weight: HashMap<Uuid, i64>,
-    /// Configured per-tenant caps; enforced as this replica's share.
-    tenant_cap: HashMap<Uuid, usize>,
+    /// Who goes next, what each was billed, and what runs.
+    pub(crate) order: PoolOrder,
+    /// The waiting requests, each under the tenant that owns its key now.
     pub(crate) queues: HashMap<Uuid, TenantQueue>,
-    served: HashMap<Uuid, f64>,
-    /// The part of each tenant's `served` that is placement (on joining, or
-    /// when raised after going quiet) rather than service it received.
-    /// `served - served_base` is its actual service.
-    served_base: HashMap<Uuid, f64>,
-    key_in_flight: HashMap<Uuid, usize>,
-    /// For each key with a slot, the tenant that owned it when its first
-    /// slot was taken, and per owner how many of its keys hold a slot: a
-    /// tenant is quiet only when that count is zero, read in O(1) instead of
-    /// scanning every in-flight key.
-    in_flight_owner: HashMap<Uuid, Uuid>,
-    owner_in_flight: HashMap<Uuid, usize>,
-    key_served: HashMap<Uuid, f64>,
+    /// Places in line are counted from here ([`Pool::next_place`]).
+    opened: Instant,
+    places: u64,
     /// Decayed sums of what finished requests were billed and how long they
     /// held their slots, in ms: the pool's going rate of cost per slot-ms,
     /// which [`Pool::settle`] bills actual slot time at.
@@ -235,53 +217,16 @@ pub(crate) struct Pool {
     /// says how often a place comes free while the pool is full.
     held_ms: f64,
     held_n: f64,
-    key_weight: HashMap<Uuid, i64>,
-    /// Configured per-key caps; enforced as this replica's share.
-    key_cap: HashMap<Uuid, usize>,
-    key_tenant: HashMap<Uuid, Uuid>,
-    /// Which end user a derived key stands for (dashboards only).
-    key_end_user: HashMap<Uuid, EndUser>,
-    /// The virtual time of the tenants that compete with each other (all of
-    /// the pool's under the weighted algorithm, keyed by `""`, and each
-    /// group's under the hierarchical one, keyed by group name), in
-    /// `served / weight` (a tenant's standing, which is what tenants are
-    /// ranked on). A tenant that starts queueing is raised to its clock, so
-    /// it rejoins level with the tenants it now competes with. See
-    /// [`Pool::advance_tenant_clock`] and [`Pool::join_tenant`].
-    tenant_clock: HashMap<String, f64>,
-    /// Per tenant, the virtual time of its keys, in `key_served / key_weight`
-    /// (a key's standing). A key that comes back with nothing queued is
-    /// raised to it, so it rejoins level with the keys it now competes with.
-    /// The tenant clock is the wrong place for that: it measures tenants,
-    /// the service of every key in a tenant together. See
-    /// [`Pool::advance_key_clock`].
-    key_clock: HashMap<Uuid, f64>,
-    /// Per tenant, its keys with nothing queued or running that are kept
-    /// because they stand above the key clock. Each is forgotten once the
-    /// clock reaches it, and the set holds at most
-    /// [`MAX_IDLE_KEYS_PER_TENANT`].
-    key_idle: HashMap<Uuid, HashSet<Uuid>>,
-    /// How many times each tracked key has moved to another tenant.
-    key_moves: HashMap<Uuid, u64>,
-    /// How many times each tracked tenant has been rebased to another
-    /// group's clock.
-    tenant_rebases: HashMap<Uuid, u64>,
     /// When the pool last became idle (no permits, no waiters); `None` while
     /// it is in use.
     pub(crate) idle_since: Option<Instant>,
     /// Shared mode: claims outstanding with the backend, by id.
     pub(crate) pending: HashMap<u64, PendingClaim>,
-    /// Shared mode: the tenant and key of a claim being charged, before it
-    /// goes into `pending`.
-    charging: Option<(Uuid, Uuid)>,
     /// Shared mode: a claim was refused, so send one at a time until one
     /// succeeds.
     pub(crate) probing: bool,
     /// Shared mode: the pool is full cluster-wide; wait for a wakeup.
     pub(crate) blocked: bool,
-    /// Shared mode: tenants and keys at their cluster-wide cap here.
-    pub(crate) blocked_tenants: HashSet<Uuid>,
-    pub(crate) blocked_keys: HashSet<Uuid>,
     /// Shared mode: the pool's cluster-wide occupancy as last reported.
     pub(crate) cluster_in_flight: Option<usize>,
     /// Session affinity. Not cleared by [`Pool::reset`]: a session stays
@@ -301,6 +246,8 @@ pub(crate) struct Pool {
     /// read from them (see [`ServerRoom`]). `None`: never read, so nothing
     /// is held back on their account.
     server_room: Option<ServerRoom>,
+    /// The pool's side of the cluster's order.
+    pub(crate) line: Line,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
 }
 
@@ -333,45 +280,43 @@ impl Pool {
             in_flight: 0,
             slots: 0,
             queued_total: 0,
-            tenant_in_flight: HashMap::new(),
-            tenant_group: HashMap::new(),
-            group_weight: HashMap::new(),
-            tenant_weight: HashMap::new(),
-            tenant_cap: HashMap::new(),
+            order: Self::new_order(algorithm, 1),
             queues: HashMap::new(),
-            served: HashMap::new(),
-            served_base: HashMap::new(),
-            key_in_flight: HashMap::new(),
-            in_flight_owner: HashMap::new(),
-            owner_in_flight: HashMap::new(),
-            key_served: HashMap::new(),
+            opened: Instant::now(),
+            places: 0,
             settled_cost: 0.0,
             settled_ms: 0.0,
             held_ms: 0.0,
             held_n: 0.0,
-            key_weight: HashMap::new(),
-            key_cap: HashMap::new(),
-            key_tenant: HashMap::new(),
-            key_end_user: HashMap::new(),
-            tenant_clock: HashMap::new(),
-            key_clock: HashMap::new(),
-            key_idle: HashMap::new(),
-            key_moves: HashMap::new(),
-            tenant_rebases: HashMap::new(),
             idle_since: None,
             pending: HashMap::new(),
-            charging: None,
             probing: false,
             blocked: false,
-            blocked_tenants: HashSet::new(),
-            blocked_keys: HashSet::new(),
             cluster_in_flight: None,
             affinity: affinity::Affinity::default(),
             affinity_source: PoolAffinity::Scheduler,
             share: DEFAULT_BACKGROUND_SHARE,
             yielding: false,
             server_room: None,
+            line: Line::default(),
             ctl_tx,
+        }
+    }
+
+    /// An empty order. Its ledger is new, so no bill of an earlier one is
+    /// ever settled in it.
+    fn new_order(algorithm: FairshareAlgorithm, divisor: usize) -> PoolOrder {
+        let ledger = NEXT_LEDGER.fetch_add(1, Ordering::Relaxed);
+        PoolOrder::new(ledger, algorithm, divisor)
+    }
+
+    /// The place in line of a request that arrived at `enqueued`.
+    fn next_place(&mut self, enqueued: Instant) -> Place {
+        self.places += 1;
+        let arrival = enqueued.saturating_duration_since(self.opened);
+        Place {
+            arrival: arrival.as_nanos() as u64,
+            id: self.places,
         }
     }
 
@@ -384,433 +329,54 @@ impl Pool {
     pub(crate) fn set_divisor(&mut self, divisor: usize) {
         self.divisor = divisor.max(1);
         self.cap = replica_share(self.configured_cap, self.divisor);
-    }
-
-    /// The tenant's enforced cap in this pool, if it has one.
-    fn tenant_limit(&self, tenant: &Uuid) -> Option<usize> {
-        self.tenant_cap
-            .get(tenant)
-            .map(|cap| replica_share(*cap, self.divisor))
-    }
-
-    /// The key's enforced cap in this pool, if it has one.
-    fn key_limit(&self, key: &Uuid) -> Option<usize> {
-        self.key_cap
-            .get(key)
-            .map(|cap| replica_share(*cap, self.divisor))
+        self.order.set_divisor(self.divisor);
     }
 
     /// Forget every cluster-wide refusal: something may have been freed.
     pub(crate) fn unblock(&mut self) {
         self.blocked = false;
-        self.blocked_tenants.clear();
-        self.blocked_keys.clear();
+        self.order.unblock();
     }
 
+    /// Record whose request `req` is, with its weights and caps, which hold
+    /// for the requests already queued too. If its key was moved to another
+    /// tenant, its queued requests move along.
     pub(crate) fn track_meta(&mut self, req: &AdmitRequest) {
-        let reweighted = self.set_tenant_weight(req.tenant, req.weight.max(1));
-        let old_group = self.tenant_group.insert(req.tenant, req.group.clone());
-        let regrouped = old_group.is_some_and(|g| g != req.group);
-        let group_reweighted = self
-            .group_weight
-            .insert(req.group.clone(), req.group_weight.max(1))
-            .is_some_and(|w| w != req.group_weight.max(1));
-        let key_reweighted = self.set_key_weight(req.key, req.key_weight.max(1));
-        let moved_from = self.set_key_tenant(req.key, req.tenant);
-        match &req.end_user {
-            Some(end_user) => {
-                self.key_end_user.insert(req.key, end_user.clone());
-            }
-            None => {
-                self.key_end_user.remove(&req.key);
-            }
-        }
-        let tenant_cap = req.tenant_max_in_flight.filter(|c| *c > 0);
-        let old_tenant_cap = match tenant_cap {
-            Some(cap) => self.tenant_cap.insert(req.tenant, cap),
-            None => self.tenant_cap.remove(&req.tenant),
-        };
-        let key_cap = req.key_max_in_flight.filter(|c| *c > 0);
-        let old_key_cap = match key_cap {
-            Some(cap) => self.key_cap.insert(req.key, cap),
-            None => self.key_cap.remove(&req.key),
-        };
-        if regrouped {
-            self.rebase_tenant(req.tenant);
-        }
-        // Queued requests carry the weights, group and caps they arrived
-        // with, and taking one records them again: give them the new ones.
-        if group_reweighted {
-            let tenants: Vec<Uuid> = self
-                .queues
-                .keys()
-                .filter(|t| self.tenant_group.get(*t) == Some(&req.group))
-                .copied()
-                .collect();
-            for tenant in tenants {
-                self.retarget_queued(tenant);
-            }
-        } else if reweighted
-            || regrouped
-            || key_reweighted
-            || old_tenant_cap != tenant_cap
-            || old_key_cap != key_cap
-        {
-            self.retarget_queued(req.tenant);
-        }
-        if let Some(old) = moved_from {
-            self.move_queued(req.key, old, req.tenant);
-        }
-    }
-
-    /// Give `tenant`'s queued requests its and their keys' weights, group
-    /// and caps as now recorded, so taking one does not record the old ones
-    /// again.
-    fn retarget_queued(&mut self, tenant: Uuid) {
-        let Some(mut queue) = self.queues.remove(&tenant) else {
+        let moved_from = self.order.meta(&Member {
+            group: &req.group,
+            group_weight: req.group_weight,
+            tenant: req.tenant,
+            tenant_weight: req.weight,
+            tenant_cap: req.tenant_max_in_flight.unwrap_or(0),
+            key: req.key,
+            key_weight: req.key_weight,
+            key_cap: req.key_max_in_flight.unwrap_or(0),
+            end_user: req.end_user.as_ref(),
+        });
+        let Some(from) = moved_from else {
             return;
         };
-        for (key, deque) in queue.keys.iter_mut() {
-            for waiter in deque.iter_mut() {
-                self.retarget_waiter(waiter, tenant, *key);
-            }
-        }
-        self.queues.insert(tenant, queue);
-    }
-
-    /// Record `tenant`'s weight. A change keeps its standing: the service it
-    /// has had is not weighed again at the new weight, only what it gets
-    /// from now on. Returns whether the weight changed.
-    fn set_tenant_weight(&mut self, tenant: Uuid, weight: i64) -> bool {
-        let Some(old) = self.tenant_weight.insert(tenant, weight) else {
-            return false;
-        };
-        if old == weight {
-            return false;
-        }
-        if let Some(served) = self.served.get_mut(&tenant) {
-            let rescaled = *served * weight as f64 / old as f64;
-            // Placement, not service: the base moves with it.
-            *self.served_base.entry(tenant).or_insert(0.0) += rescaled - *served;
-            *served = rescaled;
-        }
-        true
-    }
-
-    /// Record `key`'s weight, keeping its standing as
-    /// [`Pool::set_tenant_weight`] does a tenant's.
-    fn set_key_weight(&mut self, key: Uuid, weight: i64) -> bool {
-        let Some(old) = self.key_weight.insert(key, weight) else {
-            return false;
-        };
-        if old == weight {
-            return false;
-        }
-        if let Some(served) = self.key_served.get_mut(&key) {
-            *served = *served * weight as f64 / old as f64;
-        }
-        true
-    }
-
-    /// A tenant that moved to another group under the hierarchical
-    /// algorithm: its standing, measured against the old group's clock,
-    /// starts again at the new group's.
-    fn rebase_tenant(&mut self, tenant: Uuid) {
-        if self.algorithm != FairshareAlgorithm::Hierarchical {
-            return;
-        }
-        let start = self.tenant_start(&tenant);
-        if let Some(served) = self.served.get_mut(&tenant) {
-            // Placement, not service: the base moves with it.
-            *self.served_base.entry(tenant).or_insert(0.0) += start - *served;
-            *served = start;
-            *self.tenant_rebases.entry(tenant).or_insert(0) += 1;
-        }
-    }
-
-    fn tenant_rebases_of(&self, tenant: &Uuid) -> u64 {
-        self.tenant_rebases.get(tenant).copied().unwrap_or(0)
-    }
-
-    /// A key moved from `from` to `to`: its requests still queued under
-    /// `from` move to `to`'s queue, in arrival order, and take `to`'s
-    /// weight, group and cap. So a key is only ever queued under the tenant
-    /// that owns it.
-    fn move_queued(&mut self, key: Uuid, from: Uuid, to: Uuid) {
         let Some(queue) = self.queues.get_mut(&from) else {
             return;
         };
-        let Some(waiters) = queue.keys.remove(&key) else {
+        let Some(waiters) = queue.keys.remove(&req.key) else {
             return;
         };
         queue.len -= waiters.len();
         if queue.is_empty() {
             self.queues.remove(&from);
         }
-        self.join_tenant(to);
-        for mut waiter in waiters {
-            self.retarget_waiter(&mut waiter, to, key);
-            self.queues.entry(to).or_default().reinsert(key, waiter);
-        }
-    }
-
-    /// Give a waiter `tenant`'s and `key`'s weights, group and caps, as last
-    /// recorded.
-    fn retarget_waiter(&self, waiter: &mut Waiter, tenant: Uuid, key: Uuid) {
-        if let Some(weight) = self.tenant_weight.get(&tenant) {
-            waiter.weight = *weight;
-        }
-        if let Some(group) = self.tenant_group.get(&tenant) {
-            waiter.group = group.clone();
-            if let Some(weight) = self.group_weight.get(group) {
-                waiter.group_weight = *weight;
-            }
-        }
-        waiter.tenant_max_in_flight = self.tenant_cap.get(&tenant).copied();
-        if let Some(weight) = self.key_weight.get(&key) {
-            waiter.key_weight = *weight;
-        }
-        waiter.key_max_in_flight = self.key_cap.get(&key).copied();
-    }
-
-    /// Record `key`'s tenant, as of its latest admission. A key moved to
-    /// another tenant leaves the old one's idle set, and its standing,
-    /// measured against the old tenant's key clock, starts again at the new
-    /// one's. Returns the tenant it moved from.
-    fn set_key_tenant(&mut self, key: Uuid, tenant: Uuid) -> Option<Uuid> {
-        let old = self.key_tenant.insert(key, tenant)?;
-        if old == tenant {
-            return None;
-        }
-        // A slot the key holds now counts for its new owner, which is kept
-        // while the request runs, as the old owner was.
-        if let Some(prev) = self.in_flight_owner.insert(key, tenant) {
-            if let Some(n) = self.owner_in_flight.get_mut(&prev) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    self.owner_in_flight.remove(&prev);
-                }
-            }
-            *self.owner_in_flight.entry(tenant).or_insert(0) += 1;
-        }
-        if let Some(idle) = self.key_idle.get_mut(&old) {
-            idle.remove(&key);
-        }
-        let start = self.key_start(tenant, key);
-        self.key_served.insert(key, start);
-        *self.key_moves.entry(key).or_insert(0) += 1;
-        Some(old)
-    }
-
-    fn key_moves_of(&self, key: &Uuid) -> u64 {
-        self.key_moves.get(key).copied().unwrap_or(0)
+        let queue = self.queues.entry(req.tenant).or_default();
+        queue.len += waiters.len();
+        queue.keys.insert(req.key, waiters);
     }
 
     /// The tenant `key` belongs to now: the one its latest admission named.
     /// A request already running, or a session slot held, under the old
     /// tenant when the key moved is still billed there, but the key's
-    /// standing, clock and idle state are kept with its owner.
+    /// queue is its owner's.
     fn key_owner(&self, key: &Uuid, fallback: Uuid) -> Uuid {
-        self.key_tenant.get(key).copied().unwrap_or(fallback)
-    }
-
-    fn track_waiter_meta(&mut self, tenant: Uuid, key: Uuid, w: &Waiter) {
-        self.set_tenant_weight(tenant, w.weight.max(1));
-        self.tenant_group.insert(tenant, w.group.clone());
-        self.group_weight
-            .insert(w.group.clone(), w.group_weight.max(1));
-        self.set_key_weight(key, w.key_weight.max(1));
-        // A request queued before the key moved does not move it back.
-        self.key_tenant.entry(key).or_insert(tenant);
-        match &w.end_user {
-            Some(end_user) => {
-                self.key_end_user.insert(key, end_user.clone());
-            }
-            None => {
-                self.key_end_user.remove(&key);
-            }
-        }
-        match w.tenant_max_in_flight.filter(|c| *c > 0) {
-            Some(cap) => {
-                self.tenant_cap.insert(tenant, cap);
-            }
-            None => {
-                self.tenant_cap.remove(&tenant);
-            }
-        }
-        match w.key_max_in_flight.filter(|c| *c > 0) {
-            Some(cap) => {
-                self.key_cap.insert(key, cap);
-            }
-            None => {
-                self.key_cap.remove(&key);
-            }
-        }
-    }
-
-    fn tenant_has_slot(&self, tenant: &Uuid) -> bool {
-        match self.tenant_limit(tenant) {
-            Some(cap) => self.tenant_in_flight.get(tenant).copied().unwrap_or(0) < cap,
-            None => true,
-        }
-    }
-
-    fn key_has_slot(&self, key: &Uuid) -> bool {
-        match self.key_limit(key) {
-            Some(cap) => self.key_in_flight.get(key).copied().unwrap_or(0) < cap,
-            None => true,
-        }
-    }
-
-    /// A key can be picked if it is under its cap here and, in shared mode,
-    /// not at its cluster-wide cap.
-    fn key_open(&self, key: &Uuid) -> bool {
-        self.key_has_slot(key) && !self.blocked_keys.contains(key)
-    }
-
-    /// Shared mode: the tenant and key of every claim still out with the
-    /// backend, including one being charged.
-    fn outstanding(&self) -> impl Iterator<Item = (Uuid, Uuid)> + '_ {
-        self.pending
-            .values()
-            .map(|c| (c.tenant, c.key))
-            .chain(self.charging)
-    }
-
-    /// Whether `key` is held at its cap for the key clock: as
-    /// [`Pool::key_open`], but not counting slots filled only by its own
-    /// claims still out with the shared backend. Those may yet be refused,
-    /// and a refusal undoes their charge but cannot undo a raise to the
-    /// clock, so a key held only by them is treated as waiting.
-    fn key_held(&self, key: &Uuid) -> bool {
-        if self.blocked_keys.contains(key) {
-            return true;
-        }
-        self.key_limit(key).is_some_and(|cap| {
-            let out = self.outstanding().filter(|(_, k)| k == key).count();
-            self.key_in_flight
-                .get(key)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(out)
-                >= cap
-        })
-    }
-
-    /// Whether `tenant` is held for the tenant clock: at its cap or blocked,
-    /// or with no waiting key that is not held, not counting its own claims
-    /// still out with the shared backend (see [`Pool::key_held`]). A key it
-    /// owns whose last queued request is out as one of those claims still
-    /// counts as waiting.
-    fn tenant_held(&self, tenant: &Uuid) -> bool {
-        if self.blocked_tenants.contains(tenant) {
-            return true;
-        }
-        let at_cap = self.tenant_limit(tenant).is_some_and(|cap| {
-            let out = self.outstanding().filter(|(t, _)| t == tenant).count();
-            self.tenant_in_flight
-                .get(tenant)
-                .copied()
-                .unwrap_or(0)
-                .saturating_sub(out)
-                >= cap
-        });
-        if at_cap {
-            return true;
-        }
-        let queued = self
-            .queues
-            .get(tenant)
-            .into_iter()
-            .flat_map(|q| q.keys.iter())
-            .filter(|(_, d)| !d.is_empty())
-            .map(|(k, _)| *k);
-        // A refused claim goes back in line under its key's owner, which is
-        // not the tenant it was charged to if the key has moved since.
-        let claimed = self
-            .outstanding()
-            .filter(|(t, k)| self.key_owner(k, *t) == *tenant)
-            .map(|(_, k)| k);
-        !queued.chain(claimed).any(|k| !self.key_held(&k))
-    }
-
-    /// A tenant can be picked only if it is under its own cap (here and, in
-    /// shared mode, cluster-wide) and at least one of its queued keys is open.
-    fn tenant_is_eligible(&self, tenant: &Uuid) -> bool {
-        if !self.tenant_has_slot(tenant) || self.blocked_tenants.contains(tenant) {
-            return false;
-        }
-        self.queues
-            .get(tenant)
-            .map(|q| {
-                q.keys
-                    .iter()
-                    .any(|(k, d)| !d.is_empty() && self.key_open(k))
-            })
-            .unwrap_or(false)
-    }
-
-    fn group_in_flight(&self, group: &str) -> usize {
-        self.tenant_in_flight
-            .iter()
-            .filter(|(tenant, n)| {
-                **n > 0 && self.tenant_group.get(*tenant).map(|g| g.as_str()) == Some(group)
-            })
-            .map(|(_, n)| n)
-            .sum()
-    }
-
-    fn tenant_is_active(&self, tenant: &Uuid) -> bool {
-        self.queues.get(tenant).is_some_and(|q| !q.is_empty())
-            || self.tenant_in_flight.get(tenant).copied().unwrap_or(0) > 0
-    }
-
-    fn active_tenants_in_group(&self, group: &str) -> Vec<Uuid> {
-        let mut tenants: HashSet<Uuid> = HashSet::new();
-        for tenant in self.queues.keys().chain(self.tenant_in_flight.keys()) {
-            if self.tenant_group.get(tenant).map(|g| g.as_str()) != Some(group) {
-                continue;
-            }
-            if self.tenant_is_active(tenant) {
-                tenants.insert(*tenant);
-            }
-        }
-        tenants.into_iter().collect()
-    }
-
-    fn tenant_slot_caps(&self, group: &str, group_cap: usize) -> HashMap<Uuid, usize> {
-        let tenants = self.active_tenants_in_group(group);
-        if group_cap == 0 || tenants.is_empty() {
-            return HashMap::new();
-        }
-        let weighted: Vec<(Uuid, i64)> = tenants
-            .into_iter()
-            .map(|t| (t, self.tenant_weight.get(&t).copied().unwrap_or(1).max(1)))
-            .collect();
-        weighted_caps(group_cap, &weighted)
-    }
-
-    fn active_groups(&self) -> Vec<(String, i64)> {
-        let mut names: HashSet<String> = HashSet::new();
-        for tenant in self.queues.keys().chain(self.tenant_in_flight.keys()) {
-            if let Some(g) = self.tenant_group.get(tenant) {
-                if self.tenant_is_active(tenant) {
-                    names.insert(g.clone());
-                }
-            }
-        }
-        names
-            .into_iter()
-            .map(|name| {
-                let weight = self
-                    .group_weight
-                    .get(&name)
-                    .copied()
-                    .unwrap_or(DEFAULT_GROUP_WEIGHT)
-                    .max(1);
-                (name, weight)
-            })
-            .collect()
+        self.order.keys.get(key).map_or(fallback, |k| k.tenant)
     }
 
     /// The number of slots this pool can actually fill right now: `cap` (the
@@ -909,12 +475,8 @@ impl Pool {
     /// The slots of the request this pool would admit next, were `room`
     /// slots free: what a background pool waits to fit within its floor.
     /// `None` with nothing queued.
-    pub(crate) fn next_slots(&self, room: usize) -> Option<usize> {
-        if self.queued_total == 0 {
-            return None;
-        }
-        let tenant = self.pick_tenant(room)?;
-        let key = self.pick_key(&tenant)?;
+    pub(crate) fn next_slots(&mut self, room: usize) -> Option<usize> {
+        let (tenant, key) = self.order.peek(room)?;
         let queue = &self.queues[&tenant].keys[&key];
         let at = self.affinity.pick(
             queue
@@ -970,254 +532,45 @@ impl Pool {
             || (self.slots == 0 && effective > 0 && !self.yielding)
     }
 
-    fn compute_group_caps(&self, effective: usize) -> HashMap<String, usize> {
-        group_slot_caps(effective, &self.active_groups())
-    }
-
     pub(crate) fn can_grant_immediately(&self, req: &AdmitRequest, effective: usize) -> bool {
         if !self.fits(self.slots_for(req.slots), effective) || self.queued_total > 0 {
             return false;
         }
-        if !self.tenant_has_slot(&req.tenant) || !self.key_has_slot(&req.key) {
+        if !self.order.tenant_has_room(&req.tenant) || !self.order.key_has_room(&req.key) {
             return false;
         }
         match self.algorithm {
             FairshareAlgorithm::Weighted => true,
             FairshareAlgorithm::Hierarchical => {
-                let caps = self.compute_group_caps(effective);
-                let cap = caps.get(&req.group).copied().unwrap_or(effective);
-                self.group_in_flight(&req.group) < cap
+                let caps = self.order.group_caps(effective);
+                let cap = caps.get(req.group.as_str()).copied();
+                let group = self.order.groups.get(req.group.as_str());
+                group.map_or(0, |g| g.running) < cap.unwrap_or(effective)
             }
         }
     }
 
-    fn occupy(&mut self, tenant: Uuid, key: Uuid, cost: u32, slots: usize) {
+    /// Take `slots` of the pool for one request.
+    fn take_slots(&mut self, slots: usize) {
         self.in_flight += 1;
         self.slots += slots;
         if let Some(room) = self.server_room.as_mut() {
             room.left = room.left.saturating_sub(slots);
         }
-        *self.tenant_in_flight.entry(tenant).or_insert(0) += 1;
-        let slots = self.key_in_flight.entry(key).or_insert(0);
-        *slots += 1;
-        if *slots == 1 {
-            let owner = self.key_owner(&key, tenant);
-            self.in_flight_owner.insert(key, owner);
-            *self.owner_in_flight.entry(owner).or_insert(0) += 1;
-        }
-        self.charge(tenant, key, cost);
     }
 
-    /// Bill a grant's cost to its tenant and key. [`Pool::occupy`] does it
-    /// for a new slot; a held slot taken by its session is billed alone,
-    /// since it was never given back.
-    fn charge(&mut self, tenant: Uuid, key: Uuid, cost: u32) {
-        // Placing a newcomer reads every waiting tenant or key: only done
-        // for one not tracked yet.
-        if !self.served.contains_key(&tenant) {
-            let start = self.tenant_start(&tenant);
-            self.served.insert(tenant, start);
-            self.served_base.insert(tenant, start);
-        }
-        let served = self.served.get_mut(&tenant).expect("tracked above");
-        let began = *served;
-        *served += cost as f64;
-        let began = began / self.tenant_weight_of(&tenant);
-        self.advance_tenant_clock(tenant, began);
-        let owner = self.key_owner(&key, tenant);
-        if !self.key_served.contains_key(&key) {
-            let start = self.key_start(owner, key);
-            self.key_served.insert(key, start);
-        }
-        let served = self.key_served.get_mut(&key).expect("tracked above");
-        let began = *served;
-        *served += cost as f64;
-        let began = began / self.key_weight_of(&key);
-        if let Some(idle) = self.key_idle.get_mut(&owner) {
-            idle.remove(&key);
-        }
-        self.advance_key_clock(owner, began);
-    }
-
-    /// Start-time fair queueing among one tenant's keys, after a grant to
-    /// one of them that started from standing `began`. The tenant's key
-    /// clock moves up to the lowest standing among its keys that are queued
-    /// and could be picked, or to `began` when none is. It never moves back,
-    /// so a key held at its cap cannot pull it down, and a key that sends
-    /// one request at a time moves it as much as a backlogged one does.
-    /// Quiet keys the clock has reached are forgotten.
-    ///
-    /// The clock is not held back by requests still running. That keeps a
-    /// key that arrives from being credited with time before it came, at a
-    /// cost to a key that sends one request at a time next to a backlogged
-    /// sibling: the clock can pass it while its request runs, so it comes
-    /// back level with the sibling and gets about one request per sibling
-    /// request, whatever its weight or request size.
-    ///
-    /// Keys with nothing behind them start at the clock, or level with the
-    /// lowest waiting key if the clock has passed it ([`Pool::key_level`]),
-    /// and so go first or next: new keys arriving more slowly than the
-    /// tenant is served take turns with a backlogged sibling, and a stream
-    /// of them as fast as the tenant is served takes all of it, as fair
-    /// queueing does.
-    fn advance_key_clock(&mut self, tenant: Uuid, began: f64) {
-        let target = self.lowest_waiting_key(&tenant).unwrap_or(began);
-        let clock = self.key_clock.entry(tenant).or_insert(0.0);
-        if target <= *clock {
-            return;
-        }
-        *clock = target;
-        // A queued key held at its cap gains no credit while it waits, as at
-        // the tenant level (see [`Pool::advance_tenant_clock`]).
-        let held: Vec<Uuid> = self
-            .queues
-            .get(&tenant)
-            .into_iter()
-            .flat_map(|q| q.keys.iter())
-            .filter(|(k, d)| !d.is_empty() && self.key_held(k))
-            .map(|(k, _)| *k)
-            .collect();
-        for key in held {
-            let start = self.key_start(tenant, key);
-            let served = self.key_served.entry(key).or_insert(start);
-            if *served < start {
-                *served = start;
-            }
-        }
-        self.forget_caught_up_keys(tenant);
-    }
-
-    /// Forget `tenant`'s kept idle keys that its key clock has reached: on
-    /// return they would be raised to it anyway. Keys that have become
-    /// active again leave the idle set.
-    fn forget_caught_up_keys(&mut self, tenant: Uuid) {
-        let Some(idle) = self.key_idle.get(&tenant) else {
-            return;
-        };
-        let level = self.key_level(&tenant);
-        let mut active = Vec::new();
-        let mut caught_up = Vec::new();
-        for key in idle {
-            if !self.key_idle_here(&tenant, key) {
-                active.push(*key);
-            } else if self.key_standing(key) <= level {
-                caught_up.push(*key);
-            }
-        }
-        if let Some(idle) = self.key_idle.get_mut(&tenant) {
-            for key in &active {
-                idle.remove(key);
-            }
-        }
-        for key in &caught_up {
-            self.forget_key(key);
-        }
-        if self.key_idle.get(&tenant).is_some_and(HashSet::is_empty) {
-            self.key_idle.remove(&tenant);
-        }
-    }
-
-    /// A key's standing: its service over its weight.
-    fn key_standing(&self, key: &Uuid) -> f64 {
-        self.key_served.get(key).copied().unwrap_or(0.0) / self.key_weight_of(key)
-    }
-
-    /// Nothing of `key` is queued, under any tenant, or running.
-    /// Whether `key` holds no slot and has nothing queued. A key queues under
-    /// its owner, so one queue answers; a key that has moved between tenants
-    /// may still have a waiter under its old one, so only then every queue is
-    /// read.
-    fn key_quiet(&self, key: &Uuid) -> bool {
-        if self.key_in_flight.contains_key(key) {
-            return false;
-        }
-        if self.key_moves.contains_key(key) {
-            return self.queues.values().all(|q| q.key_len(key) == 0);
-        }
-        let quiet = self
-            .key_tenant
-            .get(key)
-            .and_then(|t| self.queues.get(t))
-            .is_none_or(|q| q.key_len(key) == 0);
-        debug_assert!(
-            !quiet || self.queues.values().all(|q| q.key_len(key) == 0),
-            "an unmoved key is queued under a tenant that does not own it"
-        );
-        quiet
-    }
-
-    /// Whether `tenant` has nothing queued, holds no slot, and owns no key
-    /// that holds one. O(1): the counts are kept as slots come and go.
-    fn tenant_quiet(&self, tenant: &Uuid) -> bool {
-        self.queues.get(tenant).is_none_or(|q| q.len == 0)
-            && !self.tenant_in_flight.contains_key(tenant)
-            && !self.owner_in_flight.contains_key(tenant)
-    }
-
-    /// Housekeeping: every tenant the pool still remembers that has gone
-    /// quiet is reconsidered now, not on its own next request. A quiet tenant
-    /// ahead of its clock is forgotten once the clock, moved by the tenants
-    /// still being served, reaches it; one alone in its scope at once. Its
-    /// idle keys go with it.
+    /// Housekeeping: see [`PoolOrder::forget_quiet_tenants`].
     pub(crate) fn forget_quiet_tenants(&mut self) {
-        let quiet: Vec<Uuid> = self
-            .served
-            .keys()
-            .filter(|t| self.tenant_quiet(t))
-            .copied()
-            .collect();
-        for tenant in quiet {
-            self.forget_tenant_if_quiet(tenant);
-        }
+        self.order.forget_quiet_tenants();
     }
 
-    /// `key` is quiet and belongs to `tenant`, so it may be forgotten from
-    /// `tenant`'s idle set.
-    fn key_idle_here(&self, tenant: &Uuid, key: &Uuid) -> bool {
-        self.key_tenant.get(key) == Some(tenant) && self.key_quiet(key)
-    }
-
-    /// Where a key of `tenant` starts, in `key_served`: its tenant's key
-    /// level ([`Pool::key_level`]) at the key's weight.
-    fn key_start(&self, tenant: Uuid, key: Uuid) -> f64 {
-        self.key_level(&tenant) * self.key_weight_of(&key)
-    }
-
-    /// The standing a key of `tenant` starts at: the tenant's key clock, or
-    /// the lowest standing among its keys waiting now if that is lower.
-    ///
-    /// The clock alone can sit ahead of every waiting key. It moves on each
-    /// claim's charge, and a claim the shared backend refuses gives its
-    /// charge back but not the move; settling a bill can also lower a
-    /// key's standing after the clock passed it. On a full model both
-    /// happen all the time, and a backlogged key fell tens of its own
-    /// requests behind the clock: a key arriving at the clock then waited
-    /// for all of them, though it had nothing running. Starting no higher
-    /// than the lowest waiting key keeps the arrival level with the next in
-    /// line, as fair queueing's virtual time does.
-    fn key_level(&self, tenant: &Uuid) -> f64 {
-        let clock = self.key_clock.get(tenant).copied().unwrap_or(0.0);
-        self.lowest_waiting_key(tenant)
-            .map_or(clock, |lowest| lowest.min(clock))
-    }
-
-    /// The lowest standing among `tenant`'s keys that are queued and could
-    /// be picked (not held at their cap); `None` when none is.
-    fn lowest_waiting_key(&self, tenant: &Uuid) -> Option<f64> {
-        self.queues
-            .get(tenant)
-            .into_iter()
-            .flat_map(|q| q.keys.iter())
-            .filter(|(k, d)| !d.is_empty() && !self.key_held(k))
-            .map(|(k, _)| self.key_standing(k))
-            .reduce(f64::min)
-    }
-
-    fn key_weight_of(&self, key: &Uuid) -> f64 {
-        self.key_weight.get(key).copied().unwrap_or(1).max(1) as f64
-    }
-
-    fn make_admitted(&self, grant: Grant, admission: Admission, waited: Duration) -> Admitted {
+    fn make_admitted(
+        &mut self,
+        mut grant: Grant,
+        admission: Admission,
+        waited: Duration,
+    ) -> Admitted {
+        let run = self.begin_run(&mut grant);
         Admitted {
             permit: Permit {
                 release: Some(self.ctl_tx.clone()),
@@ -1227,7 +580,8 @@ impl Pool {
                 session: grant.session,
                 slots: grant.slots,
                 granted: Instant::now(),
-                charged: grant.cost,
+                charged: grant.charged,
+                run,
                 pardoned: Arc::new(AtomicBool::new(false)),
             },
             admission,
@@ -1262,10 +616,13 @@ impl Pool {
 
     pub(crate) fn grant_fast(&mut self, req: AdmitRequest, respond: oneshot::Sender<Admitted>) {
         let slots = self.slots_for(req.slots);
-        self.occupy(req.tenant, req.key, req.cost, slots);
+        self.take_slots(slots);
+        let charged = self
+            .order
+            .serve_now(req.tenant, req.key, f64::from(req.cost));
         let grant = Grant::new(req.tenant, req.key, req.session, false)
             .holding(slots)
-            .costing(req.cost);
+            .billed(Some(charged));
         self.send(grant, respond, Admission::Fast, Duration::ZERO);
     }
 
@@ -1277,9 +634,10 @@ impl Pool {
         req: AdmitRequest,
         respond: oneshot::Sender<Admitted>,
     ) {
-        self.charge(hold.tenant, hold.key, req.cost);
+        let cost = f64::from(req.cost);
+        let charged = self.order.serve_held(hold.tenant, hold.key, None, cost);
         let jumped = self.queued_total > 0;
-        let grant = Grant::new(hold.tenant, hold.key, req.session, jumped).costing(req.cost);
+        let grant = Grant::new(hold.tenant, hold.key, req.session, jumped).billed(Some(charged));
         self.send(grant, respond, Admission::Fast, Duration::ZERO);
     }
 
@@ -1290,42 +648,23 @@ impl Pool {
         enqueued: Instant,
         fast: bool,
     ) {
-        self.join_tenant(req.tenant);
-        let key_queue_empty = self
-            .queues
-            .get(&req.tenant)
-            .map(|q| q.key_len(&req.key) == 0)
-            .unwrap_or(true);
-        if key_queue_empty {
-            let start = self.key_start(req.tenant, req.key);
-            let entry = self.key_served.entry(req.key).or_insert(start);
-            if *entry < start {
-                *entry = start;
-            }
-            if let Some(idle) = self.key_idle.get_mut(&req.tenant) {
-                idle.remove(&req.key);
-            }
-        }
-        self.queues.entry(req.tenant).or_default().push(
+        let place = self.next_place(enqueued);
+        self.order.enqueue(req.key, place);
+        self.queues.entry(req.tenant).or_default().insert(
             req.key,
             Waiter {
-                weight: req.weight,
-                key_weight: req.key_weight,
-                group: req.group,
-                group_weight: req.group_weight,
-                tenant_max_in_flight: req.tenant_max_in_flight,
-                key_max_in_flight: req.key_max_in_flight,
+                place,
                 cost: req.cost,
                 slots: req.slots,
-                end_user: req.end_user,
                 session: req.session,
                 jumped: false,
                 probed: false,
                 passed: 0,
                 enqueued,
                 fast,
-                charged_moves: None,
-                charged_rebases: None,
+                charged: None,
+                claimed: false,
+                ticket: Ticket::NONE,
                 respond,
             },
         );
@@ -1344,7 +683,7 @@ impl Pool {
         let waited = waiter.enqueued.elapsed();
         let grant = Grant::new(tenant, key, waiter.session, waiter.jumped)
             .holding(waiter.slots)
-            .costing(waiter.cost);
+            .billed(waiter.charged);
         self.send(grant, waiter.respond, Admission::Queued, waited);
         (true, dropped)
     }
@@ -1368,10 +707,7 @@ impl Pool {
             if !self.fits(1, effective) || self.queued_total == 0 {
                 return (None, dropped);
             }
-            let Some(tenant) = self.pick_tenant(effective) else {
-                return (None, dropped);
-            };
-            let Some(key) = self.pick_key(&tenant) else {
+            let Some((tenant, key)) = self.order.pick(effective) else {
                 return (None, dropped);
             };
             let at = self.affinity.pick(
@@ -1387,30 +723,36 @@ impl Pool {
             if !picked.respond.is_closed() && !self.fits(slots, effective) {
                 return (None, dropped);
             }
-            let mut waiter = {
-                let queue = self.queues.get_mut(&tenant).expect("picked tenant exists");
-                let waiter = queue.pop_at(&key, at).expect("picked waiter exists");
-                if queue.is_empty() {
-                    self.queues.remove(&tenant);
-                }
-                waiter
-            };
+            let mut waiter = self.take_waiter(tenant, key, at);
             waiter.jumped = at > 0;
-            self.queued_total -= 1;
             if waiter.respond.is_closed() {
                 dropped += 1;
-                self.forget_if_quiet(tenant, key);
+                self.order.leave(key, waiter.place);
                 continue;
             }
-            self.track_waiter_meta(tenant, key, &waiter);
-            waiter.slots = slots;
-            self.charging = claim.then_some((tenant, key));
-            self.occupy(tenant, key, waiter.cost, slots);
-            self.charging = None;
-            waiter.charged_moves = Some(self.key_moves_of(&key));
-            waiter.charged_rebases = Some(self.tenant_rebases_of(&tenant));
+            self.serve(key, &mut waiter, claim);
             return (Some((tenant, key, waiter)), dropped);
         }
+    }
+
+    /// Take the waiter at `at` out of `key`'s queue under `tenant`.
+    fn take_waiter(&mut self, tenant: Uuid, key: Uuid, at: usize) -> Waiter {
+        let queue = self.queues.get_mut(&tenant).expect("waiter just found");
+        let waiter = queue.pop_at(&key, at).expect("waiter just found");
+        if queue.is_empty() {
+            self.queues.remove(&tenant);
+        }
+        self.queued_total -= 1;
+        waiter
+    }
+
+    /// Give `waiter` of `key`, just taken out of its queue, its slots.
+    fn serve(&mut self, key: Uuid, waiter: &mut Waiter, claim: bool) {
+        waiter.slots = self.slots_for(waiter.slots);
+        self.take_slots(waiter.slots);
+        let cost = f64::from(waiter.cost);
+        waiter.charged = Some(self.order.serve(key, waiter.place, cost, claim));
+        waiter.claimed = claim;
     }
 
     /// Shared mode: the claim for a waiter [`Pool::take_next`] or
@@ -1438,6 +780,7 @@ impl Pool {
         } else {
             (self.configured_cap, global_cap)
         };
+        let cap = |cap: Option<usize>| cap.filter(|cap| *cap > 0);
         SlotClaim {
             pool: self.key.slot_id(),
             tenant,
@@ -1447,8 +790,8 @@ impl Pool {
             global_cap,
             sibling: self.key.sibling().map(|k| k.slot_id()),
             background,
-            tenant_cap: self.tenant_cap.get(&tenant).copied(),
-            key_cap: self.key_cap.get(&key).copied(),
+            tenant_cap: cap(self.order.tenant(&tenant).map(|t| t.cap)),
+            key_cap: cap(self.order.keys.get(&key).map(|k| k.cap)),
             hold: waiter
                 .session
                 .as_deref()
@@ -1484,8 +827,17 @@ impl Pool {
                 .is_some_and(|t| self.affinity.aged(t, now))
     }
 
+    /// Shared mode: the backend granted `waiter`'s claim.
+    pub(crate) fn confirm(&mut self, tenant: Uuid, key: Uuid, waiter: &Waiter) {
+        if waiter.claimed {
+            self.order.confirm(tenant, key);
+        }
+    }
+
     /// Shared mode: undo [`Pool::take_next`] for a waiter whose claim was
-    /// refused or failed, putting it back in its place in the queue.
+    /// refused or failed, putting it back in its place in the queue. A key
+    /// that moved while its claim was out goes back in line under its new
+    /// tenant.
     pub(crate) fn requeue(&mut self, claim: PendingClaim) {
         let PendingClaim {
             tenant,
@@ -1494,59 +846,13 @@ impl Pool {
         } = claim;
         self.in_flight = self.in_flight.saturating_sub(1);
         self.slots = self.slots.saturating_sub(waiter.slots);
-        for (map, id) in [
-            (&mut self.tenant_in_flight, tenant),
-            (&mut self.key_in_flight, key),
-        ] {
-            if let Some(n) = map.get_mut(&id) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    map.remove(&id);
-                }
-            }
-        }
-        // The waiter still carries the weights it was charged at; a weight
-        // changed since rescaled what it was charged, so the refund is
-        // rescaled the same way. The rescaled part is placement, as in
-        // `set_tenant_weight`, so the base moves by it and the tenant's
-        // actual service drops by the cost it was billed. A tenant rebased to
-        // another group since has had the charge replaced by its placement
-        // there, so only its actual service is undone.
-        let cost = waiter.cost as f64;
-        let rebased = waiter
-            .charged_rebases
-            .is_some_and(|r| r != self.tenant_rebases_of(&tenant));
-        let tenant_refund = if rebased {
-            0.0
-        } else {
-            cost * self.tenant_weight_of(&tenant) / waiter.weight.max(1) as f64
-        };
-        if let Some(served) = self.served.get_mut(&tenant) {
-            *served -= tenant_refund;
-            *self.served_base.entry(tenant).or_insert(0.0) -= tenant_refund - cost;
-        }
-        if waiter
-            .charged_moves
-            .is_none_or(|m| m == self.key_moves_of(&key))
-        {
-            let key_refund =
-                waiter.cost as f64 * self.key_weight_of(&key) / waiter.key_weight.max(1) as f64;
-            if let Some(served) = self.key_served.get_mut(&key) {
-                *served -= key_refund;
-            }
-        }
-        waiter.charged_moves = None;
-        waiter.charged_rebases = None;
+        let charged = waiter.charged.take().expect("a claim was billed");
+        self.order.refuse(&charged, waiter.place, waiter.claimed);
+        waiter.claimed = false;
         waiter.fast = false;
         waiter.jumped = false;
-        // A key that moved while its claim was out goes back in line under
-        // its new tenant.
         let owner = self.key_owner(&key, tenant);
-        self.retarget_waiter(&mut waiter, owner, key);
-        if owner != tenant {
-            self.join_tenant(owner);
-        }
-        self.queues.entry(owner).or_default().reinsert(key, waiter);
+        self.queues.entry(owner).or_default().insert(key, waiter);
         self.queued_total += 1;
     }
 
@@ -1561,30 +867,34 @@ impl Pool {
             in_flight: self.in_flight,
             slots: self.slots,
             tenants: self
-                .tenant_in_flight
+                .order
+                .tenants
                 .iter()
-                .filter(|(_, n)| **n > 0)
-                .map(|(t, n)| (*t, *n))
+                .filter(|(_, t)| t.running > 0)
+                .map(|(id, t)| (*id, t.running))
                 .collect(),
             keys: self
-                .key_in_flight
+                .order
+                .keys
                 .iter()
-                .filter(|(_, n)| **n > 0)
-                .map(|(k, n)| (*k, *n))
+                .filter(|(_, k)| k.running > 0)
+                .map(|(id, k)| (*id, k.running))
                 .collect(),
         })
     }
 
     /// Drop every queued waiter whose caller has gone. Returns how many.
     pub(crate) fn prune_dead_waiters(&mut self) -> usize {
-        let mut dropped: Vec<(Uuid, Uuid)> = Vec::new();
-        for (tenant, queue) in &mut self.queues {
+        let mut dropped: Vec<(Uuid, Place, Ticket)> = Vec::new();
+        for queue in self.queues.values_mut() {
             for (key, deque) in &mut queue.keys {
-                let before = deque.len();
-                deque.retain(|w| !w.respond.is_closed());
-                for _ in deque.len()..before {
-                    dropped.push((*tenant, *key));
-                }
+                deque.retain(|w| {
+                    let waits = !w.respond.is_closed();
+                    if !waits {
+                        dropped.push((*key, w.place, w.ticket));
+                    }
+                    waits
+                });
             }
             queue.keys.retain(|_, d| !d.is_empty());
             queue.len = queue.keys.values().map(VecDeque::len).sum();
@@ -1594,273 +904,11 @@ impl Pool {
         }
         self.queues.retain(|_, q| !q.is_empty());
         self.queued_total = self.queued_total.saturating_sub(dropped.len());
-        for (tenant, key) in &dropped {
-            self.forget_if_quiet(*tenant, *key);
+        for (key, place, ticket) in &dropped {
+            self.order.leave(*key, *place);
+            self.drop_ticket(*ticket, true);
         }
         dropped.len()
-    }
-
-    fn pick_tenant(&self, effective: usize) -> Option<Uuid> {
-        match self.algorithm {
-            FairshareAlgorithm::Weighted => self.pick_tenant_weighted(),
-            FairshareAlgorithm::Hierarchical => self.pick_tenant_hierarchical(effective),
-        }
-    }
-
-    fn pick_tenant_weighted(&self) -> Option<Uuid> {
-        let mut best: Option<(Uuid, f64)> = None;
-        for (tenant, queue) in &self.queues {
-            if queue.is_empty() || !self.tenant_is_eligible(tenant) {
-                continue;
-            }
-            let weight = self.tenant_weight.get(tenant).copied().unwrap_or(1).max(1) as f64;
-            let key = self.served.get(tenant).copied().unwrap_or(0.0) / weight;
-            match best {
-                Some((_, best_key)) if key >= best_key => {}
-                _ => best = Some((*tenant, key)),
-            }
-        }
-        best.map(|(t, _)| t)
-    }
-
-    fn pick_tenant_hierarchical(&self, effective: usize) -> Option<Uuid> {
-        let caps = self.compute_group_caps(effective);
-        let mut in_flight_by_group: HashMap<&str, usize> = HashMap::new();
-        for (tenant, n) in &self.tenant_in_flight {
-            if *n > 0 {
-                if let Some(g) = self.tenant_group.get(tenant) {
-                    *in_flight_by_group.entry(g.as_str()).or_insert(0) += *n;
-                }
-            }
-        }
-        let served_by_group = self.group_service();
-        let mut tenant_caps_by_group: HashMap<String, HashMap<Uuid, usize>> = HashMap::new();
-        let mut eligible: Vec<(Uuid, f64)> = Vec::new();
-        let mut borrowable: Vec<(Uuid, f64)> = Vec::new();
-
-        for (tenant, queue) in &self.queues {
-            if queue.is_empty() || !self.tenant_is_eligible(tenant) {
-                continue;
-            }
-            let group = self
-                .tenant_group
-                .get(tenant)
-                .cloned()
-                .unwrap_or_else(|| DEFAULT_GROUP.into());
-            let group_weight = self
-                .group_weight
-                .get(&group)
-                .copied()
-                .unwrap_or(DEFAULT_GROUP_WEIGHT)
-                .max(1) as f64;
-            let group_score =
-                served_by_group.get(group.as_str()).copied().unwrap_or(0.0) / group_weight;
-            borrowable.push((*tenant, group_score));
-
-            let cap = caps.get(&group).copied().unwrap_or(effective);
-            if in_flight_by_group.get(group.as_str()).copied().unwrap_or(0) >= cap {
-                continue;
-            }
-            let tenant_cap = tenant_caps_by_group
-                .entry(group.clone())
-                .or_insert_with(|| self.tenant_slot_caps(&group, cap))
-                .get(tenant)
-                .copied()
-                .unwrap_or(cap);
-            if self.tenant_in_flight.get(tenant).copied().unwrap_or(0) >= tenant_cap {
-                continue;
-            }
-            eligible.push((*tenant, group_score));
-        }
-
-        // Group caps are ceilings on contended demand, not reservations: when
-        // nobody is within their cap but the pool still has a free slot, lend it.
-        let pool = if eligible.is_empty() {
-            borrowable
-        } else {
-            eligible
-        };
-        if pool.is_empty() {
-            return None;
-        }
-        let min_group_score = pool.iter().map(|(_, s)| *s).fold(f64::INFINITY, f64::min);
-        let mut best: Option<(Uuid, f64)> = None;
-        for (tenant, group_score) in pool {
-            if (group_score - min_group_score).abs() > f64::EPSILON && group_score > min_group_score
-            {
-                continue;
-            }
-            let weight = self.tenant_weight.get(&tenant).copied().unwrap_or(1).max(1) as f64;
-            let tenant_score = self.served.get(&tenant).copied().unwrap_or(0.0) / weight;
-            match best {
-                Some((_, best_score)) if tenant_score >= best_score => {}
-                _ => best = Some((tenant, tenant_score)),
-            }
-        }
-        best.map(|(t, _)| t)
-    }
-
-    /// Actual service per group: the sum over its tenants of `served` minus
-    /// the placement each started from. Summing raw `served` would count
-    /// that placement once per tenant, so a group with many tenants would
-    /// look over-served and lose every tie-break.
-    fn group_service(&self) -> HashMap<&str, f64> {
-        let mut by_group: HashMap<&str, f64> = HashMap::new();
-        for (tenant, s) in &self.served {
-            if let Some(g) = self.tenant_group.get(tenant) {
-                let base = self.served_base.get(tenant).copied().unwrap_or(0.0);
-                *by_group.entry(g.as_str()).or_insert(0.0) += (*s - base).max(0.0);
-            }
-        }
-        by_group
-    }
-
-    /// Within the winning tenant, the key with the lowest weight-adjusted
-    /// service debt goes first; ties break on the older head-of-line request.
-    fn pick_key(&self, tenant: &Uuid) -> Option<Uuid> {
-        let queue = self.queues.get(tenant)?;
-        let mut best: Option<(Uuid, f64, Instant)> = None;
-        for (key, deque) in &queue.keys {
-            let Some(head) = deque.front() else { continue };
-            if !self.key_open(key) {
-                continue;
-            }
-            let score = self.key_standing(key);
-            let better = match best {
-                None => true,
-                Some((_, best_score, best_enqueued)) => {
-                    score < best_score || (score == best_score && head.enqueued < best_enqueued)
-                }
-            };
-            if better {
-                best = Some((*key, score, head.enqueued));
-            }
-        }
-        best.map(|(k, _, _)| k)
-    }
-
-    /// Start-time fair queueing among the tenants that compete with
-    /// `tenant`, after a grant to it that started from standing `began`.
-    /// Their clock moves up to the lowest standing among those queued that
-    /// could be picked, or to `began` when none is. It never moves back, so
-    /// a tenant held at its cap cannot pull it down, and grants made with
-    /// nothing queued move it too: a tenant that arrives later starts level
-    /// with the service given out before it came, not credited with it.
-    ///
-    /// A queued tenant that cannot be picked, held at its cap, is raised to
-    /// the clock as it moves, so it gains no credit while it waits: when its
-    /// cap lifts it competes level, rather than taking every slot until the
-    /// others' service since then is matched. One held only by its own
-    /// claims still out with the shared backend is not (see
-    /// [`Pool::tenant_held`]). A refused claim undoes its charge but not the
-    /// clock's moves, so a whole round of refused claims can leave the clock
-    /// up to that round's service ahead of the tenants it refunded.
-    fn advance_tenant_clock(&mut self, tenant: Uuid, began: f64) {
-        let scope = self.clock_scope(&tenant).to_string();
-        let target = self.lowest_waiting_tenant(&scope).unwrap_or(began);
-        let clock = self.tenant_clock.entry(scope.clone()).or_insert(0.0);
-        if target <= *clock {
-            return;
-        }
-        *clock = target;
-        let held: Vec<Uuid> = self
-            .queues
-            .iter()
-            .filter(|(t, q)| !q.is_empty() && self.clock_scope(t) == scope && self.tenant_held(t))
-            .map(|(t, _)| *t)
-            .collect();
-        for t in held {
-            self.raise_tenant(t);
-        }
-    }
-
-    /// Which tenant clock `tenant` is measured against: the pool's under the
-    /// weighted algorithm, its group's under the hierarchical one, where a
-    /// tenant competes only with its own group's tenants.
-    fn clock_scope(&self, tenant: &Uuid) -> &str {
-        match self.algorithm {
-            FairshareAlgorithm::Weighted => "",
-            FairshareAlgorithm::Hierarchical => self
-                .tenant_group
-                .get(tenant)
-                .map(String::as_str)
-                .unwrap_or(DEFAULT_GROUP),
-        }
-    }
-
-    fn tenant_clock_of(&self, tenant: &Uuid) -> f64 {
-        self.tenant_clock
-            .get(self.clock_scope(tenant))
-            .copied()
-            .unwrap_or(0.0)
-    }
-
-    fn tenant_weight_of(&self, tenant: &Uuid) -> f64 {
-        self.tenant_weight.get(tenant).copied().unwrap_or(1).max(1) as f64
-    }
-
-    /// A tenant's service per unit of weight, the value tenants are ranked
-    /// on; `None` for a tenant the pool does not track.
-    fn tenant_standing(&self, tenant: &Uuid) -> Option<f64> {
-        self.served
-            .get(tenant)
-            .map(|served| served / self.tenant_weight_of(tenant))
-    }
-
-    /// Where `tenant` starts: its tenant level, at its weight.
-    fn tenant_start(&self, tenant: &Uuid) -> f64 {
-        self.tenant_level(tenant) * self.tenant_weight_of(tenant)
-    }
-
-    /// The standing `tenant` starts at: its tenant clock, or the lowest
-    /// standing among the tenants waiting in its scope now if that is
-    /// lower, for the reason [`Pool::key_level`] gives for keys.
-    fn tenant_level(&self, tenant: &Uuid) -> f64 {
-        let clock = self.tenant_clock_of(tenant);
-        self.lowest_waiting_tenant(self.clock_scope(tenant))
-            .map_or(clock, |lowest| lowest.min(clock))
-    }
-
-    /// The lowest standing among the tenants of clock scope `scope` that
-    /// are queued and could be picked (not held); `None` when none is.
-    fn lowest_waiting_tenant(&self, scope: &str) -> Option<f64> {
-        self.queues
-            .iter()
-            .filter(|(t, q)| !q.is_empty() && self.clock_scope(t) == scope && !self.tenant_held(t))
-            .filter_map(|(t, _)| self.tenant_standing(t))
-            .reduce(f64::min)
-    }
-
-    /// Place `tenant` as it starts queueing with nothing queued: a new
-    /// tenant starts at its tenant level ([`Pool::tenant_level`]), and one
-    /// below it is raised to it, so it carries no credit for time it was
-    /// away or only had requests running. One above it keeps its lead.
-    /// Called before a request goes into the tenant's queue, whether it
-    /// arrives there or moves there with its key.
-    fn join_tenant(&mut self, tenant: Uuid) {
-        if self.queues.get(&tenant).is_some_and(|q| !q.is_empty()) {
-            return;
-        }
-        self.raise_tenant(tenant);
-    }
-
-    /// Raise `tenant` to its start if it is below it, starting a new one
-    /// there.
-    fn raise_tenant(&mut self, tenant: Uuid) {
-        let start = self.tenant_start(&tenant);
-        match self.served.get_mut(&tenant) {
-            None => {
-                self.served.insert(tenant, start);
-                self.served_base.insert(tenant, start);
-            }
-            Some(served) if *served < start => {
-                // The raise is placement, not service: move the base with it
-                // so group scores count only real service.
-                *self.served_base.entry(tenant).or_insert(0.0) += start - *served;
-                *served = start;
-            }
-            Some(_) => {}
-        }
     }
 
     /// Settle a finished request's bill. A grant is billed its estimated
@@ -1872,42 +920,30 @@ impl Pool {
     /// going rate of cost per slot-ms: the pool's total stays what was
     /// billed, and each tenant and key ends up billed by its share of slot
     /// time, over all the `slots` it held. A request that was pardoned
-    /// ([`Pardon`]) comes with nothing charged and is left as billed, as is
-    /// one whose tenant or key the pool no longer remembers.
+    /// ([`Pardon`]) comes with nothing charged and is left as billed.
+    /// Returns what the bill comes to.
     pub(crate) fn settle(
         &mut self,
-        tenant: Uuid,
-        key: Uuid,
-        charged: u32,
+        charged: Option<&Charged>,
         held: Duration,
         slots: usize,
-    ) {
+    ) -> Option<f64> {
         // Every finished request says how long a place is held, pardoned or not.
         self.held_ms = self.held_ms * SETTLE_DECAY + held.as_secs_f64() * 1000.0;
         self.held_n = self.held_n * SETTLE_DECAY + 1.0;
         let ms = held.as_secs_f64() * 1000.0 * slots.max(1) as f64;
-        if charged == 0 || ms <= 0.0 {
-            return;
-        }
-        self.settled_cost = self.settled_cost * SETTLE_DECAY + charged as f64;
+        let charged = charged.filter(|c| c.cost > 0.0 && ms > 0.0)?;
+        self.settled_cost = self.settled_cost * SETTLE_DECAY + charged.cost;
         self.settled_ms = self.settled_ms * SETTLE_DECAY + ms;
-        let delta = ms * self.settled_cost / self.settled_ms - charged as f64;
-        if let Some(served) = self.served.get_mut(&tenant) {
-            *served += delta;
-        }
-        if let Some(served) = self.key_served.get_mut(&key) {
-            *served += delta;
-        }
+        let bill = ms * self.settled_cost / self.settled_ms;
+        self.order.settle(charged, bill - charged.cost);
+        Some(bill)
     }
 
     /// How long a request holds its place here, on average over roughly the
     /// last few hundred that finished. `None` until [`MIN_HOLDS`] have.
     pub(crate) fn mean_hold(&self) -> Option<Duration> {
-        // `held_n` decays with each finish, so [`MIN_HOLDS`] of them count
-        // for a little less than that many.
-        let enough = (1.0 - SETTLE_DECAY.powi(MIN_HOLDS)) / (1.0 - SETTLE_DECAY);
-        (self.held_n >= enough - 1e-9)
-            .then(|| Duration::from_secs_f64(self.held_ms / self.held_n / 1000.0))
+        mean_hold(self.held_ms, self.held_n)
     }
 
     /// Whether every place is taken, so the next arrival waits: the model's
@@ -1935,26 +971,7 @@ impl Pool {
         if let Some(room) = self.server_room.as_mut().filter(|r| !r.queueing) {
             room.left += slots;
         }
-        if let Some(n) = self.tenant_in_flight.get_mut(&tenant) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                self.tenant_in_flight.remove(&tenant);
-            }
-        }
-        if let Some(n) = self.key_in_flight.get_mut(&key) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                self.key_in_flight.remove(&key);
-                let owner = self.in_flight_owner.remove(&key).unwrap_or(tenant);
-                if let Some(n) = self.owner_in_flight.get_mut(&owner) {
-                    *n = n.saturating_sub(1);
-                    if *n == 0 {
-                        self.owner_in_flight.remove(&owner);
-                    }
-                }
-            }
-        }
-        self.forget_if_quiet(tenant, key);
+        self.order.release(tenant, key);
     }
 
     /// A step of `session` finished in a slot of `tenant` and `key`: what
@@ -2011,21 +1028,10 @@ impl Pool {
         // Read before the waiter leaves the queue, as it counts among those
         // it may have jumped.
         let oldest = self.oldest_eligible();
-        let queue = self.queues.get_mut(&tenant).expect("tenant just found");
-        let mut waiter = queue.pop_at(&key, at).expect("waiter just found");
-        if queue.is_empty() {
-            self.queues.remove(&tenant);
-        }
-        self.queued_total -= 1;
+        let mut waiter = self.take_waiter(tenant, key, at);
         waiter.probed = true;
         waiter.jumped = oldest.is_some_and(|t| t < waiter.enqueued);
-        self.track_waiter_meta(tenant, key, &waiter);
-        waiter.slots = self.slots_for(waiter.slots);
-        self.charging = Some((tenant, key));
-        self.occupy(tenant, key, waiter.cost, waiter.slots);
-        self.charging = None;
-        waiter.charged_moves = Some(self.key_moves_of(&key));
-        waiter.charged_rebases = Some(self.tenant_rebases_of(&tenant));
+        self.serve(key, &mut waiter, true);
         Some((tenant, key, waiter))
     }
 
@@ -2069,11 +1075,9 @@ impl Pool {
     pub(crate) fn oldest_eligible(&self) -> Option<Instant> {
         self.queues
             .iter()
-            .filter(|(tenant, _)| {
-                self.tenant_has_slot(tenant) && !self.blocked_tenants.contains(tenant)
-            })
+            .filter(|(tenant, _)| self.order.tenant_has_room(tenant))
             .flat_map(|(_, q)| q.keys.iter())
-            .filter(|(key, _)| self.key_open(key))
+            .filter(|(key, _)| self.order.key_has_room(key))
             .filter_map(|(_, d)| {
                 d.iter()
                     .find(|w| !w.respond.is_closed())
@@ -2131,13 +1135,9 @@ impl Pool {
                     })
             };
             while let Some(at) = find(self) {
-                let queue = self.queues.get_mut(&queued).expect("waiter just found");
-                let waiter = queue.pop_at(&key, at).expect("waiter just found");
-                if queue.is_empty() {
-                    self.queues.remove(&queued);
-                }
-                self.queued_total -= 1;
+                let waiter = self.take_waiter(queued, key, at);
                 if waiter.respond.is_closed() {
+                    self.order.leave(key, waiter.place);
                     dropped += 1;
                     continue;
                 }
@@ -2146,124 +1146,17 @@ impl Pool {
                     .redeem(Some(&session))
                     .expect("hold just listed");
                 let jumped = at > 0 || self.oldest_eligible().is_some_and(|t| t < waiter.enqueued);
-                self.track_waiter_meta(queued, key, &waiter);
-                self.charge(tenant, key, waiter.cost);
+                let (place, cost) = (Some(waiter.place), f64::from(waiter.cost));
+                let charged = self.order.serve_held(tenant, key, place, cost);
                 let waited = waiter.enqueued.elapsed();
                 let grant =
-                    Grant::new(hold.tenant, hold.key, waiter.session, jumped).costing(waiter.cost);
+                    Grant::new(hold.tenant, hold.key, waiter.session, jumped).billed(Some(charged));
                 self.send(grant, waiter.respond, Admission::Queued, waited);
                 granted += 1;
                 break;
             }
         }
         (granted, dropped)
-    }
-
-    fn forget_if_quiet(&mut self, tenant: Uuid, key: Uuid) {
-        let owner = self.key_owner(&key, tenant);
-        // A key that is idle and at or below its owner's key clock would be
-        // raised to it on return anyway, so its entry carries no information
-        // worth keeping. One above the clock is kept until the clock reaches
-        // it.
-        if self.key_quiet(&key) {
-            if self.key_served.get(&key).copied().unwrap_or(0.0) <= self.key_start(owner, key) {
-                self.forget_key(&key);
-            } else {
-                self.keep_idle_key(owner, key);
-            }
-        }
-        self.forget_tenant_if_quiet(tenant);
-        // A key that ran in another tenant's slot after moving: its owner,
-        // kept while it ran, may be quiet now.
-        if owner != tenant {
-            self.forget_tenant_if_quiet(owner);
-        }
-    }
-
-    /// The rule for keys, for a tenant, so tenants that have gone quiet (or
-    /// have been deleted) stop showing up in the pool's share tree. One at
-    /// or below its clock is forgotten, and so is one with no other tenant
-    /// on its clock, which has nobody to keep a lead over. A tenant that
-    /// owns a key running in another tenant's slot is kept: a refused claim
-    /// of that key goes back in line under it.
-    fn forget_tenant_if_quiet(&mut self, tenant: Uuid) {
-        if !self.tenant_quiet(&tenant) {
-            return;
-        }
-        let scope = self.clock_scope(&tenant);
-        let caught_up = self.tenant_standing(&tenant).unwrap_or(0.0) <= self.tenant_level(&tenant);
-        let alone = !self
-            .served
-            .keys()
-            .any(|t| *t != tenant && self.clock_scope(t) == scope);
-        if caught_up || alone {
-            self.forget_tenant(&tenant);
-        }
-    }
-
-    /// Keep an idle `key` for its lead over `tenant`'s key clock, forgetting
-    /// the tenant's idle key with the smallest lead if that makes too many.
-    fn keep_idle_key(&mut self, tenant: Uuid, key: Uuid) {
-        let idle = self.key_idle.entry(tenant).or_default();
-        idle.insert(key);
-        if idle.len() <= MAX_IDLE_KEYS_PER_TENANT {
-            return;
-        }
-        // Over the bound: one pass ranks the idle keys by lead and forgets a
-        // batch of the smallest, so the pass runs once per batch of arrivals
-        // rather than once per arrival.
-        let (mut here, gone): (Vec<Uuid>, Vec<Uuid>) = self.key_idle[&tenant]
-            .iter()
-            .partition(|k| self.key_idle_here(&tenant, k));
-        here.sort_by(|a, b| self.key_standing(a).total_cmp(&self.key_standing(b)));
-        let over = here.len().saturating_sub(MAX_IDLE_KEYS_PER_TENANT);
-        let evict: Vec<Uuid> = here
-            .into_iter()
-            .take(over.max(IDLE_KEY_EVICT_BATCH.min(MAX_IDLE_KEYS_PER_TENANT)))
-            .collect();
-        if let Some(idle) = self.key_idle.get_mut(&tenant) {
-            for key in gone.iter().chain(evict.iter()) {
-                idle.remove(key);
-            }
-        }
-        for key in &evict {
-            self.forget_key(key);
-        }
-    }
-
-    fn forget_key(&mut self, key: &Uuid) {
-        if let Some(tenant) = self.key_tenant.get(key).copied() {
-            if let Some(idle) = self.key_idle.get_mut(&tenant) {
-                idle.remove(key);
-            }
-        }
-        self.key_served.remove(key);
-        self.key_moves.remove(key);
-        self.key_weight.remove(key);
-        self.key_cap.remove(key);
-        self.key_tenant.remove(key);
-        self.key_end_user.remove(key);
-    }
-
-    /// Only called for a tenant with no in-flight slot and an empty queue,
-    /// so none of its keys has one either. The idle keys kept for their lead
-    /// go with it. Its key clock stays until the pool is reset, so any key
-    /// still tracked stays measured against it.
-    fn forget_tenant(&mut self, tenant: &Uuid) {
-        if let Some(idle) = self.key_idle.remove(tenant) {
-            for key in &idle {
-                if self.key_idle_here(tenant, key) {
-                    self.forget_key(key);
-                }
-            }
-        }
-        self.served.remove(tenant);
-        self.served_base.remove(tenant);
-        self.tenant_rebases.remove(tenant);
-        self.tenant_weight.remove(tenant);
-        self.tenant_group.remove(tenant);
-        self.tenant_cap.remove(tenant);
-        self.queues.remove(tenant);
     }
 
     pub(crate) fn is_idle(&self) -> bool {
@@ -2291,127 +1184,91 @@ impl Pool {
     /// With nobody holding or waiting for a slot, no tenant has relative debt,
     /// so the history can go. Keeps the pool size.
     fn reset(&mut self) {
-        self.tenant_in_flight.clear();
-        self.tenant_group.clear();
-        self.group_weight.clear();
-        self.tenant_weight.clear();
-        self.tenant_cap.clear();
+        self.order = Self::new_order(self.algorithm, self.divisor);
         self.queues.clear();
-        self.served.clear();
-        self.served_base.clear();
-        self.key_in_flight.clear();
-        self.in_flight_owner.clear();
-        self.owner_in_flight.clear();
-        self.key_served.clear();
-        self.key_weight.clear();
-        self.key_cap.clear();
-        self.key_tenant.clear();
-        self.key_end_user.clear();
-        self.tenant_clock.clear();
-        self.key_clock.clear();
-        self.key_idle.clear();
-        self.key_moves.clear();
-        self.tenant_rebases.clear();
+        self.forget_copy();
     }
 
     /// Per-group in-flight/queued totals, for the history sampler. Cheaper
-    /// than [`Pool::snapshot`]: one pass over `tenant_in_flight` and the
-    /// queues, no tenant/key views. Only groups with in-flight or queued
-    /// work are included.
+    /// than [`Pool::snapshot`]: no tenant/key views. Only groups with
+    /// in-flight or queued work are included.
     pub(crate) fn group_totals(&self) -> Vec<GroupSample> {
-        let mut totals: HashMap<&str, (usize, usize)> = HashMap::new();
-        for (tenant, n) in &self.tenant_in_flight {
-            if *n == 0 {
-                continue;
-            }
-            if let Some(group) = self.tenant_group.get(tenant) {
-                totals.entry(group.as_str()).or_insert((0, 0)).0 += *n;
-            }
-        }
-        for (tenant, queue) in &self.queues {
-            if queue.len == 0 {
-                continue;
-            }
-            if let Some(group) = self.tenant_group.get(tenant) {
-                totals.entry(group.as_str()).or_insert((0, 0)).1 += queue.len;
-            }
-        }
-        let mut groups: Vec<GroupSample> = totals
-            .into_iter()
-            .map(|(name, (in_flight, queued))| GroupSample {
+        let mut groups: Vec<GroupSample> = self
+            .order
+            .groups
+            .iter()
+            .filter(|(_, g)| g.running > 0 || g.waiting > 0)
+            .map(|(name, g)| GroupSample {
                 name: name.to_string(),
-                in_flight,
-                queued,
+                in_flight: g.running,
+                queued: g.waiting,
             })
             .collect();
         groups.sort_by(|a, b| a.name.cmp(&b.name));
         groups
     }
 
-    /// The share split of this pool (see [`pool_shares`]), over `ids` (every
-    /// tenant with state) and `key_ids`.
-    fn shares(&self, ids: &HashSet<Uuid>, key_ids: &HashSet<Uuid>) -> PoolShares {
-        let default_group = DEFAULT_GROUP.to_string();
-        let tenants: Vec<ShareTenant<'_>> = ids
+    /// The share split of this pool (see [`pool_shares`]), over every tenant
+    /// and key with state.
+    fn shares(&self) -> PoolShares {
+        let group_weights: HashMap<String, i64> = self
+            .order
+            .groups
             .iter()
-            .map(|id| ShareTenant {
+            .map(|(name, g)| (name.to_string(), g.weight))
+            .collect();
+        let tenants: Vec<ShareTenant<'_>> = self
+            .tenants()
+            .map(|(id, t)| ShareTenant {
                 id: *id,
-                group: self.tenant_group.get(id).unwrap_or(&default_group),
-                weight: self.tenant_weight.get(id).copied().unwrap_or(1),
-                active: self.tenant_is_active(id),
+                group: &t.group,
+                weight: t.weight,
+                active: t.is_active(),
             })
             .collect();
-        let keys: Vec<ShareKey> = key_ids
+        let keys: Vec<ShareKey> = self
+            .order
+            .keys
             .iter()
-            .filter_map(|id| {
-                let (in_flight, queued) = self.key_state(id);
-                Some(ShareKey {
-                    id: *id,
-                    tenant: self.key_tenant.get(id).copied()?,
-                    weight: self.key_weight.get(id).copied().unwrap_or(1),
-                    active: in_flight > 0 || queued > 0,
-                })
+            .map(|(id, k)| ShareKey {
+                id: *id,
+                tenant: k.tenant,
+                weight: k.weight,
+                active: k.running > 0 || k.waiting() > 0,
             })
             .collect();
-        pool_shares(self.algorithm, &self.group_weight, &tenants, &keys)
+        pool_shares(self.algorithm, &group_weights, &tenants, &keys)
+    }
+
+    /// Every tenant with state, the quiet ones included.
+    fn tenants(&self) -> impl Iterator<Item = (&Uuid, &order::Tenant)> {
+        self.order.tenants.iter().chain(self.order.quiet.iter())
     }
 
     /// A key's in-flight and queued requests here.
     pub(crate) fn key_state(&self, key: &Uuid) -> (usize, usize) {
-        let queued = self
-            .key_tenant
-            .get(key)
-            .and_then(|t| self.queues.get(t))
-            .map(|q| q.key_len(key))
-            .unwrap_or(0);
-        (self.key_in_flight.get(key).copied().unwrap_or(0), queued)
+        let key = self.order.keys.get(key);
+        key.map_or((0, 0), |k| (k.running, k.waiting()))
     }
 
     /// This pool in a [`ReplicaView`]: its totals, and the groups, tenants
     /// and keys with a request running or waiting, the busiest first within
     /// the pool's bounds and what is left of `budget`.
-    pub(crate) fn view(&self, budget: &mut view::ViewBudget) -> ReplicaPoolView {
-        let active: HashSet<Uuid> = self
-            .tenant_in_flight
-            .keys()
-            .chain(self.queues.keys())
-            .filter(|t| self.tenant_is_active(t))
-            .copied()
-            .collect();
-        let mut tenants: Vec<ReplicaTenantView> = active
+    /// `ordered`: the cluster's order decides, and is to be told of apart.
+    pub(crate) fn view(&self, budget: &mut view::ViewBudget, ordered: bool) -> ReplicaPoolView {
+        let mut tenants: Vec<ReplicaTenantView> = self
+            .order
+            .tenants
             .iter()
-            .map(|id| ReplicaTenantView {
+            .filter(|(_, t)| t.is_active())
+            .map(|(id, t)| ReplicaTenantView {
                 id: *id,
-                group: self
-                    .tenant_group
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| DEFAULT_GROUP.into()),
-                weight: self.tenant_weight.get(id).copied().unwrap_or(1).max(1),
-                cap: self.tenant_cap.get(id).copied(),
-                in_flight: self.tenant_in_flight.get(id).copied().unwrap_or(0),
-                queued: self.queues.get(id).map(|q| q.len).unwrap_or(0),
-                served: self.served.get(id).copied().unwrap_or(0.0),
+                group: t.group.to_string(),
+                weight: t.weight,
+                cap: (t.cap > 0).then_some(t.cap),
+                in_flight: t.running,
+                queued: t.waiting,
+                served: t.v * t.weight as f64,
             })
             .collect();
         let limit = view::VIEW_MAX_TENANTS_PER_POOL.min(budget.tenants);
@@ -2419,53 +1276,51 @@ impl Pool {
             view::keep_busiest(&mut tenants, limit, |t| (t.in_flight + t.queued, t.id));
         budget.tenants -= tenants.len();
 
-        let active_keys: HashSet<Uuid> = self
-            .key_in_flight
-            .keys()
-            .copied()
-            .chain(self.queues.values().flat_map(|q| q.keys.keys().copied()))
-            .collect();
-        let mut keys: Vec<ReplicaKeyView> = active_keys
+        let mut keys: Vec<ReplicaKeyView> = self
+            .order
+            .keys
             .iter()
-            .filter_map(|id| {
-                let (in_flight, queued) = self.key_state(id);
-                if in_flight == 0 && queued == 0 {
-                    return None;
-                }
-                Some(ReplicaKeyView {
-                    id: *id,
-                    tenant: self.key_tenant.get(id).copied()?,
-                    weight: self.key_weight.get(id).copied().unwrap_or(1).max(1),
-                    cap: self.key_cap.get(id).copied(),
-                    in_flight,
-                    queued,
-                    served: self.key_served.get(id).copied().unwrap_or(0.0),
-                    end_user: self.key_end_user.get(id).cloned(),
-                })
+            .filter(|(_, k)| k.running > 0 || k.waiting() > 0)
+            .map(|(id, k)| ReplicaKeyView {
+                id: *id,
+                tenant: k.tenant,
+                weight: k.weight,
+                cap: (k.cap > 0).then_some(k.cap),
+                in_flight: k.running,
+                queued: k.waiting(),
+                served: k.v * k.weight as f64,
+                end_user: k.end_user.clone(),
             })
             .collect();
         let limit = view::VIEW_MAX_KEYS_PER_POOL.min(budget.keys);
         let omitted_keys = view::keep_busiest(&mut keys, limit, |k| (k.in_flight + k.queued, k.id));
         budget.keys -= keys.len();
 
-        let service = self.group_service();
-        let groups = self
-            .group_totals()
-            .into_iter()
-            .map(|g| ReplicaGroupView {
-                weight: self
-                    .group_weight
-                    .get(&g.name)
-                    .copied()
-                    .unwrap_or(DEFAULT_GROUP_WEIGHT)
-                    .max(1),
-                served: service.get(g.name.as_str()).copied().unwrap_or(0.0),
-                name: g.name,
-                in_flight: g.in_flight,
-                queued: g.queued,
+        let mut groups: Vec<ReplicaGroupView> = self
+            .order
+            .groups
+            .iter()
+            .filter(|(_, g)| g.running > 0 || g.waiting > 0)
+            .map(|(name, g)| ReplicaGroupView {
+                name: name.to_string(),
+                weight: g.weight,
+                in_flight: g.running,
+                queued: g.waiting,
+                served: g.v * g.weight as f64,
             })
             .collect();
+        groups.sort_by(|a, b| a.name.cmp(&b.name));
 
+        let unlined = ordered.then(|| {
+            let mut unlined = self.not_in_line();
+            unlined
+                .tenants
+                .retain(|id, _| tenants.iter().any(|t| t.id == *id));
+            unlined
+                .keys
+                .retain(|id, _| keys.iter().any(|k| k.id == *id));
+            unlined
+        });
         ReplicaPoolView {
             pool: self.key.slot_id(),
             configured_cap: self.reported_caps().1,
@@ -2477,133 +1332,92 @@ impl Pool {
             keys,
             omitted_tenants,
             omitted_keys,
+            unlined: unlined.filter(|u| u.queued > 0),
         }
+    }
+
+    /// Who waits here and is not in the cluster's line yet.
+    fn not_in_line(&self) -> view::Unlined {
+        let mut out = view::Unlined::default();
+        for (id, k) in &self.order.keys {
+            let n = self.unlined(id, k.waiting());
+            if n == 0 {
+                continue;
+            }
+            out.queued += n;
+            out.keys.insert(*id, n);
+            *out.tenants.entry(k.tenant).or_default() += n;
+            if let Some(t) = self.order.tenants.get(&k.tenant) {
+                *out.groups.entry(t.group.to_string()).or_default() += n;
+            }
+        }
+        out
     }
 
     /// `headroom` is the global ceiling's free slots, so group caps and
     /// borrowing are reported against the capacity actually enforced.
     /// The pool's state; its tenants and keys only when `members`.
     pub(crate) fn snapshot(&self, headroom: usize, members: bool) -> ModelPoolFairshare {
-        let ids: HashSet<Uuid> = self
-            .queues
-            .keys()
-            .copied()
-            .chain(self.tenant_in_flight.keys().copied())
-            .chain(self.served.keys().copied())
-            .collect();
-        // Keys: every key with state.
-        let key_ids: HashSet<Uuid> = self
-            .key_tenant
-            .keys()
-            .copied()
-            .chain(self.key_in_flight.keys().copied())
-            .chain(self.queues.values().flat_map(|q| q.keys.keys().copied()))
-            .collect();
-        let shares = self.shares(&ids, &key_ids);
+        let shares = self.shares();
         let (cap, configured_cap) = self.reported_caps();
-        let group_caps = self.compute_group_caps(self.effective_cap(cap, headroom));
-        let group_service = self.group_service();
-
-        let mut names: HashSet<String> = shares.groups.keys().cloned().collect();
-        for tenant in &ids {
-            if let Some(g) = self.tenant_group.get(tenant) {
-                names.insert(g.clone());
-            }
-        }
-
-        // One pass over the tenants with state, bucketed by group: in-flight
-        // and queued per group, so the loop below does not re-scan every
-        // tenant for every group.
-        let mut group_totals: HashMap<&str, (usize, usize)> = HashMap::new();
-        for tenant in &ids {
-            let Some(group) = self.tenant_group.get(tenant) else {
-                continue;
-            };
-            let entry = group_totals.entry(group.as_str()).or_insert((0, 0));
-            entry.0 += self.tenant_in_flight.get(tenant).copied().unwrap_or(0);
-            entry.1 += self.queues.get(tenant).map(|q| q.len).unwrap_or(0);
-        }
+        let group_caps = self.order.group_caps(self.effective_cap(cap, headroom));
+        // A group kept only for its lead, with no tenant left, is not shown.
+        let names: HashSet<&order::GroupId> = self.tenants().map(|(_, t)| &t.group).collect();
         let mut groups: Vec<GroupFairshare> = names
             .into_iter()
             .map(|name| {
-                let weight = self
-                    .group_weight
-                    .get(&name)
-                    .copied()
-                    .unwrap_or(DEFAULT_GROUP_WEIGHT)
-                    .max(1);
-                let (in_flight, queued) =
-                    group_totals.get(name.as_str()).copied().unwrap_or((0, 0));
-                let served_tokens = group_service.get(name.as_str()).copied().unwrap_or(0.0);
-                let slot_cap = group_caps.get(&name).copied().unwrap_or(0);
+                let g = &self.order.groups[name];
+                let slot_cap = group_caps.get(name).copied().unwrap_or(0);
                 GroupFairshare {
-                    weight_share: shares.group(&name),
-                    name,
-                    weight,
-                    in_flight,
-                    queued,
+                    name: name.to_string(),
+                    weight: g.weight,
+                    in_flight: g.running,
+                    queued: g.waiting,
                     slot_cap,
-                    borrowed: in_flight.saturating_sub(slot_cap),
-                    served_tokens,
-                    share_score: served_tokens / weight as f64,
+                    borrowed: g.running.saturating_sub(slot_cap),
+                    served_tokens: g.v * g.weight as f64,
+                    share_score: g.v,
+                    weight_share: shares.group(name),
                 }
             })
             .collect();
         groups.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let mut tenants: Vec<TenantFairshare> = ids
-            .iter()
+        let mut tenants: Vec<TenantFairshare> = self
+            .tenants()
             .filter(|_| members)
-            .map(|&tenant_id| {
-                let weight = self
-                    .tenant_weight
-                    .get(&tenant_id)
-                    .copied()
-                    .unwrap_or(1)
-                    .max(1);
-                let fairshare_group = self
-                    .tenant_group
-                    .get(&tenant_id)
-                    .cloned()
-                    .unwrap_or_else(|| DEFAULT_GROUP.into());
-                let served_tokens = self.served.get(&tenant_id).copied().unwrap_or(0.0);
-                TenantFairshare {
-                    tenant_id,
-                    fairshare_group,
-                    weight,
-                    max_in_flight: self.tenant_limit(&tenant_id),
-                    in_flight: self.tenant_in_flight.get(&tenant_id).copied().unwrap_or(0),
-                    queued: self.queues.get(&tenant_id).map(|q| q.len).unwrap_or(0),
-                    served_tokens,
-                    share_score: served_tokens / weight as f64,
-                    weight_share: shares.tenant(&tenant_id),
-                }
+            .map(|(id, t)| TenantFairshare {
+                tenant_id: *id,
+                fairshare_group: t.group.to_string(),
+                weight: t.weight,
+                max_in_flight: self.order.limit(t.cap),
+                in_flight: t.running,
+                queued: t.waiting,
+                served_tokens: t.v * t.weight as f64,
+                share_score: t.v,
+                weight_share: shares.tenant(id),
             })
             .collect();
         tenants.sort_by(|a, b| {
             view::share_order(a.share_score, a.tenant_id, b.share_score, b.tenant_id)
         });
 
-        let mut keys: Vec<KeyFairshare> = key_ids
+        let mut keys: Vec<KeyFairshare> = self
+            .order
+            .keys
             .iter()
             .filter(|_| members)
-            .filter_map(|&key_id| {
-                let tenant_id = self.key_tenant.get(&key_id).copied()?;
-                let weight = self.key_weight.get(&key_id).copied().unwrap_or(1).max(1);
-                let (in_flight, queued) = self.key_state(&key_id);
-                let served_tokens = self.key_served.get(&key_id).copied().unwrap_or(0.0);
-                Some(KeyFairshare {
-                    key_id,
-                    tenant_id,
-                    weight,
-                    max_in_flight: self.key_limit(&key_id),
-                    in_flight,
-                    queued,
-                    served_tokens,
-                    share_score: served_tokens / weight as f64,
-                    weight_share: shares.key(&key_id),
-                    end_user: self.key_end_user.get(&key_id).cloned(),
-                })
+            .map(|(id, k)| KeyFairshare {
+                key_id: *id,
+                tenant_id: k.tenant,
+                weight: k.weight,
+                max_in_flight: self.order.limit(k.cap),
+                in_flight: k.running,
+                queued: k.waiting(),
+                served_tokens: k.v * k.weight as f64,
+                share_score: k.v,
+                weight_share: shares.key(id),
+                end_user: k.end_user.clone(),
             })
             .collect();
         keys.sort_by(|a, b| view::share_order(a.share_score, a.key_id, b.share_score, b.key_id));

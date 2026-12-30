@@ -145,6 +145,43 @@ hardened and made redundant):
 >   replicas a freed slot goes to whichever replica claims it first, so a
 >   tenant's weighted share holds only as far as its requests reach the
 >   replicas where others compete with it.
+> - `obleth.fairshareSharedOrder: true` (`OBLETH_FAIRSHARE_SHARED_ORDER`, off
+>   by default) keeps one order of waiting requests for all replicas in Redis
+>   instead, so a tenant's share holds over the whole fleet. It counts while
+>   every live replica has it on and ranks by the same algorithm. During a
+>   rollout that turns it on or off, or from v2.17.0 or earlier, all replicas
+>   decide for themselves until the last pod is replaced; no request is lost.
+>   It takes about three times as much of Redis' time per request. Requests
+>   that run for a second or more use the slots as fully as without it (within
+>   0.1 percentage points as measured with three replicas); with requests of
+>   100 ms, 1 to 4 points of the slots' time are lost, and with some 350
+>   requests of 40 ms a second beside 256 long ones 5 to 8, while Redis is
+>   busy two thirds of the time instead of one third. When
+>   requests are so short and so many that slots would stand empty while Redis
+>   works (from some 1,000 requests a second on, when they run for less than a
+>   tenth of a second), all replicas go over to deciding for themselves, and
+>   come back when their number has halved, or to try again after a minute,
+>   then two, up to sixteen. One such model takes the order from all of them,
+>   so the shares of a slow chat model beside very busy embeddings are then
+>   those without it. Leave it off where that is the usual state. A
+>   Redis with an `allkeys-*` eviction policy may evict the order, which all
+>   replicas then start again; `volatile-lru`, as deployed here, does not.
+> - The Fairshare page says which order is in use, and why it is not the
+>   shared one. Each replica's `/metrics` has:
+>
+>   | Metric | What it says |
+>   |---|---|
+>   | `obleth_fairshare_shared_order` | 1 on a replica that follows the shared order |
+>   | `obleth_fairshare_shared_order_listening` | 1 while the replica hears of slots on offer for it; at 0 for long, with the order on, it only finds them by asking |
+>   | `obleth_fairshare_shared_order_events_total{event}` | `overloaded`: left the order because of too many short requests; `left`: because its calls kept failing; `restarted`: reported afresh after a call whose outcome it did not know; `returned`: gave back a slot whose request had gone |
+>   | `obleth_fairshare_shared_order_offers_total{event}` | slots that went to another replica than the one that freed them: `taken`, `lapsed` (not collected in time), `refunded` (the request or the replica had gone) |
+>   | `obleth_fairshare_shared_order_lines_voided_total` | times a replica lost its places in the order and lined up again |
+>   | `obleth_fairshare_shared_order_calls_total{call}` | calls to Redis: `turn`, `poll`, `report`, `seed`, `heartbeat` |
+>   | `obleth_fairshare_shared_order_script_seconds_total{call}` | time Redis worked on them; the rate over all replicas is the part of Redis' one thread they take |
+>   | `obleth_fairshare_shared_order_muted_seconds_total` | time a replica was told to wait before it lines up again |
+>
+>   Offers and voided lines are counted by the replica whose call finds them,
+>   so add up all replicas.
 > - If Redis is unreachable, or answers slower than the gateway's Redis
 >   response timeout (`OBLETH_REDIS_RESPONSE_TIMEOUT_MS`, default 250 ms), a
 >   replica falls back to the split below, logs once, and returns to shared

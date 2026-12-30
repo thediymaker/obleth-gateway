@@ -413,8 +413,25 @@ local function now_ms()
   local t = redis.call('TIME')
   return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
 end
+-- While there is a cluster-wide order (see below), whose own call this is not:
+-- which counts of tenants and keys the call changes, for the order to take in.
+-- `lines`, `pools` and `outside` are keys of the order.
+local order_lines, order_outside
+local function tell_order(lines, pools, outside)
+  if redis.call('EXISTS', pools) == 1 then order_lines, order_outside = lines, outside end
+end
+local function changed(field)
+  if order_outside then
+    local kind = string.sub(field, 1, 2)
+    if kind == 't|' or kind == 'k|' then
+      redis.call('ZADD', order_outside, 0, field)
+      redis.call('HSET', order_lines, '!', 1)
+    end
+  end
+end
 local function adjust(key, field, n)
   local v = redis.call('HINCRBY', key, field, n)
+  changed(field)
   if v <= 0 then redis.call('HDEL', key, field) end
   return v
 end
@@ -453,9 +470,13 @@ local function free_hold(totals, holds, prefix, channel, now, id)
   reclaim(totals, hold, channel, now)
   redis.call('ZREM', holds, id)
 end
+-- Slots the order has on offer are held too, and only it takes them back: an
+-- offer whose slot was free again would still be collected.
 local function purge_holds(totals, holds, prefix, channel, now)
   for _, id in ipairs(redis.call('ZRANGEBYSCORE', holds, '-inf', now)) do
-    free_hold(totals, holds, prefix, channel, now, id)
+    if not (order_outside and string.sub(id, 1, 6) == 'offer:') then
+      free_hold(totals, holds, prefix, channel, now, id)
+    end
   end
 end
 local function free_pool_holds(totals, holds, prefix, channel, now, pool, keep)
@@ -569,7 +590,7 @@ return out
 ///
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
 /// KEYS[3] = replica set, KEYS[4] = held slot ids (and, with `:<pool>`
-/// appended, each pool's)
+/// appended, each pool's), KEYS[5..7] = keys of the order (`tell_order`)
 /// ARGV[1] = instance id, ARGV[2] = pool id, ARGV[3] = tenant, ARGV[4] = key
 /// ARGV[5] = pool cap, ARGV[6] = global cap,
 /// ARGV[7] = tenant cap (0: none), ARGV[8] = key cap (0: none)
@@ -630,6 +651,7 @@ pub const SLOT_ACQUIRE: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held = KEYS[1], KEYS[2]
+tell_order(KEYS[5], KEYS[6], KEYS[7])
 local pool = ARGV[2]
 local pf = 'p|' .. pool
 local tf = 't|' .. pool .. '|' .. ARGV[3]
@@ -721,6 +743,7 @@ if background then counted[4] = 'n|' .. pool end
 for _, f in ipairs(counted) do
   redis.call('HINCRBY', totals, f, 1)
   redis.call('HINCRBY', held, f, 1)
+  changed(f)
 end
 redis.call('HINCRBY', totals, pf, slots)
 redis.call('HINCRBY', held, pf, slots)
@@ -730,7 +753,8 @@ return { 1, p + slots, g + 1 }
 
 /// Give back one request's slots this replica holds.
 ///
-/// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings
+/// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
+/// KEYS[3..5] = keys of the order (`tell_order`)
 /// ARGV[1] = pool id, ARGV[2] = tenant, ARGV[3] = key, ARGV[4] = release
 /// channel, ARGV[5] = the same model's other pool ('' for none),
 /// ARGV[6] = the slots its claim took in the pool (missing: 1)
@@ -748,6 +772,7 @@ pub const SLOT_RELEASE: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held = KEYS[1], KEYS[2]
+tell_order(KEYS[3], KEYS[4], KEYS[5])
 local pool = ARGV[1]
 local pf = 'p|' .. pool
 local slots = math.max(1, tonumber(ARGV[6] or '1') or 1)
@@ -777,7 +802,8 @@ return { freed, tonumber(c[1]) or 0, tonumber(c[2]) or 0 }
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
 /// KEYS[3] = held slot ids (and, with `:<pool>` appended, each pool's),
 /// KEYS[4] = sessions' last finished steps,
-/// KEYS[5] = sessions' holds in a row while waited on
+/// KEYS[5] = sessions' holds in a row while waited on,
+/// KEYS[6..8] = keys of the order (`tell_order`)
 /// ARGV[1] = pool id, ARGV[2] = tenant, ARGV[3] = key, ARGV[4] = release
 /// channel, ARGV[5] = held slot hash prefix, ARGV[6] = hold id,
 /// ARGV[7] = how long to hold it, in ms, ARGV[8] = most slots the pool may
@@ -808,6 +834,7 @@ pub const SLOT_HOLD: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held, holds, recent, chain = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+tell_order(KEYS[6], KEYS[7], KEYS[8])
 local pool = ARGV[1]
 local pf = 'p|' .. pool
 local hf = 'h|' .. pool
@@ -872,7 +899,7 @@ return { freed, tonumber(c[1]) or 0, tonumber(c[2]) or 0 }
 /// Replace everything this replica is recorded as holding.
 ///
 /// KEYS[1] = slot totals hash, KEYS[2] = this replica's holdings,
-/// KEYS[3] = replica set
+/// KEYS[3] = replica set, KEYS[4..6] = keys of the order (`tell_order`)
 /// ARGV[1] = instance id, ARGV[2] = release channel,
 /// ARGV[3..] = field, count pairs (the fields of the totals hash)
 ///
@@ -886,6 +913,7 @@ pub const SLOT_RECONCILE: &str = concat!(
     slot_helpers!(),
     r#"
 local totals, held = KEYS[1], KEYS[2]
+tell_order(KEYS[4], KEYS[5], KEYS[6])
 local now = now_ms()
 local live = tonumber(redis.call('ZSCORE', KEYS[3], ARGV[1]))
 if live == nil or live <= now then
@@ -1043,3 +1071,87 @@ pub const LEASE_RELEASE: &str = r#"
 if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end
 return 0
 "#;
+
+// ---------------------------------------------------------------------------
+// The cluster-wide order of the shared slots
+//
+// Which request goes next, for all gateways together. The Lua is in files of
+// its own under `scripts/`, put together here: what every script reads and
+// writes with, the order of one pool, the frame of a call, and the script.
+// They do step by step what `obleth_fairshare::cluster::ClusterOrder` does in
+// memory, whose text explains the rules; a test compares the two call by
+// call. Gateways call them while all that are live do.
+//
+// A script keeps what it changes to itself until it is done, then writes it
+// all. So one that fails on the way (an argument that makes no sense, a key
+// of the wrong type) has changed nothing, and one that Redis refuses for want
+// of memory is refused at its first write. The one exception, forgetting an
+// order that is no longer good, is done first and is whole by itself.
+//
+// Redis runs the whole text of a script at every call, so what is in it costs
+// time even where it is not used. Most of it is therefore in sections that are
+// defined when the first function of one is needed (`O.section`). And the usual
+// case, requests that find room where nobody waits and end there, takes a
+// short way (`calmly`): the same rules worked out for that case, or the long
+// way if there is anything more to see to. `measure_the_scripts` has
+// the times. (Redis functions would keep the text loaded, but need Redis 7 and
+// another right for the user, and are gone after FLUSHALL.)
+//
+// Should the records not go together any more, since Redis evicted one of
+// them to make room or somebody deleted it, the script that finds out fails,
+// but not before it has the order forgotten (`guarded`): every gateway then
+// starts over, where otherwise all would fail from there on.
+//
+// What a gateway has to say goes in one call when it is several things
+// (`ORDER_EXCHANGE`), which costs half as much as one call for each.
+//
+// Who holds how much, held slots and live replicas are in the keys described
+// above, so gateways with and without the order count the same slots. See
+// `SlotKeys` for the keys the order adds and what removes them. They have no
+// TTL for the reason above. Sorted sets with one score for all are read by
+// the bytes of their members, never with Lua's `<` on text, which goes by the
+// server's locale.
+//
+// KEYS and the first seven ARGV are the same for all (see
+// `scripts/order_store.lua`). A refused call returns only a code: -4 the
+// gateway is not live, -2 a live gateway takes no part in the order, -5 the
+// gateway has to report what it runs first. The others return 1 and the reply
+// (`answer` in `scripts/order_cluster.lua`). Last comes how long the script
+// took, in µs.
+// ---------------------------------------------------------------------------
+
+macro_rules! order_script {
+    ($($file:literal),+) => {
+        concat!(
+            include_str!("scripts/order_store.lua"),
+            include_str!("scripts/order_rules.lua"),
+            include_str!("scripts/order_cluster.lua"),
+            "return O.guarded(function()\n",
+            $(include_str!(concat!("scripts/order_", $file, ".lua"))),+,
+            "end)\n",
+        )
+    };
+}
+
+/// Requests of one pool join the line, or are served at once.
+pub const ORDER_ARRIVE: &str = order_script!("arrive");
+/// A request ended, or a grant found nobody.
+pub const ORDER_RELEASE: &str = order_script!("release");
+/// The callers of waiting requests have gone.
+pub const ORDER_LEAVE: &str = order_script!("leave");
+/// What ended, who has gone and who came, in one call.
+pub const ORDER_EXCHANGE: &str = order_script!("exchange");
+/// Collect what is on offer.
+pub const ORDER_POLL: &str = order_script!("poll");
+/// A gateway starts over: it holds what it reports, and nothing of it waits.
+pub const ORDER_RECONCILE: &str = order_script!("reconcile");
+/// Start a pool's ledger from what one gateway knew.
+pub const ORDER_SEED: &str = order_script!("seed");
+/// What a pool's order knows. Read only.
+pub const ORDER_USAGE: &str = order_script!("usage");
+/// `REPLICA_HEARTBEAT` for a gateway that takes part in the order. While one
+/// that does not is live it does the same as that. Returns the live count,
+/// whether all take part, and what became of offers and lines.
+pub const ORDER_HEARTBEAT: &str = order_script!("beat", "heartbeat");
+/// `REPLICA_DEREGISTER` for a gateway that takes part. KEYS[8] is its view.
+pub const ORDER_DEREGISTER: &str = order_script!("beat", "deregister");

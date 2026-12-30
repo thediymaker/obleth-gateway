@@ -29,10 +29,10 @@
 //! Sessions are scoped to the scheduler key ([`scoped`]), so two keys sending
 //! the same client id never share warmth or a hold.
 
+use crate::Instant;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
 
 use obleth_config::SessionAffinityConfig;
 use uuid::Uuid;

@@ -302,11 +302,11 @@ mod tests {
             .expect("get")
             .is_some());
 
-        // A cutoff before the row keeps it; one after drops it.
-        let pruned = store
-            .prune_job_records(Utc::now() - chrono::Duration::hours(1))
-            .await
-            .expect("prune");
+        // A cutoff before the row keeps it; one after drops it. What earlier
+        // runs left in a shared database goes first.
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        store.prune_job_records(hour_ago).await.expect("prune");
+        let pruned = store.prune_job_records(hour_ago).await.expect("prune");
         assert_eq!(pruned, 0);
         assert!(store
             .get_job_record(VIDEO, &job, owner)

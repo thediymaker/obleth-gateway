@@ -10,7 +10,7 @@ async fn budget_reserve_and_reconcile() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
     let capacity = 100i64;
     let tpm = 0i64; // no refill, so accounting is deterministic
@@ -63,7 +63,7 @@ async fn combined_reserve_gates_on_term_budget_first() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
     let capacity = 100i64;
     let tpm = 0i64; // no refill, so accounting is deterministic
@@ -164,7 +164,7 @@ async fn zero_capacity_means_no_per_minute_token_cap() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
 
     let out = store

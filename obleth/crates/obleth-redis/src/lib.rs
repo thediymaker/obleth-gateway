@@ -10,8 +10,9 @@ pub mod scripts;
 mod slots;
 
 pub use slots::{
-    RedisSlots, SlotKeys, REPLICAS_KEY, SLOT_CHAIN_KEY, SLOT_HELD_PREFIX, SLOT_HOLDS_KEY,
-    SLOT_HOLD_PREFIX, SLOT_RECENT_KEY, SLOT_RELEASE_CHANNEL, SLOT_TOTALS_KEY, SLOT_VIEW_PREFIX,
+    failed_in_script, RedisSlots, SlotKeys, ORDERING_KEY, ORDER_BATCH, ORDER_LINES_KEY,
+    ORDER_PREFIX, REPLICAS_KEY, SLOT_CHAIN_KEY, SLOT_HELD_PREFIX, SLOT_HOLDS_KEY, SLOT_HOLD_PREFIX,
+    SLOT_RECENT_KEY, SLOT_RELEASE_CHANNEL, SLOT_TOTALS_KEY, SLOT_VIEW_PREFIX,
 };
 
 use std::sync::OnceLock;
@@ -46,6 +47,16 @@ cached_script!(slot_acquire_script, scripts::SLOT_ACQUIRE);
 cached_script!(slot_release_script, scripts::SLOT_RELEASE);
 cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
+cached_script!(order_arrive_script, scripts::ORDER_ARRIVE);
+cached_script!(order_exchange_script, scripts::ORDER_EXCHANGE);
+cached_script!(order_release_script, scripts::ORDER_RELEASE);
+cached_script!(order_leave_script, scripts::ORDER_LEAVE);
+cached_script!(order_poll_script, scripts::ORDER_POLL);
+cached_script!(order_reconcile_script, scripts::ORDER_RECONCILE);
+cached_script!(order_seed_script, scripts::ORDER_SEED);
+cached_script!(order_usage_script, scripts::ORDER_USAGE);
+cached_script!(order_heartbeat_script, scripts::ORDER_HEARTBEAT);
+cached_script!(order_deregister_script, scripts::ORDER_DEREGISTER);
 cached_script!(crash_strike_script, scripts::CRASH_STRIKE);
 cached_script!(lease_script, scripts::LEASE);
 cached_script!(lease_release_script, scripts::LEASE_RELEASE);
@@ -349,6 +360,15 @@ impl RedisStore {
             .invoke_async(&mut conn)
             .await?;
         Ok(live)
+    }
+
+    /// Whether `instance` still has a heartbeat, expired or not. One that
+    /// had and no longer does was taken off by another replica, or Redis has
+    /// lost what it knew.
+    pub async fn replica_registered_in(&self, keys: &SlotKeys, instance: &str) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let until: Option<f64> = conn.zscore(&keys.replicas, instance).await?;
+        Ok(until.is_some())
     }
 
     /// [`RedisStore::replica_deregister`] with an explicit key layout.
@@ -1126,8 +1146,15 @@ impl RedisStore {
         F: FnMut(String) + Send,
         S: FnMut(bool) + Send,
     {
-        self.run_channel_listener(INVALIDATE_CHANNEL, "invalidation", on_hash, on_subscribed)
-            .await
+        let on_change = when_subscribed(on_subscribed);
+        self.run_channel_listener(
+            INVALIDATE_CHANNEL,
+            "invalidation",
+            PUBSUB_BACKOFF_MAX,
+            on_hash,
+            on_change,
+        )
+        .await
     }
 
     /// Run `on_pool` with the pool id of every shared-slot release wakeup on
@@ -1144,35 +1171,73 @@ impl RedisStore {
         F: FnMut(String) + Send,
         S: FnMut(bool) + Send,
     {
-        self.run_channel_listener(&keys.channel, "slot release", on_pool, on_subscribed)
-            .await
+        let on_change = when_subscribed(on_subscribed);
+        self.run_channel_listener(
+            &keys.channel,
+            "slot release",
+            PUBSUB_BACKOFF_MAX,
+            on_pool,
+            on_change,
+        )
+        .await
+    }
+
+    /// Run `on_poke` for every poke to `instance`, a gateway that takes part
+    /// in the order: a slot is on offer to it, by the number given, if the
+    /// message has one. Reconnects as
+    /// [`RedisStore::run_invalidation_listener`] does. `on_listening` is told
+    /// `true` after every successful subscribe and `false` when that
+    /// connection is gone, from when on pokes are missed. Not to be without
+    /// them for long after an outage, it tries again every second.
+    pub async fn run_poke_listener<F, S>(
+        &self,
+        keys: &SlotKeys,
+        instance: &str,
+        mut on_poke: F,
+        mut on_listening: S,
+    ) where
+        F: FnMut(Option<u64>) + Send,
+        S: FnMut(bool) + Send,
+    {
+        let channel = keys.poke_channel(instance);
+        let on_change = move |change| on_listening(matches!(change, Listening::Began { .. }));
+        self.run_channel_listener(
+            &channel,
+            "order poke",
+            PUBSUB_BACKOFF_MIN,
+            move |turn| on_poke(turn.parse().ok()),
+            on_change,
+        )
+        .await
     }
 
     async fn run_channel_listener<F, S>(
         &self,
         channel: &str,
         what: &'static str,
+        max_backoff: std::time::Duration,
         mut on_message: F,
-        mut on_subscribed: S,
+        mut on_change: S,
     ) where
         F: FnMut(String) + Send,
-        S: FnMut(bool) + Send,
+        S: FnMut(Listening) + Send,
     {
-        let mut subscribed_before = false;
+        let mut again = false;
         let mut backoff = PUBSUB_BACKOFF_MIN;
         loop {
             let mut subscribed = false;
             let result = self
                 .listen_once(channel, &mut on_message, &mut || {
                     subscribed = true;
-                    on_subscribed(subscribed_before);
-                    subscribed_before = true;
+                    on_change(Listening::Began { again });
+                    again = true;
                 })
                 .await;
             // A session that got as far as subscribing was healthy, so the
             // next retry starts from the short delay again.
             if subscribed {
                 backoff = PUBSUB_BACKOFF_MIN;
+                on_change(Listening::Ended);
             }
             match result {
                 Ok(()) => {
@@ -1183,7 +1248,7 @@ impl RedisStore {
                 }
             }
             tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(PUBSUB_BACKOFF_MAX);
+            backoff = (backoff * 2).min(max_backoff);
         }
     }
 
@@ -1232,6 +1297,22 @@ impl RedisStore {
                         .map_err(|_| timed_out("pub/sub keepalive timed out"))??;
                 }
             }
+        }
+    }
+}
+
+/// What a pub/sub listener's connection has just done.
+enum Listening {
+    /// Messages arrive from here on; `again` after every first time.
+    Began { again: bool },
+    /// Messages are missed until it begins again.
+    Ended,
+}
+
+fn when_subscribed(mut on_subscribed: impl FnMut(bool) + Send) -> impl FnMut(Listening) + Send {
+    move |change| {
+        if let Listening::Began { again } = change {
+            on_subscribed(again);
         }
     }
 }
