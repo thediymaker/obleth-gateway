@@ -8,7 +8,7 @@ use axum::http::HeaderMap;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use obleth_config::serving::full_names;
-use obleth_store::batches::{AdminBatchFilter, AdminBatchRow, BatchRecord};
+use obleth_store::batches::{new_batch_id, AdminBatchFilter, AdminBatchRow, BatchRecord, Retried};
 use obleth_store::JobOwner;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -80,6 +80,10 @@ pub struct AdminBatchView {
     /// background requests waiting for a slot of its model: the model is
     /// full.
     pub waiting: bool,
+    /// The batch whose failed requests this one runs again.
+    pub retry_of: Option<String>,
+    /// The batch that runs this one's failed requests again.
+    pub retried_as: Option<String>,
     #[schema(value_type = Option<Object>)]
     pub metadata: Option<serde_json::Value>,
     /// Validation errors of a failed batch.
@@ -134,6 +138,8 @@ fn view(
         finished_at: b.finished_at(),
         metadata: json(&b.metadata),
         errors: json(&b.errors),
+        retry_of: b.retry_of,
+        retried_as: b.retried_as,
         id: b.id,
         tenant_id: b.tenant_id,
         tenant_name,
@@ -331,8 +337,9 @@ pub async fn cancel_batch(
     params(("id" = String, Path, description = "Batch id")),
     responses((status = 200, body = AdminBatchView), (status = 404), (status = 409))
 )]
-/// Put a running batch's failed requests back in its queue, their tries
-/// starting over.
+/// Run a batch's failed requests again. A batch in progress takes them back in
+/// its queue and is returned; one that ended stays as it is, and the new batch
+/// they run as is returned, with `retry_of` naming it.
 pub async fn retry_batch(
     State(state): State<AdminState>,
     Path(id): Path<String>,
@@ -346,31 +353,43 @@ pub async fn retry_batch(
         .get_batch_any(&id)
         .await?
         .ok_or(AdminError::NotFound)?;
-    if b.status != "in_progress" {
-        return Err(AdminError::Conflict(
-            "only a batch in progress can retry its failed requests".into(),
-        ));
-    }
-    let (b, retried) = state
+    let owner = JobOwner::key(b.tenant_id, b.key_id);
+    let refused = |why: String| Err(AdminError::Conflict(why));
+    let (b, retried) = match state
         .store
-        .retry_failed_batch_items(&id, JobOwner::key(b.tenant_id, b.key_id))
+        .retry_batch(&id, owner, &new_batch_id(), 0)
         .await?
-        .ok_or(AdminError::NotFound)?;
+        .ok_or(AdminError::NotFound)?
+    {
+        Retried::Requeued(b, n) => (b, n),
+        Retried::New(b) => {
+            let n = b.total as u64;
+            (b, n)
+        }
+        Retried::Stopping => return refused("the batch is stopping; retry it once it has".into()),
+        Retried::NothingFailed => return refused("no request of the batch failed".into()),
+        Retried::Already(retry) => {
+            return refused(format!("its failed requests were retried as {retry}"))
+        }
+        Retried::InputGone => return refused("the batch's input file is no longer stored".into()),
+        // No limit was given.
+        Retried::TooManyLines { .. } => return refused("the key has too many requests".into()),
+    };
     if retried > 0 {
         state
             .audit(
                 &headers,
                 "retry_batch",
                 "batch",
-                &b.id,
+                &id,
                 serde_json::json!({
                     "tenant_id": b.tenant_id, "key_id": b.key_id, "model": b.model,
-                    "retried": retried,
+                    "retried": retried, "retry": (b.id != id).then_some(&b.id),
                 }),
             )
             .await?;
     }
-    Ok(Json(named(&state, b).await))
+    Ok(Json(named(&state, *b).await))
 }
 
 /// Default width of the usage series buckets: one (UTC) day.

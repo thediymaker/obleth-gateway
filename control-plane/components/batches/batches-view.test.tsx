@@ -73,15 +73,20 @@ it("asks before cancelling a batch, and does nothing when the answer is no", asy
   expect(cancelBatchAction).toHaveBeenCalledWith(running.id);
 });
 
-it("offers to retry failed requests only on a running batch that has some", async () => {
+it("offers to retry failed requests while they can be, running or ended", async () => {
   vi.mocked(retryBatchAction).mockClear();
-  const running: AdminBatch = { ...batch(1), status: "in_progress", total: 10, completed: 4, failed: 2, finished_at: null };
-  const clean: AdminBatch = { ...batch(2), status: "in_progress", total: 10, completed: 4, finished_at: null };
-  const ended: AdminBatch = { ...batch(3), total: 10, completed: 8, failed: 2 };
+  const running: AdminBatch = { ...batch(1), status: "in_progress", total: 10, completed: 4, failed: 2, finished_at: null, retried_as: null };
+  const clean: AdminBatch = { ...batch(2), status: "in_progress", total: 10, completed: 4, finished_at: null, retried_as: null };
+  const ended: AdminBatch = { ...batch(3), total: 10, completed: 8, failed: 2, retried_as: null };
+  const retried: AdminBatch = { ...ended, id: "batch_004", retried_as: "batch_005" };
+  const retry: AdminBatch = { ...running, id: "batch_005", failed: 0, retry_of: "batch_004" };
+  const stopping: AdminBatch = { ...running, id: "batch_006", status: "cancelling" };
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, enabled: false } } });
-  await act(async () => root.render(<QueryClientProvider client={client}><BatchesView initial={{ data: [running, clean, ended], has_more: false, counts: { in_progress: 2 } }} initialFilter="all" /></QueryClientProvider>));
+  await act(async () => root.render(<QueryClientProvider client={client}><BatchesView initial={{ data: [running, clean, ended, retried, retry, stopping], has_more: false, counts: { in_progress: 3 } }} initialFilter="all" /></QueryClientProvider>));
   const buttons = [...document.querySelectorAll("button")].filter((x) => x.textContent === "Retry failed");
-  expect(buttons).toHaveLength(1);
-  await act(async () => { buttons[0].click(); await new Promise((r) => setTimeout(r, 0)); });
-  expect(retryBatchAction).toHaveBeenCalledWith(running.id);
+  expect(buttons).toHaveLength(2);
+  expect(host.textContent).toContain("Retried as batch_005");
+  expect(host.textContent).toContain("Retry of batch_004");
+  await act(async () => { buttons[1].click(); await new Promise((r) => setTimeout(r, 0)); });
+  expect(vi.mocked(retryBatchAction).mock.calls).toEqual([[ended.id]]);
 });

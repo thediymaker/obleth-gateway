@@ -767,7 +767,7 @@ export const obleth = {
       method: "POST",
       headers: auditActorHeaders(options),
     }),
-  /** Puts a running batch's failed requests back in its queue. */
+  /** Runs a batch's failed requests again: in its own queue while it runs, as a new batch once it has ended. */
   retryBatch: (id: string, options?: AuditOptions) =>
     api<AdminBatch>(`/batches/${seg(id)}/retry`, {
       method: "POST",

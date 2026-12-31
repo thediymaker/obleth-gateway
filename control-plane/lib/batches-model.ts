@@ -38,6 +38,15 @@ export function etaSecs(b: AdminBatch, now: number): number | null {
   return remaining / (done / running);
 }
 
+/**
+ * Whether the batch has failed requests that can run again: it is running, or
+ * it has ended and they were not retried yet.
+ */
+export function canRetry(b: Pick<AdminBatch, "status" | "total" | "failed" | "retried_as">): boolean {
+  if (b.failed <= 0) return false;
+  return b.status === "in_progress" || (!isActive(b.status) && b.retried_as === null);
+}
+
 /** The name the submitter gave the batch, if any. */
 export function batchName(b: Pick<AdminBatch, "metadata">): string | null {
   const m = b.metadata;

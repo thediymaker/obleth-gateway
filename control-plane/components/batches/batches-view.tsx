@@ -7,7 +7,7 @@ import { useInfiniteQuery } from "@tanstack/react-query";
 import { cancelBatchAction, retryBatchAction } from "@/app/actions/batches";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
-import { BATCH_FILTERS, batchName, batchState, doneOf, filterCount, isActive, ownerOf, percentOf, progressLine, type BatchFilter, type BatchTone } from "@/lib/batches-model";
+import { BATCH_FILTERS, batchName, batchState, canRetry, doneOf, filterCount, isActive, ownerOf, percentOf, progressLine, type BatchFilter, type BatchTone } from "@/lib/batches-model";
 import { tenantHref } from "@/lib/access-model";
 import { logsHref } from "@/lib/log-links";
 import { modelHref } from "@/lib/model-links";
@@ -172,6 +172,7 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
                       {name && <span className="font-mono">{b.id} · </span>}
                       {ago(b.created_at, now)}
                     </span>
+                    {b.retry_of && <span className="truncate text-[11.5px] text-muted-foreground" title={b.retry_of}>Retry of <span className="font-mono">{b.retry_of}</span></span>}
                   </span>
                   <span className="flex min-w-0 flex-col">
                     {b.tenant_name ? <Link href={tenantHref({ name: b.tenant_name })} className="truncate hover:underline">{b.tenant_name}</Link> : <span className="truncate text-muted-foreground">a deleted tenant</span>}
@@ -192,10 +193,11 @@ export function BatchesView({ initial, initialFilter }: { initial: AdminBatchLis
                     <StateLabel tone={s.tone} label={s.label} />
                     {s.detail && <span className="line-clamp-2 max-w-full text-[11.5px] leading-snug text-muted-foreground" title={s.detail}>{s.detail}</span>}
                     {!s.detail && b.finished_at && <span className="text-[11.5px] text-muted-foreground">{ago(b.finished_at, now)}</span>}
+                    {b.retried_as && <span className="max-w-full truncate text-[11.5px] text-muted-foreground" title={b.retried_as}>Retried as <span className="font-mono">{b.retried_as}</span></span>}
                   </span>
                   <span className="flex flex-col items-end gap-1">
-                    {b.status === "in_progress" && b.failed > 0 && (
-                      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-[12px]" title="Run the failed requests again" disabled={pending && retrying === b.id} onClick={() => retry(b)}>
+                    {canRetry(b) && (
+                      <Button type="button" variant="outline" size="sm" className="h-7 px-2.5 text-[12px]" title={b.status === "in_progress" ? "Run the failed requests again" : "Run the failed requests again, as a new batch"} disabled={pending && retrying === b.id} onClick={() => retry(b)}>
                         {pending && retrying === b.id ? "Retrying" : "Retry failed"}
                       </Button>
                     )}
