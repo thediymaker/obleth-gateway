@@ -4106,6 +4106,22 @@ mod tests {
             }
         }
 
+        /// Wait until a batch with nothing left to run has ended. One caller
+        /// advances batches at a time, so another test's turn can mean trying
+        /// again.
+        async fn ended(&self, id: &str, owner: JobOwner) {
+            let store = &self.batches().store;
+            for _ in 0..500 {
+                store.advance_batches(&new_file_id).await.unwrap();
+                let batch = store.get_batch(id, owner).await.unwrap().unwrap();
+                if batch.finished_at().is_some() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            panic!("batch {id} did not end");
+        }
+
         /// Items of a model that could start now.
         async fn ready(&self, model: &str) -> i64 {
             let counts = self.batches().store.ready_batch_items_by_model(&[]).await;
@@ -4322,7 +4338,7 @@ mod tests {
             let failed = store.fail_batch_item(&item, me, Some(504), None, "{}", None);
             assert!(failed.await.unwrap());
         }
-        store.advance_batches(&new_file_id).await.unwrap();
+        run.ended(&first.id, owner).await;
         let (status, v) = retry(&first.id).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         assert_eq!(v["obleth"]["retry_of"], first.id.as_str());
@@ -4348,7 +4364,7 @@ mod tests {
         });
         run.fill_until_idle(std::slice::from_ref(&second)).await;
         assert_eq!(seen.lock().unwrap().len(), 3);
-        store.advance_batches(&new_file_id).await.unwrap();
+        run.ended(&id, owner).await;
         let (_, v) = ask(Method::GET, format!("/v1/batches/{id}")).await;
         assert_eq!(
             (&v["status"], &v["request_counts"]["completed"]),
