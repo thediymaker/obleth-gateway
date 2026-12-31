@@ -1546,17 +1546,17 @@ fn batch_metadata(metadata: Option<&serde_json::Value>) -> Result<Option<String>
     Ok(Some(serde_json::Value::Object(map.clone()).to_string()))
 }
 
-/// The answer to a batch that would take its key over the lines it may have
-/// stored (`OBLETH_BATCH_MAX_STORED_LINES_PER_KEY`): `stored` now, `more` in
-/// the new batch, when its file has been read.
-fn too_many_lines(cfg: &BatchSettings, stored: i64, more: Option<i64>) -> Response<Body> {
-    let max = cfg.max_stored_lines_per_key;
+/// The answer to a batch that would take its key over the requests it may
+/// have across its batches (`OBLETH_BATCH_MAX_REQUESTS_PER_KEY`): `stored`
+/// now, `more` in the new batch, when its file has been read.
+fn too_many_requests(cfg: &BatchSettings, stored: i64, more: Option<i64>) -> Response<Body> {
+    let max = cfg.max_requests_per_key;
     let more = more.map_or(String::new(), |n| format!(" and this one has {n}"));
     error_json(
         StatusCode::TOO_MANY_REQUESTS,
         &format!(
-            "the batches of this key hold {stored} request lines{more}; the most it may have stored is {max}. \
-             A batch's lines count until it is deleted: with DELETE /v1/batches/{{id}} once it has stopped, or {}h after it ended",
+            "the batches of this key hold {stored} requests{more}; the most a key may have is {max}. \
+             A batch's requests count until it is deleted: with DELETE /v1/batches/{{id}} once it has stopped, or {}h after it ended",
             cfg.retention.as_secs() / 3600
         ),
     )
@@ -1628,8 +1628,8 @@ async fn create(
     }
     // Refused here if it can be, before a file of up to 200 MB is read; what
     // counts is the check made when the batch is committed.
-    let max_stored = cfg.max_stored_lines_per_key;
-    let stored = if max_stored > 0 {
+    let max_requests = cfg.max_requests_per_key;
+    let stored = if max_requests > 0 {
         batches
             .store
             .stored_batch_lines(resolved.tenant_id, resolved.key_id)
@@ -1638,8 +1638,8 @@ async fn create(
     } else {
         0
     };
-    if max_stored > 0 && stored >= max_stored {
-        return Err(too_many_lines(cfg, stored, None));
+    if max_requests > 0 && stored >= max_requests {
+        return Err(too_many_requests(cfg, stored, None));
     }
     let owner = batches.owner_of(resolved);
     let file = batches
@@ -1714,8 +1714,8 @@ async fn create(
         .await;
     }
     let lines = items.len() as i64;
-    if max_stored > 0 && stored + lines > max_stored {
-        return Err(too_many_lines(cfg, stored, Some(lines)));
+    if max_requests > 0 && stored + lines > max_requests {
+        return Err(too_many_requests(cfg, stored, Some(lines)));
     }
     // Every line is valid: store the items a run at a time, in one
     // transaction, so the batch appears complete or not at all.
@@ -1723,10 +1723,12 @@ async fn create(
     for run in items.chunks(ITEM_RUN) {
         writer.add_items(run).await.map_err(store_error)?;
     }
-    let b = match writer.finish(max_stored).await.map_err(store_error)? {
+    let b = match writer.finish(max_requests).await.map_err(store_error)? {
         Created::Batch(b) => b,
         Created::InputGone => return Err(not_found("file", input_file_id)),
-        Created::TooManyLines { stored } => return Err(too_many_lines(cfg, stored, Some(lines))),
+        Created::TooManyLines { stored } => {
+            return Err(too_many_requests(cfg, stored, Some(lines)))
+        }
     };
     tracing::info!(batch = %b.id, model = %b.model, total = b.total, tenant = %resolved.tenant_name, "batch created");
     Ok(json(batch_object(&b, &FullModels::new())))
@@ -4175,12 +4177,12 @@ mod tests {
     }
 
     /// `POST /v1/batches` refuses a batch that would take its key over the
-    /// lines it may have stored, saying what counts and how to make room, and
+    /// requests it may have, saying what counts and how to make room, and
     /// one whose input file is being deleted.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_batch_over_the_keys_stored_lines_is_refused() {
+    async fn a_batch_over_the_keys_limit_is_refused() {
         let settings = BatchSettings {
-            max_stored_lines_per_key: 5,
+            max_requests_per_key: 5,
             ..BatchSettings::default()
         };
         let Some(run) = running(settings).await else {
@@ -4224,7 +4226,7 @@ mod tests {
         let (status, refused) = create().await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{refused}");
         let said = refused["error"]["message"].as_str().unwrap();
-        for part in ["hold 3 request lines", "has 3;", "is 5.", "DELETE", "24h"] {
+        for part in ["hold 3 requests", "has 3;", "is 5.", "DELETE", "24h"] {
             assert!(said.contains(part), "{part}: {said}");
         }
 

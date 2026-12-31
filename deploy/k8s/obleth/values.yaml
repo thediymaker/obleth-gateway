@@ -325,10 +325,10 @@ obleth:
     maxFileBytes: 209715200
     # Batches one key may have in progress; 0 (the default) sets no limit.
     maxActivePerKey: 0
-    # Request lines one key may have stored, over all of its batches not
-    # deleted yet, finished ones included: each is a row in Postgres. A batch
-    # that would go over answers 429. 0 sets no limit.
-    maxStoredLinesPerKey: 2000000
+    # Requests one key may have across all of its batches, finished ones
+    # included until they are deleted: each is a row in Postgres. A batch that
+    # would go over answers 429. 0 sets no limit.
+    maxRequestsPerKey: 2000000
     # completion_window bounds, as <n>h or <n>d.
     windowMin: 1h
     windowMax: 7d

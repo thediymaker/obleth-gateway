@@ -96,19 +96,19 @@ impl BatchWriter {
 
     /// Commit the batch, `in_progress`, with its item count: unless its
     /// input file is being deleted, or its key would then have more than
-    /// `max_stored_lines` lines stored (0 sets no limit), when nothing of it
+    /// `max_requests` across its batches (0 sets no limit), when nothing of it
     /// is kept.
     ///
     /// Both are checked here, after the items are in, so that what they lock
     /// (the file's row, the key's count) is held only until the commit.
-    pub async fn finish(mut self, max_stored_lines: i64) -> Result<Created> {
+    pub async fn finish(mut self, max_requests: i64) -> Result<Created> {
         // Taken again: reading a large file may have outlasted
         // `INPUT_GRACE_SECS`. A delete waits for this row, and then finds the
         // batch.
         if !use_input_file(&mut *self.tx, &self.input_file_id).await? {
             return Ok(Created::InputGone);
         }
-        if max_stored_lines > 0 {
+        if max_requests > 0 {
             // One create of a key at a time from here, so each counts the
             // lines of those before it.
             sqlx::query("select pg_advisory_xact_lock($1, hashtext($2::text))")
@@ -117,7 +117,7 @@ impl BatchWriter {
                 .execute(&mut *self.tx)
                 .await?;
             let stored = stored_lines(&mut *self.tx, self.tenant_id, self.key_id).await?;
-            if stored + i64::from(self.total) > max_stored_lines {
+            if stored + i64::from(self.total) > max_requests {
                 return Ok(Created::TooManyLines { stored });
             }
         }
@@ -2946,7 +2946,7 @@ mod tests {
             .collect()
     }
 
-    /// The lines a key may have stored are those of all its batches, stopped
+    /// The requests a key may have are those of all its batches, stopped
     /// ones too, and batches created at the same moment do not get past the
     /// limit together.
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
