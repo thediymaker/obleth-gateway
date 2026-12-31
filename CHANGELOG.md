@@ -6,6 +6,8 @@ workflow falls back to auto-generated notes.
 
 ## v2.18.1
 
+Failed batch requests can be run again after their batch has ended, and one that runs out of time gets the second try it should.
+
 > **Upgrade notes.**
 >
 > - **A batch's input file is now kept as long as the batch,** `OBLETH_BATCH_RETENTION` after it ends (chart: `obleth.batches.retention`, 24 hours by default), where it used to go when the batch ended. The bucket needs room for it.
