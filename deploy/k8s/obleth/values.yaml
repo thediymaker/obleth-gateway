@@ -332,10 +332,9 @@ obleth:
     # completion_window bounds, as <n>h or <n>d.
     windowMin: 1h
     windowMax: 7d
-    # How long a batch and its answers are kept after it ends (<n>h or <n>d);
-    # also how long an uploaded file waits for a batch. An input file is
-    # deleted soon after its batch ends, at the earliest 15 minutes after the
-    # batch was created.
+    # How long a batch, its answers and its input file are kept after it ends
+    # (<n>h or <n>d); its failed requests can be retried until then. Also how
+    # long an uploaded file waits for a batch.
     retention: 24h
     # `key`: files and batches are private to the key that created them;
     # `tenant`: shared by every key of the tenant.

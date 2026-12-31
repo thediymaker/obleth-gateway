@@ -146,6 +146,30 @@ pub enum Created {
     },
 }
 
+/// How retrying a batch's failed requests ended ([`Store::retry_batch`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Retried {
+    /// The batch is in progress: this many went back in its queue.
+    Requeued(Box<BatchRecord>, u64),
+    /// The batch had ended: they run as this new batch.
+    New(Box<BatchRecord>),
+    /// The batch is on its way to ending.
+    Stopping,
+    /// The batch ended without a request that failed or expired.
+    NothingFailed,
+    /// They were retried before, as the batch with this id.
+    Already(String),
+    /// The batch's input file is gone, or is being deleted.
+    InputGone,
+    /// See [`Created::TooManyLines`].
+    TooManyLines { stored: i64 },
+}
+
+/// A new batch's id.
+pub fn new_batch_id() -> String {
+    format!("batch_{}", Uuid::new_v4().simple())
+}
+
 /// Lines stored for a key: those of its batches not deleted yet, whatever
 /// became of them. The tenant is passed so the sum reads `batches_owner_idx`.
 async fn stored_lines(db: impl sqlx::PgExecutor<'_>, tenant_id: Uuid, key_id: Uuid) -> Result<i64> {
@@ -206,6 +230,10 @@ pub struct BatchRecord {
     pub expired_at: Option<DateTime<Utc>>,
     pub cancelling_at: Option<DateTime<Utc>>,
     pub cancelled_at: Option<DateTime<Utc>>,
+    /// The batch whose failed requests this one runs again.
+    pub retry_of: Option<String>,
+    /// The batch that runs this one's failed requests again.
+    pub retried_as: Option<String>,
 }
 
 /// How long a batch with requests left goes without one finishing before it
@@ -394,7 +422,8 @@ const FILE_COLUMNS: &str = "id, tenant_id, key_id, purpose, filename, bytes, bat
 const BATCH_COLUMNS: &str = "id, tenant_id, key_id, model, endpoint, input_file_id,
     output_file_id, error_file_id, completion_window, deadline_at, status, total, completed,
     failed, last_progress_at, metadata::text as metadata, errors::text as errors, created_at, in_progress_at,
-    finalizing_at, completed_at, failed_at, expired_at, cancelling_at, cancelled_at";
+    finalizing_at, completed_at, failed_at, expired_at, cancelling_at, cancelled_at,
+    retry_of, retried_as";
 
 fn row_to_file(row: &sqlx::postgres::PgRow) -> Result<BatchFile> {
     Ok(BatchFile {
@@ -436,6 +465,8 @@ fn row_to_batch(row: &sqlx::postgres::PgRow) -> Result<BatchRecord> {
         expired_at: row.try_get("expired_at")?,
         cancelling_at: row.try_get("cancelling_at")?,
         cancelled_at: row.try_get("cancelled_at")?,
+        retry_of: row.try_get("retry_of")?,
+        retried_as: row.try_get("retried_as")?,
     })
 }
 
@@ -650,6 +681,20 @@ impl Store {
     /// a batch still working reads it. A batch being created from it at that
     /// moment is refused when it comes to commit.
     pub async fn claim_batch_file(&self, id: &str) -> Result<bool> {
+        self.claim_file_unless(id, &format!("status in {ACTIVE}"))
+            .await
+    }
+
+    /// Take input file `id` to delete it now that a batch made from it is
+    /// gone. False while there is any other: one that ended may still have its
+    /// failed requests retried.
+    pub async fn claim_unused_batch_file(&self, id: &str) -> Result<bool> {
+        self.claim_file_unless(id, "true").await
+    }
+
+    /// Take input file `id` to delete it, unless a batch made from it meets
+    /// `keeps` (SQL).
+    async fn claim_file_unless(&self, id: &str, keeps: &str) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         // A create commits holding this row, so once it is ours the next
         // statement sees every batch that will ever read the file.
@@ -661,7 +706,7 @@ impl Store {
             "update batch_files set cleanup_at = now()
              where id = $1
                and not exists (select 1 from batches
-                               where input_file_id = $1 and status in {ACTIVE})"
+                               where input_file_id = $1 and {keeps})"
         )))
         .bind(id)
         .execute(&mut *tx)
@@ -966,13 +1011,13 @@ impl Store {
     }
 
     /// Put a batch's failed requests back in its queue, within `owner`, with
-    /// their tries starting over. Only a batch in progress takes them back:
-    /// one that ended has had its input file deleted. Returns the batch and
-    /// how many requests went back, or `None` when there is no such batch.
+    /// their tries starting over. Only a batch in progress takes them back.
+    /// Returns the batch and how many requests went back, or `None` when there
+    /// is no such batch.
     ///
     /// A failed request that had an answer stored keeps its size and its run
     /// until it is claimed again, so that the object can still be deleted.
-    pub async fn retry_failed_batch_items(
+    async fn retry_failed_batch_items(
         &self,
         id: &str,
         owner: JobOwner,
@@ -1015,6 +1060,86 @@ impl Store {
         Ok(self.get_batch(id, owner).await?.map(|b| (b, retried)))
     }
 
+    /// Run a batch's failed requests again. A batch in progress takes them
+    /// back in its queue. One that ended stays as it is, since its caller may
+    /// have read its results already: the requests that failed or expired go in
+    /// a new batch, `new_id`, which reads the same input file, has as long as
+    /// the first one had, and counts toward `max_requests` as any new batch
+    /// ([`BatchWriter::finish`]). That is done once: what fails again is the
+    /// new batch's to retry. `None` when there is no such batch.
+    pub async fn retry_batch(
+        &self,
+        id: &str,
+        owner: JobOwner,
+        new_id: &str,
+        max_requests: i64,
+    ) -> Result<Option<Retried>> {
+        let Some((b, requeued)) = self.retry_failed_batch_items(id, owner).await? else {
+            return Ok(None);
+        };
+        if b.status == "in_progress" {
+            return Ok(Some(Retried::Requeued(Box::new(b), requeued)));
+        }
+        if b.finished_at().is_none() {
+            return Ok(Some(Retried::Stopping));
+        }
+        let mut tx = self.pool.begin().await?;
+        // Held to the end, so that two retries at once make one batch.
+        let first: Option<Option<String>> =
+            sqlx::query_scalar("select retried_as from batches where id = $1 for update")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        match first {
+            None => return Ok(None),
+            Some(Some(retry)) => return Ok(Some(Retried::Already(retry))),
+            Some(None) => {}
+        }
+        sqlx::query(
+            "insert into batches (id, tenant_id, key_id, model, endpoint, input_file_id,
+                                  completion_window, deadline_at, status, total, metadata,
+                                  in_progress_at, retry_of)
+             select $2, tenant_id, key_id, model, endpoint, input_file_id, completion_window,
+                    now() + (deadline_at - created_at), 'in_progress', 0, metadata, now(), id
+             from batches where id = $1",
+        )
+        .bind(id)
+        .bind(new_id)
+        .execute(&mut *tx)
+        .await?;
+        let copied = sqlx::query(
+            "insert into batch_items (batch_id, line, custom_id, input_offset, input_length)
+             select $2, line, custom_id, input_offset, input_length from batch_items
+             where batch_id = $1 and status in ('failed', 'expired')",
+        )
+        .bind(id)
+        .bind(new_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if copied == 0 {
+            return Ok(Some(Retried::NothingFailed));
+        }
+        sqlx::query("update batches set retried_as = $2 where id = $1")
+            .bind(id)
+            .bind(new_id)
+            .execute(&mut *tx)
+            .await?;
+        let retry = BatchWriter {
+            tx,
+            id: new_id.to_string(),
+            tenant_id: b.tenant_id,
+            key_id: b.key_id,
+            input_file_id: b.input_file_id,
+            total: copied as i32,
+        };
+        Ok(Some(match retry.finish(max_requests).await? {
+            Created::Batch(b) => Retried::New(b),
+            Created::InputGone => Retried::InputGone,
+            Created::TooManyLines { stored } => Retried::TooManyLines { stored },
+        }))
+    }
+
     /// The answers a batch stored.
     pub async fn batch_result_objects(&self, batch_id: &str) -> Result<Vec<StoredAnswer>> {
         let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -1047,15 +1172,21 @@ impl Store {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        // What it retried may be retried again.
+        sqlx::query("update batches set retried_as = null where retried_as = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(done.rows_affected() > 0)
     }
 
     /// Take up to `limit` input files that are due to be deleted, for
-    /// `CLEANUP_CLAIM_SECS`: those every batch reading them has finished
-    /// with, those no batch read within `retention_secs` of their upload,
-    /// those whose deletion was begun and not finished, and uploads abandoned
-    /// for `stale_upload_secs`. A file a batch was being created from within
+    /// `CLEANUP_CLAIM_SECS`: those uploaded `retention_secs` ago or longer that
+    /// no batch names (a batch keeps its input for as long as it is kept
+    /// itself, so that its failed requests can be retried), those whose
+    /// deletion was begun and not finished, and uploads abandoned for
+    /// `stale_upload_secs`. A file a batch was being created from within
     /// `INPUT_GRACE_SECS` waits.
     pub async fn claim_spent_batch_files(
         &self,
@@ -1072,15 +1203,14 @@ impl Store {
                         or g.cleanup_at < now() - make_interval(secs => $4))
                    and case when g.uploading
                             then g.created_at < now() - make_interval(secs => $2)
-                            else not exists (select 1 from batches b
-                                             where b.input_file_id = g.id
-                                               and b.status in {ACTIVE})
-                                 and (g.last_used_at is null
-                                      or g.last_used_at < now() - make_interval(secs => $5))
+                            else (g.last_used_at is null
+                                  or g.last_used_at < now() - make_interval(secs => $5))
                                  and (g.cleanup_at is not null
-                                      or exists (select 1 from batches b
-                                                 where b.input_file_id = g.id)
                                       or g.created_at < now() - make_interval(secs => $1))
+                                 and not exists (select 1 from batches b
+                                                 where b.input_file_id = g.id
+                                                   and (g.cleanup_at is null
+                                                        or b.status in {ACTIVE}))
                        end
                  order by g.created_at
                  limit $3
@@ -2363,7 +2493,7 @@ mod tests {
             .unwrap()
             .contains(&batch.id));
 
-        // Over: its input is due, and taken by one claimer only.
+        // Over: its input stays with it, for its failed requests to be retried.
         let item = store
             .claim_batch_items(&[&batch.id], "gw", 1, 60)
             .await
@@ -2375,14 +2505,13 @@ mod tests {
             .unwrap();
         store.cancel_batch(&batch.id, owner).await.unwrap();
         store.advance_batches(&|| uid("file")).await.unwrap();
-        // Another batch could be on its way from it: left alone for a while.
-        let spent = store.claim_spent_batch_files(day, day, 1000).await.unwrap();
-        assert!(!claimed(spent, &batch.input_file_id));
         last_used(&store, &batch.input_file_id, INPUT_GRACE_SECS + 1.0).await;
-        let spent = store.claim_spent_batch_files(day, day, 1000).await.unwrap();
-        assert!(claimed(spent, &batch.input_file_id));
-        let again = store.claim_spent_batch_files(day, day, 1000).await.unwrap();
-        assert!(!claimed(again, &batch.input_file_id));
+        let spent = store.claim_spent_batch_files(0, day, 1000).await.unwrap();
+        assert!(!claimed(spent, &batch.input_file_id));
+        assert!(!store
+            .claim_unused_batch_file(&batch.input_file_id)
+            .await
+            .unwrap());
 
         // Kept for the retention, then due.
         assert!(!store
@@ -2418,12 +2547,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(items, 0);
-        // The input file is not the batch's to delete.
-        assert!(store
-            .get_batch_file(&batch.input_file_id, owner)
-            .await
-            .unwrap()
-            .is_some());
+        // The input file goes after the batch. Another could be on its way from
+        // it: left alone for a while, then taken by one claimer only.
+        let input = &batch.input_file_id;
+        assert!(store.get_batch_file(input, owner).await.unwrap().is_some());
+        last_used(&store, input, 0.0).await;
+        let spent = store.claim_spent_batch_files(0, day, 1000).await.unwrap();
+        assert!(!claimed(spent, input));
+        last_used(&store, input, INPUT_GRACE_SECS + 1.0).await;
+        let spent = store.claim_spent_batch_files(0, day, 1000).await.unwrap();
+        assert!(claimed(spent, input));
+        let again = store.claim_spent_batch_files(0, day, 1000).await.unwrap();
+        assert!(!claimed(again, input));
 
         // A file no batch read is due after the retention; an upload
         // abandoned for long enough is due too.
@@ -2568,6 +2703,128 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((b.status.as_str(), retried), ("completed", 0));
+    }
+
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_requests_of_an_ended_batch_run_again_as_a_new_one() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let other = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let retry = |id: &str, owner, max| {
+            let (store, id) = (store.clone(), id.to_string());
+            async move {
+                store
+                    .retry_batch(&id, owner, &uid("batch"), max)
+                    .await
+                    .unwrap()
+            }
+        };
+        // Line 0 succeeds, 1 fails and 2 never runs.
+        let batch = make_batch(&store, owner, 3, Utc::now() + chrono::Duration::hours(2)).await;
+        let items = store
+            .claim_batch_items(&[&batch.id], "gw", 2, 60)
+            .await
+            .unwrap();
+        store
+            .complete_batch_item(&items[0], "gw", 200, 2, None)
+            .await
+            .unwrap();
+        store
+            .fail_batch_item(&items[1], "gw", Some(504), None, "{}", None)
+            .await
+            .unwrap();
+        sqlx::query(
+            "update batches set created_at = now() - interval '3 hours',
+                                deadline_at = now() - interval '1 hour' where id = $1",
+        )
+        .bind(&batch.id)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+        store.advance_batches(&|| uid("file")).await.unwrap();
+        let before = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
+        assert_eq!((before.status.as_str(), before.failed), ("expired", 2));
+
+        assert_eq!(retry(&batch.id, other, 0).await, None);
+        // Its three requests count, and two more would be too many.
+        assert_eq!(
+            retry(&batch.id, owner, 4).await,
+            Some(Retried::TooManyLines { stored: 3 })
+        );
+        // Two at once make one batch.
+        let (a, b) = tokio::join!(retry(&batch.id, owner, 5), retry(&batch.id, owner, 5));
+        let (made, refused) = match (a.unwrap(), b.unwrap()) {
+            (Retried::New(b), other) | (other, Retried::New(b)) => (*b, other),
+            both => panic!("no batch was made: {both:?}"),
+        };
+        assert_eq!(refused, Retried::Already(made.id.clone()));
+        assert_eq!((made.status.as_str(), made.total), ("in_progress", 2));
+        assert_eq!(made.retry_of.as_ref(), Some(&batch.id));
+        assert_eq!(made.input_file_id, batch.input_file_id);
+        assert_eq!(made.metadata, batch.metadata);
+        assert_eq!((made.deadline_at - made.created_at).num_minutes(), 120);
+        // The first stays as it ended, but for the new one's name.
+        let after = store.get_batch(&batch.id, owner).await.unwrap().unwrap();
+        assert_eq!(after.retried_as.as_ref(), Some(&made.id));
+        assert_eq!(
+            BatchRecord {
+                retried_as: None,
+                ..after
+            },
+            before
+        );
+
+        // Same lines, from the same places in the file, tries starting over.
+        let again = store
+            .claim_batch_items(&[&made.id], "gw", 5, 60)
+            .await
+            .unwrap();
+        let seen: Vec<_> = again
+            .iter()
+            .map(|i| (i.line, i.custom_id.as_str(), i.input_offset, i.attempts))
+            .collect();
+        assert_eq!(seen, [(1, "req-1", 10, 1), (2, "req-2", 20, 1)]);
+
+        // The input outlives the first batch, whose rows and file go.
+        let input = &batch.input_file_id;
+        store.delete_batch_rows(&batch.id).await.unwrap();
+        last_used(&store, input, INPUT_GRACE_SECS + 1.0).await;
+        let spent = store.claim_spent_batch_files(0, 0, 1000).await.unwrap();
+        assert!(!spent.iter().any(|f| &f.id == input));
+        assert!(!store.claim_unused_batch_file(input).await.unwrap());
+
+        // The retry can be retried in turn; and again once that one is deleted.
+        store
+            .complete_batch_item(&again[0], "gw", 200, 2, None)
+            .await
+            .unwrap();
+        store
+            .fail_batch_item(&again[1], "gw", Some(504), None, "{}", None)
+            .await
+            .unwrap();
+        store.advance_batches(&|| uid("file")).await.unwrap();
+        let Some(Retried::New(third)) = retry(&made.id, owner, 0).await else {
+            panic!("retried")
+        };
+        assert_eq!(third.total, 1);
+        store.cancel_batch(&third.id, owner).await.unwrap();
+        store.advance_batches(&|| uid("file")).await.unwrap();
+        assert_eq!(
+            retry(&third.id, owner, 0).await,
+            Some(Retried::NothingFailed)
+        );
+        store.delete_batch_rows(&third.id).await.unwrap();
+        // Not from a file that is being deleted.
+        assert!(store.claim_batch_file(input).await.unwrap());
+        assert_eq!(retry(&made.id, owner, 0).await, Some(Retried::InputGone));
+        let left = store.get_batch(&made.id, owner).await.unwrap().unwrap();
+        assert_eq!(left.retried_as, None);
+        store.delete_batch_rows(&made.id).await.unwrap();
+        store.delete_batch_file_row(input).await.unwrap();
     }
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.

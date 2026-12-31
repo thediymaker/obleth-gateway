@@ -2551,6 +2551,10 @@ export interface AdminBatch {
   finished_at: string | null;
   /** In progress with requests left and none finished for two minutes. */
   waiting: boolean;
+  /** The batch whose failed requests this one runs again. Both absent from an older gateway. */
+  retry_of?: string | null;
+  /** The batch that runs this one's failed requests again. */
+  retried_as?: string | null;
   metadata: Record<string, string> | null;
   errors: { data?: { line?: number; message?: string; code?: string }[] } | { line?: number; message?: string; code?: string }[] | null;
 }

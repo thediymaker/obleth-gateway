@@ -6,8 +6,14 @@ workflow falls back to auto-generated notes.
 
 ## v2.18.1
 
-> **Upgrade note.** One Postgres migration, 0059, runs when the gateway starts. It adds a count to batch requests and rewrites nothing.
+> **Upgrade notes.**
+>
+> - **A batch's input file is now kept as long as the batch,** `OBLETH_BATCH_RETENTION` after it ends (chart: `obleth.batches.retention`, 24 hours by default), where it used to go when the batch ended. The bucket needs room for it.
+> - **Two Postgres migrations, 0059 and 0060,** run when the gateway starts. They add a count to batch requests and two columns to batches, and rewrite nothing.
+> - Batches that ended before the upgrade have no input file left, so a retry of one answers `409` with code `input_file_gone`.
 
+- **The failed requests of a batch that has ended can be retried.** `POST /v1/batches/{id}/retry` and the button on the dashboard's Batches page worked only while the batch ran; after that the answer was `409`, and the caller had to put the failed lines together again. Now they run as a new batch, with those that expired: same model, metadata and input file, and as long a window. The first batch and its files do not change, since a client may have read them. The two name each other in `obleth.retry_of` and `obleth.retried_as`. A batch that has ended is retried once, and what fails again is retried from the new one. `409` says why a retry cannot run: `nothing_to_retry`, `already_retried`, `batch_running`, `input_file_gone` or `model_not_found`.
+- **`DELETE /v1/batches/{id}` leaves an input file that another batch reads,** also one that has ended. It used to keep it only for a batch still running.
 - **A batch request that runs out of time gets its second try, whatever happened before.** It may run out of time at its model server twice (`OBLETH_BATCH_MAX_ATTEMPTS`), but earlier tries that failed for the platform's reasons (a 429, a 500, a 503) were counted too. After one of those, the first timeout failed the request for good. Now only the tries that ran out of time, or that the gateway itself broke off, count toward that number.
 
 ## v2.18.0

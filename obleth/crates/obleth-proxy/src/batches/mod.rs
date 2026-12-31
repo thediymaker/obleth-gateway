@@ -11,7 +11,7 @@
 //! GET    /v1/batches                list batches
 //! GET    /v1/batches/{id}           batch object
 //! POST   /v1/batches/{id}/cancel    cancel a batch
-//! POST   /v1/batches/{id}/retry     retry a running batch's failed requests (obleth extension)
+//! POST   /v1/batches/{id}/retry     retry a batch's failed requests (obleth extension)
 //! GET    /v1/batches/{id}/results   results so far (obleth extension)
 //! DELETE /v1/batches/{id}           delete a stopped batch (obleth extension)
 //! ```
@@ -35,11 +35,10 @@
 //! Routing, guardrails, boons, budgets and the usage ledger apply as for any
 //! request; ledger rows carry `request_type = "batch"`.
 //!
-//! An input file is deleted once every batch reading it has ended (and a
-//! quarter of an hour has passed since a batch was last created from it), and
-//! a batch with its answers once it has been over for
-//! `OBLETH_BATCH_RETENTION` (default 24h); a file no batch reads goes after
-//! the same time.
+//! A batch is deleted with its answers once it has been over for
+//! `OBLETH_BATCH_RETENTION` (default 24h). Its input file is kept as long, so
+//! that the requests that failed can be retried, and goes after the last batch
+//! made from it; a file no batch was made from goes after the same time.
 //!
 //! Extensions to the OpenAI shape are optional: `completion_window` accepts
 //! any `<n>h` or `<n>d` within the configured bounds, and batch objects carry
@@ -59,9 +58,9 @@ use chrono::{DateTime, Utc};
 use futures_util::{StreamExt, TryStreamExt};
 use obleth_config::{parse_window, BatchSettings, JobScope, ResolvedKey};
 use obleth_store::batches::{
-    BatchFile, BatchOutput, BatchRecord, ClaimedItem, Created, NewBatch, NewBatchFile,
-    NewBatchItem, OutputRow, RunnableBatch, StoredAnswer, Tried, PURPOSE_BATCH,
-    PURPOSE_BATCH_ERROR, PURPOSE_BATCH_OUTPUT,
+    new_batch_id, BatchFile, BatchOutput, BatchRecord, ClaimedItem, Created, NewBatch,
+    NewBatchFile, NewBatchItem, OutputRow, Retried, RunnableBatch, StoredAnswer, Tried,
+    PURPOSE_BATCH, PURPOSE_BATCH_ERROR, PURPOSE_BATCH_OUTPUT,
 };
 use obleth_store::JobOwner;
 use uuid::Uuid;
@@ -453,7 +452,7 @@ pub(crate) async fn handle(
         Route::BatchList => list_batches(state, batches, owner, &q).await,
         Route::BatchGet(id) => get_batch(state, batches, owner, id).await,
         Route::BatchCancel(id) => cancel(state, batches, owner, id).await,
-        Route::BatchRetry(id) => retry_failed(state, batches, owner, id).await,
+        Route::BatchRetry(id) => retry_failed(state, batches, resolved, id).await,
         Route::BatchResults(id) => results(batches, owner, id, &q).await,
         Route::BatchDelete(id) => delete_batch(batches, owner, id).await,
     };
@@ -500,10 +499,6 @@ fn limit_from(q: &HashMap<String, String>, default: i64, max: i64) -> i64 {
 
 fn new_file_id() -> String {
     format!("file-{}", Uuid::new_v4().simple())
-}
-
-fn new_batch_id() -> String {
-    format!("batch_{}", Uuid::new_v4().simple())
 }
 
 // ---- files ----------------------------------------------------------------
@@ -837,7 +832,7 @@ async fn delete_file(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
             return Err(invalid_request(
                 StatusCode::CONFLICT,
                 &format!(
-                    "File '{id}' is the input of a batch that is still running; it is deleted after the batch ends."
+                    "File '{id}' is the input of a batch that is still running; delete it once the batch has ended."
                 ),
                 Some("id"),
                 Some("file_in_use"),
@@ -1213,6 +1208,8 @@ pub(crate) fn batch_object(b: &BatchRecord, full: &FullModels) -> serde_json::Va
             "deadline_at": b.deadline_at.timestamp(),
             "last_progress_at": ts(b.last_progress_at),
             "waiting": waiting.then_some("capacity"),
+            "retry_of": b.retry_of,
+            "retried_as": b.retried_as,
         },
     })
 }
@@ -1562,6 +1559,30 @@ fn too_many_requests(cfg: &BatchSettings, stored: i64, more: Option<i64>) -> Res
     )
 }
 
+/// Refuses a batch of a key that has as many in progress as it may.
+async fn room_for_a_batch(
+    batches: &Batches,
+    tenant_id: Uuid,
+    key_id: Uuid,
+) -> Result<(), Response<Body>> {
+    let most = batches.cfg.max_active_per_key;
+    if most <= 0 {
+        return Ok(());
+    }
+    let active = batches
+        .store
+        .active_batch_count(tenant_id, key_id)
+        .await
+        .map_err(store_error)?;
+    if active < most {
+        return Ok(());
+    }
+    Err(error_json(
+        StatusCode::TOO_MANY_REQUESTS,
+        &format!("this key already has {active} batches in progress; the most allowed is {most}"),
+    ))
+}
+
 async fn create(
     state: &AppState,
     batches: &Batches,
@@ -1610,22 +1631,7 @@ async fn create(
             ))
         })?;
     let metadata = batch_metadata(req.get("metadata")).map_err(|msg| invalid(&msg))?;
-    if cfg.max_active_per_key > 0 {
-        let active = batches
-            .store
-            .active_batch_count(resolved.tenant_id, resolved.key_id)
-            .await
-            .map_err(store_error)?;
-        if active >= cfg.max_active_per_key {
-            return Err(error_json(
-                StatusCode::TOO_MANY_REQUESTS,
-                &format!(
-                    "this key already has {active} batches in progress; the most allowed is {}",
-                    cfg.max_active_per_key
-                ),
-            ));
-        }
-    }
+    room_for_a_batch(batches, resolved.tenant_id, resolved.key_id).await?;
     // Refused here if it can be, before a file of up to 200 MB is read; what
     // counts is the check made when the batch is committed.
     let max_requests = cfg.max_requests_per_key;
@@ -1862,25 +1868,88 @@ async fn cancel(state: &AppState, batches: &Batches, owner: JobOwner, id: &str) 
     }
 }
 
-/// Put a running batch's failed requests back in its queue. A batch that
-/// has ended is refused: its input file is deleted when it ends.
-async fn retry_failed(state: &AppState, batches: &Batches, owner: JobOwner, id: &str) -> Handled {
-    let Some((b, retried)) = batches
+/// Run a batch's failed requests again: in its own queue while it is in
+/// progress, and as a new batch once it has ended (see
+/// [`obleth_store::Store::retry_batch`]). Answers with the batch they run in.
+async fn retry_failed(
+    state: &AppState,
+    batches: &Batches,
+    resolved: &ResolvedKey,
+    id: &str,
+) -> Handled {
+    let owner = batches.owner_of(resolved);
+    let b = batches
         .store
-        .retry_failed_batch_items(id, owner)
+        .get_batch(id, owner)
         .await
         .map_err(store_error)?
-    else {
-        return Err(not_found("batch", id));
+        .ok_or_else(|| not_found("batch", id))?;
+    let conflict = |message: &str, code| {
+        invalid_request(StatusCode::CONFLICT, message, Some("id"), Some(code))
     };
-    if b.status != "in_progress" {
-        return Err(error_json(
-            StatusCode::CONFLICT,
-            "only a batch in progress can retry its failed requests; submit them as a new batch",
-        ));
+    if b.finished_at().is_some() && b.failed > 0 && b.retried_as.is_none() {
+        // What a new batch has to pass.
+        room_for_a_batch(batches, b.tenant_id, b.key_id).await?;
+        if let Err(refused) = model_callable(state, resolved, &b.model).await {
+            return Err(match refused {
+                NotCallable::Unavailable => conflict(
+                    &format!(
+                        "model {:?} does not exist or is not available to this key",
+                        b.model
+                    ),
+                    "model_not_found",
+                ),
+                NotCallable::Retired(message) => conflict(&message, crate::lifecycle::RETIRED_CODE),
+            });
+        }
     }
+    let max_requests = batches.cfg.max_requests_per_key;
+    let (b, retried) = match batches
+        .store
+        .retry_batch(id, owner, &new_batch_id(), max_requests)
+        .await
+        .map_err(store_error)?
+        .ok_or_else(|| not_found("batch", id))?
+    {
+        Retried::Requeued(b, n) => (b, n),
+        Retried::New(b) => {
+            let n = b.total as u64;
+            (b, n)
+        }
+        Retried::Stopping => {
+            return Err(conflict(
+                &format!("Batch '{id}' is stopping. Retry it once it has stopped."),
+                "batch_running",
+            ))
+        }
+        Retried::NothingFailed => {
+            return Err(conflict(
+                &format!("No request of batch '{id}' failed or expired."),
+                "nothing_to_retry",
+            ))
+        }
+        Retried::Already(retry) => {
+            return Err(conflict(
+                &format!(
+                    "The failed requests of batch '{id}' were retried as batch '{retry}'. Retry that one for what failed again."
+                ),
+                "already_retried",
+            ))
+        }
+        Retried::InputGone => {
+            return Err(conflict(
+                &format!(
+                    "The input file of batch '{id}' is no longer stored. Submit its failed requests as a new batch."
+                ),
+                "input_file_gone",
+            ))
+        }
+        Retried::TooManyLines { stored } => {
+            return Err(too_many_requests(&batches.cfg, stored, Some(b.failed.into())))
+        }
+    };
     if retried > 0 {
-        tracing::info!(batch = %b.id, requests = retried, "failed batch requests were put back in the queue");
+        tracing::info!(batch = %id, retry = %b.id, requests = retried, "failed batch requests are tried again");
     }
     let mut object = batch_object(&b, &full_models(state).await);
     object["obleth"]["retried"] = serde_json::json!(retried);
@@ -1914,7 +1983,7 @@ async fn delete_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
         )
     };
     batches.delete_batch_data(id).await.map_err(unavailable)?;
-    // Its input file too, unless a batch still running reads it.
+    // Its input file too, unless another batch was made from it.
     if let Some(input) = batches
         .store
         .get_batch_file(&b.input_file_id, owner)
@@ -1923,7 +1992,7 @@ async fn delete_batch(batches: &Batches, owner: JobOwner, id: &str) -> Handled {
     {
         if batches
             .store
-            .claim_batch_file(&input.id)
+            .claim_unused_batch_file(&input.id)
             .await
             .map_err(store_error)?
         {
@@ -4193,6 +4262,110 @@ mod tests {
         let resting = run.work.queues.lock().unwrap().resting.len();
         assert_eq!(resting, list.len());
         run.end(&list, &key).await;
+    }
+
+    /// The failed requests of a batch that has ended run again as a new batch,
+    /// read from the input file the first one kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ended_batchs_failed_requests_run_again_from_its_input() {
+        let Some(run) = running(BatchSettings::default()).await else {
+            return;
+        };
+        let (seen, base) = crate::reasoning::pipeline::spawn_upstream().await;
+        let model = format!("m-{}", Uuid::new_v4());
+        run.gw
+            .register(crate::reasoning::pipeline::route(
+                &model,
+                &base,
+                Default::default(),
+            ))
+            .await;
+        let key = fresh_key();
+        let owner = JobOwner::key(key.tenant_id, key.key_id);
+        run.work
+            .owners
+            .insert(key.key_id, Some(Arc::new(key.clone())))
+            .await;
+        let (batches, store) = (run.batches(), &run.batches().store);
+        let first = batch_of(batches, &key, &model, 3).await;
+        let (state, caller) = (&run.gw.state, &key);
+        let ask = |method, path: String| async move {
+            let route = route(&method, &path).unwrap();
+            let none = HeaderMap::new();
+            let resp = handle(state, batches, caller, route, "", &none, Body::empty()).await;
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+                .await
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+            (status, v)
+        };
+        let retry = |id: &str| ask(Method::POST, format!("/v1/batches/{id}/retry"));
+
+        // Two of three fail, and the last is still waiting: in place.
+        let me = &batches.cfg.instance;
+        for _ in 0..2 {
+            let item = claim_one(batches, &first).await;
+            let failed = store.fail_batch_item(&item, me, Some(504), None, "{}", None);
+            assert!(failed.await.unwrap());
+        }
+        let (status, v) = retry(&first.id).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            (&v["id"], &v["obleth"]["retried"]),
+            (&first.id.as_str().into(), &2.into())
+        );
+
+        // All three fail, and the batch ends.
+        for _ in 0..3 {
+            let item = claim_one(batches, &first).await;
+            let failed = store.fail_batch_item(&item, me, Some(504), None, "{}", None);
+            assert!(failed.await.unwrap());
+        }
+        store.advance_batches(&new_file_id).await.unwrap();
+        let (status, v) = retry(&first.id).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["obleth"]["retry_of"], first.id.as_str());
+        assert_eq!(
+            (&v["status"], &v["obleth"]["retried"]),
+            (&"in_progress".into(), &3.into())
+        );
+        let id = v["id"].as_str().unwrap().to_string();
+        assert_ne!(id, first.id);
+        let (status, v) = retry(&first.id).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(v["error"]["code"], "already_retried");
+        assert!(v["error"]["message"].as_str().unwrap().contains(&id));
+
+        // The first can go; the input stays for the new batch, which runs.
+        let (status, _) = ask(Method::DELETE, format!("/v1/batches/{}", first.id)).await;
+        assert_eq!(status, StatusCode::OK);
+        let second = Arc::new(RunnableBatch {
+            key_id: key.key_id,
+            model: model.clone(),
+            input_file_id: first.input_file_id.clone(),
+            ..batch_due(&id, Utc::now() + chrono::Duration::hours(1))
+        });
+        run.fill_until_idle(std::slice::from_ref(&second)).await;
+        assert_eq!(seen.lock().unwrap().len(), 3);
+        store.advance_batches(&new_file_id).await.unwrap();
+        let (_, v) = ask(Method::GET, format!("/v1/batches/{id}")).await;
+        assert_eq!(
+            (&v["status"], &v["request_counts"]["completed"]),
+            (&"completed".into(), &3.into())
+        );
+        let (status, v) = retry(&id).await;
+        assert_eq!(
+            (status, &v["error"]["code"]),
+            (StatusCode::CONFLICT, &"nothing_to_retry".into())
+        );
+
+        // The input goes with the last batch made from it.
+        let input = first.input_file_id.as_str();
+        assert!(store.get_batch_file(input, owner).await.unwrap().is_some());
+        let (status, _) = ask(Method::DELETE, format!("/v1/batches/{id}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(store.get_batch_file(input, owner).await.unwrap().is_none());
     }
 
     /// `POST /v1/batches` refuses a batch that would take its key over the

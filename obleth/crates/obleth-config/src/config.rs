@@ -1032,8 +1032,8 @@ pub struct BatchSettings {
     pub max_attempts: i32,
     /// Run the batch runner on this replica (`OBLETH_BATCH_RUNNER`, default on).
     pub runner: bool,
-    /// How long a batch and its answers are kept after it ends; also how
-    /// long an uploaded file waits for a batch to read it.
+    /// How long a batch, its answers and its input file are kept after it
+    /// ends; also how long an uploaded file waits for a batch to read it.
     pub retention: Duration,
     pub scope: JobScope,
     /// The share of a model's slots background work may fill, 0 to 1.
