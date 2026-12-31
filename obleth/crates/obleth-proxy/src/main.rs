@@ -1457,7 +1457,10 @@ const REWARM_LEASE_WITHOUT_PERIOD: Duration = Duration::from_secs(60);
 /// Postgres) gives the lease up and tries again after [`RETRY_FAILED`]. After
 /// a reconnect the others ask for the lease again a few times, sooner than
 /// that ([`FOLLOW_UPS`]), so one of them takes over: a Redis that came back
-/// empty has no key anybody can use until a pass succeeds.
+/// empty has no key anybody can use until a pass succeeds. For the same
+/// reason a lease that cannot be read is asked for again at once
+/// ([`RETRY_UNREADABLE`]): the subscription can be back before the connection
+/// the lease is read on.
 fn spawn_redis_rewarm<F, Fut>(
     redis: RedisStore,
     every: Option<Duration>,
@@ -1504,6 +1507,7 @@ where
         let mut again: Option<tokio::time::Instant> = None;
         let mut follow_ups = FOLLOW_UPS.iter();
         let mut failures = 0u32;
+        let mut unreadable = 0u32;
         follow_ups.by_ref().for_each(drop);
         loop {
             let periodic = async {
@@ -1523,11 +1527,18 @@ where
             tokio::select! {
                 _ = periodic => {}
                 _ = sooner => {}
-                _ = reconnected.notified() => follow_ups = FOLLOW_UPS.iter(),
+                _ = reconnected.notified() => {
+                    follow_ups = FOLLOW_UPS.iter();
+                    unreadable = 0;
+                }
             }
             again = None;
             let in_a_while = |d: Duration| Some(tokio::time::Instant::now() + d.mul_f64(pace));
-            match redis.hold_lease(&lease.key, &lease.holder, ttl).await {
+            let held = redis.hold_lease(&lease.key, &lease.holder, ttl).await;
+            if held.is_ok() {
+                unreadable = 0;
+            }
+            match held {
                 Ok(true) => {
                     if pass().await {
                         failures = 0;
@@ -1551,7 +1562,9 @@ where
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "redis re-warm: lease unreadable; retrying soon");
-                    again = in_a_while(RETRY_FAILED);
+                    let wait = RETRY_UNREADABLE * 2u32.pow(unreadable.min(6));
+                    unreadable += 1;
+                    again = in_a_while(wait.min(RETRY_FAILED));
                 }
             }
         }
@@ -1567,6 +1580,10 @@ where
 /// doubling with each failure in a row up to sixteen times. Longer than the
 /// first [`FOLLOW_UPS`], so another gateway gets its turn first.
 const RETRY_FAILED: Duration = Duration::from_secs(30);
+
+/// How long a gateway that could not read the lease waits before it asks
+/// again, doubling with each time in a row up to [`RETRY_FAILED`].
+const RETRY_UNREADABLE: Duration = Duration::from_millis(500);
 
 /// When a gateway that found the lease taken after a reconnect asks again,
 /// each counted from the one before.
@@ -1997,6 +2014,60 @@ mod rewarm_tests {
         assert_eq!(b.load(Ordering::SeqCst), 1, "one success is enough");
         broken.stop().await;
         healthy.stop().await;
+    }
+
+    /// A lease that cannot be read right after a reconnect is asked for again
+    /// within a second or two, not after [`RETRY_FAILED`]. Integration test;
+    /// runs only when `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn an_unreadable_lease_after_a_reconnect_is_asked_for_again_soon() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let redis = RedisStore::connect(&url).await.expect("connect");
+        let mut conn = redis_conn(&url).await;
+        let key = format!("obleth:test:rewarm_lease:{}", uuid::Uuid::new_v4());
+        // Redis answers for a key of another type with an error.
+        let _: i64 = ::redis::cmd("RPUSH")
+            .arg(&key)
+            .arg("x")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let reconnected = Arc::new(tokio::sync::Notify::new());
+        let passed = Arc::new(tokio::sync::Notify::new());
+        let running = spawn_redis_rewarm(
+            redis.clone(),
+            Some(Duration::from_secs(300)),
+            reconnected.clone(),
+            RewarmLease {
+                key: key.clone(),
+                holder: "a".to_owned(),
+            },
+            {
+                let passed = passed.clone();
+                move || {
+                    let passed = passed.clone();
+                    async move {
+                        passed.notify_one();
+                        true
+                    }
+                }
+            },
+        );
+        reconnected.notify_one();
+        let early = tokio::time::timeout(Duration::from_millis(200), passed.notified()).await;
+        assert!(early.is_err(), "refreshed without the lease");
+        let _: i64 = ::redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), passed.notified())
+            .await
+            .expect("asked for again soon");
+        running.stop().await;
     }
 
     async fn redis_conn(url: &str) -> ::redis::aio::MultiplexedConnection {
