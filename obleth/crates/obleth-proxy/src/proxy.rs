@@ -2008,6 +2008,10 @@ async fn run_pipeline(
         if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
             continue;
         }
+        // No address: a model served only by launched replicas, with none up.
+        if target.base.trim().is_empty() {
+            continue;
+        }
         at_target = Some(state.upstream_load.hold(load_model, &target.base));
         let url = build_upstream_url(&target.base, &path, &query);
         last_url = url.clone();
@@ -2289,6 +2293,21 @@ async fn run_pipeline(
                         serde_json::to_value(&diag).unwrap_or_default(),
                     );
                 }
+            }
+            // Nothing to send to: a passing condition, like a full model.
+            if targets.iter().all(|t| t.base.trim().is_empty()) {
+                state.metrics.record_upstream_attempt("no_servers");
+                tracing::warn!(model = %model, "request not sent: the model has no servers running");
+                drop(permit);
+                accounting.fail(
+                    obleth_config::ErrorClass::Capacity,
+                    "the model has no servers running",
+                );
+                let total_ms = request_start.elapsed().as_millis() as u32;
+                let _ = settle_guard
+                    .complete(accounting.settle_unbilled(0, total_ms, 503))
+                    .await;
+                return unavailable(&format!("model `{model}` has no servers running right now"));
             }
             state.metrics.record_upstream_attempt("exhausted");
             let msg = last_err.unwrap_or_else(|| "upstream request failed".to_string());

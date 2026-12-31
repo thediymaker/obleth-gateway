@@ -1402,6 +1402,31 @@ mod pipeline {
         assert_eq!(lost() - before, 1);
     }
 
+    /// A model served only by launched replicas has no address while none
+    /// is up: the request is not sent, and the caller is told to retry.
+    #[tokio::test]
+    async fn a_model_with_no_servers_is_503_with_retry_after() {
+        let Some(gw) = gateway().await else { return };
+        let model = format!("no-servers-{}", Uuid::new_v4());
+        gw.register(route(&model, "")).await;
+        let (secret, _) = gw.tenant().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request(&model, false).to_string()))
+            .unwrap();
+        let resp = crate::proxy::proxy_handler(State(gw.state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("has no servers running"), "{body}");
+    }
+
     #[tokio::test]
     async fn a_registry_lookup_redis_cannot_answer_is_503_with_retry_after_and_a_miss_is_404() {
         let Some(gw) = gateway().await else { return };
