@@ -26,8 +26,22 @@ obleth:
   # admitted and one when it finishes. With a single replica there is no
   # Redis call on the request path. Fairness (which waiting request goes
   # next) is decided on each replica; across replicas a freed slot goes to
-  # whichever replica claims it first.
+  # whichever replica claims it first, unless fairshareSharedOrder is on.
   fairshareSharedSlots: true
+  # Decide which waiting request goes next over all replicas together, in
+  # Redis, instead of on each replica, so a tenant's weighted share holds
+  # wherever its requests arrive. Needs fairshareSharedSlots, and counts only
+  # while every live replica has it on and ranks by the same algorithm; until
+  # then, as during a rollout, each replica decides for itself. Off by default:
+  # a request takes 0.5 to 1 ms of Redis' time instead of 0.35 ms. That costs
+  # next to nothing with requests of a second or more, and 1 to 4 % of the
+  # slots' time with requests of 100 ms. A model whose requests are so short and
+  # so many that slots would stand empty for it, such as busy embeddings, is
+  # left out until there are fewer; all other models keep the one order. Worth
+  # switching on with more than one replica and requests that mostly run for a
+  # second or more. Setting it back to false is the way out; no request is lost
+  # over the rollout.
+  fairshareSharedOrder: false
   # When shared slots are off, or Redis is unreachable, divide the limits
   # across the live replicas instead: each enforces ceil(value / replicas),
   # which rounds the fleet up to one slot per replica over a limit and keeps
@@ -69,6 +83,11 @@ obleth:
     maxBypassSecs: 30
     maxHeldPercent: 25
   failOpen: true
+  # Restore a backup's encrypted secrets even when the file does not show which
+  # servers they were entered for: backups made before v2.18.0, restored on an
+  # instance that does not have those secrets. Set it for that one restore only,
+  # and check the addresses in the file first: the secrets are sent to them.
+  restoreUnverifiedBackups: false
   # true: apply no Postgres schema files at start, and refuse to start while
   # the database is missing any (for a role without DDL, or migrations run out
   # of band). Default: apply the files schema_migrations does not record.
@@ -183,8 +202,17 @@ obleth:
   # replays what it can first). Each replica needs storage of its own, never
   # shared with another: an `ephemeral` volumeClaimTemplate gives every pod
   # its own claim (deleted with the pod); a `persistentVolumeClaim` fits a
-  # single replica only (the chart refuses it with more, or with the HPA on),
-  # and the pod replacing it in a rollout must be able to mount it too.
+  # single replica only (the chart refuses it with more, or with the HPA on).
+  # With a persistentVolumeClaim a rollout stops the old pod before it starts
+  # the new one, so the gateway is down while the old pod drains: up to
+  # shutdownGraceSecs + 45 s when long streams are running.
+  # The gateway runs as user and group 10001. With a walVolume set, its pod
+  # gets fsGroup 10001 so it can write to the volume; a
+  # podSecurityContext.fsGroup of your own is used instead (false for none,
+  # where the platform assigns one, as OpenShift does). NFS, hostPath and some CSI drivers
+  # ignore fsGroup: give 10001 write access there yourself. The gateway tests
+  # this when it starts, logs an error if it cannot write, and exports it as
+  # obleth_telemetry_wal_writable.
   #   walVolume:
   #     ephemeral:
   #       volumeClaimTemplate:
@@ -297,12 +325,17 @@ obleth:
     maxFileBytes: 209715200
     # Batches one key may have in progress; 0 (the default) sets no limit.
     maxActivePerKey: 0
+    # Requests one key may have across all of its batches, finished ones
+    # included until they are deleted: each is a row in Postgres. A batch that
+    # would go over answers 429. 0 sets no limit.
+    maxRequestsPerKey: 2000000
     # completion_window bounds, as <n>h or <n>d.
     windowMin: 1h
     windowMax: 7d
     # How long a batch and its answers are kept after it ends (<n>h or <n>d);
     # also how long an uploaded file waits for a batch. An input file is
-    # deleted as soon as its batch ends.
+    # deleted soon after its batch ends, at the earliest 15 minutes after the
+    # batch was created.
     retention: 24h
     # `key`: files and batches are private to the key that created them;
     # `tenant`: shared by every key of the tenant.
@@ -378,10 +411,13 @@ obleth:
   clusterInventory:
     # true renders a ClusterRole granting list on nodes and pods, bound to
     # the gateway's ServiceAccount (created if capacity discovery has not
-    # already). The gateway reads only each node's readiness, cordon and
-    # allocatable resources, and each pod's node and resource requests: no
-    # pod names, namespaces, images, environment or Secrets. Whoever runs
-    # helm must be allowed to create ClusterRoles. false: the Kubernetes
+    # already). Of what that returns the gateway keeps only each node's
+    # readiness, cordon and allocatable resources, and each pod's node and
+    # resource requests. The permission itself is wider: whoever holds the
+    # gateway's token can read every pod's spec in every namespace, including
+    # environment values written into it (not Secrets). Where that is too
+    # much, leave this off and use fixed totals. Whoever runs helm must be
+    # allowed to create ClusterRoles. false: the Kubernetes
     # source reports that it is not allowed, and fixed totals still work.
     clusterRead: false
 
@@ -543,9 +579,13 @@ redis:
   # (`openssl rand -hex 32`).
   password: ""
   # Container resources for the bundled Redis. Override to size for load.
+  # Every request makes several calls to Redis, and while it is held back at
+  # its CPU limit all gateways wait. It runs commands on one core and writes
+  # to disk on another, so more than 2 is no use. With an external Redis, give
+  # it a whole core too.
   resources:
     requests: { cpu: "100m", memory: "128Mi" }
-    limits: { cpu: "200m", memory: "512Mi" }
+    limits: { cpu: "2", memory: "512Mi" }
   # Redis's own memory ceiling (--maxmemory). Keep it at about 80% of
   # resources.limits.memory so Redis evicts before the kernel OOM-kills it.
   # Eviction is volatile-lru: only entries with a TTL are evicted (response
@@ -752,9 +792,13 @@ controlPlane:
   existingSecret: ""
   # Auth DB + OIDC (better-auth / SSO). BETTER_AUTH_SECRET reuses
   # dashboardSessionSecret — no additional secret required.
-  # databaseUrl: full Postgres URL for the auth tables. Defaults to the bundled
-  # Postgres using the same credentials as the gateway.
-  databaseUrl: ""   # e.g. postgres://obleth:pass@my-pg:5432/obleth
+  # databaseUrl: full Postgres URL for the auth tables, in the gateway's
+  # database. Empty on the bundled Postgres: a login of its own,
+  # obleth_dashboard, that can use the sign-in tables and nothing else. Empty on
+  # an external one: the gateway's URL, which can read everything. Name a user
+  # of its own there. The pod creates it at start when the gateway's user may
+  # create roles, else create it first; the grants are made either way.
+  databaseUrl: ""   # e.g. postgres://obleth_dashboard:pass@my-pg:5432/obleth
   # External base URL of the dashboard (used for OIDC redirect URIs).
   betterAuthUrl: ""   # e.g. https://dashboard.example.com
   # The gateway address callers use, shown in the code snippets of the portal

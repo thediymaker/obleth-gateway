@@ -142,8 +142,24 @@ impl KubeClient {
 
     /// The URL of one page of the list at `path` with `params`. The first
     /// page is asked for at `resourceVersion=0`, which the API server may
-    /// answer from its watch cache instead of etcd.
+    /// answer from its watch cache instead of etcd. It then ignores `limit`
+    /// and answers with the whole list, so this is for lists that are short.
     pub(crate) fn list_url(
+        &self,
+        path: &str,
+        params: &[(&str, &str)],
+        cont: Option<&str>,
+    ) -> Result<reqwest::Url, String> {
+        let mut url = self.paged_url(path, params, cont)?;
+        if cont.is_none() {
+            url.query_pairs_mut().append_pair("resourceVersion", "0");
+        }
+        Ok(url)
+    }
+
+    /// The URL of one page of the list at `path`, which really comes in pages
+    /// of [`PAGE_LIMIT`]: for lists that grow with the cluster.
+    pub(crate) fn paged_url(
         &self,
         path: &str,
         params: &[(&str, &str)],
@@ -157,13 +173,8 @@ impl KubeClient {
                 q.append_pair(k, v);
             }
             q.append_pair("limit", &PAGE_LIMIT.to_string());
-            match cont {
-                Some(token) => {
-                    q.append_pair("continue", token);
-                }
-                None => {
-                    q.append_pair("resourceVersion", "0");
-                }
+            if let Some(token) = cont {
+                q.append_pair("continue", token);
             }
         }
         Ok(url)
@@ -219,11 +230,25 @@ impl KubeClient {
         what: &str,
         needs: &str,
     ) -> Result<Vec<T>, ListError> {
+        let mut out = Vec::new();
+        self.each_page(url, what, needs, |items| out.extend(items))
+            .await?;
+        Ok(out)
+    }
+
+    /// Hand every page of a list to `page` as it arrives, so a long list
+    /// need not be held whole. `needs` names the permission a 403 lacks.
+    pub(crate) async fn each_page<T: DeserializeOwned>(
+        &self,
+        url: impl Fn(Option<&str>) -> Result<reqwest::Url, String>,
+        what: &str,
+        needs: &str,
+        mut page: impl FnMut(Vec<T>),
+    ) -> Result<(), ListError> {
         let fail = |message: String| ListError {
             message,
             forbidden: false,
         };
-        let mut out = Vec::new();
         let mut cont: Option<String> = None;
         loop {
             let mut req = self
@@ -263,14 +288,14 @@ impl KubeClient {
                     forbidden,
                 });
             }
-            let page: List<T> = res
+            let list: List<T> = res
                 .json()
                 .await
                 .map_err(|e| fail(format!("unreadable list of {what}: {e}")))?;
-            out.extend(page.items);
-            match page.metadata.cont.filter(|c| !c.is_empty()) {
+            page(list.items);
+            match list.metadata.cont.filter(|c| !c.is_empty()) {
                 Some(next) => cont = Some(next),
-                None => return Ok(out),
+                None => return Ok(()),
             }
         }
     }

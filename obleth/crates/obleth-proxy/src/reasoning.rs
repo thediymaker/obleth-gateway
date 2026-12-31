@@ -356,7 +356,7 @@ mod tests {
 /// datastores (`OBLETH_TEST_DATABASE_URL`, `OBLETH_TEST_REDIS_URL`); skipped
 /// without them.
 #[cfg(test)]
-mod pipeline {
+pub(crate) mod pipeline {
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -375,9 +375,9 @@ mod pipeline {
     use super::{REQUESTED_HEADER, SERVED_HEADER};
     use crate::state::AppState;
 
-    type Seen = Arc<Mutex<Vec<Value>>>;
+    pub(crate) type Seen = Arc<Mutex<Vec<Value>>>;
 
-    async fn spawn_upstream() -> (Seen, String) {
+    pub(crate) async fn spawn_upstream() -> (Seen, String) {
         let seen: Seen = Arc::default();
         let app = Router::new()
             .route(
@@ -407,8 +407,8 @@ mod pipeline {
         (seen, format!("http://{addr}/v1"))
     }
 
-    struct Gateway {
-        state: AppState,
+    pub(crate) struct Gateway {
+        pub(crate) state: AppState,
         wal_dir: std::path::PathBuf,
     }
 
@@ -419,11 +419,31 @@ mod pipeline {
     }
 
     impl Gateway {
-        async fn register(&self, route: ResolvedModel) {
+        pub(crate) async fn register(&self, route: ResolvedModel) {
             self.state
                 .model_cache
                 .insert(route.model_name.clone(), Arc::new(route))
                 .await;
+        }
+
+        /// The ledger rows written so far. The sink spills to segment files in
+        /// its own directory under `<wal>.segments/`.
+        pub(crate) fn wal_rows(&self) -> Vec<Value> {
+            let Ok(entries) = std::fs::read_dir(self.wal_dir.join("usage.wal.segments")) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|e| std::fs::read_dir(e.path()).ok())
+                .flatten()
+                .flatten()
+                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+                .flat_map(|text| {
+                    text.lines()
+                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                        .collect::<Vec<_>>()
+                })
+                .collect()
         }
 
         async fn key(&self) -> String {
@@ -473,6 +493,7 @@ mod pipeline {
                 response_status: Some(i32::from(resp.status().as_u16())),
                 response_bytes: None,
                 attempts: 1,
+                run_id: None,
                 error: None,
                 request_id: None,
                 response_headers: crate::batches::recorded_headers(resp.headers()),
@@ -486,7 +507,7 @@ mod pipeline {
         }
     }
 
-    async fn gateway() -> Option<Gateway> {
+    pub(crate) async fn gateway() -> Option<Gateway> {
         let (Ok(db), Ok(redis_url)) = (
             std::env::var("OBLETH_TEST_DATABASE_URL"),
             std::env::var("OBLETH_TEST_REDIS_URL"),
@@ -594,22 +615,12 @@ mod pipeline {
             before + 1,
             "one row for the refusal"
         );
-        // The sink spills to segment files under `<wal>.segments/`.
-        let segments = gw.wal_dir.join("usage.wal.segments");
         let mut row = None;
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let Ok(entries) = std::fs::read_dir(&segments) else {
-                continue;
-            };
-            row = entries
-                .flatten()
-                .filter_map(|e| std::fs::read_to_string(e.path()).ok())
-                .flat_map(|text| {
-                    text.lines()
-                        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-                        .collect::<Vec<_>>()
-                })
+            row = gw
+                .wal_rows()
+                .into_iter()
                 .find(|v| v["request_id"] == request_id.as_str());
             if row.is_some() {
                 break;
@@ -624,7 +635,7 @@ mod pipeline {
         assert!(row["total_ms"].as_u64().is_some(), "{row}");
     }
 
-    fn route(name: &str, base: &str, reasoning: ModelReasoning) -> ResolvedModel {
+    pub(crate) fn route(name: &str, base: &str, reasoning: ModelReasoning) -> ResolvedModel {
         let mut r = crate::boons::test_support::test_route();
         r.model_name = name.into();
         r.upstream_model = format!("{name}-upstream");
@@ -894,7 +905,11 @@ mod pipeline {
         };
         let callable = |k: obleth_config::ResolvedKey, name: String| {
             let state = gw.state.clone();
-            async move { crate::batches::model_callable(&state, &k, &name).await }
+            async move {
+                crate::batches::model_callable(&state, &k, &name)
+                    .await
+                    .is_ok()
+            }
         };
 
         assert!(callable(key(None), family.clone()).await);
@@ -910,6 +925,49 @@ mod pipeline {
         assert!(!callable(key(Some(vec!["other"])), family.clone()).await);
         assert!(!callable(key(None), empty).await, "no member is registered");
         assert!(!callable(key(None), format!("b-unknown-{id}")).await);
+
+        // A retired model: checked on the replacement it redirects to, and
+        // refused with the reason when it does not redirect.
+        let retired = |name: &str, redirect: bool| {
+            let mut m = route(name, "http://127.0.0.1:1/v1", ModelReasoning::default());
+            m.lifecycle = obleth_config::ModelLifecycle {
+                status: obleth_config::ModelStatus::Retired,
+                replacement: instruct.clone(),
+                changed_at: Some(chrono::Utc::now()),
+                redirect,
+                ..Default::default()
+            };
+            m
+        };
+        let (moved, gone) = (format!("b-moved-{id}"), format!("b-gone-{id}"));
+        gw.register(retired(&moved, true)).await;
+        gw.register(retired(&gone, false)).await;
+        assert!(callable(key(Some(vec![&instruct])), moved.clone()).await);
+        assert!(!callable(key(Some(vec![&moved])), moved.clone()).await);
+        let why = |k| {
+            let (state, gone) = (gw.state.clone(), gone.clone());
+            async move { crate::batches::model_callable(&state, &k, &gone).await }
+        };
+        match why(key(None)).await {
+            Err(crate::batches::NotCallable::Retired(said)) => {
+                assert!(said.contains(&gone) && said.contains(&instruct), "{said}")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            why(key(Some(vec![&instruct]))).await,
+            Err(crate::batches::NotCallable::Unavailable),
+            "a key without the model is not told it is retired"
+        );
+        let mut off = route(
+            &format!("b-off-{id}"),
+            "http://127.0.0.1:1/v1",
+            ModelReasoning::default(),
+        );
+        off.enabled = false;
+        let name = off.model_name.clone();
+        gw.register(off).await;
+        assert!(!callable(key(None), name).await, "disabled");
     }
 
     /// A batch item's output line says what a single request's headers say:

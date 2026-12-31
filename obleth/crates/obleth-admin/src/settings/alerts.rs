@@ -133,9 +133,20 @@ pub(crate) async fn put_alert_settings(
                 return Err(AdminError::BadRequest("from_address is required".into()));
             }
             let prev_password = existing.email.as_ref().and_then(|e| e.password.clone());
+            let same_mail_server = existing.email.as_ref().is_some_and(|e| {
+                e.smtp_host.eq_ignore_ascii_case(upd.smtp_host.trim())
+                    && e.smtp_port == upd.smtp_port
+            });
             let password = match upd.smtp_password.as_deref().map(str::trim) {
                 Some(p) if !p.is_empty() => Some(p.to_string()),
                 _ if upd.clear_smtp_password => None,
+                _ if !same_mail_server && prev_password.as_ref().is_some_and(|p| !p.is_empty()) => {
+                    return Err(AdminError::BadRequest(
+                        "This is another mail server, and the stored password is only sent to the \
+                         one it was entered for. Enter the password again, or clear it."
+                            .into(),
+                    ));
+                }
                 _ => prev_password,
             };
             Some(EmailSettings {

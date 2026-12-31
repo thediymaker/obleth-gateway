@@ -208,7 +208,7 @@ function Cards({ model, summary, checks, mcpServers, modelNames, boonBlockers }:
         <Setting id="set-api-base" label="API base URL" hint={model.api_base ? "OpenAI-compatible base, usually ending in /v1." : "Blank: the provisioner adds its replicas as endpoints."} fields={["api_base"]} was={{ field: "api_base" }}>
           <TextField name="api_base" label="API base URL" defaultValue={model.api_base} mono spellCheck={false} placeholder="http://my-inference-server:8000/v1" />
         </Setting>
-        <Setting id="set-api-key" label="Upstream API key" hint={model.api_key_set ? "A key is stored. Type a new one to replace it." : "No key stored."} fields={["api_key"]}>
+        <Setting id="set-api-key" label="Upstream API key" hint={model.api_key_set ? "A key is stored. Type a new one to replace it, or when you move the API base to another server." : "No key stored."} fields={["api_key"]}>
           <TextField name="api_key" label="Upstream API key" type="password" autoComplete="new-password" placeholder={model.api_key_set ? "•••••••• (stored)" : "sk-…"} />
         </Setting>
         <Setting id="set-headers" label="Upstream headers" hint="Sent on every request, one Name: value per line." help={UPSTREAM_HEADERS_HINT} fields={["upstream_headers"]}>

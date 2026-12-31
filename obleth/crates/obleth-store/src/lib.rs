@@ -88,6 +88,14 @@ pub enum StoreError {
     Protected(String),
 }
 
+impl StoreError {
+    /// Whether Postgres ended the statement for running past its time limit.
+    pub fn timed_out(&self) -> bool {
+        // query_canceled
+        matches!(self, StoreError::Db(sqlx::Error::Database(e)) if e.code().as_deref() == Some("57014"))
+    }
+}
+
 type Result<T> = std::result::Result<T, StoreError>;
 
 /// One schema file from `schema/postgres/`: its version (the file name
@@ -160,6 +168,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0055_model_accelerators_per_replica"),
     migration!("0056_model_hardware_kind"),
     migration!("0057_batch_item_response_headers"),
+    migration!("0058_batch_runs"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`
@@ -170,6 +179,10 @@ const MIGRATE_LOCK_KEY: i64 = 0x0B1E_7480_0001;
 const CONTROL_PLANE_LOCK_KEY: i64 = 0x0B1E_7480_0002;
 /// Advisory-lock key letting one replica at a time advance batches.
 const BATCH_ADVANCE_LOCK_KEY: i64 = 0x0B1E_7480_0003;
+/// First half of the two-part advisory lock (its own key space, apart from the
+/// ones above) under which a key's new batches count its stored lines. The
+/// second half is a hash of the key's id.
+const BATCH_LINES_LOCK_CLASS: i32 = 0x0B1E_7480;
 
 /// Config-side counts for the dashboard overview (see `overview_counts`).
 pub struct OverviewCounts {
@@ -291,7 +304,9 @@ async fn apply_migrations(
         // so a failure part-way leaves no record and the next boot runs them
         // all again, as before versioning.
         for (version, sql) in files {
-            sqlx::raw_sql(sql).execute(&mut *conn).await?;
+            sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+                .execute(&mut *conn)
+                .await?;
             applied.push(*version);
         }
         let versions: Vec<&str> = files.iter().map(|(v, _)| *v).collect();
@@ -311,7 +326,9 @@ async fn apply_migrations(
         // The file and its record commit together, so a file that fails is
         // neither half-applied nor recorded.
         let mut tx = sqlx::Connection::begin(&mut *conn).await?;
-        sqlx::raw_sql(sql).execute(&mut *tx).await?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("insert into schema_migrations (version) values ($1)")
             .bind(version)
             .execute(&mut *tx)
@@ -603,6 +620,45 @@ mod tests {
         .expect("fingerprint")
     }
 
+    /// 0058 gives up waiting for a table's lock and tries again, but not before
+    /// Postgres has made an autovacuum of the table give way, which it does
+    /// once a statement has waited for `deadlock_timeout`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_batch_runs_migration_outwaits_an_autovacuum() {
+        let Some(url) = crate::test_support::test_db_url() else {
+            eprintln!("skipping: set OBLETH_TEST_DATABASE_URL to run");
+            return;
+        };
+        let store = Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        let (_, sql) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == "0058_batch_runs")
+            .unwrap();
+        for deadlock_timeout in ["1s", "2500ms"] {
+            let mut tx = store.pool.begin().await.unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+                "set local deadlock_timeout = '{deadlock_timeout}'"
+            )))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(*sql))
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let longer: bool = sqlx::query_scalar(
+                "select current_setting('lock_timeout')::interval
+                      > current_setting('deadlock_timeout')::interval",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            assert!(longer, "with deadlock_timeout {deadlock_timeout}");
+            tx.rollback().await.unwrap();
+        }
+    }
+
     /// Versioned migrations on a database of their own: a first run applies
     /// and records every file; a second runs none; a database with the
     /// schema but no record (an older gateway's) is brought to the same
@@ -616,7 +672,7 @@ mod tests {
         };
         let name = format!("obleth_test_mig_{}", Uuid::new_v4().simple());
         let admin = PgPool::connect(&url).await.expect("connect");
-        sqlx::query(&format!("create database {name}"))
+        sqlx::query(sqlx::AssertSqlSafe(format!("create database {name}")))
             .execute(&admin)
             .await
             .expect("create database");
@@ -723,7 +779,9 @@ mod tests {
             let sql = format!("drop database if exists {} with (force)", self.name);
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(async {
-                    let _ = sqlx::query(&sql).execute(&self.admin).await;
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .execute(&self.admin)
+                        .await;
                 })
             });
         }

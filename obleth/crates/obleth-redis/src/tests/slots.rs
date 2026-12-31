@@ -334,11 +334,11 @@ async fn slot_holds_keep_counting_move_to_the_claimant_and_run_out() {
 
     // A step that came later than the hold after the one before is not
     // held for.
-    let late = slot_hold("m:h|k/late", 200, 1);
+    let late = slot_hold("m:h|k/late", 1_000, 1);
     let c = claim("m:h", 4, 100);
     let slot = take_slot(&store, &keys, "a", &c).await;
     store.slot_hold(&keys, "a", &slot, &late).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     let slot = take_slot(&store, &keys, "a", &c).await;
     let (held, _) = store.slot_hold(&keys, "a", &slot, &late).await.unwrap();
     assert!(!held);
@@ -349,25 +349,25 @@ async fn slot_holds_keep_counting_move_to_the_claimant_and_run_out() {
         let c = claim("m:h", 4, 100);
         let first = take_slot(&store, &keys, "a", &c).await;
         store
-            .slot_hold(&keys, "a", &first, &slot_hold(id, 200, 1))
+            .slot_hold(&keys, "a", &first, &slot_hold(id, 1_000, 1))
             .await
             .unwrap();
         slots.push((id, take_slot(&store, &keys, "a", &c).await));
     }
     let (held, _) = store
-        .slot_hold(&keys, "a", &slots[0].1, &slot_hold(slots[0].0, 200, 1))
+        .slot_hold(&keys, "a", &slots[0].1, &slot_hold(slots[0].0, 1_000, 1))
         .await
         .unwrap();
     assert!(held);
     let (held, counts) = store
-        .slot_hold(&keys, "a", &slots[1].1, &slot_hold(slots[1].0, 200, 1))
+        .slot_hold(&keys, "a", &slots[1].1, &slot_hold(slots[1].0, 1_000, 1))
         .await
         .unwrap();
     assert!(!held);
     assert_eq!(counts.pool, 1, "released, not held");
 
     // Nobody takes the first: the next heartbeat after it runs out frees it.
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
     live(&store, &keys, &["a"]).await;
     let mut conn = store.conn.clone();
     let mut fields: std::collections::HashMap<String, i64> =
@@ -1416,6 +1416,7 @@ async fn a_redis_outage_falls_back_to_the_split_and_recovers() {
 
 fn one_pool_view(model: &str, in_flight: usize, queued: usize) -> obleth_fairshare::ReplicaView {
     obleth_fairshare::ReplicaView {
+        order: None,
         version: obleth_fairshare::view::VIEW_VERSION,
         pools: vec![obleth_fairshare::ReplicaPoolView {
             pool: obleth_fairshare::PoolKey::Model(model.into()).slot_id(),

@@ -10,8 +10,9 @@ pub mod scripts;
 mod slots;
 
 pub use slots::{
-    RedisSlots, SlotKeys, REPLICAS_KEY, SLOT_CHAIN_KEY, SLOT_HELD_PREFIX, SLOT_HOLDS_KEY,
-    SLOT_HOLD_PREFIX, SLOT_RECENT_KEY, SLOT_RELEASE_CHANNEL, SLOT_TOTALS_KEY, SLOT_VIEW_PREFIX,
+    failed_in_script, RedisSlots, SlotKeys, ORDERING_KEY, ORDER_BATCH, ORDER_LINES_KEY,
+    ORDER_PREFIX, REPLICAS_KEY, SLOT_CHAIN_KEY, SLOT_HELD_PREFIX, SLOT_HOLDS_KEY, SLOT_HOLD_PREFIX,
+    SLOT_RECENT_KEY, SLOT_RELEASE_CHANNEL, SLOT_TOTALS_KEY, SLOT_VIEW_PREFIX,
 };
 
 use std::sync::OnceLock;
@@ -46,8 +47,19 @@ cached_script!(slot_acquire_script, scripts::SLOT_ACQUIRE);
 cached_script!(slot_release_script, scripts::SLOT_RELEASE);
 cached_script!(slot_hold_script, scripts::SLOT_HOLD);
 cached_script!(slot_reconcile_script, scripts::SLOT_RECONCILE);
+cached_script!(order_arrive_script, scripts::ORDER_ARRIVE);
+cached_script!(order_exchange_script, scripts::ORDER_EXCHANGE);
+cached_script!(order_release_script, scripts::ORDER_RELEASE);
+cached_script!(order_leave_script, scripts::ORDER_LEAVE);
+cached_script!(order_poll_script, scripts::ORDER_POLL);
+cached_script!(order_reconcile_script, scripts::ORDER_RECONCILE);
+cached_script!(order_seed_script, scripts::ORDER_SEED);
+cached_script!(order_usage_script, scripts::ORDER_USAGE);
+cached_script!(order_heartbeat_script, scripts::ORDER_HEARTBEAT);
+cached_script!(order_deregister_script, scripts::ORDER_DEREGISTER);
 cached_script!(crash_strike_script, scripts::CRASH_STRIKE);
 cached_script!(lease_script, scripts::LEASE);
+cached_script!(lease_release_script, scripts::LEASE_RELEASE);
 cached_script!(resolved_write_script, scripts::RESOLVED_WRITE);
 cached_script!(resolved_delete_script, scripts::RESOLVED_DELETE);
 cached_script!(resolved_refresh_script, scripts::RESOLVED_REFRESH);
@@ -127,6 +139,8 @@ const PROVISIONER_VERSION_KEY: &str = "obleth:provisioner:version";
 /// a provisioner can poll green for days while every tick fails against
 /// slurmrestd and holds all replica state frozen.
 const PROVISIONER_TICK_KEY: &str = "obleth:provisioner:tick";
+/// The cluster inventory one replica read, for the others.
+const INVENTORY_READING_KEY: &str = "obleth:inventory:reading";
 /// Lease of the periodic resolver refresh: the one gateway that holds it
 /// refreshes the shared caches for all (see [`RedisStore::hold_lease`]).
 pub const REWARM_LEASE_KEY: &str = "obleth:rewarm_lease";
@@ -137,6 +151,14 @@ pub enum RedisError {
     Redis(#[from] redis::RedisError),
     #[error("serde: {0}")]
     Serde(#[from] serde_json::Error),
+}
+
+impl RedisError {
+    /// No answer came in time. Redis may have run the command all the same,
+    /// unlike after an error it answered with or a connection it refused.
+    pub fn timed_out(&self) -> bool {
+        matches!(self, Self::Redis(e) if e.is_timeout())
+    }
 }
 
 type Result<T> = std::result::Result<T, RedisError>;
@@ -159,8 +181,10 @@ pub struct TermGate<'a> {
 /// Result of the combined term-gate + token-bucket admission check.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ReserveOutcome {
-    /// Tokens reserved; carries the per-minute bucket remainder.
-    Reserved { remaining: i64 },
+    /// Tokens reserved; carries the per-minute bucket remainder and what the
+    /// reservation took out of the bucket, which [`RedisStore::settle_bucket`]
+    /// needs. An estimate above the bucket's capacity takes less than itself.
+    Reserved { remaining: i64, taken: i64 },
     /// Per-minute bucket exhausted; nothing reserved.
     RateLimited { remaining: i64 },
     /// Cumulative term budget exhausted; nothing reserved. Carries the term
@@ -282,6 +306,19 @@ impl RedisStore {
         Ok(v)
     }
 
+    /// Publish a cluster inventory reading for the other replicas.
+    pub async fn set_inventory_reading(&self, json: &str, ttl_secs: u64) -> Result<()> {
+        let mut conn = self.conn.clone();
+        let _: () = conn.set_ex(INVENTORY_READING_KEY, json, ttl_secs).await?;
+        Ok(())
+    }
+
+    /// The last cluster inventory reading any replica published, if fresh.
+    pub async fn get_inventory_reading(&self) -> Result<Option<String>> {
+        let mut conn = self.conn.clone();
+        Ok(conn.get(INVENTORY_READING_KEY).await?)
+    }
+
     /// Refresh this replica's heartbeat for `ttl`, reclaim the shared slots
     /// of any replica whose heartbeat has expired, and return how many
     /// replicas are live (unexpired), this one included. One small script
@@ -323,6 +360,15 @@ impl RedisStore {
             .invoke_async(&mut conn)
             .await?;
         Ok(live)
+    }
+
+    /// Whether `instance` still has a heartbeat, expired or not. One that
+    /// had and no longer does was taken off by another replica, or Redis has
+    /// lost what it knew.
+    pub async fn replica_registered_in(&self, keys: &SlotKeys, instance: &str) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let until: Option<f64> = conn.zscore(&keys.replicas, instance).await?;
+        Ok(until.is_some())
     }
 
     /// [`RedisStore::replica_deregister`] with an explicit key layout.
@@ -630,6 +676,18 @@ impl RedisStore {
         Ok(held == 1)
     }
 
+    /// Give up the lease at `key` if `holder` has it, so another can take it
+    /// now rather than when it runs out. False when `holder` had none.
+    pub async fn release_lease(&self, key: &str, holder: &str) -> Result<bool> {
+        let mut conn = self.conn.clone();
+        let released: i64 = lease_release_script()
+            .key(key)
+            .arg(holder)
+            .invoke_async(&mut conn)
+            .await?;
+        Ok(released == 1)
+    }
+
     fn crash_key(model: &str, fingerprint: &str) -> String {
         format!("{CRASH_PREFIX}{model}:{fingerprint}")
     }
@@ -819,7 +877,7 @@ impl RedisStore {
             ),
             None => (0u8, "", String::new(), String::new(), String::new()),
         };
-        let (status, remaining, term_tokens, term_cost): (i64, i64, i64, String) =
+        let (status, remaining, term_tokens, term_cost, taken): (i64, i64, i64, String, i64) =
             reserve_with_term_script()
                 .key(Self::budget_key(scope))
                 .key(Self::term_usage_key(scope))
@@ -838,7 +896,7 @@ impl RedisStore {
                 .invoke_async(&mut conn)
                 .await?;
         Ok(match status {
-            1 => ReserveOutcome::Reserved { remaining },
+            1 => ReserveOutcome::Reserved { remaining, taken },
             -1 => ReserveOutcome::TermExhausted {
                 used_tokens: term_tokens,
                 used_cost: term_cost.parse().unwrap_or(0.0),
@@ -851,20 +909,26 @@ impl RedisStore {
         })
     }
 
-    /// Reconcile the difference between estimated and actual cost.
-    pub async fn reconcile_budget(
+    /// Settle a finished request with the per-minute bucket: give back what
+    /// its reservation `taken` out ([`ReserveOutcome::Reserved`]; 0 when no
+    /// reservation was made) and take the tokens it really used. `capacity`
+    /// and `tokens_per_minute` are those of the reservation. Returns what is
+    /// left in the bucket, negative while it is in debt.
+    pub async fn settle_bucket(
         &self,
         tenant: &Uuid,
         capacity: i64,
-        estimated: u32,
+        tokens_per_minute: i64,
+        taken: i64,
         actual: u32,
     ) -> Result<i64> {
         let mut conn = self.conn.clone();
-        let delta = estimated as i64 - actual as i64;
+        let delta = taken - i64::from(actual);
         let remaining: i64 = reconcile_script()
             .key(Self::budget_key(tenant))
             .arg(capacity)
             .arg(delta)
+            .arg(tokens_per_minute as f64 / 60_000.0)
             .invoke_async(&mut conn)
             .await?;
         Ok(remaining)
@@ -1082,8 +1146,15 @@ impl RedisStore {
         F: FnMut(String) + Send,
         S: FnMut(bool) + Send,
     {
-        self.run_channel_listener(INVALIDATE_CHANNEL, "invalidation", on_hash, on_subscribed)
-            .await
+        let on_change = when_subscribed(on_subscribed);
+        self.run_channel_listener(
+            INVALIDATE_CHANNEL,
+            "invalidation",
+            PUBSUB_BACKOFF_MAX,
+            on_hash,
+            on_change,
+        )
+        .await
     }
 
     /// Run `on_pool` with the pool id of every shared-slot release wakeup on
@@ -1100,35 +1171,73 @@ impl RedisStore {
         F: FnMut(String) + Send,
         S: FnMut(bool) + Send,
     {
-        self.run_channel_listener(&keys.channel, "slot release", on_pool, on_subscribed)
-            .await
+        let on_change = when_subscribed(on_subscribed);
+        self.run_channel_listener(
+            &keys.channel,
+            "slot release",
+            PUBSUB_BACKOFF_MAX,
+            on_pool,
+            on_change,
+        )
+        .await
+    }
+
+    /// Run `on_poke` for every poke to `instance`, a gateway that takes part
+    /// in the order: a slot is on offer to it, by the number given, if the
+    /// message has one. Reconnects as
+    /// [`RedisStore::run_invalidation_listener`] does. `on_listening` is told
+    /// `true` after every successful subscribe and `false` when that
+    /// connection is gone, from when on pokes are missed. Not to be without
+    /// them for long after an outage, it tries again every second.
+    pub async fn run_poke_listener<F, S>(
+        &self,
+        keys: &SlotKeys,
+        instance: &str,
+        mut on_poke: F,
+        mut on_listening: S,
+    ) where
+        F: FnMut(Option<u64>) + Send,
+        S: FnMut(bool) + Send,
+    {
+        let channel = keys.poke_channel(instance);
+        let on_change = move |change| on_listening(matches!(change, Listening::Began { .. }));
+        self.run_channel_listener(
+            &channel,
+            "order poke",
+            PUBSUB_BACKOFF_MIN,
+            move |turn| on_poke(turn.parse().ok()),
+            on_change,
+        )
+        .await
     }
 
     async fn run_channel_listener<F, S>(
         &self,
         channel: &str,
         what: &'static str,
+        max_backoff: std::time::Duration,
         mut on_message: F,
-        mut on_subscribed: S,
+        mut on_change: S,
     ) where
         F: FnMut(String) + Send,
-        S: FnMut(bool) + Send,
+        S: FnMut(Listening) + Send,
     {
-        let mut subscribed_before = false;
+        let mut again = false;
         let mut backoff = PUBSUB_BACKOFF_MIN;
         loop {
             let mut subscribed = false;
             let result = self
                 .listen_once(channel, &mut on_message, &mut || {
                     subscribed = true;
-                    on_subscribed(subscribed_before);
-                    subscribed_before = true;
+                    on_change(Listening::Began { again });
+                    again = true;
                 })
                 .await;
             // A session that got as far as subscribing was healthy, so the
             // next retry starts from the short delay again.
             if subscribed {
                 backoff = PUBSUB_BACKOFF_MIN;
+                on_change(Listening::Ended);
             }
             match result {
                 Ok(()) => {
@@ -1139,7 +1248,7 @@ impl RedisStore {
                 }
             }
             tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(PUBSUB_BACKOFF_MAX);
+            backoff = (backoff * 2).min(max_backoff);
         }
     }
 
@@ -1188,6 +1297,22 @@ impl RedisStore {
                         .map_err(|_| timed_out("pub/sub keepalive timed out"))??;
                 }
             }
+        }
+    }
+}
+
+/// What a pub/sub listener's connection has just done.
+enum Listening {
+    /// Messages arrive from here on; `again` after every first time.
+    Began { again: bool },
+    /// Messages are missed until it begins again.
+    Ended,
+}
+
+fn when_subscribed(mut on_subscribed: impl FnMut(bool) + Send) -> impl FnMut(Listening) + Send {
+    move |change| {
+        if let Listening::Began { again } = change {
+            on_subscribed(again);
         }
     }
 }

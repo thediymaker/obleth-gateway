@@ -18,7 +18,7 @@ use futures_util::StreamExt;
 use obleth_config::{
     Admission, KeyRejection, KeyRejectionReason, ResolvedKey, ResolvedModel, UsageRecord,
 };
-use obleth_tokenizer::{CostEstimate, Tokenizer};
+use obleth_tokenizer::{CostEstimate, RequestKind, Tokenizer};
 use tokio::time::timeout;
 use tracing::Instrument;
 use uuid::Uuid;
@@ -27,10 +27,14 @@ use crate::state::AppState;
 pub(crate) use obleth_admin::{build_targets, UpstreamTarget as Target};
 
 mod discovery;
+#[cfg(test)]
+mod left_early_tests;
 mod multipart;
 mod paths;
 mod settle;
 mod surfaces;
+#[cfg(test)]
+mod token_rate_tests;
 mod usage_stream;
 
 pub(crate) use discovery::*;
@@ -178,6 +182,13 @@ pub(crate) struct BackgroundShare {
 /// slot: the model was full, and the request reached no upstream.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CapacityTimeout;
+
+/// On the refusal of a request by a budget of its own key or tenant that frees
+/// up again: the per-minute tokens, or a term budget held by requests in
+/// flight. The owner's next request would be refused as well. An upstream's
+/// 429 has the same status and says nothing about the owner.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BudgetWait;
 
 /// What an in-process caller (a shim, the batch runner) already knows about
 /// the request it hands to the pipeline, as a request extension. The pipeline
@@ -757,7 +768,8 @@ async fn run_pipeline(
     // Cost estimate, computed once per request body. Re-estimated below only
     // when a boon actually rewrites the body; the later upstream model-name
     // swap does not affect it (the tokenizer ignores the `model` field).
-    let mut est = state.tokenizer.estimate_request(&json);
+    let kind = estimate_kind(&path);
+    let mut est = state.tokenizer.estimate(kind, &json);
 
     // The routed `auto` turn, stored once it is answered when stickiness is on.
     let mut sticky_turn: Option<crate::sticky::Turn> = None;
@@ -778,7 +790,7 @@ async fn run_pipeline(
         let max_tokens = json.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
         let features = crate::router::RequestFeatures::from_request(
             &json,
-            est.input_tokens as u64,
+            est.longest_prompt as u64,
             max_tokens,
         );
         let candidates = state.model_registry.load();
@@ -827,7 +839,7 @@ async fn run_pipeline(
             derive_intent(
                 &state,
                 &json,
-                est.input_tokens as u64,
+                est.longest_prompt as u64,
                 &available_tags,
                 &router_settings,
                 effort_header,
@@ -858,7 +870,8 @@ async fn run_pipeline(
         // model carrying the structured_output boon can serve requests that
         // need it, because the boon engine emulates the capability.
         let grants = crate::router::BoonGrants::from_settings(&state.boons.settings());
-        let weights = crate::router::RouterWeights::from_settings(&router_settings);
+        let weights = crate::router::RouterWeights::from_settings(&router_settings)
+            .with_limits(state.fairshare.model_limits());
         // Exactly one draw per request, whichever branch runs below. The router
         // only reads it when it samples, so at the default temperature of 0 —
         // where the pick is the exact argmax — the clock read is skipped
@@ -1363,8 +1376,20 @@ async fn run_pipeline(
         }
         // The body changed (e.g. images became text descriptions); the
         // admission estimate must reflect what is actually sent upstream.
-        est = state.tokenizer.estimate_request(&json);
+        est = state.tokenizer.estimate(kind, &json);
     }
+    // The bill of a request that is only read, when its server states no usage:
+    // some, such as Text Embeddings Inference, cut each text to the model's
+    // window. What is reserved is all it sent, as the window may be a default
+    // nobody has checked.
+    let reads_only = matches!(kind, RequestKind::Reading | RequestKind::Pairs);
+    let window = route.as_deref().map_or(0, |r| r.context_window);
+    let read_at_most = match u32::try_from(window) {
+        Ok(window) if reads_only && window > 0 && est.input_tokens > window => {
+            state.tokenizer.input_within(kind, &json, window)
+        }
+        _ => est.input_tokens,
+    };
     let boons_applied = boon_outcome.applied;
     // Compact compression summary for the `x-obleth-compression` response header,
     // so a back-to-back A/B client can diff savings without reading traces.
@@ -1385,14 +1410,14 @@ async fn run_pipeline(
     if method == Method::POST && is_chat_path(&path) {
         if let Some(window) = route
             .as_deref()
-            .and_then(|r| sure_overflow(r.context_window, est.input_tokens))
+            .and_then(|r| sure_overflow(r.context_window, est.longest_prompt))
         {
             // vLLM's own opening, which clients that compact a conversation
             // on a context-length error already look for.
             let message = format!(
                 "This model's maximum context length is {window} tokens, and the prompt is \
                  about {} tokens. Shorten the prompt and retry.",
-                est.input_tokens
+                est.longest_prompt
             );
             req_meta.failure = Some(obleth_config::Failure::new(
                 obleth_config::ErrorClass::ClientInput,
@@ -1665,7 +1690,11 @@ async fn run_pipeline(
                     },
                 );
             }
-            return error_json(refusal.status, refusal.message);
+            let mut resp = error_json(refusal.status, refusal.message);
+            if refusal.status == StatusCode::TOO_MANY_REQUESTS {
+                resp.extensions_mut().insert(BudgetWait);
+            }
+            return resp;
         }
     };
 
@@ -1674,8 +1703,8 @@ async fn run_pipeline(
     // on every path — including a client that disconnects before the request
     // is sent upstream, which settles as nothing run (zero tokens, 499).
     // `arm_dispatched` switches that fallback to the prompt once the request
-    // goes to a model server, and `arm_estimate` to the admission estimate
-    // once an answer starts.
+    // goes to a model server, and `arm_answering` to what the answer has come
+    // to once one starts.
     let mut accounting = StreamAccounting {
         state: state.clone(),
         pardon: permit.pardon(),
@@ -1689,6 +1718,7 @@ async fn run_pipeline(
         request_start,
         cache_status: cache_status_label.to_string(),
         capacity: reserved.capacity,
+        taken: reserved.taken,
         term_period: reserved.term_period,
         key_term_period: reserved.key_term_period,
         rates,
@@ -1795,7 +1825,13 @@ async fn run_pipeline(
                     // Released to the client as it is produced, so the row is a
                     // stream and keeps its first-token time.
                     accounting.meta.streamed = true;
-                    accounting.arm_estimate(&mut settle_guard);
+                    let so_far = spec_stats.clone();
+                    accounting.arm_answering(&mut settle_guard, move |prompt| {
+                        so_far
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .so_far(prompt)
+                    });
                     let body_stream = async_stream::stream! {
                         futures_util::pin_mut!(driver);
                         // A continuation that stopped short ends with an error
@@ -1831,7 +1867,7 @@ async fn run_pipeline(
                             let usage = s.final_set.then_some(s.usage);
                             (
                                 s.ttft_ms,
-                                drained_settlement(200, s.failure, usage, 0, est),
+                                drained_settlement(200, s.failure, usage, StatedCounts::default(), 0, est),
                                 std::mem::take(&mut s.spans),
                             )
                         };
@@ -1897,13 +1933,15 @@ async fn run_pipeline(
         &mut targets,
         pool,
         &req_meta.session_id,
-        est.input_tokens,
+        est.longest_prompt,
     );
 
     // The JSON body is rebuilt once and replayed on each attempt/endpoint.
     // Multipart bodies cannot be replayed, so they get a single attempt against
     // the first target only.
     let replayable = multipart_fields.is_none();
+    // A completion that repeats its prompt, read before the body is handed on.
+    let echo = json.get("echo") == Some(&serde_json::Value::Bool(true));
     // Streaming chat/completions always ask the upstream for a final usage
     // chunk, so billing never depends on whether the client happened to set
     // `stream_options.include_usage`. A client that did not ask for it never
@@ -1955,6 +1993,9 @@ async fn run_pipeline(
     let mut at_target: Option<crate::upstream_load::Held> = None;
 
     let pacing = RetryPacing::new(backoff);
+    // Set once an attempt ended without the upstream refusing it: the model
+    // may have read the prompt, whatever a later attempt is answered.
+    let mut may_have_run = false;
 
     accounting.arm_dispatched(&mut settle_guard);
     // Set when an upstream refused the request for its length: only one that
@@ -1965,6 +2006,10 @@ async fn run_pipeline(
     let mut length_refusal: Option<(usize, String, reqwest::Response)> = None;
     'targets: for (ti, target) in targets.iter().enumerate() {
         if outgrown.is_some_and(|w| !crate::upstream_load::holds_more_than(target, w)) {
+            continue;
+        }
+        // No address: a model served only by launched replicas, with none up.
+        if target.base.trim().is_empty() {
             continue;
         }
         at_target = Some(state.upstream_load.hold(load_model, &target.base));
@@ -2045,8 +2090,16 @@ async fn run_pipeline(
             match timeout(req_timeout, send_fut).await {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
-                    let wait = (is_retryable_status(status) && configured_left)
-                        .then(|| pacing.wait(retry_after(resp.headers()), attempt))
+                    let asked = retry_after(resp.headers());
+                    // Another upstream may be idle: it is tried at once rather
+                    // than after a wait this one asked for.
+                    let elsewhere = asked.is_some_and(|wait| wait > FAILOVER_OVER)
+                        && more_targets
+                        && targets[ti + 1..].iter().any(|t| {
+                            outgrown.is_none_or(|w| crate::upstream_load::holds_more_than(t, w))
+                        });
+                    let wait = (is_retryable_status(status) && configured_left && !elsewhere)
+                        .then(|| pacing.wait(asked, attempt))
                         .flatten();
                     if is_retryable_status(status) && (wait.is_some() || more_targets) {
                         last_err = Some(format!("upstream status {status}"));
@@ -2054,6 +2107,11 @@ async fn run_pipeline(
                         drop(resp);
                         if let Some(wait) = wait {
                             state.metrics.record_upstream_attempt("retry");
+                            // Refused so far: a client that leaves during the
+                            // wait has had nothing run for it.
+                            if !may_have_run {
+                                accounting.arm_refused(&mut settle_guard);
+                            }
                             wait_off_upstream(
                                 &mut at_target,
                                 &state.upstream_load,
@@ -2062,6 +2120,7 @@ async fn run_pipeline(
                                 wait,
                             )
                             .await;
+                            accounting.arm_dispatched(&mut settle_guard);
                             continue;
                         }
                         state.metrics.record_upstream_attempt("failover");
@@ -2100,6 +2159,7 @@ async fn run_pipeline(
                     let read_timed_out = e.is_timeout() && !e.is_connect();
                     timed_out |= read_timed_out;
                     let connection_error = is_connection_error(&e);
+                    may_have_run |= !e.is_connect();
                     last_err = Some(e.to_string());
                     last_reason = Some(if read_timed_out {
                         format!(
@@ -2144,6 +2204,7 @@ async fn run_pipeline(
                 }
                 Err(_) => {
                     timed_out = true;
+                    may_have_run = true;
                     last_err = Some(format!("timed out after {req_timeout:?}"));
                     last_reason = Some(format!(
                         "no answer from the model server within {}",
@@ -2232,6 +2293,21 @@ async fn run_pipeline(
                         serde_json::to_value(&diag).unwrap_or_default(),
                     );
                 }
+            }
+            // Nothing to send to: a passing condition, like a full model.
+            if targets.iter().all(|t| t.base.trim().is_empty()) {
+                state.metrics.record_upstream_attempt("no_servers");
+                tracing::warn!(model = %model, "request not sent: the model has no servers running");
+                drop(permit);
+                accounting.fail(
+                    obleth_config::ErrorClass::Capacity,
+                    "the model has no servers running",
+                );
+                let total_ms = request_start.elapsed().as_millis() as u32;
+                let _ = settle_guard
+                    .complete(accounting.settle_unbilled(0, total_ms, 503))
+                    .await;
+                return unavailable(&format!("model `{model}` has no servers running right now"));
             }
             state.metrics.record_upstream_attempt("exhausted");
             let msg = last_err.unwrap_or_else(|| "upstream request failed".to_string());
@@ -2420,10 +2496,6 @@ async fn run_pipeline(
         );
     }
 
-    // The upstream has answered and is generating: from here a client that
-    // disconnects is billed the estimate, as usage will never be delivered.
-    accounting.arm_estimate(&mut settle_guard);
-
     // Cache only successful responses.
     let store_in_cache = cache_key.clone();
 
@@ -2531,6 +2603,13 @@ async fn run_pipeline(
                     upstream,
                     stats.clone(),
                 );
+                let so_far = stats.clone();
+                accounting.arm_answering(&mut settle_guard, move |prompt| {
+                    so_far
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .so_far(prompt)
+                });
                 // The loop's spans are known only once the stream ends, after
                 // the trace was sent; they follow it.
                 let late_spans = tracer.as_ref().map(crate::tracer::SpanRecorder::late);
@@ -2576,6 +2655,9 @@ async fn run_pipeline(
                     // A failed client-facing turn settles like a failed
                     // pass-through stream; a clean one with its usage, or the
                     // estimate when the upstream reported none.
+                    // Not told in how many pieces the text came, which would
+                    // say whether the request's limit was kept to.
+                    let uncapped = CostEstimate { output_limit: None, ..est };
                     let (ttft_ms, settled, spans) = {
                         let mut s = stats.lock().unwrap_or_else(|e| e.into_inner());
                         let usage = s.final_set.then(|| {
@@ -2583,7 +2665,7 @@ async fn run_pipeline(
                         });
                         (
                             s.ttft_ms,
-                            drained_settlement(status_code, s.failure, usage, s.failed_turn_chars, est),
+                            drained_settlement(status_code, s.failure, usage, StatedCounts::default(), s.failed_turn_chars, uncapped),
                             std::mem::take(&mut s.spans),
                         )
                     };
@@ -2635,6 +2717,20 @@ async fn run_pipeline(
         if let Some(tool_loop) = plan.tool_loop.as_mut() {
             tool_loop.served_url = Some(upstream.url().to_string());
         }
+        // The body is turn 0, which is what this request settles with: the
+        // turns a tool loop adds are billed on their own as they end. So it
+        // stays the bill of a client that leaves until the answer is sent.
+        let so_far = SharedAnswer::default();
+        let answer_so_far = so_far.clone();
+        let asked = Asked {
+            est,
+            streamed: false,
+            writes_text: true,
+            echo: false,
+        };
+        accounting.arm_buffering(&mut settle_guard, move |_| {
+            answer_so_far.lock().usage(&asked)
+        });
         // Buffer the upstream body, recording TTFT at the first byte for
         // metric continuity with the streaming path.
         let mut buf: Vec<u8> = Vec::new();
@@ -2649,6 +2745,7 @@ async fn run_pipeline(
                     if buf.is_empty() && !chunk.is_empty() {
                         ttft_ms = upstream_start.elapsed().as_millis() as u32;
                     }
+                    so_far.lock().push(&chunk);
                     if buf.len().saturating_add(chunk.len()) > BODY_LIMIT {
                         truncated = true;
                         break;
@@ -2933,12 +3030,30 @@ async fn run_pipeline(
             }
         });
 
+    // A client that leaves is billed for the text written by then. Text in a
+    // JSON answer to anything but a completion need not be the model's: a
+    // rerank repeats the documents it was sent.
+    let so_far = if reads_only {
+        SharedAnswer::of_a_read()
+    } else {
+        SharedAnswer::default()
+    };
+    let asked = Asked {
+        est,
+        streamed: accounting.meta.streamed,
+        writes_text: expect_end || accounting.meta.streamed,
+        echo,
+    };
+    let answer_so_far = so_far.clone();
+    accounting.arm_answering(&mut settle_guard, move |_| {
+        answer_so_far.lock().usage(&asked)
+    });
+
     // ---- stream back, inspecting for actual usage, then reconcile ----
     let body_stream = async_stream::stream! {
         let mut byte_stream = upstream.bytes_stream();
         let mut first = true;
         let mut ttft_ms = 0u32;
-        let mut tail: Vec<u8> = Vec::with_capacity(TAIL_CAP.min(4 * 1024));
         let mut full: Vec<u8> = Vec::new();
         let mut cacheable = store_in_cache.is_some();
         // Drops the usage chunk the gateway asked for on the client's behalf;
@@ -2949,9 +3064,6 @@ async fn run_pipeline(
             expect_end && status_code == 200 && accounting.energy_on(),
         );
         let mut broke_off = false;
-        // Characters of generated text delivered so far, for billing a stream
-        // the upstream breaks off before reporting usage.
-        let mut streamed_chars: usize = 0;
         // The last bytes sent, so an event the gateway adds starts on an
         // event boundary.
         let mut sent_tail: Vec<u8> = Vec::with_capacity(8);
@@ -2963,10 +3075,11 @@ async fn run_pipeline(
                         ttft_ms = upstream_start.elapsed().as_millis() as u32;
                         first = false;
                     }
-                    // Usage is read from the raw upstream bytes, before the
-                    // gateway-requested usage chunk is filtered out.
-                    append_tail(&mut tail, &chunk);
-                    streamed_chars += delta_text_chars(&chunk);
+                    // Usage and text are read from the raw upstream bytes,
+                    // before the gateway-requested usage chunk is filtered
+                    // out, and before they are sent: whatever a client has
+                    // received is counted when it leaves.
+                    so_far.lock().push(&chunk);
                     if let Some(watch) = failure_watch.as_mut() { watch.push(&chunk); }
                     let crate::sse::Rewritten { client, unstamped } = match usage.as_mut() {
                         Some(usage) => usage.push(chunk, || accounting.energy_now()),
@@ -3044,7 +3157,19 @@ async fn run_pipeline(
         // shrink effective concurrency whenever Redis is slow.
         drop(permit);
 
-        let usage = extract_usage(&String::from_utf8_lossy(&tail));
+        let mut est = est;
+        let (usage, stated, streamed_chars) = {
+            let answer = so_far.lock();
+            // More pieces than tokens allowed: the limit was not kept to.
+            est.output_limit = est.output_limit.filter(|limit| answer.pieces() <= *limit as usize);
+            let tail = answer.tail();
+            if reads_only {
+                // Its answer may repeat what it sent, which is no output.
+                (answer.read_usage(), StatedCounts::default(), 0)
+            } else {
+                (extract_usage(&tail), stated_counts(&tail), answer.chars())
+            }
+        };
         let total_ms = request_start.elapsed().as_millis() as u32;
         let finished = output_monitor.map(crate::output_monitor::OutputMonitor::finish);
         accounting.monitor(scan_policy.as_ref(), finished.as_ref());
@@ -3079,7 +3204,7 @@ async fn run_pipeline(
             let status = failure
                 .as_ref()
                 .map_or(crate::upstream_failure::DEFAULT_FAILURE_STATUS, |f| f.status);
-            let settled = drained_settlement(status_code, Some(status), usage, streamed_chars, est);
+            let settled = drained_settlement(status_code, Some(status), usage, StatedCounts::default(), streamed_chars, est);
             accounting.fail_stream(
                 settled.status,
                 true,
@@ -3140,11 +3265,21 @@ async fn run_pipeline(
                     );
                 }
             }
+            // Only a stream's text stands in for usage it did not report; the
+            // estimate stands in for a body in one piece.
+            let counted_chars = match &failure_watch {
+                Some(watch) if watch.is_sse() || failure.is_some() => streamed_chars,
+                _ => 0,
+            };
+            if reads_only {
+                est.input_tokens = read_at_most;
+            }
             let settled = drained_settlement(
                 status_code,
                 failure.as_ref().map(|f| f.status),
                 usage,
-                streamed_chars,
+                stated,
+                counted_chars,
                 est,
             );
             accounting.fail_stream(
@@ -3175,10 +3310,12 @@ async fn run_pipeline(
 }
 
 /// What an admitted request holds against its budgets, for settlement: the
-/// per-minute capacity it reserved under, the term periods it reserved in,
-/// and which of those reservations settlement must reconcile.
+/// per-minute capacity it reserved under and the tokens it took from that
+/// bucket (0 when the reservation could not be made), the term periods it
+/// reserved in, and which of those reservations settlement must reconcile.
 pub(crate) struct Reserved {
     pub(crate) capacity: i64,
+    pub(crate) taken: i64,
     pub(crate) term_period: Option<String>,
     pub(crate) key_term_period: Option<String>,
     pub(crate) holds: TermHolds,
@@ -3241,6 +3378,10 @@ pub(crate) async fn reserve_budget(
     // takes ownership of it.
     let mut key_hold: Option<PendingTermHold> = None;
     let mut tenant_term_held = false;
+    // What the per-minute bucket gave. 0 when Redis failed and the gateway
+    // fails open: settlement then gives nothing back, and charges what the
+    // request used.
+    let mut bucket_taken = 0;
     if let Some(gate) = key_term_gate {
         match state
             .redis
@@ -3331,7 +3472,8 @@ pub(crate) async fn reserve_budget(
             .instrument(tracing::info_span!("reserve_budget"))
             .await
         {
-            Ok(obleth_redis::ReserveOutcome::Reserved { .. }) => {
+            Ok(obleth_redis::ReserveOutcome::Reserved { taken, .. }) => {
+                bucket_taken = taken;
                 tenant_term_held = tenant_gate_armed;
             }
             Ok(obleth_redis::ReserveOutcome::RateLimited { .. }) => {
@@ -3397,6 +3539,12 @@ pub(crate) async fn reserve_budget(
                     });
                 }
                 tracing::warn!(error = %e, "budget reserve failed; failing open");
+                // A slow Redis most likely took the estimate and answered too
+                // late. Left out of the bucket, it would lock a tenant within
+                // its limit out for up to two minutes after the slowdown.
+                if e.timed_out() {
+                    bucket_taken = i64::from(est.total()).min(capacity.saturating_mul(2));
+                }
                 state.metrics.record_unchecked_admission("tenant");
                 state.alerts.issue(
                     "redis_budget_reserve_failed_open",
@@ -3414,6 +3562,7 @@ pub(crate) async fn reserve_budget(
     }
     Ok(Reserved {
         capacity,
+        taken: bucket_taken,
         term_period,
         key_term_period,
         holds: TermHolds {
@@ -3435,7 +3584,8 @@ pub(crate) struct TermHolds {
 
 /// What a request holds against a term budget while it runs, in tokens and
 /// USD: its admission estimate, or, when it named no output cap, its input
-/// and the largest output an estimate assumes (`CostEstimate::budget_hold`).
+/// and the largest output an estimate assumes for each answer it asks for
+/// (`CostEstimate::budget_hold`).
 /// Requests in parallel cannot then pass a cap together on a guess that was
 /// too small. The per-minute bucket still takes the estimate itself, so a
 /// token rate admits as many requests at once as before.
@@ -4158,6 +4308,10 @@ fn backoff_for(base: Duration, attempt: u32) -> Duration {
 /// answered with what it has, rather than hold its admission slot waiting.
 const RETRY_WINDOW: Duration = Duration::from_secs(60);
 
+/// The longest a request waits for an upstream that asked it to come back
+/// later (`Retry-After`) when it has another upstream to go to.
+const FAILOVER_OVER: Duration = Duration::from_secs(1);
+
 /// How long a request's retries wait, and until when they may.
 struct RetryPacing {
     base: Duration,
@@ -4172,12 +4326,22 @@ impl RetryPacing {
         }
     }
 
-    /// The wait before retrying attempt `attempt` (0-based): what the
-    /// upstream asked for in `Retry-After`, else the backoff with jitter.
-    /// `None` when the wait would end past the deadline.
+    /// The wait before retrying attempt `attempt` (0-based): the backoff with
+    /// jitter, or what the upstream asked for in `Retry-After` when that is
+    /// longer, with up to a tenth more so that requests refused together do
+    /// not return together. `None` when the wait would end past the deadline.
     fn wait(&self, retry_after: Option<Duration>, attempt: u32) -> Option<Duration> {
-        let wait = retry_after.unwrap_or_else(|| jittered(backoff_for(self.base, attempt)));
-        (tokio::time::Instant::now() + wait <= self.deadline).then_some(wait)
+        let left = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now());
+        let backoff = jittered(backoff_for(self.base, attempt));
+        // Compared before it is spread: an upstream may ask for any number.
+        let asked = retry_after.unwrap_or_default();
+        if asked > left || backoff > left {
+            return None;
+        }
+        let spread = asked.mul_f64(1.0 + rand::random::<f64>() / 10.0);
+        Some(spread.max(backoff).min(left))
     }
 }
 
@@ -4751,8 +4915,9 @@ pub(crate) struct Admit<'a> {
     pub route: Option<&'a ResolvedModel>,
     pub weight: i64,
     pub cost: u32,
-    /// The prompt's estimated tokens (the input part of `cost`): background
-    /// work holds slots of the model in proportion to it.
+    /// The estimated tokens to read (the input part of `cost`), every prompt
+    /// of a list counted: background work holds slots of the model in
+    /// proportion to it, and a list is as much to prefill as one long prompt.
     pub prompt_tokens: u32,
     pub end_user: Option<&'a str>,
     /// A batch item's own share and wait; interactive work has none.
@@ -5921,7 +6086,12 @@ mod tests {
         let load = crate::upstream_load::UpstreamLoad::default();
         let mut held = Some(load.hold("m", "http://a"));
         let wait = pacing.wait(Some(Duration::from_secs(7)), 0).unwrap();
-        assert_eq!(wait, Duration::from_secs(7));
+        assert!(wait >= Duration::from_secs(7) && wait <= Duration::from_millis(7700));
+        // Asked for no wait, the backoff still applies.
+        let none = pacing.wait(Some(Duration::ZERO), 0).unwrap();
+        assert!(none >= Duration::from_millis(50), "{none:?}");
+        // Any number an upstream may send is only too long.
+        assert_eq!(pacing.wait(Some(Duration::from_secs(u64::MAX)), 0), None);
         let started = tokio::time::Instant::now();
         {
             let waiting = wait_off_upstream(&mut held, &load, "m", "http://a", wait);
@@ -5930,16 +6100,15 @@ mod tests {
             assert_eq!(load.in_flight("m", "http://a"), 0);
             waiting.await;
         }
-        assert_eq!(started.elapsed(), Duration::from_secs(7));
+        // The clock runs in whole milliseconds.
+        let waited = started.elapsed();
+        assert!(waited >= wait && waited < wait + Duration::from_millis(2));
         assert_eq!(load.in_flight("m", "http://a"), 1);
         assert!(held.is_some());
         // A wait that would end past the window is not made.
         assert_eq!(pacing.wait(Some(RETRY_WINDOW), 1), None);
-        tokio::time::advance(RETRY_WINDOW - Duration::from_secs(8)).await;
-        assert_eq!(
-            pacing.wait(Some(Duration::from_secs(1)), 1),
-            Some(Duration::from_secs(1))
-        );
+        tokio::time::advance(RETRY_WINDOW - waited - Duration::from_secs(1)).await;
+        assert!(pacing.wait(Some(Duration::from_millis(900)), 1).is_some());
         assert_eq!(pacing.wait(Some(Duration::from_secs(2)), 1), None);
     }
 
@@ -7322,6 +7491,7 @@ mod lifecycle_tests {
             input_tokens: 100,
             estimated_output_tokens: 50,
             open_ended: false,
+            ..Default::default()
         };
         let cost = estimated_cost(est, obleth_config::TokenRates::new(0.01, None, 0.02), 0.5);
         assert!((cost - (1.0 + 1.0 + 0.5)).abs() < 1e-9);
@@ -7341,6 +7511,7 @@ mod lifecycle_tests {
             input_tokens: 100,
             estimated_output_tokens: 300,
             open_ended: false,
+            ..Default::default()
         };
         let cost = estimated_cost(
             capped,
@@ -7355,6 +7526,7 @@ mod lifecycle_tests {
             input_tokens: 100,
             estimated_output_tokens: 512,
             open_ended: true,
+            ..Default::default()
         };
         let cost = estimated_cost(open, obleth_config::TokenRates::new(0.01, None, 0.02), 0.0);
         let hold = TermHold::of(open, cost, 0.02);

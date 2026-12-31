@@ -250,11 +250,7 @@ async fn handle(
     // ---- fairshare admission ----
     // Zero estimated tokens: a search takes a slot in its tool's pool, which
     // bounds the load on the upstream, but no share of anyone's tokens.
-    let est = CostEstimate {
-        input_tokens: 0,
-        estimated_output_tokens: 0,
-        open_ended: false,
-    };
+    let est = CostEstimate::default();
     let weight = effective_admission_weight(resolved.weight, Some(&route));
     let admitted = match Box::pin(proxy::admit(
         state,

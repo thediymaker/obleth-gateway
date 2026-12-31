@@ -1,5 +1,6 @@
 -- better-auth identity tables for the obleth control plane. Idempotent: applied
--- at control-plane startup (instrumentation.ts) and safe to re-run.
+-- at control-plane startup (instrumentation.ts), or by setup-login.mjs when the
+-- dashboard has a database login of its own, and safe to re-run.
 --
 -- Column names/types mirror better-auth 1.6.21's generated schema (incl. the
 -- admin plugin's banned/banReason/banExpires + session.impersonatedBy). The

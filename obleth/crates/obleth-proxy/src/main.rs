@@ -166,38 +166,40 @@ async fn main() -> anyhow::Result<()> {
     // off or Redis is unavailable, replica-aware sizing divides the limits
     // across the live replicas instead. Both need the heartbeat, which runs
     // before the listeners open so the first request sees the fleet.
-    let instance = replicas::instance_id();
-    if cfg.fairshare_shared_slots {
-        fairshare.enable_shared_slots(
-            Arc::new(obleth_redis::RedisSlots::new(
-                redis.clone(),
-                instance.clone(),
-            )),
-            obleth_fairshare::SharedSlotsConfig {
-                reconcile_interval: cfg.fairshare_replica_heartbeat,
-                split_on_fallback: cfg.fairshare_replica_aware,
-                // The cluster-wide counts add up views published at
-                // different moments; requests that finish or start between
-                // them blur the sum, so publish often enough that the
-                // blur stays a slot or two.
-                view_interval: cfg
-                    .fairshare_replica_heartbeat
-                    .min(Duration::from_millis(500)),
-                ..Default::default()
-            },
+    let fleet = replicas::Fleet {
+        redis: redis.clone(),
+        keys: obleth_redis::SlotKeys::default(),
+        instance: replicas::instance_id(),
+        interval: cfg.fairshare_replica_heartbeat,
+        ttl: cfg.fairshare_replica_ttl,
+        order: (cfg.fairshare_shared_slots && cfg.fairshare_shared_order)
+            .then_some(cfg.fairshare_algorithm),
+    };
+    let instance = fleet.instance.clone();
+    let slots = cfg
+        .fairshare_shared_slots
+        .then(|| obleth_fairshare::SharedSlotsConfig {
+            reconcile_interval: cfg.fairshare_replica_heartbeat,
+            split_on_fallback: cfg.fairshare_replica_aware,
+            // The cluster-wide counts add up views published at
+            // different moments; requests that finish or start between
+            // them blur the sum, so publish often enough that the
+            // blur stays a slot or two.
+            view_interval: cfg
+                .fairshare_replica_heartbeat
+                .min(Duration::from_millis(500)),
+            ..Default::default()
+        });
+    if cfg.fairshare_shared_order && !cfg.fairshare_shared_slots {
+        tracing::warn!(
+            "OBLETH_FAIRSHARE_SHARED_ORDER needs OBLETH_FAIRSHARE_SHARED_SLOTS, which is off; \
+             it has no effect"
         );
-        spawn_slot_release_listener(redis.clone(), fairshare.clone());
     }
     let (replica_heartbeat, replicas) = if cfg.fairshare_shared_slots || cfg.fairshare_replica_aware
     {
-        let (heartbeat, n) = replicas::ReplicaHeartbeat::start(
-            redis.clone(),
-            fairshare.clone(),
-            instance.clone(),
-            cfg.fairshare_replica_heartbeat,
-            cfg.fairshare_replica_ttl,
-        )
-        .await;
+        let (heartbeat, n) =
+            replicas::ReplicaHeartbeat::start(fleet, fairshare.clone(), slots).await;
         (Some(heartbeat), n)
     } else {
         tracing::info!(
@@ -210,6 +212,7 @@ async fn main() -> anyhow::Result<()> {
         instance = %instance,
         replicas,
         shared_slots = cfg.fairshare_shared_slots,
+        shared_order = cfg.fairshare_shared_slots && cfg.fairshare_shared_order,
         replica_aware = cfg.fairshare_replica_aware,
         "fairshare limits are cluster-wide: {}",
         match (cfg.fairshare_shared_slots, cfg.fairshare_replica_aware) {
@@ -701,7 +704,7 @@ async fn main() -> anyhow::Result<()> {
         },
         redis_reconnected.clone(),
     );
-    spawn_redis_rewarm(
+    let rewarm = spawn_redis_rewarm(
         redis.clone(),
         (cfg.redis_rewarm_secs > 0)
             .then(|| Duration::from_secs(clamped_redis_rewarm_secs(cfg.redis_rewarm_secs))),
@@ -769,6 +772,7 @@ async fn main() -> anyhow::Result<()> {
         health: health_runtime,
         usage_retention_default_days: cfg.usage_retention_days,
         ssrf: ssrf.clone(),
+        restore_unverified_backups: cfg.restore_unverified_backups,
         alerts: alerts.clone(),
         local_cache_tx: Some(local_cache_tx),
         output_stats: output_stats.clone(),
@@ -873,6 +877,8 @@ async fn main() -> anyhow::Result<()> {
     if let Some(runner) = batch_runner {
         runner.finish().await;
     }
+    // The next gateway refreshes the caches from its first tick.
+    rewarm.stop().await;
     // Only once drained: a draining replica still holds its in-flight slots.
     if let Some(heartbeat) = replica_heartbeat {
         heartbeat.stop().await;
@@ -1080,7 +1086,7 @@ async fn metrics_handler(
         state.fs.queued.load(Ordering::Relaxed),
     );
     state.metrics.record_telemetry_losses(&state.tele);
-    state.metrics.set_telemetry_spill_age(&state.tele);
+    state.metrics.set_telemetry_wal(&state.tele);
     state
         .metrics
         .set_fairshare_replicas(state.fs.replicas.load(Ordering::Relaxed) as i64);
@@ -1092,6 +1098,7 @@ async fn metrics_handler(
         state.fs.held.load(Ordering::Relaxed) as i64,
         &state.fs.affinity,
     );
+    state.metrics.set_shared_order(&state.fs.order);
     for (discovery_state, count) in state.capacity_discovery.state_counts() {
         state
             .metrics
@@ -1244,27 +1251,6 @@ fn spawn_fairshare_history_sampler(fairshare: FairShare, history: Arc<FairshareH
                 history.push(sample);
             }
         }
-    });
-}
-
-/// Deliver shared-slot release wakeups from other replicas to the scheduler,
-/// so a waiter here retries as soon as a slot frees anywhere. After a
-/// reconnect every pool is retried, since wakeups sent meanwhile are lost;
-/// the scheduler's own retry timer covers the gap either way.
-fn spawn_slot_release_listener(redis: RedisStore, fairshare: FairShare) {
-    tokio::spawn(async move {
-        let woken = fairshare.clone();
-        redis
-            .run_slot_release_listener(
-                &obleth_redis::SlotKeys::default(),
-                move |pool| woken.wake(&pool),
-                move |reconnected| {
-                    if reconnected {
-                        fairshare.wake_all();
-                    }
-                },
-            )
-            .await;
     });
 }
 
@@ -1426,9 +1412,8 @@ async fn warm_resolver<T: serde::Serialize>(
     snapshot: Result<obleth_redis::Snapshot, obleth_redis::RedisError>,
 ) -> Result<(), obleth_redis::RedisError> {
     redis
-        .refresh_resolved_bulk(resolver, entries, &snapshot?)
+        .refresh_resolved_bulk(resolver, entries, &snapshot?, &mut Vec::new())
         .await
-        .map(drop)
 }
 
 /// `Instant::now() + period` panics on overflow, which would silently kill
@@ -1467,19 +1452,46 @@ const REWARM_LEASE_WITHOUT_PERIOD: Duration = Duration::from_secs(60);
 /// stale; a Redis that lost its data lost the lease with it, and the first
 /// gateway back takes it). The holder announces every entry it changes, so
 /// the others drop their copies of those.
+///
+/// A holder whose pass fails (it may be the only one that cannot reach
+/// Postgres) gives the lease up and tries again after [`RETRY_FAILED`]. After
+/// a reconnect the others ask for the lease again a few times, sooner than
+/// that ([`FOLLOW_UPS`]), so one of them takes over: a Redis that came back
+/// empty has no key anybody can use until a pass succeeds. For the same
+/// reason a lease that cannot be read is asked for again at once
+/// ([`RETRY_UNREADABLE`]): the subscription can be back before the connection
+/// the lease is read on.
 fn spawn_redis_rewarm<F, Fut>(
     redis: RedisStore,
     every: Option<Duration>,
     reconnected: Arc<tokio::sync::Notify>,
     lease: RewarmLease,
     pass: F,
-) -> tokio::task::JoinHandle<()>
+) -> Rewarm
 where
     F: Fn() -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = ()> + Send,
+    Fut: std::future::Future<Output = bool> + Send,
 {
+    spawn_redis_rewarm_paced(redis, every, reconnected, lease, pass, 1.0)
+}
+
+/// [`spawn_redis_rewarm`] with its waits after a failure and after a
+/// reconnect times `pace`, for tests.
+fn spawn_redis_rewarm_paced<F, Fut>(
+    redis: RedisStore,
+    every: Option<Duration>,
+    reconnected: Arc<tokio::sync::Notify>,
+    lease: RewarmLease,
+    pass: F,
+    pace: f64,
+) -> Rewarm
+where
+    F: Fn() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = bool> + Send,
+{
+    let (redis_held, lease_held) = (redis.clone(), lease.clone());
     let ttl = every.map_or(REWARM_LEASE_WITHOUT_PERIOD, |period| period + period / 2);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         let mut tick = every.map(|period| {
             // Replicas started together would otherwise re-warm together,
             // each pushing everything at once; up to a tenth of the period,
@@ -1490,6 +1502,13 @@ where
             t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             t
         });
+        // A pass sooner than the next tick: after a failure, or to see that
+        // the gateway refreshing after a reconnect got through.
+        let mut again: Option<tokio::time::Instant> = None;
+        let mut follow_ups = FOLLOW_UPS.iter();
+        let mut failures = 0u32;
+        let mut unreadable = 0u32;
+        follow_ups.by_ref().for_each(drop);
         loop {
             let periodic = async {
                 match tick.as_mut() {
@@ -1499,23 +1518,108 @@ where
                     None => std::future::pending::<()>().await,
                 }
             };
+            let sooner = async {
+                match again {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 _ = periodic => {}
-                _ = reconnected.notified() => {}
+                _ = sooner => {}
+                _ = reconnected.notified() => {
+                    follow_ups = FOLLOW_UPS.iter();
+                    unreadable = 0;
+                }
             }
-            match redis.hold_lease(&lease.key, &lease.holder, ttl).await {
-                Ok(true) => pass().await,
-                Ok(false) => tracing::debug!("redis re-warm: another gateway holds the lease"),
+            again = None;
+            let in_a_while = |d: Duration| Some(tokio::time::Instant::now() + d.mul_f64(pace));
+            let held = redis.hold_lease(&lease.key, &lease.holder, ttl).await;
+            if held.is_ok() {
+                unreadable = 0;
+            }
+            match held {
+                Ok(true) => {
+                    if pass().await {
+                        failures = 0;
+                        follow_ups.by_ref().for_each(drop);
+                        continue;
+                    }
+                    let wait = RETRY_FAILED * 2u32.pow(failures.min(4));
+                    failures = failures.saturating_add(1);
+                    tracing::warn!(
+                        retry_in_secs = wait.as_secs(),
+                        "redis re-warm: the pass failed; leaving it to another gateway meanwhile"
+                    );
+                    if let Err(e) = redis.release_lease(&lease.key, &lease.holder).await {
+                        tracing::debug!(error = %e, "redis re-warm: could not give the lease up");
+                    }
+                    again = in_a_while(wait);
+                }
+                Ok(false) => {
+                    tracing::debug!("redis re-warm: another gateway holds the lease");
+                    again = follow_ups.next().and_then(|d| in_a_while(*d));
+                }
                 Err(e) => {
-                    tracing::warn!(error = %e, "redis re-warm: lease unreadable; retrying next pass")
+                    tracing::warn!(error = %e, "redis re-warm: lease unreadable; retrying soon");
+                    let wait = RETRY_UNREADABLE * 2u32.pow(unreadable.min(6));
+                    unreadable += 1;
+                    again = in_a_while(wait.min(RETRY_FAILED));
                 }
             }
         }
-    })
+    });
+    Rewarm {
+        redis: redis_held,
+        lease: lease_held,
+        task,
+    }
+}
+
+/// How long a gateway whose refresh failed waits before it tries again,
+/// doubling with each failure in a row up to sixteen times. Longer than the
+/// first [`FOLLOW_UPS`], so another gateway gets its turn first.
+const RETRY_FAILED: Duration = Duration::from_secs(30);
+
+/// How long a gateway that could not read the lease waits before it asks
+/// again, doubling with each time in a row up to [`RETRY_FAILED`].
+const RETRY_UNREADABLE: Duration = Duration::from_millis(500);
+
+/// When a gateway that found the lease taken after a reconnect asks again,
+/// each counted from the one before.
+const FOLLOW_UPS: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+];
+
+/// The running refresh. [`Rewarm::stop`] ends it and gives its lease up, so
+/// the gateway that replaces this one does not wait for it to run out.
+struct Rewarm {
+    redis: RedisStore,
+    lease: RewarmLease,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Rewarm {
+    async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+        let released = self
+            .redis
+            .release_lease(&self.lease.key, &self.lease.holder);
+        // A Redis that does not answer must not hold up the exit.
+        match tokio::time::timeout(Duration::from_secs(2), released).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::debug!(error = %e, "could not give the refresh lease up"),
+            Err(_) => tracing::debug!("could not give the refresh lease up in time"),
+        }
+    }
 }
 
 /// The lease [`spawn_redis_rewarm`] refreshes under: its Redis key, and this
 /// gateway's name as its holder.
+#[derive(Clone)]
 struct RewarmLease {
     key: String,
     holder: String,
@@ -1524,8 +1628,8 @@ struct RewarmLease {
 /// One re-warm pass (see [`obleth_admin::rewarm`]). It announces every entry
 /// it writes, so a real key looked up while Redis was missing it (after a
 /// restart or flush), and remembered as unknown, is forgotten by every
-/// gateway once it is back.
-async fn rewarm_redis(store: &Store, redis: &RedisStore) {
+/// gateway once it is back. False when any part of it failed.
+async fn rewarm_redis(store: &Store, redis: &RedisStore) -> bool {
     let pass = obleth_admin::rewarm::push_and_prune(
         store,
         redis,
@@ -1539,6 +1643,7 @@ async fn rewarm_redis(store: &Store, redis: &RedisStore) {
         mcp = ?count(&pass.mcp),
         "redis re-warm pass complete"
     );
+    pass.complete()
 }
 
 /// Initialize logging + (optionally) OTLP trace export. Returns the tracer
@@ -1819,6 +1924,7 @@ mod rewarm_tests {
                     let passes = passes.clone();
                     async move {
                         passes.fetch_add(1, Ordering::SeqCst);
+                        true
                     }
                 },
             )
@@ -1841,17 +1947,127 @@ mod rewarm_tests {
         } else {
             (task_b, task_a, a)
         };
-        holder.abort();
+        holder.task.abort();
         tokio::time::sleep(period * 6).await;
         assert!(held_by.load(Ordering::SeqCst) >= 2, "no takeover");
 
-        other.abort();
+        // Stopped, it gives the lease up at once.
+        other.stop().await;
         let mut conn = redis_conn(&url).await;
-        let _: () = ::redis::cmd("DEL")
+        let left: bool = ::redis::cmd("EXISTS")
             .arg(&key)
             .query_async(&mut conn)
             .await
             .unwrap();
+        assert!(!left, "the lease outlived its holder");
+    }
+
+    /// After a reconnect the gateway that takes the lease first may be the one
+    /// that cannot read Postgres. It gives the lease up, and the other, which
+    /// found it taken, asks again and refreshes. Integration test; runs only
+    /// when `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn a_failed_refresh_is_taken_over_after_a_reconnect() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let redis = RedisStore::connect(&url).await.expect("connect");
+        let key = format!("obleth:test:rewarm_lease:{}", uuid::Uuid::new_v4());
+        // Waits of 5, 10, 20 and 30 s run as 50, 100, 200 and 300 ms.
+        let start = |holder: &str, works: bool, passes: Arc<AtomicUsize>| {
+            let reconnected = Arc::new(tokio::sync::Notify::new());
+            let running = spawn_redis_rewarm_paced(
+                redis.clone(),
+                Some(Duration::from_secs(300)),
+                reconnected.clone(),
+                RewarmLease {
+                    key: key.clone(),
+                    holder: holder.to_owned(),
+                },
+                move || {
+                    let passes = passes.clone();
+                    async move {
+                        // Long enough for the other to find the lease taken.
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        passes.fetch_add(1, Ordering::SeqCst);
+                        works
+                    }
+                },
+                0.01,
+            );
+            (running, reconnected)
+        };
+        let (a, b) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (broken, a_back) = start("broken", false, a.clone());
+        let (healthy, b_back) = start("healthy", true, b.clone());
+        a_back.notify_one();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        b_back.notify_one();
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(a.load(Ordering::SeqCst), 1, "the broken one had its turn");
+        assert_eq!(b.load(Ordering::SeqCst), 1, "nobody took over");
+        // The broken one asks again, and finds the lease held.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(a.load(Ordering::SeqCst), 1);
+        assert_eq!(b.load(Ordering::SeqCst), 1, "one success is enough");
+        broken.stop().await;
+        healthy.stop().await;
+    }
+
+    /// A lease that cannot be read right after a reconnect is asked for again
+    /// within a second or two, not after [`RETRY_FAILED`]. Integration test;
+    /// runs only when `OBLETH_TEST_REDIS_URL` is set.
+    #[tokio::test]
+    async fn an_unreadable_lease_after_a_reconnect_is_asked_for_again_soon() {
+        let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+            eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
+            return;
+        };
+        let redis = RedisStore::connect(&url).await.expect("connect");
+        let mut conn = redis_conn(&url).await;
+        let key = format!("obleth:test:rewarm_lease:{}", uuid::Uuid::new_v4());
+        // Redis answers for a key of another type with an error.
+        let _: i64 = ::redis::cmd("RPUSH")
+            .arg(&key)
+            .arg("x")
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        let reconnected = Arc::new(tokio::sync::Notify::new());
+        let passed = Arc::new(tokio::sync::Notify::new());
+        let running = spawn_redis_rewarm(
+            redis.clone(),
+            Some(Duration::from_secs(300)),
+            reconnected.clone(),
+            RewarmLease {
+                key: key.clone(),
+                holder: "a".to_owned(),
+            },
+            {
+                let passed = passed.clone();
+                move || {
+                    let passed = passed.clone();
+                    async move {
+                        passed.notify_one();
+                        true
+                    }
+                }
+            },
+        );
+        reconnected.notify_one();
+        let early = tokio::time::timeout(Duration::from_millis(200), passed.notified()).await;
+        assert!(early.is_err(), "refreshed without the lease");
+        let _: i64 = ::redis::cmd("DEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), passed.notified())
+            .await
+            .expect("asked for again soon");
+        running.stop().await;
     }
 
     async fn redis_conn(url: &str) -> ::redis::aio::MultiplexedConnection {

@@ -39,6 +39,13 @@ pub struct Pass {
     pub mcp: Outcome,
 }
 
+impl Pass {
+    /// Whether every namespace was refreshed.
+    pub fn complete(&self) -> bool {
+        self.keys.is_ok() && self.models.is_ok() && self.mcp.is_ok()
+    }
+}
+
 /// When a pass reads Postgres again after its prune.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reread {
@@ -124,20 +131,26 @@ async fn push<T: serde::Serialize>(
         tracing::warn!(error = %e, ?resolver, "redis re-warm: load failed");
         format!("reading {resolver:?} from Postgres failed: {e}")
     })?;
-    let written = redis
-        .refresh_resolved_bulk(resolver, &entries, snapshot)
-        .await
-        .map_err(|e| {
-            tracing::warn!(error = %e, ?resolver, "redis re-warm: push failed; retrying next pass");
-            format!("writing {resolver:?} to Redis failed: {e}")
-        })?;
+    let mut written = Vec::new();
+    let pushed = redis
+        .refresh_resolved_bulk(resolver, &entries, snapshot, &mut written)
+        .await;
+    // Said before the failure is: the next pass finds these entries as they
+    // should be and has nothing to announce.
     announce(redis, resolver, &written).await;
+    pushed.map_err(|e| {
+        tracing::warn!(error = %e, ?resolver, "redis re-warm: push failed; retrying next pass");
+        format!("writing {resolver:?} to Redis failed: {e}")
+    })?;
     Ok(entries)
 }
 
 /// Tell every gateway to drop its copy of `ids`. Best effort: a gateway
 /// that misses it reads the entry again when its own copy expires.
 async fn announce(redis: &RedisStore, resolver: Resolver, ids: &[String]) {
+    if ids.is_empty() {
+        return;
+    }
     let targets: Vec<Invalidation> = ids.iter().map(|id| resolver.invalidation(id)).collect();
     if let Err(e) = redis.publish_invalidations(&targets).await {
         tracing::warn!(error = %e, ?resolver, "redis re-warm: could not announce changed entries");
@@ -168,18 +181,20 @@ where
         .zip(&known)
         .filter_map(|(r, k)| k.as_ref().map(|k| (*r, k)))
         .collect();
-    let mut pruned = if asked.is_empty() {
-        HashMap::new()
-    } else {
-        match redis.prune_stale_resolved(&asked, snapshot).await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, "redis re-warm: prune failed; retrying next pass");
-                let failed = || Err(format!("pruning Redis failed: {e}"));
-                return [failed(), failed(), failed()];
+    let mut pruned = HashMap::new();
+    if !asked.is_empty() {
+        if let Err(e) = redis
+            .prune_stale_resolved(&asked, snapshot, &mut pruned)
+            .await
+        {
+            tracing::warn!(error = %e, "redis re-warm: prune failed; retrying next pass");
+            for (resolver, ids) in &pruned {
+                announce(redis, *resolver, ids).await;
             }
+            let failed = || Err(format!("pruning Redis failed: {e}"));
+            return [failed(), failed(), failed()];
         }
-    };
+    }
     let mut take = |r: Resolver| pruned.remove(&r).unwrap_or_default();
     let pruned = [
         take(Resolver::Keys),
@@ -291,17 +306,17 @@ where
         .into_iter()
         .filter_map(|id| fresh_by_id.get(id.as_str()).map(|v| (id, *v)))
         .collect();
-    match redis
-        .refresh_resolved_bulk(resolver, &restored, &snapshot)
-        .await
-    {
-        Ok(written) => announce(redis, resolver, &written).await,
-        Err(e) => {
-            tracing::warn!(error = %e, ?resolver, "redis re-warm: restoring wrongly pruned entries failed")
-        }
+    let mut written = Vec::new();
+    let restoring = redis
+        .refresh_resolved_bulk(resolver, &restored, &snapshot, &mut written)
+        .await;
+    announce(redis, resolver, &written).await;
+    if let Err(e) = restoring {
+        tracing::warn!(error = %e, ?resolver, "redis re-warm: restoring wrongly pruned entries failed");
     }
+    // Every one is announced below, whichever were still there to delete.
     let _ = redis
-        .refresh_delete_resolved(resolver, &evict, &snapshot)
+        .refresh_delete_resolved(resolver, &evict, &snapshot, &mut Vec::new())
         .await;
     announce(redis, resolver, &evict).await;
     done(fresh.into_iter().map(|(id, _)| id).collect(), evict)

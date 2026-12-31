@@ -10,7 +10,7 @@ async fn budget_reserve_and_reconcile() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
     let capacity = 100i64;
     let tpm = 0i64; // no refill, so accounting is deterministic
@@ -20,7 +20,13 @@ async fn budget_reserve_and_reconcile() {
         .reserve_with_term(&tenant, capacity, tpm, 60, None, 0.0)
         .await
         .unwrap();
-    assert_eq!(out, ReserveOutcome::Reserved { remaining: 40 });
+    assert_eq!(
+        out,
+        ReserveOutcome::Reserved {
+            remaining: 40,
+            taken: 60
+        }
+    );
 
     // The bucket is stamped with the Redis clock, not this process's.
     let mut conn = store.conn.clone();
@@ -44,7 +50,7 @@ async fn budget_reserve_and_reconcile() {
 
     // reconcile: estimated 60 but actual 10 -> refund 50, back to 90
     let after = store
-        .reconcile_budget(&tenant, capacity, 60, 10)
+        .settle_bucket(&tenant, capacity, tpm, 60, 10)
         .await
         .unwrap();
     assert_eq!(after, 90);
@@ -57,7 +63,7 @@ async fn combined_reserve_gates_on_term_budget_first() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
     let capacity = 100i64;
     let tpm = 0i64; // no refill, so accounting is deterministic
@@ -67,7 +73,13 @@ async fn combined_reserve_gates_on_term_budget_first() {
         .reserve_with_term(&tenant, capacity, tpm, 60, None, 0.0)
         .await
         .unwrap();
-    assert_eq!(out, ReserveOutcome::Reserved { remaining: 40 });
+    assert_eq!(
+        out,
+        ReserveOutcome::Reserved {
+            remaining: 40,
+            taken: 60
+        }
+    );
 
     // Bucket exhausted -> RateLimited, nothing reserved.
     let out = store
@@ -104,7 +116,13 @@ async fn combined_reserve_gates_on_term_budget_first() {
         .reserve_with_term(&tenant, capacity, tpm, 40, None, 0.0)
         .await
         .unwrap();
-    assert_eq!(out, ReserveOutcome::Reserved { remaining: 0 });
+    assert_eq!(
+        out,
+        ReserveOutcome::Reserved {
+            remaining: 0,
+            taken: 40
+        }
+    );
 
     // A roomy term gate passes through to the bucket (now empty).
     let gate = TermGate {
@@ -130,7 +148,13 @@ async fn combined_reserve_gates_on_term_budget_first() {
         .reserve_with_term(&Uuid::new_v4(), capacity, tpm, 10, Some(gate), 0.0)
         .await
         .unwrap();
-    assert_eq!(out, ReserveOutcome::Reserved { remaining: 90 });
+    assert_eq!(
+        out,
+        ReserveOutcome::Reserved {
+            remaining: 90,
+            taken: 10
+        }
+    );
 }
 
 /// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
@@ -140,14 +164,20 @@ async fn zero_capacity_means_no_per_minute_token_cap() {
         eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
-    let store = RedisStore::connect(&url).await.expect("connect");
+    let store = connect_for_tests(&url).await.expect("connect");
     let tenant = Uuid::new_v4();
 
     let out = store
         .reserve_with_term(&tenant, 0, 0, 1_000_000, None, 0.0)
         .await
         .unwrap();
-    assert_eq!(out, ReserveOutcome::Reserved { remaining: 0 });
+    assert_eq!(
+        out,
+        ReserveOutcome::Reserved {
+            remaining: 0,
+            taken: 0
+        }
+    );
 
     store
         .term_usage_add(&tenant, "l:0", 500, 1.25)
@@ -752,7 +782,10 @@ async fn a_hold_above_the_estimate_leaves_the_per_minute_bucket_alone() {
     };
     assert_eq!(
         reserve().await.unwrap(),
-        ReserveOutcome::Reserved { remaining: 400 }
+        ReserveOutcome::Reserved {
+            remaining: 400,
+            taken: 600
+        }
     );
     assert_eq!(
         reserved_field(&store, &scope, "tokens").await.as_deref(),
@@ -814,7 +847,7 @@ async fn reconcile_that_recreates_the_bucket_sets_ttl_and_ts() {
     };
     let tenant = Uuid::new_v4();
     // Bucket expired between reserve and reconcile.
-    let remaining = store.reconcile_budget(&tenant, 100, 10, 30).await.unwrap();
+    let remaining = store.settle_bucket(&tenant, 100, 0, 10, 30).await.unwrap();
     assert_eq!(remaining, 80);
     let mut conn = store.conn.clone();
     let key = RedisStore::budget_key(&tenant);
@@ -849,7 +882,10 @@ async fn estimate_larger_than_capacity_is_admitted_against_a_full_bucket() {
     let tenant = Uuid::new_v4();
     assert_eq!(
         reserve(tenant, 150).await,
-        ReserveOutcome::Reserved { remaining: -50 },
+        ReserveOutcome::Reserved {
+            remaining: -50,
+            taken: 150
+        },
         "oversized request against a full bucket must pass"
     );
     // Bucket now in debt: the next request waits for refill.
@@ -862,7 +898,8 @@ async fn estimate_larger_than_capacity_is_admitted_against_a_full_bucket() {
     assert_eq!(
         reserve(Uuid::new_v4(), 10_000).await,
         ReserveOutcome::Reserved {
-            remaining: -capacity
+            remaining: -capacity,
+            taken: 2 * capacity,
         }
     );
 
@@ -997,4 +1034,457 @@ async fn a_commit_that_failed_during_an_outage_lands_once_redis_is_back() {
         reserved_field(&store, &scope, "tokens").await.as_deref(),
         Some("0")
     );
+}
+
+/// Put a bucket in the state it had `ago_ms` ago, on the Redis clock.
+async fn set_bucket(store: &RedisStore, tenant: &Uuid, tokens: i64, ago_ms: i64) {
+    let mut conn = store.conn.clone();
+    let (secs, micros): (i64, i64) = redis::cmd("TIME").query_async(&mut conn).await.unwrap();
+    let ts = secs * 1000 + micros / 1000 - ago_ms;
+    let _: () = conn
+        .hset_multiple(
+            RedisStore::budget_key(tenant),
+            &[("tokens", tokens), ("ts", ts)],
+        )
+        .await
+        .unwrap();
+}
+
+/// What a bucket holds, without the refill since it was last touched.
+async fn bucket_tokens(store: &RedisStore, tenant: &Uuid) -> i64 {
+    let mut conn = store.conn.clone();
+    let tokens: f64 = conn
+        .hget(RedisStore::budget_key(tenant), "tokens")
+        .await
+        .unwrap();
+    tokens.floor() as i64
+}
+
+/// Requests one after the other, each settled before the next: how many of
+/// 20 are admitted by a bucket that does not refill meanwhile.
+async fn admitted_of_20(store: &RedisStore, limit: i64, estimate: u32, used: u32) -> usize {
+    let tenant = Uuid::new_v4();
+    let mut admitted = 0;
+    for _ in 0..20 {
+        let outcome = store
+            .reserve_with_term(&tenant, limit, 0, estimate, None, 0.0)
+            .await
+            .unwrap();
+        if let ReserveOutcome::Reserved { taken, .. } = outcome {
+            admitted += 1;
+            store
+                .settle_bucket(&tenant, limit, 0, taken, used)
+                .await
+                .unwrap();
+        }
+    }
+    admitted
+}
+
+/// An estimate above the bucket's capacity takes less than itself, and gave
+/// itself back whole: 20 of 20 such requests were admitted at a limit of
+/// 10,000, 160,000 tokens at once. What a key may send does not depend on how
+/// large it says its requests are.
+#[tokio::test]
+async fn a_large_estimate_does_not_switch_the_limit_off() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    // An estimate that fits: as many as the limit covers.
+    assert_eq!(admitted_of_20(&store, 10_000, 2_000, 1_500).await, 6);
+    assert_eq!(admitted_of_20(&store, 10_000, 9_000, 8_000).await, 1);
+    // One that never does needs a full bucket each time.
+    for (limit, estimate, used) in [
+        (10_000, 12_000, 8_000),
+        (10_000, 33_000, 8_000),
+        (10_000, 131_000, 8_000),
+        (10_000, 131_000, 500),
+        (10_000, 131_000, 60_000),
+        (1, 100, 4),
+    ] {
+        assert_eq!(
+            admitted_of_20(&store, limit, estimate, used).await,
+            1,
+            "limit {limit}, estimate {estimate}, used {used}"
+        );
+    }
+    // Requests that used nothing (refused by the upstream) cost nothing.
+    assert_eq!(admitted_of_20(&store, 10_000, 131_000, 0).await, 20);
+}
+
+/// After a request the bucket is short of what it used, whatever its
+/// estimate, down to a debt of one minute's tokens.
+#[tokio::test]
+async fn a_settled_request_leaves_the_bucket_short_of_what_it_used() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let limit = 10_000;
+    for estimate in [
+        2_000, 9_999, 10_000, 10_001, 19_999, 20_001, 33_000, 131_000,
+    ] {
+        for (used, left) in [
+            (0, 10_000),
+            (500, 9_500),
+            (8_000, 2_000),
+            (15_000, -5_000),
+            (60_000, -10_000),
+        ] {
+            let tenant = Uuid::new_v4();
+            let outcome = store
+                .reserve_with_term(&tenant, limit, 0, estimate, None, 0.0)
+                .await
+                .unwrap();
+            let ReserveOutcome::Reserved { remaining, taken } = outcome else {
+                panic!("a full bucket admits an estimate of {estimate}: {outcome:?}");
+            };
+            assert_eq!(taken, i64::from(estimate).min(2 * limit));
+            assert_eq!(remaining, limit - taken);
+            let after = store
+                .settle_bucket(&tenant, limit, 0, taken, used)
+                .await
+                .unwrap();
+            assert_eq!(after, left, "estimate {estimate}, used {used}");
+        }
+    }
+}
+
+/// A refusal takes nothing, and a request admitted without a reservation
+/// (Redis did not answer, and the gateway fails open) gives nothing back.
+#[tokio::test]
+async fn what_was_not_taken_is_not_given_back() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let tenant = Uuid::new_v4();
+    let reserve = |n| store.reserve_with_term(&tenant, 1_000, 0, n, None, 0.0);
+    assert_eq!(
+        reserve(900).await.unwrap(),
+        ReserveOutcome::Reserved {
+            remaining: 100,
+            taken: 900
+        }
+    );
+    assert_eq!(
+        reserve(5_000).await.unwrap(),
+        ReserveOutcome::RateLimited { remaining: 100 }
+    );
+    let settle = |taken, used| store.settle_bucket(&tenant, 1_000, 0, taken, used);
+    assert_eq!(settle(0, 40).await.unwrap(), 60);
+}
+
+/// The time a request ran counts against what it used, not against a debt
+/// that was cut to the floor when it ended: the wait starts then.
+#[tokio::test]
+async fn a_debt_is_not_paid_off_with_time_from_before_it() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    // At 100 a minute, a reservation of 20 made 90 seconds ago.
+    let run = |used| {
+        let store = store.clone();
+        async move {
+            let tenant = Uuid::new_v4();
+            set_bucket(&store, &tenant, 80, 90_000).await;
+            store
+                .settle_bucket(&tenant, 100, 100, 20, used)
+                .await
+                .unwrap();
+            let left = bucket_tokens(&store, &tenant).await;
+            let next = store
+                .reserve_with_term(&tenant, 100, 100, 20, None, 0.0)
+                .await
+                .unwrap();
+            (left, next)
+        }
+    };
+    // Far more than a minute and a half of tokens: a whole debt, from now.
+    let (left, next) = run(5_000).await;
+    assert_eq!(left, -100);
+    assert!(
+        matches!(next, ReserveOutcome::RateLimited { remaining } if remaining < -90),
+        "{next:?}"
+    );
+    // 120 over those 90 seconds were within the limit: nothing is owed.
+    let (left, next) = run(120).await;
+    assert_eq!(left, 100);
+    assert!(matches!(next, ReserveOutcome::Reserved { .. }), "{next:?}");
+}
+
+/// A debt is paid back at the limit's own rate, whole tokens at a time or not.
+#[tokio::test]
+async fn a_debt_is_paid_back_at_the_limits_rate() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let tenant = Uuid::new_v4();
+    let reserve = |n| store.reserve_with_term(&tenant, 1_000, 1_000, n, None, 0.0);
+    // Half a minute after a whole debt: -1,000 + 500.
+    set_bucket(&store, &tenant, -1_000, 30_000).await;
+    let ReserveOutcome::RateLimited { remaining } = reserve(1).await.unwrap() else {
+        panic!("still in debt");
+    };
+    assert!((-500..-400).contains(&remaining), "{remaining}");
+    // An estimate above the limit waits for the full bucket: two minutes.
+    set_bucket(&store, &tenant, -1_000, 110_000).await;
+    assert!(matches!(
+        reserve(5_000).await.unwrap(),
+        ReserveOutcome::RateLimited { .. }
+    ));
+    set_bucket(&store, &tenant, -1_000, 120_000).await;
+    assert!(matches!(
+        reserve(5_000).await.unwrap(),
+        ReserveOutcome::Reserved { taken: 2_000, .. }
+    ));
+}
+
+/// A bucket nobody touched for ten minutes expires, and had been full for
+/// most of them. A request still running then settles against a full bucket:
+/// it adds nothing to it, and pays for what it used.
+#[tokio::test]
+async fn a_bucket_that_expired_mid_request_is_full_and_no_more() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    for (used, left) in [(0, 1_000), (500, 1_000), (2_300, 700), (90_000, -1_000)] {
+        let tenant = Uuid::new_v4();
+        let outcome = store
+            .reserve_with_term(&tenant, 1_000, 0, 9_000, None, 0.0)
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            ReserveOutcome::Reserved { taken: 2_000, .. }
+        ));
+        let mut conn = store.conn.clone();
+        let _: () = conn.del(RedisStore::budget_key(&tenant)).await.unwrap();
+        let after = store
+            .settle_bucket(&tenant, 1_000, 0, 2_000, used)
+            .await
+            .unwrap();
+        assert_eq!(after, left, "used {used}");
+    }
+}
+
+/// A request settles under the limit it was admitted under. If the limit was
+/// raised meanwhile, it neither empties the bucket down to the old one nor
+/// forgives a debt below the old floor; if it was lowered, the debt is cut to
+/// the new floor, so the key is back within two minutes as always.
+#[tokio::test]
+async fn a_limit_changed_mid_request_neither_empties_a_bucket_nor_forgives_a_debt() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let tenant = Uuid::new_v4();
+    // Admitted at 100, settled when the bucket holds 8,000 of a new 10,000.
+    let settle = |taken, used| store.settle_bucket(&tenant, 100, 0, taken, used);
+    set_bucket(&store, &tenant, 8_000, 0).await;
+    assert_eq!(settle(200, 50).await.unwrap(), 8_000, "a refund");
+    assert_eq!(settle(50, 550).await.unwrap(), 7_500, "a charge");
+    set_bucket(&store, &tenant, -8_000, 0).await;
+    assert_eq!(settle(50, 550).await.unwrap(), -8_000, "a debt stands");
+    assert_eq!(settle(200, 50).await.unwrap(), -7_850, "a refund");
+
+    // Lowered from 10,000 to 100 with a debt of 10,000: a hundred minutes at
+    // the new rate, where a debt is never more than one.
+    set_bucket(&store, &tenant, -10_000, 0).await;
+    let outcome = store
+        .reserve_with_term(&tenant, 100, 0, 10, None, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(outcome, ReserveOutcome::RateLimited { remaining: -100 });
+    // What a request admitted at 10,000 gives back fills the new bucket only.
+    let after = store
+        .settle_bucket(&tenant, 10_000, 0, 20_000, 500)
+        .await
+        .unwrap();
+    assert_eq!(after, 10_000);
+    let outcome = store
+        .reserve_with_term(&tenant, 100, 0, 10, None, 0.0)
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        ReserveOutcome::Reserved {
+            remaining: 90,
+            taken: 10
+        }
+    );
+}
+
+/// Gateways of the previous release share the bucket during a rolling
+/// update. They settle with a script that leaves the time stamp as it is and
+/// knows two arguments; both kinds read and write the same two fields.
+#[tokio::test]
+async fn the_previous_releases_settlement_works_on_the_same_bucket() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    const PREVIOUS: &str = r#"
+local tokens = tonumber(redis.call('HGET', KEYS[1], 'tokens'))
+local cap = tonumber(ARGV[1])
+if tokens == nil then tokens = cap end
+tokens = math.max(-cap, math.min(cap, tokens + tonumber(ARGV[2])))
+redis.call('HSET', KEYS[1], 'tokens', tokens)
+redis.call('PEXPIRE', KEYS[1], 600000)
+return math.floor(tokens)
+"#;
+    let tenant = Uuid::new_v4();
+    let reserve = |n| store.reserve_with_term(&tenant, 1_000, 0, n, None, 0.0);
+    assert!(matches!(
+        reserve(300).await.unwrap(),
+        ReserveOutcome::Reserved { taken: 300, .. }
+    ));
+    assert_eq!(
+        store
+            .settle_bucket(&tenant, 1_000, 0, 300, 100)
+            .await
+            .unwrap(),
+        900
+    );
+    let mut conn = store.conn.clone();
+    let after: i64 = redis::Script::new(PREVIOUS)
+        .key(RedisStore::budget_key(&tenant))
+        .arg(1_000)
+        .arg(-200)
+        .invoke_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(after, 700);
+    assert_eq!(
+        reserve(300).await.unwrap(),
+        ReserveOutcome::Reserved {
+            remaining: 400,
+            taken: 300
+        }
+    );
+    // The bucket holds nothing a previous release does not know.
+    let mut fields: Vec<String> = conn.hkeys(RedisStore::budget_key(&tenant)).await.unwrap();
+    fields.sort();
+    assert_eq!(fields, ["tokens", "ts"]);
+}
+
+/// Any mix of requests, in any order, neither makes tokens nor loses them.
+/// What a bucket holds is never more than its limit and the refill so far
+/// leave after all that was taken and used, so no order of requests gets more
+/// than the limit; and never less than what was taken and used explains, so
+/// nobody waits for tokens nobody had. Then the same with the limit changed
+/// while requests run. In the end an estimate of any size is admitted after
+/// two minutes.
+#[tokio::test]
+async fn a_random_run_neither_makes_nor_loses_tokens() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    #[derive(PartialEq, Debug, Clone, Copy)]
+    enum Mode {
+        /// Requests use no more than was taken for them: nothing is forgiven.
+        WithinTheirEstimate,
+        AnyUse,
+        LimitChanges,
+    }
+    let mut conn = store.conn.clone();
+    for mode in [Mode::WithinTheirEstimate, Mode::AnyUse, Mode::LimitChanges] {
+        for seed in 1..=8u64 {
+            let mut state = seed;
+            let mut below = |n: u64| {
+                // splitmix64
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let z = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                let z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                ((z ^ (z >> 31)) % n) as i64
+            };
+            let tenant = Uuid::new_v4();
+            let key = RedisStore::budget_key(&tenant);
+            let started = std::time::Instant::now();
+            // Milliseconds skipped, by moving the bucket's time stamp back.
+            let mut skipped = 0i64;
+            let mut limit = 1_000i64;
+            // Requests in flight: the limit they run under, what they took.
+            let mut running: Vec<(i64, i64)> = Vec::new();
+            let mut used_in_all = 0i64;
+            for step in 0..200 {
+                let at = format!("{mode:?}, seed {seed}, step {step}");
+                let left = match below(10) {
+                    0..=3 => {
+                        let estimate = [below(100), below(1_000), below(9_000)][below(3) as usize];
+                        let outcome = store
+                            .reserve_with_term(&tenant, limit, limit, estimate as u32, None, 0.0)
+                            .await
+                            .unwrap();
+                        match outcome {
+                            ReserveOutcome::Reserved { remaining, taken } => {
+                                assert_eq!(taken, estimate.min(2 * limit), "{at}");
+                                running.push((limit, taken));
+                                remaining
+                            }
+                            ReserveOutcome::RateLimited { remaining } => {
+                                assert!(remaining < estimate.min(limit), "{at}: {outcome:?}");
+                                remaining
+                            }
+                            other => panic!("{at}: {other:?}"),
+                        }
+                    }
+                    4..=6 if !running.is_empty() => {
+                        let one = below(running.len() as u64) as usize;
+                        let (its_limit, taken) = running.swap_remove(one);
+                        let used = match mode {
+                            Mode::WithinTheirEstimate => below(taken as u64 + 1),
+                            _ => [0, below(500), below(20_000)][below(3) as usize],
+                        };
+                        used_in_all += used;
+                        store
+                            .settle_bucket(&tenant, its_limit, its_limit, taken, used as u32)
+                            .await
+                            .unwrap()
+                    }
+                    7 if mode == Mode::LimitChanges => {
+                        limit = [100, 1_000, 5_000][below(3) as usize];
+                        continue;
+                    }
+                    8 if below(10) == 0 => {
+                        // Untouched for ten minutes, the bucket is gone.
+                        skipped += 600_000;
+                        let _: () = conn.del(&key).await.unwrap();
+                        continue;
+                    }
+                    _ => {
+                        let ms = below(30_000);
+                        if conn.exists(&key).await.unwrap() {
+                            skipped += ms;
+                            let _: () = conn.hincr(&key, "ts", -ms).await.unwrap();
+                        }
+                        continue;
+                    }
+                };
+                if mode == Mode::LimitChanges {
+                    assert!((-5_000..=5_000).contains(&left), "{at}: {left}");
+                    continue;
+                }
+                assert!((-limit..=limit).contains(&left), "{at}: {left}");
+                let taken: i64 = running.iter().map(|(_, taken)| taken).sum();
+                let explained = limit - taken - used_in_all;
+                assert!(left >= explained - 1, "{at}: {left} of {explained}");
+                if mode == Mode::WithinTheirEstimate {
+                    let elapsed = skipped + started.elapsed().as_millis() as i64 + 1;
+                    let refill = elapsed * limit / 60_000 + 1;
+                    assert!(left <= explained + refill, "{at}: {left}");
+                }
+            }
+            for (its_limit, taken) in running {
+                store
+                    .settle_bucket(&tenant, its_limit, its_limit, taken, 20_000)
+                    .await
+                    .unwrap();
+            }
+            let reserve = || store.reserve_with_term(&tenant, limit, limit, 9_000, None, 0.0);
+            reserve().await.unwrap();
+            let _: () = conn.hincr(&key, "ts", -120_000).await.unwrap();
+            let outcome = reserve().await.unwrap();
+            assert!(
+                matches!(outcome, ReserveOutcome::Reserved { .. }),
+                "{mode:?}, seed {seed}: {outcome:?} two minutes later"
+            );
+        }
+    }
 }

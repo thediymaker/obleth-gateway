@@ -858,7 +858,7 @@ fn usage_log_facets_sql(filter: &str) -> String {
          if(status_code >= 400, status_code, 0) as fail_status, \
          if(status_code >= 400, model, '') as fail_model, \
          count() as requests, countIf(status_code >= 400) as errors, \
-         any(tenant_name) as recorded_tenant, any(key_name) as recorded_key \
+         argMaxIf(tenant_name, ts_ms, tenant_name != '') as recorded_tenant, argMaxIf(key_name, ts_ms, key_name != '') as recorded_key \
          from usage{filter} \
          group by grouping sets ({sets}, (fail_status, fail_model)) \
          having g != {failures} or fail_status != 0 \
@@ -1008,7 +1008,7 @@ fn failure_counts_sql(filter: &str) -> String {
 pub(crate) fn failure_groups_sql(filter: &str, min_failures: u64, limit: u64) -> String {
     format!(
         "select {class} as filed_class, filed_class in {platform} as is_platform, \
-         tenant_id, any(tenant_name) as recorded_tenant, key_id, any(key_name) as recorded_key, \
+         tenant_id, argMaxIf(tenant_name, ts_ms, tenant_name != '') as recorded_tenant, key_id, argMaxIf(key_name, ts_ms, key_name != '') as recorded_key, \
          model, status_code, any(error_reason) as sample_reason, \
          count() as failed, min(ts_ms) as first_at, max(ts_ms) as last_at \
          from usage{filter} and status_code >= 400 \
@@ -4318,6 +4318,69 @@ mod clickhouse_tests {
         facet: String,
         requests: u64,
         errors: u64,
+    }
+
+    /// A deleted key goes by the last name its requests recorded, not by an
+    /// older one or by a row from before names were recorded.
+    #[tokio::test]
+    async fn a_deleted_key_keeps_the_last_name_it_had() {
+        let Some(url) = obleth_telemetry::test_clickhouse_url() else {
+            return;
+        };
+        let database = format!("obleth_test_{}", Uuid::new_v4().simple());
+        let dir = std::env::temp_dir().join(format!("obleth-names-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sink = obleth_telemetry::TelemetrySink::start(
+            &url,
+            &database,
+            "default",
+            "",
+            dir.join("usage.wal").to_str().unwrap(),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .expect("sink");
+        assert!(
+            sink.wait_for_schema(std::time::Duration::from_secs(30))
+                .await
+        );
+        let (key, now) = (Uuid::new_v4(), now_ms());
+        for (age, name) in [(500, ""), (400, "before"), (300, "after"), (200, "")] {
+            let mut rec = usage(key, now - age, "", "", "");
+            rec.key_name = name.into();
+            rec.tenant_name = name.into();
+            rec.status_code = 500;
+            rec.error_reason = "boom".into();
+            sink.record(rec);
+        }
+        sink.shutdown().await;
+
+        let client = clickhouse::Client::default()
+            .with_url(&url)
+            .with_database(&database);
+        let q = || UsageLogQuery {
+            since_ms: Some(now - 60_000),
+            ..super::alias_tests::log_query()
+        };
+        let facets = query_usage_log_facets(&client, q()).await.expect("facets");
+        assert_eq!(facets.keys[0].label, "after");
+        assert_eq!(facets.tenants[0].label, "after");
+        let groups: Vec<(String, String)> = client
+            .query(&format!(
+                "select recorded_tenant, recorded_key from ({})",
+                failure_groups_sql(" where 1", 1, 10)
+            ))
+            .fetch_all()
+            .await
+            .expect("failure groups");
+        assert_eq!(groups, [("after".to_string(), "after".to_string())]);
+
+        client
+            .query(&format!("DROP DATABASE IF EXISTS {database}"))
+            .execute()
+            .await
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The one-scan facets read returns what one query per facet (and one

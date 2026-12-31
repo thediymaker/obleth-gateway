@@ -2,8 +2,9 @@
 Read access for the cluster inventory's Kubernetes source: list on nodes and
 pods, cluster-wide, bound to the gateway's ServiceAccount. Of a node the
 gateway reads its readiness, cordon and allocatable resources; of a pod, the
-node it runs on and its containers' resource requests. Rendered only when
-obleth.clusterInventory.clusterRead is true.
+node it runs on and its resource requests. The permission is wider than that:
+the token can read every pod's spec, inline environment values included.
+Rendered only when obleth.clusterInventory.clusterRead is true.
 */}}
 {{- if include "obleth.clusterInventoryRbac" . }}
 apiVersion: rbac.authorization.k8s.io/v1

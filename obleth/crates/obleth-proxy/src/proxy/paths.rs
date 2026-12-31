@@ -193,6 +193,19 @@ pub(super) fn is_chat_path(path: &str) -> bool {
     request_type_for_path(path) == "chat"
 }
 
+/// How a request to this path is counted for its admission estimate.
+pub(super) fn estimate_kind(path: &str) -> RequestKind {
+    match request_type_for_path(path) {
+        "chat" => RequestKind::Chat,
+        "completion" => RequestKind::Completion,
+        "embedding" | "moderation" => RequestKind::Reading,
+        "rerank" => RequestKind::Pairs,
+        _ if path.ends_with("/score") => RequestKind::Pairs,
+        _ if path.ends_with("/classify") || path.ends_with("/pooling") => RequestKind::Reading,
+        _ => RequestKind::Other,
+    }
+}
+
 /// Endpoints whose streams honour `stream_options.include_usage`.
 pub(super) fn is_stream_usage_path(path: &str) -> bool {
     matches!(request_type_for_path(path), "chat" | "completion")
@@ -364,6 +377,24 @@ mod tests {
         assert!(!is_unmapped("/v1/embeddings"));
         assert!(!is_unmapped("/v1/rerank"));
         assert!(!is_unmapped("/v1/moderations"));
+    }
+
+    /// Only three endpoints ask for answers or list prompts; every other one
+    /// is counted as before, whatever its body calls `n`, `input` or `prompt`.
+    #[test]
+    fn only_text_endpoints_are_estimated_by_their_kind() {
+        for path in REGISTERED_MODEL_PATHS {
+            let kind = match *path {
+                "/v1/chat/completions" => RequestKind::Chat,
+                "/v1/completions" => RequestKind::Completion,
+                "/v1/embeddings" | "/v1/moderations" | "/v1/classify" | "/classify"
+                | "/v1/pooling" | "/pooling" => RequestKind::Reading,
+                "/v1/rerank" | "/v1/reranking" | "/rerank" | "/reranking" | "/v1/score"
+                | "/score" => RequestKind::Pairs,
+                _ => RequestKind::Other,
+            };
+            assert_eq!(estimate_kind(path), kind, "{path}");
+        }
     }
 
     #[test]

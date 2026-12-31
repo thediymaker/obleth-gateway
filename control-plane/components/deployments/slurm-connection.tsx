@@ -198,7 +198,7 @@ export function SlurmConnection({ settings, isNew = false, taken = [], replicas,
             </div>
             {versionLine && <span className="text-xs text-secondary-foreground">{versionLine}</span>}
           </Setting>
-          <Setting label="Sign-in" hint={`${settings.jwt_set ? `A JWT ending ${settings.jwt_last4 ?? "····"} is set. Paste a new one to replace it; it's never shown.` : "The user jobs run as, and a slurmrestd JWT for it."} A token made with plain scontrol token expires in 30 minutes, so make one that lasts: run ${MINT_TOKEN} as the Slurm user and paste what it prints.`} fields={["user", "jwt"]} className="px-6">
+          <Setting label="Sign-in" hint={`${settings.jwt_set ? `A JWT ending ${settings.jwt_last4 ?? "····"} is set. Paste a new one to replace it, or when you move slurmrestd to another server; it's never shown.` : "The user jobs run as, and a slurmrestd JWT for it."} A token made with plain scontrol token expires in 30 minutes, so make one that lasts: run ${MINT_TOKEN} as the Slurm user and paste what it prints.`} fields={["user", "jwt"]} className="px-6">
             <div className="flex flex-wrap items-center gap-2">
               <TextField name="user" label="Slurm user" defaultValue={settings.slurm_user} placeholder="obleth" autoComplete="off" mono className="w-40" />
               <TextField name="jwt" label="Slurm JWT" type="password" autoComplete="new-password" defaultValue="" placeholder={settings.jwt_set ? `•••• ${settings.jwt_last4 ?? ""} (set)` : "Paste the JWT"} mono className="min-w-0 flex-1" />
@@ -241,7 +241,7 @@ export function SlurmConnection({ settings, isNew = false, taken = [], replicas,
           <Setting label="Load before launch" hint="Lines run at the top of every job, such as module loads." fields={["setup"]} className="px-6">
             <textarea name="setup" aria-label="Load before launch" defaultValue={cd.setup} rows={3} spellCheck={false} placeholder="module load apptainer" className="w-full rounded-md border border-input bg-background px-3 py-2 font-mono text-[12.5px]" />
           </Setting>
-          <Setting label="Hugging Face token" hint={settings.hf_token_set ? `A token ending ${settings.hf_token_last4 ?? "····"} is set. Every job gets it as HF_TOKEN, for gated models; it's never in a script or shown.` : `For gated models. Every job gets it as HF_TOKEN; it's ${settings.stored_encrypted === false ? "stored in plaintext (the gateway has no encryption key)" : "stored encrypted"} and never shown.`} fields={["hf_token", "hf_clear"]} className="px-6">
+          <Setting label="Hugging Face token" hint={settings.hf_token_set ? `A token ending ${settings.hf_token_last4 ?? "····"} is set. Every job gets it as HF_TOKEN, for gated models; it's never in a script or shown. Enter it again when you move slurmrestd to another server.` : `For gated models. Every job gets it as HF_TOKEN; it's ${settings.stored_encrypted === false ? "stored in plaintext (the gateway has no encryption key)" : "stored encrypted"} and never shown.`} fields={["hf_token", "hf_clear"]} className="px-6">
             <TextField name="hf_token" label="Hugging Face token" type="password" autoComplete="new-password" defaultValue="" placeholder={settings.hf_token_set ? `•••• ${settings.hf_token_last4 ?? ""} (set)` : "hf_…"} mono />
             {settings.hf_token_set && <label className="flex items-center gap-2 text-[12.5px] text-secondary-foreground"><input type="checkbox" name="hf_clear" className="h-4 w-4 accent-foreground" />Remove the stored token</label>}
           </Setting>

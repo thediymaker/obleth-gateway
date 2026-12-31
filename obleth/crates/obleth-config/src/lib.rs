@@ -14,6 +14,7 @@ pub mod manifest;
 pub mod network;
 pub mod reasoning;
 pub mod routing;
+pub mod serving;
 pub mod slurm;
 pub mod types;
 

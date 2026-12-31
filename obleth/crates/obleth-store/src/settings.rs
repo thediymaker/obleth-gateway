@@ -87,12 +87,21 @@ impl Store {
 
     /// Load the persisted alert settings, or `None` if none have been saved.
     pub async fn get_alert_settings(&self) -> Result<Option<obleth_config::AlertSettings>> {
-        self.get_setting("alerts").await
+        let mut settings: Option<obleth_config::AlertSettings> = self.get_setting("alerts").await?;
+        if let Some(email) = settings.as_mut().and_then(|s| s.email.as_mut()) {
+            // Saved in plain text by releases before v2.18.0: passes through.
+            email.password = cipher().decrypt_opt(email.password.take())?;
+        }
+        Ok(settings)
     }
 
-    /// Persist the alert settings.
+    /// Persist the alert settings, the SMTP password encrypted.
     pub async fn put_alert_settings(&self, settings: &obleth_config::AlertSettings) -> Result<()> {
-        self.put_setting("alerts", settings).await
+        let mut stored = settings.clone();
+        if let Some(email) = &mut stored.email {
+            email.password = cipher().encrypt_opt(email.password.as_deref());
+        }
+        self.put_setting("alerts", &stored).await
     }
 
     /// The global in-flight ceiling saved from the dashboard, or `None` when
@@ -354,9 +363,9 @@ impl Store {
         cluster.name = to.to_string();
         write_slurm_clusters(&mut tx, &clusters).await?;
         for table in ["managed_models", "model_replicas", "deployment_launches"] {
-            sqlx::query(&format!(
+            sqlx::query(sqlx::AssertSqlSafe(format!(
                 "update {table} set cluster = $2 where cluster = $1"
-            ))
+            )))
             .bind(from)
             .bind(to)
             .execute(&mut *tx)
@@ -413,6 +422,46 @@ impl Store {
 mod tests {
     use super::*;
     use crate::test_support::serial;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn the_mail_password_is_encrypted_and_an_old_plain_one_still_reads() {
+        let Some(url) = crate::test_support::test_db_url() else {
+            eprintln!("skipping: set OBLETH_TEST_DATABASE_URL to run");
+            return;
+        };
+        let _g = serial().lock().await;
+        let store = Store::connect(&url).await.expect("connect");
+        store.migrate().await.expect("migrate");
+        let before = store.get_alert_settings().await.expect("read");
+        let plain = serde_json::json!({ "email": {
+            "smtp_host": "mail.test", "from_address": "a@mail.test", "to_addresses": ["b@mail.test"],
+            "password": "mail-pw"
+        }});
+        let password = |s: Option<obleth_config::AlertSettings>| s.unwrap().email.unwrap().password;
+
+        store.put_setting("alerts", &plain).await.expect("write");
+        let old = store.get_alert_settings().await.expect("read");
+        assert_eq!(password(old.clone()).as_deref(), Some("mail-pw"));
+
+        store
+            .put_alert_settings(&old.unwrap())
+            .await
+            .expect("write");
+        let raw: Option<serde_json::Value> = store.get_setting("alerts").await.expect("read");
+        let raw = raw.unwrap()["email"]["password"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(raw.starts_with("enc:v1:"), store.cipher_enabled(), "{raw}");
+        assert_eq!(raw == "mail-pw", !store.cipher_enabled());
+        let read = store.get_alert_settings().await.expect("read");
+        assert_eq!(password(read).as_deref(), Some("mail-pw"));
+
+        store
+            .put_alert_settings(&before.unwrap_or_default())
+            .await
+            .expect("restore");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn named_networks_round_trip_and_skip_bad_rows() {

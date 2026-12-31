@@ -81,11 +81,11 @@ impl Store {
     }
 
     pub async fn list_model_endpoints(&self, model_id: Uuid) -> Result<Vec<ModelEndpoint>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {ENDPOINT_COLUMNS}
              from model_endpoints where model_id = $1
              order by priority asc, created_at asc"
-        ))
+        )))
         .bind(model_id)
         .fetch_all(&self.pool)
         .await?;
@@ -95,20 +95,20 @@ impl Store {
     /// List every endpoint across all models (used for cache warming and the
     /// per-endpoint health scheduler).
     pub async fn all_model_endpoints(&self) -> Result<Vec<ModelEndpoint>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {ENDPOINT_COLUMNS}
              from model_endpoints order by model_id, priority asc"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(endpoint_from_row).collect()
     }
 
     pub async fn get_model_endpoint(&self, id: Uuid) -> Result<ModelEndpoint> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {ENDPOINT_COLUMNS}
              from model_endpoints where id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -129,12 +129,12 @@ impl Store {
         max_in_flight: Option<i64>,
     ) -> Result<ModelEndpoint> {
         let api_key = cipher().encrypt_opt(api_key);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into model_endpoints
                 (id, model_id, name, api_base, api_key, priority, weight, enabled, max_in_flight)
              values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              returning {ENDPOINT_COLUMNS}"
-        ))
+        )))
         .bind(Uuid::new_v4())
         .bind(model_id)
         .bind(name)
@@ -192,13 +192,13 @@ impl Store {
         let row = match api_key {
             Some(secret) => {
                 let enc = cipher().encrypt_opt(Some(secret));
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "update model_endpoints set name = $2, api_base = $3, api_key = $4,
                             priority = $5, weight = $6, enabled = $7, max_in_flight = $9,
                             updated_at = now()
                      where id = $1 and model_id = $8
                      returning {ENDPOINT_COLUMNS}"
-                ))
+                )))
                 .bind(id)
                 .bind(name)
                 .bind(api_base)
@@ -212,13 +212,13 @@ impl Store {
                 .await?
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "update model_endpoints set name = $2, api_base = $3,
                             priority = $4, weight = $5, enabled = $6, max_in_flight = $8,
                             updated_at = now()
                      where id = $1 and model_id = $7
                      returning {ENDPOINT_COLUMNS}"
-                ))
+                )))
                 .bind(id)
                 .bind(name)
                 .bind(api_base)
@@ -245,14 +245,14 @@ impl Store {
         launched: Option<bool>,
         context_window: Option<Option<i64>>,
     ) -> Result<ModelEndpoint> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update model_endpoints set
                     launched = coalesce($3, launched),
                     context_window = case when $4 then $5 else context_window end,
                     updated_at = now()
              where id = $1 and model_id = $2
              returning {ENDPOINT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(model_id)
         .bind(launched)

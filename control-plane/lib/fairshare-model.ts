@@ -6,6 +6,7 @@ import type {
   GroupFairshareView,
   KeyFairshareView,
   ModelRoute,
+  SharedOrderView,
   TenantFairshareView,
 } from "@/lib/obleth";
 import { isAboveShare, isWaitingBelowShare, shareSlots, slotsAboveShare, wholeShares } from "@/lib/fairshare";
@@ -72,6 +73,17 @@ export function slotModeBadge(view: FairshareLiveView): string {
   }
 }
 
+/** Whether one order for all gateways decides, at least for some models. */
+const orderedTogether = (order?: SharedOrderView) => order?.state === "on" && !order.set_aside?.includes("*");
+
+/** The models left out of the shared order for now, as a list to read. */
+function setAside(order?: SharedOrderView): string {
+  const names = order?.set_aside ?? [];
+  if (names.length < 2) return names[0] ?? "";
+  const last = names.length > 4 ? `${formatNumber(names.length - 3)} other models` : names[names.length - 1];
+  return `${names.slice(0, names.length > 4 ? 3 : -1).join(", ")} and ${last}`;
+}
+
 /** One line saying whose numbers the page shows and how the limits hold across gateways. */
 export function limitsNote(view: FairshareLiveView): string {
   const n = Math.max(view.replicas ?? 1, 1);
@@ -82,7 +94,7 @@ export function limitsNote(view: FairshareLiveView): string {
       const cluster = view.cluster_in_flight == null ? "—" : formatNumber(view.cluster_in_flight);
       const reporting = view.replicas_reporting ?? n;
       const counts = view.scope === "cluster"
-        ? `Waiting, tenants and fair shares below count every gateway${reporting < n ? ` that has reported so far (${formatNumber(reporting)} of ${formatNumber(n)})` : ""}; each gateway still picks who goes next from its own queue.`
+        ? `Waiting, tenants and fair shares below count every gateway${reporting < n ? ` that has reported so far (${formatNumber(reporting)} of ${formatNumber(n)})` : ""}; ${orderedTogether(view.shared_order) ? `one order for all of them decides who goes next${setAside(view.shared_order) ? `, except for ${setAside(view.shared_order)}` : ""}` : "each gateway still picks who goes next from its own queue"}.`
         : "Waiting, tenants and fair shares below are this gateway's own: the other gateways' queues could not be read.";
       return `In flight ${cluster} of ${formatNumber(configured)} (cluster-wide, ${formatNumber(n)} gateways) · ${here}. Any gateway can use a model's whole pool; pool sizes, tenant and key caps and the ceiling hold across all of them. ${counts}`;
     }
@@ -96,6 +108,33 @@ export function limitsNote(view: FairshareLiveView): string {
       return n > 1
         ? `Shared slots and replica-aware sizing are off: each of ${formatNumber(n)} gateways enforces the full configured limits. Counts are this gateway's own.`
         : "1 live gateway: pools, caps and the ceiling are enforced at their configured size.";
+    default:
+      return "";
+  }
+}
+
+/**
+ * One line saying which order waiting requests are served in with several
+ * gateways that share their slots; empty when there is nothing to tell (one
+ * gateway, slots not shared, or a gateway that does not say).
+ */
+export function orderNote(view: Pick<FairshareLiveView, "mode" | "replicas" | "shared_order">): string {
+  const order = view.shared_order;
+  const n = Math.max(view.replicas ?? 1, 1);
+  if (!order || view.mode !== "shared" || n < 2) return "";
+  const own = "Each gateway picks who goes next from its own queue";
+  switch (order.state) {
+    case "on":
+      if (!orderedTogether(order)) return `${own} for now, for every model: there are more short requests than Redis can keep in one order. The models return to it by themselves.`;
+      return `One order for all ${formatNumber(n)} gateways decides who goes next${setAside(order) ? `, except for ${setAside(order)}: with more short requests than Redis can keep in one order, each gateway serves its own queue there until there are fewer` : ""}.`;
+    case "off":
+      return `${own}. OBLETH_FAIRSHARE_SHARED_ORDER is off.`;
+    case "starting":
+      return `${own} until the shared order starts, in a few seconds.`;
+    case "waiting":
+      return `${own}. The shared order is switched on and starts once ${order.waiting_for === 1 ? "1 gateway" : `${formatNumber(order.waiting_for)} gateways`} without it ${order.waiting_for === 1 ? "is" : "are"} gone: an earlier release, or other fairshare settings.`;
+    case "failing":
+      return `${own} for now: the shared order failed in Redis, and the gateway's log says why. The gateways try it again by themselves.`;
     default:
       return "";
   }

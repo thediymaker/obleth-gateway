@@ -472,7 +472,7 @@ impl Store {
             cols = MODEL_FIELD_COLUMNS.join(", "),
             vals = model_field_placeholders(8),
         );
-        let q = sqlx::query(&sql)
+        let q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(Uuid::new_v4())
             .bind(&model.model_name)
             .bind(model.enabled)
@@ -489,20 +489,20 @@ impl Store {
     }
 
     pub async fn list_models(&self) -> Result<Vec<ModelRoute>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MODEL_COLUMNS}
              from models order by model_name"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(model_from_row).collect()
     }
 
     pub async fn get_model(&self, id: Uuid) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MODEL_COLUMNS}
              from models where id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -511,10 +511,10 @@ impl Store {
     }
 
     pub async fn get_model_by_name(&self, model_name: &str) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {MODEL_COLUMNS}
              from models where model_name = $1"
-        ))
+        )))
         .bind(model_name)
         .fetch_optional(&self.pool)
         .await?
@@ -561,7 +561,7 @@ impl Store {
              returning {MODEL_COLUMNS}",
             sets = model_field_assignments(5),
         );
-        let q = sqlx::query(&sql)
+        let q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
             .bind(id)
             .bind(update.enabled)
             .bind(update.rejected_request_fields.as_deref().map(|fields| {
@@ -591,11 +591,11 @@ impl Store {
         id: Uuid,
         max_in_flight: Option<i64>,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set max_in_flight = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(max_in_flight.map(|n| n.max(1)))
         .fetch_optional(&self.pool)
@@ -612,11 +612,11 @@ impl Store {
         id: Uuid,
         lifecycle: &obleth_config::ModelLifecycle,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set lifecycle = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(sqlx::types::Json(lifecycle))
         .fetch_optional(&self.pool)
@@ -632,11 +632,11 @@ impl Store {
         id: Uuid,
         reasoning: &obleth_config::ModelReasoning,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set reasoning = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(sqlx::types::Json(reasoning))
         .fetch_optional(&self.pool)
@@ -647,11 +647,11 @@ impl Store {
 
     /// Set whether the discovery endpoints advertise a model.
     pub async fn set_model_listed(&self, id: Uuid, listed: bool) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set listed = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(listed)
         .fetch_optional(&self.pool)
@@ -667,11 +667,11 @@ impl Store {
         id: Uuid,
         fields: &[String],
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set rejected_request_fields = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(sqlx::types::Json(
             obleth_config::normalize_rejected_request_fields(fields),
@@ -688,11 +688,11 @@ impl Store {
         id: Uuid,
         affinity: &obleth_config::ModelSessionAffinity,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set session_affinity = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(sqlx::types::Json(affinity))
         .fetch_optional(&self.pool)
@@ -825,7 +825,7 @@ impl Store {
         discovery: Option<&obleth_config::capacity::DiscoveryFields>,
     ) -> Result<ModelRoute> {
         let discovery = discovery.map(|d| d.normalized());
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set capacity_mode = $2,
                     capacity_namespace = case when $3 then $4 else capacity_namespace end,
                     capacity_service = case when $3 then $5 else capacity_service end,
@@ -836,7 +836,7 @@ impl Store {
                     updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(obleth_config::normalize_capacity_mode(capacity_mode))
         .bind(discovery.is_some())
@@ -869,12 +869,12 @@ impl Store {
         id: Uuid,
         max_in_flight: i64,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set max_in_flight = $2, capacity_mode = 'tuned',
                     capacity_tuned_at = now(), updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(max_in_flight.max(1))
         .fetch_optional(&self.pool)
@@ -888,11 +888,11 @@ impl Store {
         id: Uuid,
         admission_weight: i64,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set admission_weight = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(admission_weight.max(1))
         .fetch_optional(&self.pool)
@@ -1105,11 +1105,11 @@ impl Store {
 
     /// Turn a model's route on or off, leaving every other field alone.
     pub async fn set_model_enabled(&self, id: Uuid, enabled: bool) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set enabled = $2, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(enabled)
         .fetch_optional(&self.pool)
@@ -1125,11 +1125,11 @@ impl Store {
         cache_enabled: bool,
         cache_ttl_secs: i64,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set cache_enabled = $2, cache_ttl_secs = $3, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(cache_enabled)
         .bind(cache_ttl_secs.max(0))
@@ -1151,13 +1151,13 @@ impl Store {
         endpoint_selection_mode: &str,
         debug_diagnostics: bool,
     ) -> Result<ModelRoute> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update models set request_timeout_secs = $2, max_retries = $3,
                     retry_backoff_ms = $4, endpoint_selection_mode = $5,
                     debug_diagnostics = $6, updated_at = now()
              where id = $1
              returning {MODEL_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(request_timeout_secs.filter(|n| *n >= 1))
         .bind(max_retries.max(0))

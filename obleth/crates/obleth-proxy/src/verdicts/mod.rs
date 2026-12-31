@@ -644,7 +644,8 @@ fn estimate(
 ) -> CostEstimate {
     let image_tokens = (images as u32).saturating_mul(obleth_tokenizer::IMAGE_PART_TOKENS);
     let system_tokens = tokenizer.count_text(system).saturating_add(image_tokens);
-    let input_tokens = users
+    // One prompt per question: the context window holds each on its own.
+    let prompts: Vec<u32> = users
         .iter()
         .map(|u| {
             tokenizer
@@ -652,11 +653,14 @@ fn estimate(
                 .saturating_add(system_tokens)
                 .saturating_add(8)
         })
-        .fold(0u32, u32::saturating_add);
+        .collect();
     CostEstimate {
-        input_tokens,
+        input_tokens: prompts.iter().copied().fold(0, u32::saturating_add),
         estimated_output_tokens: users.len() as u32,
         open_ended: false,
+        longest_prompt: prompts.iter().copied().max().unwrap_or(0),
+        answers: users.len() as u32,
+        output_limit: None,
     }
 }
 
@@ -893,7 +897,7 @@ async fn handler_inner(
             ]
         });
         let features =
-            crate::router::RequestFeatures::from_request(&pseudo, est.input_tokens as u64, 1);
+            crate::router::RequestFeatures::from_request(&pseudo, est.longest_prompt as u64, 1);
         let candidates = state.model_registry.load();
         let busyness = state.fairshare.model_load();
         let expected_output = state.output_stats.snapshot();
@@ -909,7 +913,7 @@ async fn handler_inner(
         let (intent, _) = derive_intent(
             &state,
             &pseudo,
-            est.input_tokens as u64,
+            est.longest_prompt as u64,
             &available_tags,
             &router_settings,
             effort_header,
@@ -923,7 +927,8 @@ async fn handler_inner(
         // Verdicts runs no boons: a model that sees images only through the
         // vision boon's describer cannot answer about them here.
         grants.vision_active = false;
-        let weights = crate::router::RouterWeights::from_settings(&router_settings);
+        let weights = crate::router::RouterWeights::from_settings(&router_settings)
+            .with_limits(state.fairshare.model_limits());
         let uniform = if weights.samples() {
             crate::router::splitmix_uniform()
         } else {
@@ -1119,7 +1124,7 @@ async fn handler_inner(
     };
 
     // Every exit from here settles through `settle_guard` exactly once; a
-    // client that leaves mid fan-out settles as unbilled 499 and refunds.
+    // client that leaves settles as a 499, unbilled until the fan-out starts.
     let mut accounting = proxy::StreamAccounting {
         state: state.clone(),
         pardon: permit.pardon(),
@@ -1133,6 +1138,7 @@ async fn handler_inner(
         request_start,
         cache_status: "off".to_string(),
         capacity: reserved.capacity,
+        taken: reserved.taken,
         term_period: reserved.term_period,
         key_term_period: reserved.key_term_period,
         rates,
@@ -2016,6 +2022,8 @@ mod tests {
         // Each question pays the state prefill again: 2 × (100 + 10 + 8).
         assert_eq!(est.input_tokens, 2 * (100 + 10 + 8));
         assert_eq!(est.estimated_output_tokens, 2);
+        // The model has to hold only one question at a time.
+        assert_eq!(est.longest_prompt, 100 + 10 + 8);
         // And the images, at the chat estimate's flat cost per image part.
         let est = estimate(&tokenizer, &system, &users, 2);
         let per_image = obleth_tokenizer::IMAGE_PART_TOKENS;
@@ -2551,6 +2559,34 @@ mod model_choice_tests {
             .as_str()
             .unwrap()
             .contains("'acme-gone', which is not registered"));
+    }
+
+    /// Verdicts settle with the tenant's per-minute bucket as chat does: the
+    /// estimate of the first request is above the limit, and gives back no
+    /// more than it took.
+    #[tokio::test]
+    async fn an_estimate_above_the_token_rate_does_not_switch_it_off() {
+        let Some(gw) = gateway(AutoRouterSettings::default()).await else {
+            return;
+        };
+        let (seen, base) = spawn_upstream().await;
+        gw.register("judge", &base).await;
+        let mut key = crate::boons::test_support::test_key();
+        key.key_id = Uuid::new_v4();
+        key.tenant_id = Uuid::new_v4();
+        key.tokens_per_minute = 25;
+        let secret = format!("sk-verdicts-{}", Uuid::new_v4());
+        let hash = obleth_config::hash_api_key(&secret);
+        gw.state.key_cache.insert(hash, Arc::new(key)).await;
+        // Each uses 21 of the 25.
+        let body = json!({"model": "judge", "state": "word ".repeat(200), "questions": question()});
+        let (status, answer) = gw.verdicts(&secret, body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        for _ in 0..3 {
+            let (status, answer) = gw.verdicts(&secret, body.clone()).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{answer}");
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

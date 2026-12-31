@@ -5,9 +5,12 @@
 //! (or the gateway default). Inside a pool, tenants compete under the
 //! **weighted** algorithm by minimizing `served / weight`, or under
 //! **hierarchical** by splitting the pool's slots across fairshare groups by
-//! group weight and then across the tenants in a group by tenant weight. Once a
-//! tenant wins a slot, the key inside it with the lowest `served / key_weight`
-//! is served. A single scheduler task owns every pool; nothing is shared. The
+//! group weight and then across the tenants in a group by tenant weight, or by
+//! `served / weight` alone when there are fewer slots than groups or tenants.
+//! Once a tenant wins a slot, the key inside it with the lowest
+//! `served / key_weight` is served. Whoever arrives starts level with the
+//! others, whatever was served before it came. The rules are in `order.rs`.
+//! A single scheduler task owns every pool; nothing is shared. The
 //! [`CapacityProvider`] is a total in-flight ceiling across all pools, not a
 //! fairness input; when it binds, pools are served round-robin.
 //!
@@ -30,9 +33,13 @@
 //! - **local**: one live replica (or no division configured) enforces the
 //!   configured values itself, with no backend call on the request path.
 //!
-//! Weights are ratios and are never divided, and fairness (which waiter goes
-//! next) is always decided per replica. [`FairShare::snapshot`] is this
-//! replica's own state; in shared mode [`FairShare::cluster_snapshot`] merges
+//! Weights are ratios and are never divided. Which waiter goes next is
+//! decided per replica, among its own, unless the replicas share one order
+//! of waiting requests ([`SharedSlotsConfig::shared_order`], off by
+//! default): in shared mode, while all of them take part
+//! ([`FairShare::set_fleet`]), each sends its waiting requests to the
+//! backend, which gives every slot that comes free to the next of them all
+//! (see [`cluster`]). [`FairShare::snapshot`] is this replica's own state; in shared mode [`FairShare::cluster_snapshot`] merges
 //! every live replica's (see [`view`]). A resize never touches in-flight
 //! requests: shrinking just stops admitting until occupancy falls under the
 //! new size, growing dispatches waiters straight away.
@@ -64,7 +71,9 @@
 mod affinity;
 mod algorithm;
 mod capacity;
+pub mod cluster;
 pub mod history;
+mod order;
 mod pool;
 mod replicas;
 mod scheduler;
@@ -77,34 +86,72 @@ pub use algorithm::{
     group_slot_caps, pool_shares, weighted_caps, PoolShares, ShareKey, ShareTenant,
 };
 pub use capacity::{CapacityProvider, StaticCapacity};
+pub use cluster::ClusterOrder;
+use cluster::OrderUsage;
 pub use history::{
     FairshareHistory, FairshareSample, GroupSample, HistoryPoint, PoolSample,
     FAIRSHARE_HISTORY_INTERVAL_MS,
 };
+pub use order::{Charged, GroupId, OrderSeed, SeedGroup, SeedKey, SeedTenant};
 use pool::*;
 pub use replicas::{replica_share, ReplicaTracker};
 pub use scheduler::CLUSTER_READ_TIMEOUT;
 use scheduler::*;
+use shared::in_parts;
 pub use shared::{
-    AcquireOutcome, ClusterCounts, InMemoryCluster, InMemorySlots, PoolHoldings, ReconcileOutcome,
-    SharedSlots, SharedSlotsConfig, SlotClaim, SlotDenial, SlotError, SlotFuture, SlotHold,
-    SlotMode, SlotRelease,
+    AcquireOutcome, ClusterCounts, InMemoryCluster, InMemorySlots, OrderBy, OrderCall, OrderError,
+    OrderFuture, PoolHoldings, ReconcileOutcome, SharedSlots, SharedSlotsConfig, SlotClaim,
+    SlotDenial, SlotError, SlotFuture, SlotHold, SlotMode, SlotRelease, ORDER_BATCH,
 };
 pub use snapshot::*;
 pub use view::{
-    merge_views, ClusterSnapshot, PeerView, PeerViews, ReplicaGroupView, ReplicaKeyView,
-    ReplicaPoolView, ReplicaTenantView, ReplicaView,
+    merge_views, ClusterSnapshot, OrderPart, PeerView, PeerViews, ReplicaGroupView, ReplicaKeyView,
+    ReplicaPoolView, ReplicaTenantView, ReplicaView, Unlined,
 };
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use obleth_config::routing::ModelLimits;
 use obleth_config::{Admission, FairshareAlgorithm, SessionAffinityConfig};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+/// The clocks, which this crate's own tests can let go by at once.
+mod time {
+    #[cfg(not(test))]
+    pub(crate) use std::time::Instant;
+    #[cfg(test)]
+    pub(crate) use tokio::time::Instant;
+
+    pub(crate) fn sleep_until(at: Instant) -> tokio::time::Sleep {
+        #[cfg(not(test))]
+        let at = at.into();
+        tokio::time::sleep_until(at)
+    }
+
+    /// The wall clock, in ms.
+    pub(crate) fn unix_ms() -> u64 {
+        #[cfg(not(test))]
+        let now = std::time::SystemTime::now();
+        #[cfg(test)]
+        let now = {
+            // As far from when the tests began as `Instant` is.
+            use std::sync::OnceLock;
+            use std::time::{Instant, SystemTime};
+            static BEGAN: OnceLock<(Instant, SystemTime)> = OnceLock::new();
+            let (began, wall) = BEGAN.get_or_init(|| (Instant::now(), SystemTime::now()));
+            let now = tokio::time::Instant::now().into_std();
+            *wall + now.saturating_duration_since(*began) - began.saturating_duration_since(now)
+        };
+        now.duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
+}
+use time::{unix_ms, Instant};
 
 /// Pool size for a model that has no explicit `max_in_flight`.
 pub const DEFAULT_MODEL_MAX_IN_FLIGHT: usize = 32;
@@ -133,15 +180,6 @@ pub struct ServerLoad {
 /// How long a pool with no permits and no waiters is kept before housekeeping
 /// drops it.
 pub const IDLE_POOL_TTL: Duration = Duration::from_secs(600);
-
-/// Most idle keys a pool keeps per tenant for the lead they have over the
-/// tenant's key clock. Past it, the key with the smallest lead is forgotten,
-/// which forgives that lead.
-const MAX_IDLE_KEYS_PER_TENANT: usize = 512;
-
-/// How many of the smallest-lead idle keys go at once when a tenant is over
-/// [`MAX_IDLE_KEYS_PER_TENANT`], so the ranking pass runs once per batch.
-const IDLE_KEY_EVICT_BATCH: usize = MAX_IDLE_KEYS_PER_TENANT / 8;
 
 /// Housekeeping period: a sixtieth of the idle TTL, kept between 1 and 10 s.
 fn housekeeping_interval(idle_pool_ttl: Duration) -> Duration {
@@ -438,11 +476,13 @@ pub struct Permit {
     session: Option<String>,
     /// The pool slots it holds; all of them go back together.
     slots: usize,
-    /// When it was granted, and the cost its key was billed then: on release
-    /// the bill is settled to the slot time actually held (see
+    /// When it was granted, and what was billed for it then: on release the
+    /// bill is settled to the slot time actually held (see
     /// [`Pool::settle`]).
     granted: Instant,
-    charged: u32,
+    charged: Option<order::Charged>,
+    /// The pool's number for it, 0 where it keeps no account of what runs.
+    run: u64,
     /// Set through [`Pardon`]: the bill stays what was charged.
     pardoned: Arc<AtomicBool>,
 }
@@ -482,12 +522,12 @@ impl Drop for Permit {
                 pool: std::mem::replace(&mut self.pool, PoolKey::Unrouted),
                 session: self.session.take(),
                 slots: self.slots,
+                run: self.run,
                 held: self.granted.elapsed(),
-                charged: if self.pardoned.load(Ordering::Relaxed) {
-                    0
-                } else {
-                    self.charged
-                },
+                charged: self
+                    .charged
+                    .take()
+                    .filter(|_| !self.pardoned.load(Ordering::Relaxed)),
             });
         }
     }
@@ -507,6 +547,7 @@ pub struct FairShare {
     stats: Arc<Stats>,
     model_load: Arc<RwLock<HashMap<String, usize>>>,
     model_wait: Arc<RwLock<HashMap<String, Duration>>>,
+    limits: Arc<RwLock<ModelLimits>>,
     shared: Arc<OnceLock<Arc<dyn SharedSlots>>>,
 }
 
@@ -536,6 +577,11 @@ impl FairShare {
         stats.replicas.store(1, Ordering::Relaxed);
         let model_load = Arc::new(RwLock::new(HashMap::new()));
         let model_wait = Arc::new(RwLock::new(HashMap::new()));
+        let limits = Arc::new(RwLock::new(ModelLimits {
+            default_cap: default_model_max_in_flight.max(1),
+            divisor: 1,
+            ..Default::default()
+        }));
         let scheduler = Scheduler {
             algorithm,
             capacity,
@@ -559,6 +605,8 @@ impl FairShare {
             stats: stats.clone(),
             model_load: model_load.clone(),
             model_wait: model_wait.clone(),
+            limits: limits.clone(),
+            order_due: false,
         };
         tokio::spawn(scheduler.run(rx));
         FairShare {
@@ -566,6 +614,7 @@ impl FairShare {
             stats,
             model_load,
             model_wait,
+            limits,
             shared: Arc::new(OnceLock::new()),
         }
     }
@@ -582,6 +631,12 @@ impl FairShare {
             .read()
             .map(|m| m.clone())
             .unwrap_or_default()
+    }
+
+    /// The limits a model's [`FairShare::model_load`] is held to: what the
+    /// scheduler admits by now, split the way it splits them. Cheap.
+    pub fn model_limits(&self) -> ModelLimits {
+        self.limits.read().map(|l| l.clone()).unwrap_or_default()
     }
 
     /// How long a request arriving now is expected to wait for `model`, when
@@ -601,6 +656,41 @@ impl FairShare {
         let _ = self.ctl.send(Ctl::SetReplicas(replicas.max(1)));
     }
 
+    /// [`FairShare::set_replicas`] for a replica with a shared order
+    /// ([`SharedSlotsConfig::shared_order`]): `ordered` says whether every
+    /// live replica takes part in it, as the replica's heartbeat found
+    /// ([`cluster::OrderLive`]). To be called after every heartbeat, changed
+    /// or not: the scheduler may have been told otherwise by a call since.
+    pub fn set_fleet(&self, replicas: usize, ordered: bool) {
+        let replicas = replicas.max(1);
+        let _ = self.ctl.send(Ctl::SetFleet { replicas, ordered });
+    }
+
+    /// The backend has forgotten this replica: tell it at once what runs
+    /// here. The order would hear of it only with the next call that is
+    /// refused, and give the slots to others until then.
+    pub fn report_again(&self) {
+        let _ = self.ctl.send(Ctl::ReportAgain);
+    }
+
+    /// A slot is on offer to this replica in the cluster's order: collect
+    /// it.
+    pub fn poke(&self) {
+        self.poke_for(None);
+    }
+
+    /// [`FairShare::poke`] for the offer of that number, if it is known: an
+    /// answer may show that a call has collected it already.
+    pub fn poke_for(&self, turn: Option<u64>) {
+        let _ = self.ctl.send(Ctl::Poke(turn));
+    }
+
+    /// Whether this replica hears its pokes. While it does not, as before
+    /// the first call, it asks for offers more often.
+    pub fn set_poke_listening(&self, listening: bool) {
+        let _ = self.ctl.send(Ctl::PokeListening(listening));
+    }
+
     /// Enforce the configured limits cluster-wide through `backend` whenever
     /// more than one replica is live (see [`shared`]). Call once, before
     /// traffic; later calls are ignored. The scheduler reconciles its
@@ -615,8 +705,11 @@ impl FairShare {
     /// A slot may have been freed in the pool with this
     /// [`PoolKey::slot_id`], on any replica: if this replica has waiters
     /// refused a slot there, it retries once now. Unknown ids are ignored.
+    /// [`cluster::ALL_ASIDE`] stands for all.
     pub fn wake(&self, slot_id: &str) {
-        if let Some(pool) = PoolKey::from_slot_id(slot_id) {
+        if slot_id == cluster::ALL_ASIDE {
+            self.wake_all();
+        } else if let Some(pool) = PoolKey::from_slot_id(slot_id) {
             let _ = self.ctl.send(Ctl::Wake(Some(pool)));
         }
     }
@@ -672,6 +765,10 @@ impl FairShare {
     /// `cap` is its configured size and its `cluster_in_flight` is `None`
     /// (read the slot counts with [`FairShare::cluster_in_flight`]).
     ///
+    /// While one order decides for all replicas the figures are read from it,
+    /// so that every replica gives the same ones, in the ranking the next slot
+    /// goes by. If only that fails, they are added up from the views.
+    ///
     /// Fails outside shared mode or when the backend does not answer within
     /// [`CLUSTER_READ_TIMEOUT`]; a caller then has only
     /// [`FairShare::snapshot`], this replica's own.
@@ -682,7 +779,18 @@ impl FairShare {
         let mut views: Vec<&ReplicaView> = vec![&local.view];
         views.extend(peers.views.iter().map(|p| &p.view));
         let reporting = views.len();
-        let mut pools = merge_views(local.algorithm, &views, local.ceiling);
+        let known = self.stats.order_state();
+        let set_aside = match known {
+            OrderState::On => self.stats.order.models_aside(),
+            _ => Vec::new(),
+        };
+        let usage = match known {
+            OrderState::On => self.order_usage(local.algorithm, &views, &set_aside).await,
+            _ => None,
+        };
+        let ordered = usage.is_some();
+        let usage = usage.unwrap_or_default();
+        let mut pools = view::merge_ordered(local.algorithm, &views, local.ceiling, &usage);
         // Pools idle everywhere are in no view; keep this replica's, so the
         // pools it knows of are listed whichever way the view was built.
         for (model, cap) in local.pools {
@@ -709,7 +817,44 @@ impl FairShare {
             replicas_live: peers.live.max(reporting),
             replicas_reporting: reporting,
             max_age_ms: peers.views.iter().map(|p| p.age_ms).max().unwrap_or(0),
+            order: view::order_state(known, local.algorithm, &peers),
+            ordered,
+            set_aside,
         })
+    }
+
+    /// What the cluster's order knows of everyone in `views`, by pool. `None`
+    /// if it does not answer in time.
+    async fn order_usage(
+        &self,
+        algorithm: FairshareAlgorithm,
+        views: &[&ReplicaView],
+        set_aside: &[String],
+    ) -> Option<HashMap<String, OrderUsage>> {
+        let is_aside = |pool: &str| {
+            let model = PoolKey::from_slot_id(pool).map(|key| match key {
+                PoolKey::Model(model) | PoolKey::Background(model) => model,
+                PoolKey::Unrouted => UNROUTED_POOL.to_string(),
+            });
+            let named = |m: &String| m == cluster::ALL_ASIDE || Some(m) == model.as_ref();
+            set_aside.iter().any(named)
+        };
+        let backend = self.shared_backend().ok()?;
+        let read = async {
+            let mut out = HashMap::new();
+            for (pool, [tenants, keys]) in view::members(views) {
+                if is_aside(&pool) {
+                    continue;
+                }
+                let ask =
+                    |tenants, keys| backend.order_usage(algorithm, pool.clone(), tenants, keys);
+                out.insert(pool.clone(), in_parts(tenants, keys, ask).await.ok()?);
+            }
+            Some(out)
+        };
+        tokio::time::timeout(CLUSTER_READ_TIMEOUT, read)
+            .await
+            .ok()?
     }
 
     /// Replace what each model's servers can still start, read from them

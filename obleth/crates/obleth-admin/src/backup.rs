@@ -9,17 +9,21 @@
 //! failed re-sync is reported in the answer (`cache_sync_error`), not as an
 //! error: the restore stands, and `POST /api/v1/resync` retries only the sync.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::Json;
 use obleth_config::{
-    pepper_is_set, BackupData, BackupEncryption, ConfigBackup, RestoreReport, BACKUP_FORMAT,
-    BACKUP_VERSION,
+    pepper_is_set, AppSettingBackup, BackupData, BackupEncryption, ConfigBackup,
+    ModelEndpointBackup, RestoreReport, BACKUP_FORMAT, BACKUP_VERSION,
 };
 use obleth_redis::SavedSetting;
 use obleth_store::CryptoError;
+use uuid::Uuid;
 
 use crate::ssrf::{SsrfPolicy, VERIFY_TEMPLATE_PLACEHOLDERS};
+use crate::stored_secrets::{key_servers, server_of};
 use crate::{audit_actor, resync_resolvers, AdminError, AdminState, Result};
 
 #[utoipa::path(
@@ -31,6 +35,8 @@ pub(crate) async fn export_backup(
     headers: HeaderMap,
 ) -> Result<Json<ConfigBackup>> {
     let data = state.store.export_backup_data().await?;
+    let destinations = serde_json::to_string(&secret_destinations(&data))
+        .map_err(|e| AdminError::Internal(format!("backup destinations: {e}")))?;
     let backup = ConfigBackup {
         format: BACKUP_FORMAT.to_string(),
         version: BACKUP_VERSION,
@@ -40,6 +46,7 @@ pub(crate) async fn export_backup(
             cipher_enabled: state.store.cipher_enabled(),
             key_check: state.store.backup_key_check(),
             api_key_pepper_set: pepper_is_set(),
+            destinations: state.store.seal_backup_destinations(&destinations),
         },
         data,
     };
@@ -116,6 +123,7 @@ pub(crate) async fn restore_backup(
     // further check, so hold the whole document to the same destination policy
     // the individual forms enforce — before the first write.
     validate_backup_destinations(&state.ssrf, &body.data).await?;
+    verify_secret_destinations(&state, &body).await?;
 
     // A pepper mismatch can't be detected from the opaque hashes; surface it
     // as a warning so the operator knows restored keys may need rotation.
@@ -163,6 +171,167 @@ pub(crate) async fn restore_backup(
     }
 
     Ok(Json(report))
+}
+
+/// A stored secret, as its ciphertext, and a server it is sent to.
+type SecretDestination = (String, String);
+
+/// Every encrypted secret in `data` with every server the gateway would send
+/// it to, following the same rules as the data plane: endpoints without a key
+/// use the model's, and a model's headers go to all of its endpoints. Secrets
+/// in plain text are left out: whoever holds the file can read those.
+fn secret_destinations(data: &BackupData) -> BTreeSet<SecretDestination> {
+    let mut out = BTreeSet::new();
+    let mut add = |secret: Option<&str>, servers: &BTreeSet<String>| {
+        if let Some(secret) = secret.filter(|s| is_ciphertext(s)) {
+            out.extend(servers.iter().map(|s| (secret.to_string(), s.clone())));
+        }
+    };
+    let only = |url: &str| -> BTreeSet<String> { server_of(url).into_iter().collect() };
+    let mut endpoints: HashMap<Uuid, Vec<&ModelEndpointBackup>> = HashMap::new();
+    for e in &data.model_endpoints {
+        endpoints.entry(e.model_id).or_default().push(e);
+        add(e.api_key.as_deref(), &only(&e.api_base));
+    }
+    for m in &data.models {
+        let own = endpoints.get(&m.id).map_or(&[][..], Vec::as_slice);
+        let key_servers = key_servers(
+            &m.api_base,
+            &m.verify_api_base,
+            own.iter()
+                .map(|e| (e.api_base.as_str(), e.api_key.is_some())),
+        );
+        add(m.api_key.as_deref(), &key_servers);
+        let header_servers: BTreeSet<String> = std::iter::once(m.api_base.as_str())
+            .chain(own.iter().map(|e| e.api_base.as_str()))
+            .filter_map(server_of)
+            .collect();
+        for value in m.upstream_headers.values() {
+            add(Some(value), &header_servers);
+        }
+    }
+    for s in &data.mcp_servers {
+        add(s.auth_header.as_deref(), &only(&s.upstream_url));
+    }
+    for setting in &data.app_settings {
+        for cluster in slurm_clusters_of(setting).as_array().into_iter().flatten() {
+            let text = |field: &str| cluster.get(field).and_then(|v| v.as_str());
+            let server = only(text("slurmrestd_url").unwrap_or_default());
+            add(text("slurm_jwt"), &server);
+            add(text("hf_token"), &server);
+        }
+        if setting.key == "alerts" {
+            let text = |pointer: &str| setting.value.pointer(pointer).and_then(|v| v.as_str());
+            let host = text("/email/smtp_host").unwrap_or_default();
+            let port = setting.value.pointer("/email/smtp_port");
+            let server = format!(
+                "smtp://{}:{}",
+                host.trim().to_ascii_lowercase(),
+                port.and_then(|p| p.as_u64()).unwrap_or_default()
+            );
+            add(text("/email/password"), &BTreeSet::from([server]));
+        }
+    }
+    out
+}
+
+/// The Slurm clusters a settings row holds. Older backups carry one cluster as
+/// the `slurm` row.
+fn slurm_clusters_of(setting: &AppSettingBackup) -> serde_json::Value {
+    match setting.key.as_str() {
+        obleth_store::SLURM_CLUSTERS_SETTING => setting.value.clone(),
+        obleth_store::LEGACY_SLURM_SETTING => {
+            obleth_store::legacy_slurm_setting_as_clusters(&setting.value)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+/// What the gateway would hold after the restore, as far as secrets and
+/// addresses go: the backup's rows over the present ones.
+fn after_restore(mut now: BackupData, backup: &BackupData) -> BackupData {
+    fn over<T: Clone, K: PartialEq>(now: &mut Vec<T>, new: &[T], key: impl Fn(&T) -> K) {
+        now.retain(|row| !new.iter().any(|n| key(n) == key(row)));
+        now.extend_from_slice(new);
+    }
+    over(&mut now.models, &backup.models, |m| m.id);
+    over(&mut now.model_endpoints, &backup.model_endpoints, |e| e.id);
+    over(&mut now.mcp_servers, &backup.mcp_servers, |s| s.id);
+    over(&mut now.app_settings, &backup.app_settings, |s| {
+        s.key.clone()
+    });
+    now
+}
+
+/// Refuse a backup whose encrypted secrets would go to servers they were not
+/// entered for. The file carries secrets as ciphertext, but whoever can
+/// restore one could edit an address in it and be sent the secret behind it.
+/// A pairing is accepted when the exporting gateway sealed it into the file,
+/// or when this gateway sends the same secret to that server today.
+async fn verify_secret_destinations(state: &AdminState, backup: &ConfigBackup) -> Result<()> {
+    if state.restore_unverified_backups || !contains_ciphertext(&backup.data) {
+        return Ok(());
+    }
+    let sealed: BTreeSet<SecretDestination> = match &backup.encryption.destinations {
+        None => BTreeSet::new(),
+        Some(sealed) => state
+            .store
+            .open_backup_destinations(sealed)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .ok_or_else(|| {
+                AdminError::BadRequest(
+                    "the backup's list of secret destinations is damaged or was made with \
+                     another OBLETH_ENCRYPTION_KEY"
+                        .into(),
+                )
+            })?,
+    };
+    let mut now = state.store.export_backup_data().await?;
+    // Replicas the provisioner launched come and go on their own, and may use
+    // their model's key.
+    let launched: HashSet<Uuid> = state
+        .store
+        .all_model_endpoints()
+        .await?
+        .into_iter()
+        .filter(|e| e.launched)
+        .map(|e| e.id)
+        .collect();
+    now.model_endpoints.retain(|e| !launched.contains(&e.id));
+    let open = |secret: &str| state.store.open_stored_secret(secret);
+    let sent_today: HashSet<(String, String)> = secret_destinations(&now)
+        .into_iter()
+        .filter_map(|(secret, server)| Some((open(&secret)?, server)))
+        .collect();
+    let refused: BTreeSet<String> = secret_destinations(&after_restore(now, &backup.data))
+        .into_iter()
+        .filter(|pair| !sealed.contains(pair))
+        .filter(|(secret, server)| {
+            !open(secret).is_some_and(|s| sent_today.contains(&(s, server.clone())))
+        })
+        .map(|(_, server)| server)
+        .collect();
+    if refused.is_empty() {
+        return Ok(());
+    }
+    let servers = refused.into_iter().collect::<Vec<_>>().join(", ");
+    Err(AdminError::BadRequest(
+        if backup.encryption.destinations.is_some() {
+            format!(
+            "the restore would send stored secrets to servers they were not saved for: {servers}. \
+             The addresses in the file, or endpoints added since, differ from the backup as it \
+             was exported"
+        )
+        } else {
+            format!(
+            "this backup does not show which servers its encrypted secrets belong to, as backups \
+             of releases before v2.18.0 do not, and this gateway does not send them to: {servers}. \
+             If you trust the file, start the gateway with OBLETH_RESTORE_UNVERIFIED_BACKUPS=1, \
+             restore, and remove the setting again"
+        )
+        },
+    ))
 }
 
 /// How many of each thing the backup holds, for the audit row: every
@@ -254,16 +423,8 @@ fn backup_destinations(data: &BackupData) -> Vec<Destination> {
     for setting in &data.app_settings {
         // Same rule as the Slurm cluster form: a cluster that is off may
         // carry a URL this host can't resolve; it is checked when turned on
-        // and before every test ping. Older backups hold one cluster as the
-        // `slurm` row.
-        let clusters = match setting.key.as_str() {
-            obleth_store::SLURM_CLUSTERS_SETTING => setting.value.clone(),
-            obleth_store::LEGACY_SLURM_SETTING => {
-                obleth_store::legacy_slurm_setting_as_clusters(&setting.value)
-            }
-            _ => serde_json::Value::Null,
-        };
-        for cluster in clusters.as_array().into_iter().flatten() {
+        // and before every test ping.
+        for cluster in slurm_clusters_of(setting).as_array().into_iter().flatten() {
             if cluster.get("enabled").and_then(|v| v.as_bool()) != Some(true) {
                 continue;
             }

@@ -123,10 +123,10 @@ impl Store {
     ) -> Result<Option<JobRecord>> {
         let row = match owner.key_id {
             Some(key_id) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where job_id = $1 and kind = $2 and tenant_id = $3 and key_id = $4"
-                ))
+                )))
                 .bind(job_id)
                 .bind(kind)
                 .bind(owner.tenant_id)
@@ -135,10 +135,10 @@ impl Store {
                 .await?
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where job_id = $1 and kind = $2 and tenant_id = $3"
-                ))
+                )))
                 .bind(job_id)
                 .bind(kind)
                 .bind(owner.tenant_id)
@@ -161,11 +161,11 @@ impl Store {
     ) -> Result<Vec<JobRecord>> {
         let rows = match owner.key_id {
             Some(key_id) => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where tenant_id = $1 and key_id = $2 and kind = $3
                      order by created_at desc limit $4"
-                ))
+                )))
                 .bind(owner.tenant_id)
                 .bind(key_id)
                 .bind(kind)
@@ -174,11 +174,11 @@ impl Store {
                 .await?
             }
             None => {
-                sqlx::query(&format!(
+                sqlx::query(sqlx::AssertSqlSafe(format!(
                     "select {COLUMNS} from video_jobs
                      where tenant_id = $1 and kind = $2
                      order by created_at desc limit $3"
-                ))
+                )))
                 .bind(owner.tenant_id)
                 .bind(kind)
                 .bind(limit.max(1))
@@ -302,11 +302,11 @@ mod tests {
             .expect("get")
             .is_some());
 
-        // A cutoff before the row keeps it; one after drops it.
-        let pruned = store
-            .prune_job_records(Utc::now() - chrono::Duration::hours(1))
-            .await
-            .expect("prune");
+        // A cutoff before the row keeps it; one after drops it. What earlier
+        // runs left in a shared database goes first.
+        let hour_ago = Utc::now() - chrono::Duration::hours(1);
+        store.prune_job_records(hour_ago).await.expect("prune");
+        let pruned = store.prune_job_records(hour_ago).await.expect("prune");
         assert_eq!(pruned, 0);
         assert!(store
             .get_job_record(VIDEO, &job, owner)

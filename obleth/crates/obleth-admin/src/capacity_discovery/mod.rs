@@ -93,6 +93,10 @@ pub const PER_REPLICA_BOTH: &str = "endpoint and configured";
 /// How long a Service listing is served from cache, so a form open on the
 /// dashboard cannot hammer the API server.
 pub const SERVICES_CACHE_TTL: Duration = Duration::from_secs(15);
+/// How soon servers are read again when some refused the first reading. A
+/// network policy lets a gateway that just started through only once its
+/// address is known on the servers' nodes, a second or two later.
+const FIRST_READ_AGAIN: Duration = Duration::from_secs(2);
 
 /// Handle to the gateway's capacity discovery. Cheap to clone.
 #[derive(Clone)]
@@ -479,11 +483,14 @@ impl CapacityDiscovery {
         let handle = self.clone();
         let mut discoverer = Discoverer::new(kube, fairshare, default_cap);
         Some(tokio::spawn(async move {
-            let mut tick = tokio::time::interval(settings.interval.max(Duration::from_secs(1)));
+            let interval = settings.interval.max(Duration::from_secs(1));
+            let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
-                discoverer.pass(&handle, targets()).await;
+                if let Some(soon) = discoverer.pass(&handle, targets()).await {
+                    tick.reset_after(soon.min(interval));
+                }
             }
         }))
     }
@@ -585,8 +592,10 @@ pub struct Discoverer {
     /// Models whose servers were queueing at the last reading.
     queueing: BTreeSet<String>,
     /// Models some of whose servers could not be read at the last reading,
-    /// and whether none could.
-    unread: BTreeMap<String, bool>,
+    /// as reported.
+    unread: BTreeMap<String, server_load::Unread>,
+    /// Servers' metrics have been asked for before.
+    asked: bool,
 }
 
 impl Discoverer {
@@ -607,12 +616,19 @@ impl Discoverer {
             rooms_sent: false,
             queueing: BTreeSet::new(),
             unread: BTreeMap::new(),
+            asked: false,
         }
     }
 
     /// One pass: read every source, derive, publish the statuses, and resize
-    /// fairshare when any pool size changed.
-    pub async fn pass(&mut self, handle: &CapacityDiscovery, targets: Vec<DiscoveryTarget>) {
+    /// fairshare when any pool size changed. Returns how soon the next pass
+    /// should come when that is sooner than usual.
+    pub async fn pass(
+        &mut self,
+        handle: &CapacityDiscovery,
+        targets: Vec<DiscoveryTarget>,
+    ) -> Option<Duration> {
+        let mut soon = None;
         let now = Utc::now();
         let settings = handle.settings();
         let targets: Vec<DiscoveryTarget> = targets
@@ -698,7 +714,13 @@ impl Discoverer {
                     status.servers_unread_reason = servers.reason.clone();
                 }
             }
-            self.log_unread(&read);
+            let first = !self.asked;
+            self.asked |= read.values().any(|s| s.read + s.unread > 0);
+            if first && read.values().any(|s| s.refused > 0) {
+                soon = Some(FIRST_READ_AGAIN);
+            }
+            self.unread.retain(|model, _| statuses.contains_key(model));
+            self.log_unread(&read, first);
             let rooms: HashMap<String, obleth_fairshare::ServerLoad> = read
                 .into_iter()
                 .filter_map(|(model, servers)| servers.load.map(|load| (model, load)))
@@ -740,48 +762,57 @@ impl Discoverer {
             self.unread.clear();
         }
         handle.publish(statuses);
+        soon
     }
 
     /// Say once when some of a model's servers can no longer be read, when
     /// none can, and when all can again: a reading that holds nothing back
-    /// is otherwise silent.
-    fn log_unread(&mut self, read: &HashMap<String, server_load::ModelServers>) {
-        let now: BTreeMap<String, bool> = read
-            .iter()
-            .filter(|(_, s)| s.unread > 0)
-            .map(|(model, s)| (model.clone(), s.read == 0))
-            .collect();
-        for (model, none_read) in &now {
-            if self.unread.get(model) == Some(none_read) {
+    /// is otherwise silent. On the `first` reading a refusal is not reported
+    /// yet (see [`FIRST_READ_AGAIN`]).
+    fn log_unread(&mut self, read: &HashMap<String, server_load::ModelServers>, first: bool) {
+        use server_load::Unread;
+        for (model, s) in read.iter().collect::<BTreeMap<_, _>>() {
+            // A model with no server up has none that could be read.
+            if s.read + s.unread == 0 || (first && s.refused > 0) {
                 continue;
             }
-            let s = &read[model];
+            let now = s.report();
+            let before = match now {
+                Some(report) => self.unread.insert(model.clone(), report),
+                None => self.unread.remove(model),
+            };
+            if before == now {
+                continue;
+            }
             let reason = s.reason.as_deref().unwrap_or("");
-            if *none_read {
-                tracing::warn!(
+            match now {
+                None => {
+                    tracing::info!(model = %model, "the model's servers' metrics are all read again")
+                }
+                Some(Unread::NotVllm) => tracing::info!(
+                    model = %model,
+                    servers = s.unread,
+                    reason,
+                    "the model's servers have no vLLM metrics: its background work is not \
+                     limited by server load"
+                ),
+                Some(Unread::All) => tracing::warn!(
                     model = %model,
                     servers = s.unread,
                     reason,
                     "none of the model's servers' metrics could be read: its background work \
                      is not limited by server load"
-                );
-            } else {
-                tracing::warn!(
+                ),
+                Some(Unread::Some) => tracing::warn!(
                     model = %model,
                     unread = s.unread,
                     servers = s.read + s.unread,
                     reason,
                     "some of the model's servers' metrics could not be read: they count as \
                      having all their sequences free"
-                );
+                ),
             }
         }
-        for model in self.unread.keys().filter(|m| !now.contains_key(*m)) {
-            if read.contains_key(model) {
-                tracing::info!(model = %model, "the model's servers' metrics are all read again");
-            }
-        }
-        self.unread = now;
     }
 
     /// Where to look up a kubernetes-source model's Service, and which one.

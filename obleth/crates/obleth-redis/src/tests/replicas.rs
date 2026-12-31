@@ -33,9 +33,12 @@ async fn connect_to_blackholed_address_errors_within_connect_timeout() {
 /// Integration test; runs only when `OBLETH_TEST_REDIS_URL` is set.
 #[tokio::test]
 async fn response_timeout_is_applied_to_commands() {
-    let Some(store) = test_store().await else {
+    let Ok(url) = std::env::var("OBLETH_TEST_REDIS_URL") else {
+        eprintln!("skipping: set OBLETH_TEST_REDIS_URL to run");
         return;
     };
+    // The timeouts of a gateway, not the longer ones of `test_store`.
+    let store = RedisStore::connect(&url).await.expect("connect");
     // BLPOP on an empty list stalls the reply for 2 s, standing in for a
     // server that stops answering after the connection is established.
     let mut conn = store.conn.clone();

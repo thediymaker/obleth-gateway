@@ -83,11 +83,13 @@ pub struct TenantFairshareView {
     pub max_in_flight: Option<usize>,
     pub in_flight: usize,
     pub queued: usize,
-    /// Service received. In `cluster` scope, summed over the replicas and
-    /// excluding the virtual time a tenant is placed at when it joins.
+    /// Service received and the virtual time the tenant was placed at when it
+    /// joined. In `cluster` scope as the shared order has it, while that
+    /// decides (see `shared_order`), else summed over the replicas.
     pub served_tokens: f64,
     /// `served_tokens` over weight: the lower, the sooner a freed slot goes
-    /// to the tenant. Each replica still orders its own queue.
+    /// to the tenant. Without a shared order each replica ranks its own
+    /// queue.
     pub share_score: f64,
     /// Share of the pool while every active tenant is busy (0 to 1), from
     /// the tenants active in the view's scope; 0 for an idle tenant.
@@ -238,6 +240,8 @@ pub struct FairshareLiveView {
     /// `shared` mode in `replica` scope: why the other replicas' state is
     /// missing. `null` otherwise.
     pub scope_reason: Option<String>,
+    /// Which order the waiting requests of all replicas are served in.
+    pub shared_order: SharedOrderView,
     /// In-flight requests in the view's `scope`.
     pub global_in_flight: usize,
     /// Queued requests in the view's `scope`.
@@ -267,6 +271,53 @@ pub struct FairshareLiveView {
     /// How big the cluster is, per hardware kind with a source set on the
     /// settings page (see [`crate::inventory`]); empty when every kind is off.
     pub cluster_inventory: Vec<HardwareInventory>,
+}
+
+/// Whether one order of waiting requests decides for all replicas who goes
+/// next (`OBLETH_FAIRSHARE_SHARED_ORDER`), or each serves its own queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SharedOrderView {
+    /// - `off`: not configured on the answering replica. Each replica serves
+    ///   its own queue, as in every state but `on`.
+    /// - `alone`: one replica is live, and its queue is the only one.
+    /// - `on`: one order for all replicas.
+    /// - `starting`: every replica takes part, and the order is about to
+    ///   begin.
+    /// - `waiting`: for replicas that take no part (`waiting_for`): they are
+    ///   of an earlier release, have the switch off or rank by the other
+    ///   algorithm. It begins once they are gone.
+    /// - `failing`: a replica left it since its calls kept failing, and will
+    ///   try again.
+    /// - `unavailable`: Redis does not answer (`mode` is `fallback`).
+    pub state: String,
+    /// `waiting`: how many live replicas take no part. 0 otherwise.
+    pub waiting_for: usize,
+    /// `on`: the models left out of the order for now, since their requests
+    /// are too short and too many for Redis to keep in it. For these each
+    /// replica serves its own queue until there are fewer; all others keep
+    /// the one order. `*` stands for every model.
+    #[serde(default)]
+    pub set_aside: Vec<String>,
+    /// The figures of the pools, groups, tenants and keys were read from the
+    /// order, so every replica gives the same ones. Only in `cluster` scope
+    /// while the order is `on`.
+    pub figures: bool,
+}
+
+impl SharedOrderView {
+    fn of(stats: &obleth_fairshare::Stats, scope: &LiveScope) -> Self {
+        let cluster = scope.cluster.as_ref();
+        let state = cluster.map_or_else(|| stats.order_state(), |c| c.order);
+        SharedOrderView {
+            state: state.as_str().into(),
+            waiting_for: match state {
+                obleth_fairshare::OrderState::Waiting(replicas) => replicas,
+                _ => 0,
+            },
+            set_aside: cluster.map_or_else(|| stats.order.models_aside(), |c| c.set_aside.clone()),
+            figures: cluster.is_some_and(|c| c.ordered),
+        }
+    }
 }
 
 /// The hardware one model holds: `units` of `kind`.
@@ -1381,6 +1432,7 @@ pub(crate) async fn get_fairshare_live(
         scope: scope.scope.into(),
         replicas_reporting: scope.cluster.as_ref().map(|c| c.replicas_reporting),
         state_age_ms: scope.cluster.as_ref().map(|c| c.max_age_ms),
+        shared_order: SharedOrderView::of(&state.fairshare_stats, &scope),
         scope_reason: scope.reason,
         global_in_flight,
         global_queued,
@@ -1394,7 +1446,7 @@ pub(crate) async fn get_fairshare_live(
         model_in_flight,
         model_queued,
         model_hardware,
-        cluster_inventory: state.inventory.current(&state.store).await.to_vec(),
+        cluster_inventory: state.inventory.current(&state.store, &state.redis).await,
     }))
 }
 
@@ -1583,6 +1635,7 @@ mod tests {
             ReplicaGroupView, ReplicaKeyView, ReplicaPoolView, ReplicaTenantView,
         };
         obleth_fairshare::ReplicaView {
+            order: None,
             version: obleth_fairshare::view::VIEW_VERSION,
             pools: vec![ReplicaPoolView {
                 pool: PoolKey::Model("big".into()).slot_id(),

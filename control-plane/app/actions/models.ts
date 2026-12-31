@@ -267,6 +267,7 @@ export async function createModelEndpointAction(
       weight: numOr(formData.get("weight"), 100),
       enabled: formData.get("enabled") !== "off",
       max_in_flight: numOrNull(formData.get("max_in_flight")),
+      ...upstreamHeadersFromForm(formData),
     }, { auditActor: session.email });
   } catch (e) {
     return actionError(e);

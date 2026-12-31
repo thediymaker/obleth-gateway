@@ -7,6 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use chrono::{DateTime, Utc};
+use obleth_config::serving::full_names;
 use obleth_store::batches::{AdminBatchFilter, AdminBatchRow, BatchRecord};
 use obleth_store::JobOwner;
 use serde::{Deserialize, Serialize};
@@ -94,14 +95,26 @@ pub struct AdminBatchList {
     pub counts: BTreeMap<String, i64>,
 }
 
-/// The models with background requests waiting for a slot, on any replica.
+/// The names a batch may have been created with whose model has background
+/// requests waiting for a slot, on any replica.
 async fn full_models(state: &AdminState) -> HashSet<String> {
-    state
+    let waiting = state
         .fairshare
         .background_waiting()
         .await
-        .map(|waiting| waiting.into_keys().collect())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if waiting.is_empty() {
+        return HashSet::new();
+    }
+    let (Ok(models), Ok(families)) = (
+        state.store.all_resolved_models().await,
+        state.store.list_model_families().await,
+    ) else {
+        return waiting.into_keys().collect();
+    };
+    full_names(models.iter().map(|(_, m)| m), &families, Utc::now(), |m| {
+        waiting.contains_key(m)
+    })
 }
 
 fn view(

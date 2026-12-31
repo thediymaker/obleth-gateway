@@ -237,6 +237,8 @@ export interface HardwareInventory {
   out_of_service: number;
   /** Units the pods on counted nodes in service request; absent for a fixed total. */
   requested?: number | null;
+  /** Units the pods on cordoned nodes request: in use, on nodes that take no new work. */
+  requested_cordoned?: number;
   nodes?: number | null;
   /** Why it could not be read; the numbers are then 0. */
   error?: string | null;
@@ -1576,12 +1578,35 @@ export interface FairshareLiveView {
   state_age_ms?: number | null;
   /** Shared mode in replica scope: why the other gateways are missing. */
   scope_reason?: string | null;
+  /** Which order the waiting requests of all gateways are served in. Absent
+   *  from older gateways, each of which serves its own queue. */
+  shared_order?: SharedOrderView;
   /** The answering gateway's own in-flight requests, whatever the scope. */
   replica_in_flight?: number;
   /** The answering gateway's own queued requests, whatever the scope. */
   replica_queued?: number;
   keys?: KeyFairshareView[];
   pools?: ModelPoolView[];
+}
+
+/**
+ * Whether one order decides for all gateways who goes next (`on`,
+ * OBLETH_FAIRSHARE_SHARED_ORDER), or each serves its own queue: the switch is
+ * `off`, the gateway is `alone`, the order is `starting`, is `waiting` for
+ * gateways that take no part, was left since its calls fail (`failing`), or
+ * Redis does not answer (`unavailable`).
+ */
+export type SharedOrderState = "off" | "alone" | "on" | "starting" | "waiting" | "failing" | "unavailable";
+
+export interface SharedOrderView {
+  state: SharedOrderState;
+  /** `waiting`: how many live gateways take no part; 0 otherwise. */
+  waiting_for: number;
+  /** `on`: models with too many short requests for the order, for which each
+   *  gateway serves its own queue for now; `*` is every model. */
+  set_aside?: string[];
+  /** The figures were read from the order, so every gateway gives the same. */
+  figures: boolean;
 }
 
 export type FairshareScope = "cluster" | "replica";
@@ -2318,6 +2343,8 @@ export interface ChannelResult {
 export interface BackupEncryptionInfo {
   cipher_enabled: boolean;
   key_check: string | null;
+  /** Which server each stored secret was entered for, sealed by the gateway. Send it back as it came. */
+  destinations?: string | null;
   api_key_pepper_set: boolean;
 }
 

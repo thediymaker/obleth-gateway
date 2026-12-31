@@ -14,7 +14,7 @@ export function getDb(): Pool {
   if (!url) {
     throw new Error(
       "DATABASE_URL is not set. The control plane needs a Postgres connection for the auth (user/session) tables. " +
-        "Point it at the same database the gateway uses, e.g. postgres://obleth:<pw>@postgres:5432/obleth.",
+        "Point it at the same database the gateway uses, e.g. postgres://obleth_dashboard:<pw>@postgres:5432/obleth.",
     );
   }
   pool = new Pool({ connectionString: url, max: 5 });

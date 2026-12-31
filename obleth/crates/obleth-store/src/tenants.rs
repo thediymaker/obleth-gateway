@@ -185,10 +185,10 @@ impl Store {
         Self::guard_reserved_tenant(id)?;
         let mut tx = self.pool.begin().await?;
         let made = start_group_if_missing(&mut tx, fairshare_group).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set fairshare_group = $2, updated_at = now() where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(fairshare_group)
         .fetch_optional(&mut *tx)
@@ -235,10 +235,10 @@ impl Store {
         let group = fairshare_group.unwrap_or("default");
         let mut tx = self.pool.begin().await?;
         let made = start_group_if_missing(&mut tx, group).await?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "insert into tenants (id, name, fairshare_group, weight, tokens_per_minute, max_in_flight)
              values ($1, $2, $3, $4, $5, $6)
-             returning {TENANT_COLUMNS}"))
+             returning {TENANT_COLUMNS}")))
         .bind(Uuid::new_v4())
         .bind(name)
         .bind(group)
@@ -260,10 +260,10 @@ impl Store {
     }
 
     pub async fn list_tenants(&self) -> Result<Vec<Tenant>> {
-        let rows = sqlx::query(&format!(
+        let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {TENANT_COLUMNS}
              from tenants order by created_at"
-        ))
+        )))
         .fetch_all(&self.pool)
         .await?;
         rows.iter().map(tenant_from_row).collect()
@@ -294,10 +294,10 @@ impl Store {
     }
 
     pub async fn get_tenant(&self, id: Uuid) -> Result<Tenant> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {TENANT_COLUMNS}
              from tenants where id = $1"
-        ))
+        )))
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
@@ -306,10 +306,10 @@ impl Store {
     }
 
     pub async fn tenant_by_name(&self, name: &str) -> Result<Option<Tenant>> {
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "select {TENANT_COLUMNS}
              from tenants where name = $1"
-        ))
+        )))
         .bind(name)
         .fetch_optional(&self.pool)
         .await?;
@@ -318,10 +318,10 @@ impl Store {
 
     pub async fn update_tenant_weight(&self, id: Uuid, weight: i64) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set weight = $2, updated_at = now() where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(weight)
         .fetch_optional(&self.pool)
@@ -337,11 +337,11 @@ impl Store {
         max_in_flight: Option<i64>,
     ) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set tokens_per_minute = $2, max_in_flight = $3, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(tokens_per_minute.max(0))
         .bind(max_in_flight)
@@ -362,12 +362,12 @@ impl Store {
         contact_email: &str,
     ) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set name = $2, description = $3, organization = $4,
                     contact_email = $5, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(name)
         .bind(description)
@@ -382,10 +382,10 @@ impl Store {
     /// Set a tenant's lifecycle status (`active`, `suspended`, `archived`).
     pub async fn set_tenant_status(&self, id: Uuid, status: &str) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set status = $2, updated_at = now() where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(status)
         .fetch_optional(&self.pool)
@@ -409,12 +409,12 @@ impl Store {
         let windows = weekly_windows
             .filter(|w| !w.is_empty())
             .map(sqlx::types::Json);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set timezone = $2, active_from = $3, active_until = $4,
                     weekly_windows = $5, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(timezone)
         .bind(active_from)
@@ -438,12 +438,12 @@ impl Store {
         budget_started_at: Option<DateTime<Utc>>,
     ) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set budget_tokens = $2, budget_cost_usd = $3, budget_period = $4,
                     budget_started_at = $5, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(budget_tokens)
         .bind(budget_cost_usd)
@@ -466,11 +466,11 @@ impl Store {
         let allowed = allowed_models
             .filter(|m| !m.is_empty())
             .map(sqlx::types::Json);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set allowed_models = $2, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(allowed)
         .fetch_optional(&self.pool)
@@ -487,11 +487,11 @@ impl Store {
     ) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
         let encoded = policy.map(sqlx::types::Json);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set guardrails_policy = $2, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(encoded)
         .fetch_optional(&self.pool)
@@ -508,11 +508,11 @@ impl Store {
     ) -> Result<Tenant> {
         Self::guard_reserved_tenant(id)?;
         let encoded = policy.map(sqlx::types::Json);
-        let row = sqlx::query(&format!(
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!(
             "update tenants set compression_policy = $2, updated_at = now()
              where id = $1
              returning {TENANT_COLUMNS}"
-        ))
+        )))
         .bind(id)
         .bind(encoded)
         .fetch_optional(&self.pool)

@@ -127,6 +127,26 @@
       "gridPos": { "h": 8, "w": 6, "x": 18, "y": 20 },
       "fieldConfig": { "defaults": { "unit": "reqps", "custom": { "drawStyle": "line", "fillOpacity": 20, "stacking": { "mode": "normal" } } } },
       "targets": [{ "refId": "A", "expr": "sum by (server, status) (rate(obleth_mcp_requests_total[5m]))", "legendFormat": "{{server}} {{status}}" }]
+    },
+    {
+      "type": "timeseries",
+      "title": "Shared fairshare order: Redis' time in use",
+      "datasource": { "type": "prometheus", "uid": "obleth-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 28 },
+      "fieldConfig": { "defaults": { "unit": "percentunit", "custom": { "drawStyle": "line", "fillOpacity": 20, "stacking": { "mode": "normal" } } } },
+      "targets": [{ "refId": "A", "expr": "sum by (call) (rate(obleth_fairshare_shared_order_script_seconds_total[5m]))", "legendFormat": "{{call}}" }]
+    },
+    {
+      "type": "timeseries",
+      "title": "Shared fairshare order: events",
+      "datasource": { "type": "prometheus", "uid": "obleth-prometheus" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 28 },
+      "fieldConfig": { "defaults": { "unit": "short", "custom": { "drawStyle": "line", "fillOpacity": 10 } } },
+      "targets": [
+        { "refId": "A", "expr": "sum by (event) (increase(obleth_fairshare_shared_order_events_total[5m]))", "legendFormat": "{{event}}" },
+        { "refId": "B", "expr": "sum by (event) (increase(obleth_fairshare_shared_order_offers_total{event!=\"taken\"}[5m]))", "legendFormat": "offers {{event}}" },
+        { "refId": "C", "expr": "sum(increase(obleth_fairshare_shared_order_lines_voided_total[5m]))", "legendFormat": "lines voided" }
+      ]
     }
   ]
 }

@@ -159,6 +159,23 @@ postgres://{{ .Values.postgres.user }}:{{ required "postgres.password is require
 {{- end -}}
 
 {{/*
+The dashboard's own login on the bundled Postgres, limited to its sign-in
+tables; the control-plane pod's init container creates it. Its password is
+derived from the gateway's, one way, so there is no second value to set and
+the dashboard cannot work back to the gateway's. An external Postgres keeps
+the gateway's URL until controlPlane.databaseUrl names another user: the chart
+cannot know that its user may create roles.
+*/}}
+{{- define "obleth.dashboardDatabaseUrl" -}}
+{{- if .Values.postgres.enabled -}}
+{{- $owner := required "postgres.password is required" .Values.postgres.password -}}
+postgres://obleth_dashboard:{{ derivePassword 1 "maximum" $owner "obleth_dashboard" .Release.Name | sha256sum }}@{{ .Release.Name }}-postgres:5432/{{ .Values.postgres.db }}
+{{- else -}}
+{{ include "obleth.databaseUrl" . }}
+{{- end -}}
+{{- end -}}
+
+{{/*
 The bundled Redis always requires AUTH, so its URL carries the password. This
 helper is only rendered into the obleth Secret, never a plain env value.
 */}}
@@ -201,6 +218,37 @@ account.
 {{- define "obleth.capacityDiscoveryRbac" -}}
 {{- $cd := .Values.obleth.capacityDiscovery | default dict -}}
 {{- if and $cd.enabled $cd.namespaces -}}true{{- end -}}
+{{- end -}}
+
+{{- /*
+The gateway pod's securityContext: podSecurityContext, plus, when a volume of
+the operator's holds the telemetry WAL, the image's group as fsGroup. Most
+block storage mounts a new filesystem as root:root 0755, on which the gateway
+could spill nothing. A podSecurityContext.fsGroup of the operator's own wins;
+false leaves it out (OpenShift assigns one itself).
+*/}}
+{{- define "obleth.gatewayPodSecurityContext" -}}
+{{- $ctx := deepCopy (.Values.podSecurityContext | default dict) -}}
+{{- if and .Values.obleth.walVolume (not (hasKey $ctx "fsGroup")) -}}
+{{- $ctx = merge $ctx (dict "fsGroup" 10001 "fsGroupChangePolicy" "OnRootMismatch") -}}
+{{- end -}}
+{{- include "obleth.withoutFalseFsGroup" $ctx -}}
+{{- end -}}
+
+{{- /*
+podSecurityContext for the other pods. fsGroup: false means none here too:
+Kubernetes takes a number only.
+*/}}
+{{- define "obleth.podSecurityContext" -}}
+{{- include "obleth.withoutFalseFsGroup" (deepCopy (.Values.podSecurityContext | default dict)) -}}
+{{- end -}}
+
+{{- define "obleth.withoutFalseFsGroup" -}}
+{{- $ctx := . -}}
+{{- if eq (toString $ctx.fsGroup) "false" -}}
+{{- $ctx = omit $ctx "fsGroup" "fsGroupChangePolicy" -}}
+{{- end -}}
+{{- toYaml $ctx -}}
 {{- end -}}
 
 {{/*

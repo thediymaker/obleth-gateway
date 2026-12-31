@@ -19,7 +19,7 @@
 //! running in production should always set it.
 
 use aes_gcm::aead::rand_core::RngCore;
-use aes_gcm::aead::{Aead, KeyInit, OsRng};
+use aes_gcm::aead::{Aead, KeyInit, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -112,6 +112,47 @@ impl Cipher {
         String::from_utf8(plaintext).map_err(|_| CryptoError::Malformed)
     }
 
+    /// Encrypt `text` so that only [`Cipher::unseal`] with the same `purpose`
+    /// opens it. Unlike [`Cipher::encrypt`], whose output for a chosen text
+    /// anyone can obtain by storing it as a key, the result shows that the
+    /// gateway itself wrote `text` for `purpose`. `None` without a key.
+    pub fn seal(&self, purpose: &str, text: &str) -> Option<String> {
+        let Cipher::Enabled(cipher) = self else {
+            return None;
+        };
+        let mut blob = vec![0u8; NONCE_LEN];
+        OsRng.fill_bytes(&mut blob);
+        let payload = Payload {
+            msg: text.as_bytes(),
+            aad: purpose.as_bytes(),
+        };
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&blob), payload)
+            .expect("AES-GCM encryption is infallible for valid keys");
+        blob.extend_from_slice(&sealed);
+        Some(B64.encode(blob))
+    }
+
+    /// Open what [`Cipher::seal`] made for `purpose`.
+    pub fn unseal(&self, purpose: &str, sealed: &str) -> Result<String, CryptoError> {
+        let Cipher::Enabled(cipher) = self else {
+            return Err(CryptoError::KeyMissing);
+        };
+        let blob = B64.decode(sealed).map_err(|_| CryptoError::Malformed)?;
+        if blob.len() <= NONCE_LEN {
+            return Err(CryptoError::Malformed);
+        }
+        let (nonce, msg) = blob.split_at(NONCE_LEN);
+        let payload = Payload {
+            msg,
+            aad: purpose.as_bytes(),
+        };
+        let text = cipher
+            .decrypt(Nonce::from_slice(nonce), payload)
+            .map_err(|_| CryptoError::Decrypt)?;
+        String::from_utf8(text).map_err(|_| CryptoError::Malformed)
+    }
+
     /// Encrypt an optional value (e.g. a nullable column).
     pub fn encrypt_opt(&self, value: Option<&str>) -> Option<String> {
         value.map(|s| self.encrypt(s))
@@ -131,6 +172,20 @@ mod tests {
         Cipher::Enabled(Box::new(Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(
             &[7u8; 32],
         ))))
+    }
+
+    #[test]
+    fn a_sealed_text_opens_only_for_its_purpose() {
+        let c = test_cipher();
+        let sealed = c.seal("backup", "text").unwrap();
+        assert_eq!(c.unseal("backup", &sealed).unwrap(), "text");
+        assert!(c.unseal("other", &sealed).is_err());
+        // A value encrypted for storage, which a caller can choose, is not one.
+        let stored = c.encrypt("text");
+        assert!(c
+            .unseal("backup", stored.strip_prefix(PREFIX).unwrap())
+            .is_err());
+        assert!(Cipher::Disabled.seal("backup", "text").is_none());
     }
 
     #[test]

@@ -31,11 +31,11 @@ use crate::{
     SetCapacity, SetDisabled, SetModelCache, SetModelCapacity, SetModelCapacityMode,
     SetModelReliability, SetModelStatus, SetModelWeight, SetTenantAllowlist, SetTenantBudget,
     SetTenantCompression, SetTenantGuardrails, SetTenantSchedule, SetTenantStatus,
-    SetTenantSynthetic, TenantFairshareView, TestAlertResult, TestEnergyQuery, UpdateAlertSettings,
-    UpdateAutoRouterSettings, UpdateBoonSettings, UpdateEmailSettings, UpdateEnergySettings,
-    UpdateGroupWeight, UpdateKey, UpdateKeyPrefix, UpdateMcpServer, UpdateModel,
-    UpdateModelEndpoint, UpdateQuota, UpdateTenant, UpdateTenantGroup, UpdateUsageRetention,
-    UpdateWeight, UsageRetentionView,
+    SetTenantSynthetic, SharedOrderView, TenantFairshareView, TestAlertResult, TestEnergyQuery,
+    UpdateAlertSettings, UpdateAutoRouterSettings, UpdateBoonSettings, UpdateEmailSettings,
+    UpdateEnergySettings, UpdateGroupWeight, UpdateKey, UpdateKeyPrefix, UpdateMcpServer,
+    UpdateModel, UpdateModelEndpoint, UpdateQuota, UpdateTenant, UpdateTenantGroup,
+    UpdateUsageRetention, UpdateWeight, UsageRetentionView,
 };
 use obleth_config::{
     ApiKey, ApiKeyBackup, AppSettingBackup, BackupData, BackupEncryption, CompressionPolicy,
@@ -46,8 +46,41 @@ use obleth_config::{
     TenantMemberBackup, WeeklyWindow,
 };
 
+/// Describes every response that says nothing about itself by its status: the
+/// standard wants a description on each, and an empty one is left out.
+struct DescribedResponses;
+
+impl utoipa::Modify for DescribedResponses {
+    fn modify(&self, api: &mut utoipa::openapi::OpenApi) {
+        for item in api.paths.paths.values_mut() {
+            let operations = [
+                &mut item.get,
+                &mut item.put,
+                &mut item.post,
+                &mut item.delete,
+                &mut item.patch,
+            ];
+            for operation in operations.into_iter().flatten() {
+                for (status, response) in &mut operation.responses.responses {
+                    if let utoipa::openapi::RefOr::T(response) = response {
+                        if response.description.is_empty() {
+                            let status = axum::http::StatusCode::from_bytes(status.as_bytes());
+                            response.description = status
+                                .ok()
+                                .and_then(|s| s.canonical_reason())
+                                .unwrap_or("Response")
+                                .into();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(OpenApi)]
 #[openapi(
+    modifiers(&DescribedResponses),
     info(
         title = "obleth Management API",
         description = "Programmatic control plane: tenants, keys, models, usage, fairshare, and settings. Update bodies follow one rule: an omitted field keeps its stored value, and null clears a field that can be empty. A write to one setting of a resource (`/tenants/{id}/budget`, `/keys/{id}/disabled`, `/models/{id}/status`) is a PUT and answers 200 with the updated resource. A DELETE answers 204, or 404 when there is nothing by that id. The tenant and group setters also accept PATCH, their verb up to v2.13.0, for one release."
@@ -348,6 +381,7 @@ use obleth_config::{
         crate::usage::OverviewQuery,
         FairshareLiveView,
         ModelHardware,
+        SharedOrderView,
         crate::inventory::HardwareInventory,
         crate::inventory::InventoryTest,
         crate::inventory::FoundResource,
@@ -781,5 +815,21 @@ mod tests {
                 "UsageLogRow.{field} is not documented"
             );
         }
+    }
+
+    #[test]
+    fn every_response_has_a_description() {
+        let doc = serde_json::to_value(ApiDoc::openapi()).expect("serialize");
+        let mut responses = 0;
+        for (path, item) in doc["paths"].as_object().expect("paths") {
+            for (method, operation) in item.as_object().expect("operations") {
+                for (status, response) in operation["responses"].as_object().expect("responses") {
+                    let text = response["description"].as_str().unwrap_or_default();
+                    assert!(!text.is_empty(), "{method} {path} {status}");
+                    responses += 1;
+                }
+            }
+        }
+        assert!(responses > 200);
     }
 }

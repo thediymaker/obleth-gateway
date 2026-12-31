@@ -229,12 +229,15 @@ pub(super) struct DrainedSettlement {
 /// (502), or the upstream reported an error inside its own 200. A failed
 /// response is billed like a broken-off stream, never with the admission
 /// estimate (which is `max_tokens` when the client set it), and is never
-/// cached. A clean one settles with its reported usage, or the estimate
-/// when the upstream reported none.
+/// cached. A clean one settles with its reported usage. When the upstream
+/// reported none whole, each count it did state (`stated`) stands, the output
+/// is otherwise counted from the text streamed, never above the estimate, and
+/// the estimate stands in where nothing could be counted.
 pub(super) fn drained_settlement(
     status_code: u16,
     failure: Option<u16>,
     usage: Option<UpstreamUsage>,
+    stated: StatedCounts,
     streamed_chars: usize,
     est: CostEstimate,
 ) -> DrainedSettlement {
@@ -250,14 +253,27 @@ pub(super) fn drained_settlement(
         }
         None => DrainedSettlement {
             status: status_code,
-            tokens: usage.unwrap_or(UpstreamUsage::uncached(
-                est.input_tokens,
-                est.estimated_output_tokens,
-            )),
+            tokens: usage.unwrap_or_else(|| {
+                let (input, cached) = stated.input.unwrap_or((est.input_tokens, 0));
+                let output = stated.output.unwrap_or_else(|| match streamed_chars {
+                    0 => est.estimated_output_tokens,
+                    chars => obleth_tokenizer::output_tokens_from_chars(chars)
+                        .min(est.estimated_output_tokens),
+                });
+                UpstreamUsage::new(input, output, cached)
+            }),
             billed: true,
             cacheable: status_code == 200,
         },
     }
+}
+
+/// The usage counts a response stated apart from each other (see
+/// `stated_counts`): the prompt's, with its cached part, and the output's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct StatedCounts {
+    pub(super) input: Option<(u32, u32)>,
+    pub(super) output: Option<u32>,
 }
 
 /// Tokens and billing for a stream that failed: the upstream broke it off, or
@@ -277,7 +293,7 @@ fn truncated_stream_billing(
     if streamed_chars == 0 {
         return (UpstreamUsage::default(), false);
     }
-    let output = obleth_tokenizer::output_tokens_from_chars(streamed_chars);
+    let output = written_tokens(streamed_chars, 0, est.output_limit);
     (UpstreamUsage::uncached(est.input_tokens, output), true)
 }
 
@@ -314,6 +330,78 @@ impl UpstreamUsage {
             output,
             cached: 0,
         }
+    }
+}
+
+/// The usage of an answer still being written, event by event: the last counts
+/// the upstream reported, and the text it has written since.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct RunningUsage {
+    /// The prompt's count, with its cached part.
+    input: Option<(u32, u32)>,
+    output: u32,
+    /// Characters written since `output` was reported, and the events they
+    /// came in.
+    chars: usize,
+    pieces: usize,
+    /// All characters and events, the reported ones included.
+    written: (usize, usize),
+    /// The answer has more than one choice.
+    many: bool,
+    /// `output` was reported on an event of one choice.
+    of_one: bool,
+    /// The most the request lets the answer write, when it says.
+    limit: Option<u32>,
+}
+
+impl RunningUsage {
+    pub(crate) fn limited(limit: Option<u32>) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    /// Take in one event: the usage it reports, if any, which covers the
+    /// `chars` of text beside it. A 0 is a placeholder some servers send until
+    /// they know. `choice` is the index of the choice the event is about.
+    pub(crate) fn add(
+        &mut self,
+        reported: Option<UpstreamUsage>,
+        chars: usize,
+        choice: Option<u64>,
+    ) {
+        let reported = reported.unwrap_or_default();
+        let piece = usize::from(chars > 0);
+        self.written.0 += chars;
+        self.written.1 += piece;
+        self.many |= choice > Some(0);
+        if reported.input > 0 {
+            self.input = Some((reported.input, reported.cached));
+        }
+        if reported.output > 0 {
+            self.output = reported.output;
+            self.of_one = choice.is_some();
+            (self.chars, self.pieces) = (0, 0);
+        } else {
+            self.chars += chars;
+            self.pieces += piece;
+        }
+    }
+
+    /// The usage so far; `prompt` stands in for a prompt not reported yet.
+    pub(crate) fn tokens(&self, prompt: u32) -> UpstreamUsage {
+        let (input, cached) = self.input.unwrap_or((prompt, 0));
+        let rest = self.limit.map(|limit| limit.saturating_sub(self.output));
+        let since = written_tokens(self.chars, self.pieces, rest);
+        let stated = self.output.saturating_add(since);
+        // Usage on a chunk of one choice is that choice's alone (vLLM's is).
+        let output = if self.many && self.of_one {
+            stated.max(written_tokens(self.written.0, self.written.1, self.limit))
+        } else {
+            stated
+        };
+        UpstreamUsage::new(input, output, cached)
     }
 }
 
@@ -379,6 +467,9 @@ pub(crate) struct StreamAccounting {
     pub(crate) request_start: Instant,
     pub(crate) cache_status: String,
     pub(crate) capacity: i64,
+    /// What the per-minute bucket gave this request, returned at settlement
+    /// against what it used. Not the estimate: the bucket may have given less.
+    pub(crate) taken: i64,
     pub(crate) term_period: Option<String>,
     pub(crate) key_term_period: Option<String>,
     pub(crate) rates: obleth_config::TokenRates,
@@ -466,28 +557,24 @@ impl StreamAccounting {
         }
     }
 
-    /// Cancellation fallback settling as status 499. `tokens` is `None` before
-    /// the request has gone to a model server (nothing run, billed nothing),
-    /// the prompt alone once it has (the server read it, and with a
-    /// non-streaming request may have written the whole answer before its
-    /// first byte comes back), and the estimate once the answer has started.
-    /// Runtime shutdown remains best-effort, just like the asynchronous
-    /// telemetry sink; a partial answer is never cached.
-    fn on_cancel(&self, tokens: Option<UpstreamUsage>) -> impl FnOnce() + Send + 'static {
+    /// Cancellation fallback settling as status 499. What `billed` says is
+    /// worked out when the client leaves: `None` before the request has gone to
+    /// a model server (nothing run, billed nothing), the prompt alone once it
+    /// has (the server read it, and with a non-streaming request may have
+    /// written the whole answer before its first byte comes back), and what
+    /// the answer has come to once it has started. Runtime shutdown remains
+    /// best-effort, just like the asynchronous telemetry sink; a partial
+    /// answer is never cached.
+    fn on_cancel(
+        &self,
+        billed: impl FnOnce() -> Option<UpstreamUsage> + Send + 'static,
+        reason: &'static str,
+    ) -> impl FnOnce() + Send + 'static {
         let mut accounting = self.clone();
         move || {
             let elapsed = accounting.request_start.elapsed().as_millis() as u32;
-            accounting.fail(
-                obleth_config::ErrorClass::ClientCancel,
-                match &tokens {
-                    None => "client disconnected before the request reached the model",
-                    Some(tokens) if tokens.output == 0 => {
-                        "client disconnected before the model answered"
-                    }
-                    Some(_) => "client disconnected while the answer was being sent",
-                },
-            );
-            let (tokens, billed) = match tokens {
+            accounting.fail(obleth_config::ErrorClass::ClientCancel, reason);
+            let (tokens, billed) = match billed() {
                 Some(tokens) => (tokens, true),
                 None => (UpstreamUsage::default(), false),
             };
@@ -496,7 +583,10 @@ impl StreamAccounting {
     }
 
     pub(crate) fn unbilled_guard(&self) -> crate::completion::CompletionGuard {
-        crate::completion::CompletionGuard::new(self.on_cancel(None))
+        crate::completion::CompletionGuard::new(self.on_cancel(
+            || None,
+            "client disconnected before the request reached the model",
+        ))
     }
 
     /// From the moment a request goes to a model server, a client that
@@ -504,14 +594,52 @@ impl StreamAccounting {
     /// the connection just before the answer would otherwise make the work
     /// free. A request the gateway itself fails or times out is still unbilled.
     pub(crate) fn arm_dispatched(&self, guard: &mut crate::completion::CompletionGuard) {
-        guard.rearm(self.on_cancel(Some(UpstreamUsage::uncached(self.est.input_tokens, 0))));
+        let prompt = UpstreamUsage::uncached(self.est.input_tokens, 0);
+        guard.rearm(self.on_cancel(
+            move || Some(prompt),
+            "client disconnected before the model answered",
+        ));
     }
 
-    pub(super) fn arm_estimate(&self, guard: &mut crate::completion::CompletionGuard) {
-        guard.rearm(self.on_cancel(Some(UpstreamUsage::uncached(
-            self.est.input_tokens,
-            self.est.estimated_output_tokens,
-        ))));
+    /// While a request waits to be tried again after every upstream so far
+    /// refused it: a client that leaves now is billed nothing, as it would be
+    /// had it waited for the refusal.
+    pub(super) fn arm_refused(&self, guard: &mut crate::completion::CompletionGuard) {
+        guard.rearm(self.on_cancel(
+            || None,
+            "client disconnected while the request waited to be tried again",
+        ));
+    }
+
+    /// While the answer is sent: a client that leaves is billed what had been
+    /// written by then, which `so_far` tells from the prompt's estimate. The
+    /// admission estimate does not cap it: a request that names no
+    /// `max_tokens` is admitted on a small guess, and leaving just before the
+    /// end would be a way to pay no more than that.
+    pub(super) fn arm_answering(
+        &self,
+        guard: &mut crate::completion::CompletionGuard,
+        so_far: impl FnOnce(u32) -> UpstreamUsage + Send + 'static,
+    ) {
+        let prompt = self.est.input_tokens;
+        guard.rearm(self.on_cancel(
+            move || Some(so_far(prompt)),
+            "client disconnected while the answer was being sent",
+        ));
+    }
+
+    /// While the gateway reads or finishes an answer it sends in one piece:
+    /// as [`Self::arm_answering`], though the client has nothing of it yet.
+    pub(super) fn arm_buffering(
+        &self,
+        guard: &mut crate::completion::CompletionGuard,
+        so_far: impl FnOnce(u32) -> UpstreamUsage + Send + 'static,
+    ) {
+        let prompt = self.est.input_tokens;
+        guard.rearm(self.on_cancel(
+            move || Some(so_far(prompt)),
+            "client disconnected before the answer was sent",
+        ));
     }
 
     pub(crate) async fn settle(
@@ -588,6 +716,7 @@ impl StreamAccounting {
             queue_wait_ms,
             cache_status,
             capacity,
+            taken,
             term_period,
             key_term_period,
             rates,
@@ -679,15 +808,17 @@ impl StreamAccounting {
             }
         };
         let reconcile_bucket = async {
-            // Reconcile estimate vs actual against the per-minute budget bucket.
+            // Settle what the reservation took from the per-minute bucket
+            // against what the request used.
             // A zero token rate means the tenant has no per-minute limiter.
             if capacity > 0 {
                 if let Err(e) = state
                     .redis
-                    .reconcile_budget(
+                    .settle_bucket(
                         &resolved.tenant_id,
                         capacity,
-                        est.total(),
+                        resolved.tokens_per_minute,
+                        taken,
                         input_tokens.saturating_add(output_tokens),
                     )
                     .await
@@ -697,9 +828,8 @@ impl StreamAccounting {
                         "redis_budget_reconcile_failed",
                         "Redis budget reconcile failed",
                         format!(
-                            "tenant `{}` model `{model}` estimated `{}` actual `{}`: {e}",
+                            "tenant `{}` model `{model}` reserved `{taken}` actual `{}`: {e}",
                             resolved.tenant_name,
-                            est.total(),
                             input_tokens.saturating_add(output_tokens),
                         ),
                     );
@@ -976,6 +1106,7 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 500,
             open_ended: false,
+            ..Default::default()
         };
         // Two content deltas reach the client, then the upstream errors with
         // no usage chunk ever sent.
@@ -1223,10 +1354,11 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 8192,
             open_ended: false,
+            ..Default::default()
         };
         // An error event after "Hello, world and more" (21 characters)
         // streamed, with no usage reported: the delivered text is billed.
-        let failed = drained_settlement(200, Some(500), None, 21, est);
+        let failed = drained_settlement(200, Some(500), None, StatedCounts::default(), 21, est);
         assert_eq!(
             failed,
             DrainedSettlement {
@@ -1237,7 +1369,7 @@ mod tests {
             }
         );
         // An error before any output: nothing generated, nothing billed.
-        let empty = drained_settlement(200, Some(400), None, 0, est);
+        let empty = drained_settlement(200, Some(400), None, StatedCounts::default(), 0, est);
         assert_eq!(
             empty,
             DrainedSettlement {
@@ -1250,7 +1382,14 @@ mod tests {
         // Usage the upstream did report (an aborted generation still sends
         // it) wins over the estimate from text.
         let reported = UpstreamUsage::new(12, 7, 4);
-        let aborted = drained_settlement(200, Some(502), Some(reported), 99, est);
+        let aborted = drained_settlement(
+            200,
+            Some(502),
+            Some(reported),
+            StatedCounts::default(),
+            99,
+            est,
+        );
         assert_eq!((aborted.status, aborted.tokens), (502, reported));
         assert!(aborted.billed && !aborted.cacheable);
         // The admission estimate (here `max_tokens`) is a ceiling, never the
@@ -1266,10 +1405,11 @@ mod tests {
             input_tokens: 30,
             estimated_output_tokens: 8192,
             open_ended: false,
+            ..Default::default()
         };
         let reported = UpstreamUsage::new(12, 7, 4);
         assert_eq!(
-            drained_settlement(200, None, Some(reported), 28, est),
+            drained_settlement(200, None, Some(reported), StatedCounts::default(), 28, est),
             DrainedSettlement {
                 status: 200,
                 tokens: reported,
@@ -1277,13 +1417,33 @@ mod tests {
                 cacheable: true,
             }
         );
-        // With no usage reported the estimate stands in, as before.
+        // With no usage reported the text streamed is counted, never above
+        // the estimate; with none counted the estimate stands in.
+        let unreported =
+            |stated, chars| drained_settlement(200, None, None, stated, chars, est).tokens;
+        let none = StatedCounts::default();
+        assert_eq!(unreported(none, 28), UpstreamUsage::uncached(30, 7));
+        assert_eq!(unreported(none, 0), UpstreamUsage::uncached(30, 8192));
         assert_eq!(
-            drained_settlement(200, None, None, 28, est).tokens,
+            unreported(none, 1_000_000),
             UpstreamUsage::uncached(30, 8192)
         );
+        // Each count the upstream did state is used.
+        let prompt = StatedCounts {
+            input: Some((12, 4)),
+            output: None,
+        };
+        assert_eq!(unreported(prompt, 28), UpstreamUsage::new(12, 7, 4));
+        let output = StatedCounts {
+            input: None,
+            output: Some(9),
+        };
+        assert_eq!(unreported(output, 28), UpstreamUsage::uncached(30, 9));
         // Only a 200 is ever cached.
-        assert!(!drained_settlement(206, None, Some(reported), 0, est).cacheable);
+        assert!(
+            !drained_settlement(206, None, Some(reported), StatedCounts::default(), 0, est)
+                .cacheable
+        );
     }
 
     /// Settlement samples the completion-length average for 200s only (see
@@ -1310,5 +1470,17 @@ mod tests {
             .is_some();
         assert!(drop_impl, "an armed hold must release itself on drop");
         assert!(src.contains("fnhand_off(mutself){self.armed=false;}"));
+    }
+
+    #[test]
+    fn usage_of_one_choice_among_several_is_not_the_whole() {
+        let mut running = RunningUsage::default();
+        for choice in 0..3 {
+            let reported = Some(UpstreamUsage::uncached(10, 100));
+            running.add(reported, 400, Some(choice));
+        }
+        assert_eq!(running.tokens(5), UpstreamUsage::uncached(10, 300));
+        running.add(Some(UpstreamUsage::uncached(10, 290)), 0, None);
+        assert_eq!(running.tokens(5), UpstreamUsage::uncached(10, 290));
     }
 }

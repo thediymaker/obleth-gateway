@@ -1402,6 +1402,31 @@ mod pipeline {
         assert_eq!(lost() - before, 1);
     }
 
+    /// A model served only by launched replicas has no address while none
+    /// is up: the request is not sent, and the caller is told to retry.
+    #[tokio::test]
+    async fn a_model_with_no_servers_is_503_with_retry_after() {
+        let Some(gw) = gateway().await else { return };
+        let model = format!("no-servers-{}", Uuid::new_v4());
+        gw.register(route(&model, "")).await;
+        let (secret, _) = gw.tenant().await;
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/chat/completions")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(request(&model, false).to_string()))
+            .unwrap();
+        let resp = crate::proxy::proxy_handler(State(gw.state.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(resp.headers().contains_key(header::RETRY_AFTER));
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("has no servers running"), "{body}");
+    }
+
     #[tokio::test]
     async fn a_registry_lookup_redis_cannot_answer_is_503_with_retry_after_and_a_miss_is_404() {
         let Some(gw) = gateway().await else { return };
@@ -2104,6 +2129,45 @@ mod pipeline {
         assert_eq!(gw.settled(), 1);
     }
 
+    /// A copy of the model that is idle answers at once; the wait a busy one
+    /// asked for is only for a model with nowhere else to go.
+    #[tokio::test]
+    async fn a_busy_upstream_is_not_waited_for_while_another_is_free() {
+        let Some(gw) = gateway().await else { return };
+        let (busy, own) = spawn_busy_upstream(usize::MAX, "30").await;
+        let (free, other) = spawn_busy_upstream(0, "30").await;
+        let mut model = route("busy-and-free", &own);
+        model.cache_enabled = false;
+        model.max_retries = 3;
+        model.retry_backoff_ms = 0;
+        model.endpoints = vec![obleth_config::ResolvedEndpoint {
+            id: "other".into(),
+            api_base: other,
+            api_key: None,
+            priority: 0,
+            weight: 1,
+            enabled: true,
+            healthy: true,
+            max_in_flight: None,
+            launched: true,
+            context_window: None,
+        }];
+        gw.register(model).await;
+        let (secret, _) = gw.tenant().await;
+
+        // Whichever is asked first, no request waits.
+        let started = std::time::Instant::now();
+        for _ in 0..8 {
+            let (status, _, text) = gw.chat(&secret, &request("busy-and-free", false)).await;
+            assert_eq!(status, StatusCode::OK, "{text}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(free.load(Ordering::SeqCst), 8);
+        assert!(busy.load(Ordering::SeqCst) <= 8);
+        assert_eq!(gw.requests_with_status("2xx"), 8);
+        assert_eq!(gw.settled(), 8);
+    }
+
     #[tokio::test]
     async fn a_retry_after_past_the_retry_window_is_not_waited_for() {
         let Some(gw) = gateway().await else { return };
@@ -2206,7 +2270,7 @@ mod pipeline {
     }
 
     #[tokio::test]
-    async fn a_client_that_leaves_mid_answer_settles_once_for_the_estimate() {
+    async fn a_client_that_leaves_mid_answer_settles_once_for_what_was_written() {
         use futures_util::StreamExt;
         let Some(gw) = gateway().await else { return };
         let events = [delta("Hello"), delta(" world")].map(|v| sse_event(&v));
@@ -2225,14 +2289,17 @@ mod pipeline {
         assert_eq!(resp.status(), StatusCode::OK);
         let mut body = resp.into_body().into_data_stream();
         let first = body.next().await.expect("a chunk").expect("readable");
-        assert!(String::from_utf8_lossy(&first).contains("Hello"));
+        let first = String::from_utf8_lossy(&first).into_owned();
+        assert!(first.contains("Hello"));
         drop(body);
 
         settled_reaches(&gw, 1).await;
         assert_eq!(gw.requests_with_status("4xx"), 1, "a client cancel");
         assert_eq!(gw.settled(), 1);
-        // Billed the estimate: the answer was under way, its length unknown.
-        assert!((gw.spent(&key).await - 8192.0 * OUTPUT_RATE).abs() < 1e-6);
+        // Billed "Hello", and " world" had it come by then, not the 8192
+        // tokens the request allowed.
+        let written = if first.contains("world") { 2.0 } else { 1.0 };
+        assert!((gw.spent(&key).await - written * OUTPUT_RATE).abs() < 1e-9);
     }
 
     /// A request waiting for a slot holds none of its tenant's budget: it is

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { AuditEntry, FairshareLiveView, ModelHealthSummary, ModelRoute, TenantFairshareView, UsageModelAgg } from "@/lib/obleth";
-import { buildAttention, buildFleet, buildSeries, changeLabel, clusterAllocated, clusterUse, clusterWorking, describeAudit, filterFleet, fleetFilterOrDefault, tilesCapacity } from "./overview-model";
+import { buildAttention, buildFleet, buildSeries, changeLabel, clusterAllocated, clusterUse, clusterWorking, describeAudit, filterFleet, fleetFilterOrDefault, modelsAmongOther, tilesCapacity } from "./overview-model";
 
 const HOUR = 3_600_000;
 const model = (name: string, extra: Partial<ModelRoute> = {}) =>
@@ -272,6 +272,28 @@ describe("tilesCapacity", () => {
     const [small] = clusterUse(tiles, [{ kind: "accelerator", source: "kubernetes", total: 8, out_of_service: 0, requested: 4, forbidden: false }]);
     expect(small).toMatchObject({ whole: 9, other: 0, free: 0 });
     expect(clusterAllocated(small)).toBe(100);
+  });
+
+  it("keeps other people's work in view while a node that serves a model is drained", () => {
+    const view = fairshare({ model_hardware: { big: { kind: "accelerator", units: 8 } }, pools: [pool("big", 16)] });
+    const tiles = buildFleet([model("big", { max_in_flight: 16 })], [], view, []);
+    // Two nodes of 8: the model on the cordoned one, someone else's job on the other.
+    const node = { kind: "accelerator" as const, source: "kubernetes" as const, total: 16, out_of_service: 8, requested: 8, forbidden: false };
+    const [drained] = clusterUse(tiles, [{ ...node, requested_cordoned: 8 }]);
+    expect(drained).toMatchObject({ whole: 16, outOfService: 0, modelsWorking: 8, other: 8, free: 0 });
+    // Nothing left on it: its units are out of service.
+    const [empty] = clusterUse(tiles, [{ ...node, requested_cordoned: 0 }]);
+    expect(empty).toMatchObject({ whole: 8, outOfService: 8, modelsWorking: 8, other: 0, free: 0 });
+  });
+
+  it("counts the models that may be shown as other work", () => {
+    const view = fairshare({ model_hardware: { big: { kind: "accelerator", units: 8 } }, pools: [pool("big", 16), pool("voice", 4)] });
+    const tiles = buildFleet([model("big", { max_in_flight: 16 }), model("voice", { max_in_flight: 4 })], [], view, []);
+    const kubernetes = { kind: "accelerator" as const, source: "kubernetes" as const, total: 64, out_of_service: 0, forbidden: false };
+    expect(modelsAmongOther(tiles, clusterUse(tiles, [{ ...kubernetes, requested: 12 }]))).toBe(1);
+    // Nothing is shown as other work, or it cannot be seen.
+    expect(modelsAmongOther(tiles, clusterUse(tiles, [{ ...kubernetes, requested: 8 }]))).toBe(0);
+    expect(modelsAmongOther(tiles, clusterUse(tiles, [{ ...kubernetes, source: "fixed" }]))).toBe(0);
   });
 
   it("opens on chat models when there are any, else on all", () => {

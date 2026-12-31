@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crate::stored_secrets::same_server;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::Json;
@@ -812,6 +813,28 @@ pub async fn put_slurm_cluster(
         None => existing.cluster_defaults.clone(),
     };
     let hf_token = resolve_hf_token(body.hf_token.as_deref(), &existing.hf_token);
+
+    // Both tokens go to slurmrestd: the JWT with every call, the Hugging Face
+    // token in the environment of the jobs sent to it.
+    if !slurmrestd_url.is_empty() && !same_server(&slurmrestd_url, &existing.slurmrestd_url) {
+        let keeps_jwt = !slurm_jwt.is_empty() && slurm_jwt == existing.slurm_jwt;
+        let keeps_hf_token = !hf_token.is_empty() && body.hf_token.is_none();
+        let sent_again = body
+            .slurm_jwt
+            .as_deref()
+            .is_some_and(|j| !slurm_values::clean_pasted_jwt(j).is_empty());
+        if (keeps_jwt && !sent_again) || keeps_hf_token {
+            return Err(AdminError::BadRequest(format!(
+                "This URL is another server, and stored tokens are only sent to the one they were \
+                 entered for. Enter the {} again.",
+                match (keeps_jwt && !sent_again, keeps_hf_token) {
+                    (true, true) => "Slurm token and the Hugging Face token",
+                    (true, false) => "Slurm token",
+                    _ => "Hugging Face token",
+                }
+            )));
+        }
+    }
 
     let settings = SlurmSettings {
         name: name.clone(),

@@ -9,13 +9,14 @@ import {
   FairshareDashboard,
   fetchHistory,
   limitsNote,
+  orderNote,
   slotModeBadge,
   replicaShare,
   thinHistory,
   type FairshareLiveView,
   type TenantFairshareView,
 } from "./fairshare-dashboard";
-import type { FairshareHistoryView } from "@/lib/obleth";
+import type { FairshareHistoryView, SharedOrderState } from "@/lib/obleth";
 
 const mocks = vi.hoisted(() => ({
   view: undefined as FairshareLiveView | undefined,
@@ -216,6 +217,56 @@ describe("gateway modes", () => {
     expect(tip).toContain("In flight 13 of 20 (cluster-wide, 3 gateways) · this gateway 4");
     expect(tip).toContain("Waiting, tenants and fair shares below count every gateway;");
     expect(limitsNote({ ...mocks.view!, replicas_reporting: 2 })).toContain("that has reported so far (2 of 3)");
+  });
+
+  it("says in one line which order waiting requests are served in", async () => {
+    const line = () => host.querySelector('[data-testid="shared-order"]')?.textContent;
+    const shared: FairshareLiveView = { ...mocks.view!, replicas: 3, mode: "shared", shared_slots: true, scope: "cluster", replicas_reporting: 3, cluster_in_flight: 5 };
+    mocks.view = { ...shared, shared_order: { state: "on", waiting_for: 0, figures: true } };
+    await render();
+    expect(line()).toBe("One order for all 3 gateways decides who goes next.");
+    await act(async () => button("How limits hold across gateways", host).click());
+    const tip = host.querySelector('[role="tooltip"]')!.textContent ?? "";
+    expect(tip).toContain("count every gateway; one order for all of them decides who goes next.");
+    expect(tip).not.toContain("own queue");
+
+    mocks.view = { ...shared, shared_order: { state: "waiting", waiting_for: 1, figures: false } };
+    await render();
+    expect(line()).toBe("Each gateway picks who goes next from its own queue. The shared order is switched on and starts once 1 gateway without it is gone: an earlier release, or other fairshare settings.");
+    expect(limitsNote(mocks.view)).toContain("each gateway still picks who goes next from its own queue.");
+
+    // A pool of its own says it too.
+    mocks.view = { ...shared, shared_order: { state: "off", waiting_for: 0, figures: false } };
+    await render("llama");
+    expect(line()).toBe("Each gateway picks who goes next from its own queue. OBLETH_FAIRSHARE_SHARED_ORDER is off.");
+
+    // A gateway of an earlier release does not say.
+    mocks.view = shared;
+    await render();
+    expect(line()).toBeUndefined();
+  });
+
+  it("has a line for every state of the shared order in which gateways could differ", () => {
+    const base = { mode: "shared" as const, replicas: 2 };
+    const note = (state: SharedOrderState, waiting_for = 0) => orderNote({ ...base, shared_order: { state, waiting_for, figures: false } });
+    expect(note("waiting", 2)).toContain("starts once 2 gateways without it are gone");
+    expect(note("starting")).toContain("until the shared order starts");
+    expect(note("failing")).toContain("the gateway's log says why");
+    for (const state of ["alone", "unavailable"] as const) expect(note(state)).toBe("");
+    const off = { state: "off" as const, waiting_for: 0, figures: false };
+    expect(orderNote({ mode: "local", replicas: 1, shared_order: off })).toBe("");
+    expect(orderNote({ mode: "split", replicas: 3, shared_order: off })).toBe("");
+  });
+
+  it("names the models that are left out of the shared order for now", () => {
+    const view = (set_aside?: string[]): FairshareLiveView => ({ ...mocks.view!, mode: "shared", replicas: 3, replicas_reporting: 3, scope: "cluster", shared_order: { state: "on", waiting_for: 0, set_aside, figures: true } });
+    expect(orderNote(view([]))).toBe("One order for all 3 gateways decides who goes next.");
+    expect(orderNote(view())).toBe(orderNote(view([])));
+    expect(orderNote(view(["embed"]))).toBe("One order for all 3 gateways decides who goes next, except for embed: with more short requests than Redis can keep in one order, each gateway serves its own queue there until there are fewer.");
+    expect(limitsNote(view(["embed", "rerank"]))).toContain("one order for all of them decides who goes next, except for embed and rerank.");
+    expect(orderNote(view(["a", "b", "c", "d", "e"]))).toContain("except for a, b, c and 2 other models:");
+    expect(orderNote(view(["*"]))).toContain("Each gateway picks who goes next from its own queue for now, for every model");
+    expect(limitsNote(view(["*"]))).toContain("each gateway still picks who goes next from its own queue.");
   });
 
   it("says so when the other gateways' queues could not be read", () => {

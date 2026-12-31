@@ -24,6 +24,9 @@ use sqlx::Row;
 /// matches the exporter's before any database write happens.
 pub const BACKUP_KEY_SENTINEL: &str = "obleth-backup-key-check";
 
+/// What `BackupEncryption::destinations` is sealed for.
+const BACKUP_DESTINATIONS_PURPOSE: &str = "obleth-backup-destinations:v1";
+
 /// Stored-ciphertext tag from `crypto.rs`, used to recognize already-encrypted
 /// values when restoring.
 const ENC_PREFIX: &str = "enc:v1:";
@@ -59,6 +62,26 @@ impl Store {
             Cipher::Disabled => None,
             c @ Cipher::Enabled(_) => Some(c.encrypt(BACKUP_KEY_SENTINEL)),
         }
+    }
+
+    /// Seal a backup's list of which stored secret goes to which server.
+    /// `None` when the cipher is disabled.
+    pub fn seal_backup_destinations(&self, destinations: &str) -> Option<String> {
+        cipher().seal(BACKUP_DESTINATIONS_PURPOSE, destinations)
+    }
+
+    /// Open the list [`Store::seal_backup_destinations`] sealed.
+    pub fn open_backup_destinations(
+        &self,
+        sealed: &str,
+    ) -> std::result::Result<String, CryptoError> {
+        cipher().unseal(BACKUP_DESTINATIONS_PURPOSE, sealed)
+    }
+
+    /// The secret behind a stored value, or `None` when this gateway's key
+    /// does not open it.
+    pub fn open_stored_secret(&self, stored: &str) -> Option<String> {
+        cipher().decrypt(stored).ok()
     }
 
     /// Verify a backup's `key_check` against the local cipher.

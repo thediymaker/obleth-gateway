@@ -83,6 +83,14 @@ pub struct Config {
     /// and the fleet never exceeds it. With one replica there is no Redis
     /// call on the request path.
     pub fairshare_shared_slots: bool,
+    /// Keep one order of waiting requests for all gateway replicas in Redis,
+    /// so that who goes next is decided over all of them and not on each
+    /// replica alone. Needs `fairshare_shared_slots`, and every live replica
+    /// to have it on and to rank by the same algorithm. While one does not,
+    /// as during a rollout, each replica decides for itself: turning it off
+    /// anywhere turns it off everywhere. Off by default, since it takes more
+    /// of Redis' time per request.
+    pub fairshare_shared_order: bool,
     /// Divide the fairshare limits across the live gateway replicas, counted
     /// from Redis heartbeats, whenever shared slots are off or unavailable:
     /// each replica then enforces `ceil(configured / replicas)`. Off, each
@@ -178,6 +186,12 @@ pub struct Config {
 
     /// Egress checks for operator-registered URLs.
     pub ssrf: SsrfConfig,
+
+    /// Restore a backup's encrypted secrets even when nothing shows that they
+    /// belong to the addresses in the file
+    /// (`OBLETH_RESTORE_UNVERIFIED_BACKUPS`, default off). For backups of
+    /// releases before v2.18.0 on a new instance.
+    pub restore_unverified_backups: bool,
 
     /// How a request's client address and country are found
     /// (`OBLETH_TRUSTED_PROXIES`, `OBLETH_CLIENT_ADDRESS_HEADER`,
@@ -577,6 +591,7 @@ impl Config {
                 &r.string("OBLETH_FAIRSHARE_ALGORITHM", "hierarchical"),
             ),
             fairshare_shared_slots: r.flag("OBLETH_FAIRSHARE_SHARED_SLOTS", true),
+            fairshare_shared_order: r.flag("OBLETH_FAIRSHARE_SHARED_ORDER", false),
             fairshare_replica_aware: r.flag("OBLETH_FAIRSHARE_REPLICA_AWARE", true),
             fairshare_replica_heartbeat,
             fairshare_replica_ttl,
@@ -630,6 +645,7 @@ impl Config {
             crash_guard: r.flag("OBLETH_CRASH_GUARD", true),
             job_scope,
             ssrf: SsrfConfig::read(&mut r),
+            restore_unverified_backups: r.strict_flag("OBLETH_RESTORE_UNVERIFIED_BACKUPS", false),
             client_address: client_address(&mut r),
             compressor: CompressorConfig::read(&mut r),
             network_owners: NetworkOwnerSettings::read(&mut r),
@@ -999,8 +1015,14 @@ pub struct BatchSettings {
     pub max_lines: usize,
     /// Batches one key may have in progress; 0 (the default) sets no limit.
     /// The runner fills a model's free capacity from all of a key's batches
-    /// together, so more batches add no load, only more work queued.
+    /// together, so more batches do not run more requests at once. They do
+    /// take room in Postgres, which `max_requests_per_key` bounds.
     pub max_active_per_key: i64,
+    /// Requests one key may have across all of its batches, finished ones
+    /// included until they are deleted
+    /// (`OBLETH_BATCH_MAX_REQUESTS_PER_KEY`); 0 sets no limit. Each is a
+    /// row in the Postgres the gateway keeps its keys and settings in.
+    pub max_requests_per_key: i64,
     /// Shortest and longest completion window a batch may ask for.
     pub window_min: Duration,
     pub window_max: Duration,
@@ -1066,6 +1088,7 @@ impl BatchSettings {
             max_file_bytes: r.parse("OBLETH_BATCH_MAX_FILE_BYTES", 200 * 1024 * 1024),
             max_lines: r.parse("OBLETH_BATCH_MAX_LINES", 50_000),
             max_active_per_key: r.parse("OBLETH_BATCH_MAX_ACTIVE_PER_KEY", 0),
+            max_requests_per_key: r.parse("OBLETH_BATCH_MAX_REQUESTS_PER_KEY", 2_000_000),
             window_min: window(r, "OBLETH_BATCH_WINDOW_MIN", Duration::from_secs(3600)),
             window_max: window(r, "OBLETH_BATCH_WINDOW_MAX", Duration::from_secs(7 * 86400)),
             max_attempts: r.parse("OBLETH_BATCH_MAX_ATTEMPTS", 2).max(1),
@@ -1089,8 +1112,8 @@ pub fn parse_window(raw: &str) -> Option<Duration> {
     let (n, unit) = raw.split_at(raw.len().checked_sub(1)?);
     let n: u64 = n.parse().ok().filter(|n| *n > 0)?;
     match unit {
-        "h" => Some(Duration::from_secs(n * 3600)),
-        "d" => Some(Duration::from_secs(n * 86400)),
+        "h" => n.checked_mul(3600).map(Duration::from_secs),
+        "d" => n.checked_mul(86400).map(Duration::from_secs),
         _ => None,
     }
 }
@@ -1418,6 +1441,8 @@ mod tests {
         assert_eq!(c.batches, BatchSettings::default());
         assert_eq!(c.batches.share, DEFAULT_BACKGROUND_SHARE);
         assert!(c.batches.runner);
+        assert_eq!(c.batches.max_active_per_key, 0);
+        assert_eq!(c.batches.max_requests_per_key, 2_000_000);
         assert!(c.jwt_issuers.is_empty());
         // Blank is unset, so a template can pass a variable through empty.
         let blank = config(&[
@@ -1449,6 +1474,7 @@ mod tests {
             ("OBLETH_BACKGROUND_SLOT_TOKENS", "0"),
             ("OBLETH_BATCH_RUNNER", "false"),
             ("OBLETH_BATCH_RETENTION", "72h"),
+            ("OBLETH_BATCH_MAX_REQUESTS_PER_KEY", "0"),
             ("OBLETH_TRUSTED_PROXIES", "10.0.0.0/8"),
         ])
         .unwrap();
@@ -1474,6 +1500,7 @@ mod tests {
         assert_eq!(c.batches.slot_tokens, 0);
         assert!(!c.batches.runner);
         assert_eq!(c.batches.retention, Duration::from_secs(72 * 3600));
+        assert_eq!(c.batches.max_requests_per_key, 0, "no limit");
         assert!(c.client_address.explicit);
     }
 
@@ -1486,6 +1513,7 @@ mod tests {
             ("OBLETH_REDIS_RESPONSE_TIMEOUT_MS", "fast"),
             ("OBLETH_BATCH_WINDOW_MIN", "10m"),
             ("OBLETH_BATCH_RUNNER", "enabled"),
+            ("OBLETH_BATCH_MAX_REQUESTS_PER_KEY", "2M"),
             ("OBLETH_TRUSTED_PROXIES", "10.0.0.0/8,proxy.local"),
             ("OBLETH_KEY_PREFIX", "Bad!"),
         ])
@@ -1496,7 +1524,8 @@ mod tests {
         assert_eq!(c.redis_timeouts, RedisTimeouts::default());
         assert_eq!(c.batches.window_min, Duration::from_secs(3600));
         assert!(c.batches.runner);
-        assert_eq!(c.warnings.len(), 8, "{:#?}", c.warnings);
+        assert_eq!(c.batches.max_requests_per_key, 2_000_000);
+        assert_eq!(c.warnings.len(), 9, "{:#?}", c.warnings);
         for name in [
             "OBLETH_GLOBAL_MAX_IN_FLIGHT=\"4k\"",
             "OBLETH_ADMISSION_TIMEOUT_SECS=0",
@@ -1504,6 +1533,7 @@ mod tests {
             "OBLETH_REDIS_RESPONSE_TIMEOUT_MS=\"fast\"",
             "OBLETH_BATCH_WINDOW_MIN=\"10m\"",
             "OBLETH_BATCH_RUNNER=\"enabled\"",
+            "OBLETH_BATCH_MAX_REQUESTS_PER_KEY=\"2M\"",
             "proxy.local",
             "OBLETH_KEY_PREFIX=\"Bad!\"",
         ] {

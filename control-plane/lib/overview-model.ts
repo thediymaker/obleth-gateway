@@ -246,15 +246,16 @@ export function hardwareBusy(tiles: FleetTile[]): HardwareBusy {
   return { kinds: order.flatMap((k) => kinds.get(k) ?? []), uncounted: serving.length - counted };
 }
 
-/** One hardware kind across the whole cluster: every unit in service is
- *  models working, models holding but idle, other work, or free. */
+/** One hardware kind across the whole cluster: every unit in service, or
+ *  still in use on a cordoned node, is models working, models holding but
+ *  idle, other work, or free. */
 export interface ClusterKindUse {
   kind: HardwareKind;
   source: InventorySourceKind;
   /** What the parts add up to: the units in service, or more when models
    *  hold more than the source counts (nodes left out by a selector). */
   whole: number;
-  /** Units on nodes that are cordoned or down. */
+  /** Units nothing uses on nodes that are cordoned or down. */
   outOfService: number;
   /** Each model's units times the share of its slots in use. */
   modelsWorking: number;
@@ -296,12 +297,21 @@ export function clusterUse(all: FleetTile[], inventory: HardwareInventory[]): Cl
       const working = Math.min(models?.busy ?? 0, total);
       const base = { kind: inv.kind, source: inv.source, outOfService: inv.out_of_service, error: inv.error ?? null, forbidden: inv.forbidden };
       if (inv.error) return { ...base, whole: 0, modelsWorking: 0, modelsIdle: 0, other: null, free: 0 };
-      const inService = Math.max(0, inv.total - inv.out_of_service);
-      const requested = inv.requested ?? null;
+      // What still runs on a cordoned node is in use like the rest; only what is left there is out of service.
+      const cordoned = inv.requested_cordoned ?? 0;
+      const outOfService = Math.max(0, inv.out_of_service - cordoned);
+      const inService = Math.max(0, inv.total - outOfService);
+      const requested = inv.requested == null ? null : inv.requested + cordoned;
       const other = requested === null ? null : Math.max(0, requested - total);
       const used = total + (other ?? 0);
-      return { ...base, whole: Math.max(inService, used), modelsWorking: working, modelsIdle: total - working, other, free: Math.max(0, inService - used) };
+      return { ...base, outOfService, whole: Math.max(inService, used), modelsWorking: working, modelsIdle: total - working, other, free: Math.max(0, inService - used) };
     });
+}
+
+/** How many serving models have no hardware count, when the inventory sees
+ *  other work: what they hold cannot be told from it. 0 when it cannot. */
+export function modelsAmongOther(all: FleetTile[], use: ClusterKindUse[]): number {
+  return use.some((u) => (u.other ?? 0) > 0) ? hardwareBusy(all).uncounted : 0;
 }
 
 /** "accelerator", "GPU" or "CPU core": one unit of a kind, for {@link plural}. */

@@ -36,7 +36,7 @@ use futures_util::{Stream, StreamExt};
 use obleth_config::{ResolvedKey, ResolvedModel, ToolLoopSettings};
 use serde_json::{json, Value};
 
-use crate::proxy::UpstreamUsage;
+use crate::proxy::{RunningUsage, UpstreamUsage};
 use crate::state::AppState;
 use crate::upstream_failure::{payload_failure, stream_cut_error, DEFAULT_FAILURE_STATUS};
 
@@ -66,6 +66,51 @@ pub struct StreamStats {
     /// The loop's trace spans, the buffered loop's names, set when the loop
     /// ends; the proxy records them once the request has settled.
     pub spans: Vec<crate::tracer::PendingSpan>,
+    running: RunningTurn,
+}
+
+impl StreamStats {
+    /// What a client that leaves now is billed: the turn being written. The
+    /// turns before it have ledger rows of their own.
+    pub(crate) fn so_far(&self, prompt: u32) -> UpstreamUsage {
+        let turn = &self.running;
+        if turn.billed {
+            return UpstreamUsage::default();
+        }
+        let prompt = turn.history.unwrap_or(prompt);
+        turn.usage.tokens(prompt.saturating_add(turn.added))
+    }
+}
+
+/// The turn the model is writing.
+#[derive(Clone, Copy, Default)]
+struct RunningTurn {
+    usage: RunningUsage,
+    /// The conversation before this turn, by the last count the upstream
+    /// reported of it; the request's own estimate until there is one.
+    history: Option<u32>,
+    /// Tokens the loop has added to the prompt since that count.
+    added: u32,
+    /// The turn has ended and has its own row: nothing runs until the next.
+    billed: bool,
+}
+
+impl RunningTurn {
+    /// The turn after this one, whose answer (`written` characters, `usage`
+    /// when it was reported) and tools' results (`results` characters) it
+    /// reads.
+    fn next(&self, usage: Option<UpstreamUsage>, written: usize, results: usize) -> Self {
+        let tokens = obleth_tokenizer::output_tokens_from_chars;
+        let (history, added) = match usage.filter(|u| u.input > 0) {
+            Some(u) => (Some(u.input.saturating_add(u.output)), 0),
+            None => (self.history, self.added.saturating_add(tokens(written))),
+        };
+        Self {
+            history,
+            added: added.saturating_add(tokens(results)),
+            ..Self::default()
+        }
+    }
 }
 
 /// Everything the streaming tool loop owns for the duration of a request.
@@ -192,6 +237,9 @@ pub fn run(
         let target = super::helper_target(&route, &session_id, Some(first.url().as_str()));
         let idle = stream_idle_timeout();
         let mut current: Option<reqwest::Response> = Some(first);
+        let mut running = RunningTurn::default();
+        // What the request lets each turn write.
+        let output_limit = obleth_tokenizer::chat_output_limit(&request);
         let mut image_ctx = image_gen.as_ref().map(|cfg| super::image_gen::ImageCtx {
             cfg,
             key: &key,
@@ -224,6 +272,7 @@ pub fn run(
                         obj.insert("model".into(), Value::String(upstream_model.clone()));
                     }
                     let model_start = crate::tracer::now_ms();
+                    set_running(&stats, running);
                     let dispatched =
                         dispatch(&state, &target, &request, deadline.bound(dispatch_timeout)).await;
                     if let Some(open) = open_turn.take() {
@@ -247,7 +296,7 @@ pub fn run(
             };
 
             let mut reader = TurnReader::new(resp, idle);
-            let mut turn = Turn::new(&upstream_model, true);
+            let mut turn = Turn::new(&upstream_model, true, output_limit);
             loop {
                 match reader.next().await {
                     TurnEvent::Chunk { value, failure } => {
@@ -255,6 +304,8 @@ pub fn run(
                             turn.failure.get_or_insert(status);
                         }
                         let (frames, text) = turn.take(value, &mut role_sent, created);
+                        running.usage = turn.running;
+                        set_running(&stats, running);
                         if text && !ttft_set {
                             ttft_set = true;
                             set_ttft(&stats, upstream_start.elapsed().as_millis() as u32);
@@ -295,7 +346,9 @@ pub fn run(
                 failure,
                 error_forwarded,
                 chars: turn_chars,
+                written: turn_written,
                 broke_off,
+                ..
             } = turn;
             let (tool_acc, buffered_tool_deltas) = tools.unwrap_or_default();
 
@@ -391,6 +444,8 @@ pub fn run(
             // call, execute, append results, and loop for the next turn.
             if let Some(u) = usage {
                 super::bill_helper_call(&state, &route, &key, &session_id, request_id, "tool_loop", u);
+                running.billed = true;
+                set_running(&stats, running);
             }
             super::tool_loop::push_message(
                 Arc::make_mut(&mut request),
@@ -437,6 +492,11 @@ pub fn run(
                 tools: calls.iter().map(|c| c.name.clone()).collect(),
                 tool_ms: u32::try_from((crate::tracer::now_ms() - tool_exec_start).max(0)).unwrap_or(u32::MAX),
             });
+            running = running.next(
+                usage,
+                turn_written,
+                results.iter().map(|r| r.chars().count()).sum(),
+            );
             for (c, result) in calls.iter().zip(results) {
                 super::tool_loop::push_message(
                     Arc::make_mut(&mut request),
@@ -472,6 +532,7 @@ pub fn run(
         );
 
         let model_start = crate::tracer::now_ms();
+        set_running(&stats, running);
         let dispatched = dispatch(&state, &target, &request, deadline.bound(dispatch_timeout)).await;
         if let Some(open) = open_turn.take() {
             open.close(&mut trace, model_start, dispatched.as_ref().err());
@@ -487,7 +548,7 @@ pub fn run(
         };
 
         let mut reader = TurnReader::new(final_resp, idle);
-        let mut turn = Turn::new(&upstream_model, false);
+        let mut turn = Turn::new(&upstream_model, false, output_limit);
         loop {
             match reader.next().await {
                 TurnEvent::Chunk { value, failure } => {
@@ -495,6 +556,8 @@ pub fn run(
                         turn.failure.get_or_insert(status);
                     }
                     let (frames, text) = turn.take(value, &mut role_sent, created);
+                    running.usage = turn.running;
+                    set_running(&stats, running);
                     if text && !ttft_set {
                         ttft_set = true;
                         set_ttft(&stats, upstream_start.elapsed().as_millis() as u32);
@@ -730,12 +793,17 @@ struct Turn {
     error_forwarded: bool,
     /// Characters of text delivered, for billing a turn cut short.
     chars: usize,
+    /// Characters written: the text, and the tool calls held back from the
+    /// client.
+    written: usize,
+    /// The usage so far, for a client that leaves.
+    running: RunningUsage,
     /// The upstream stopped short: its connection broke or went silent.
     broke_off: bool,
 }
 
 impl Turn {
-    fn new(upstream_model: &str, tools: bool) -> Self {
+    fn new(upstream_model: &str, tools: bool, output_limit: Option<u32>) -> Self {
         Self {
             id: String::from("chatcmpl-toolstream"),
             model: upstream_model.to_string(),
@@ -747,6 +815,8 @@ impl Turn {
             failure: None,
             error_forwarded: false,
             chars: 0,
+            written: 0,
+            running: RunningUsage::limited(output_limit),
             broke_off: false,
         }
     }
@@ -769,9 +839,8 @@ impl Turn {
             *role_sent = true;
             frames.push(role_chunk(&self.id, &self.model, created));
         }
-        if let Some(u) = value.get("usage").filter(|u| !u.is_null()) {
-            self.usage = Some(chunk_usage(u));
-        }
+        let reported = value.get("usage").filter(|u| !u.is_null()).map(chunk_usage);
+        self.usage = reported.or(self.usage);
         // Capture the turn's terminal finish reason so the plain answer can be
         // closed with a proper finish chunk. The upstream's finish chunk
         // usually carries an empty delta (so it is not forwarded below);
@@ -784,6 +853,7 @@ impl Turn {
             self.finish_reason = Some(fr.clone());
         }
         let delta = value.pointer("/choices/0/delta").unwrap_or(&Value::Null);
+        let mut written = tool_call_chars(delta);
         if let Some((acc, sent)) = self.tools.as_mut() {
             if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                 for tc in tcs {
@@ -799,8 +869,13 @@ impl Turn {
             .and_then(Value::as_str)
             .unwrap_or("");
         let text = !content.is_empty() || !reasoning.is_empty();
+        let chars = content.chars().count() + reasoning.chars().count();
+        written += chars;
+        self.written += written;
+        let choice = value.pointer("/choices/0/index").and_then(Value::as_u64);
+        self.running.add(reported, written, choice);
         if text {
-            self.chars += content.chars().count() + reasoning.chars().count();
+            self.chars += chars;
             if self.tools.is_some() {
                 self.content.push_str(content);
             }
@@ -849,6 +924,12 @@ where
         None => stream.next().await,
     };
     item.map(|r| r.map_err(Into::into))
+}
+
+fn set_running(stats: &Arc<Mutex<StreamStats>>, running: RunningTurn) {
+    if let Ok(mut s) = stats.lock() {
+        s.running = running;
+    }
 }
 
 fn set_ttft(stats: &Arc<Mutex<StreamStats>>, ms: u32) {
@@ -903,6 +984,18 @@ fn fail_stats(
         s.failure = Some(status);
         s.failed_turn_chars = delivered_chars;
     }
+}
+
+/// Characters of tool-call arguments in one delta.
+fn tool_call_chars(delta: &Value) -> usize {
+    delta
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call.pointer("/function/arguments")?.as_str())
+        .map(|arguments| arguments.chars().count())
+        .sum()
 }
 
 /// Merge one streamed `tool_calls` delta into the per-turn accumulator.
@@ -1503,7 +1596,7 @@ mod tests {
             json!({"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "t", "function": {"name": "search", "arguments": "{}"}}]}, "finish_reason": null}]}),
             json!({"id": "c1", "model": "m", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 5, "completion_tokens": 2}}),
         ];
-        let mut turn = Turn::new("up", true);
+        let mut turn = Turn::new("up", true, None);
         let mut role_sent = false;
         let mut frames = Vec::new();
         for c in &chunks {

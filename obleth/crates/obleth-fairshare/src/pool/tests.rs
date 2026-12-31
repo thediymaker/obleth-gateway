@@ -1,4 +1,74 @@
 use super::*;
+use crate::order::MAX_IDLE_KEYS_PER_TENANT;
+
+/// What the tests read of a pool's order.
+impl Pool {
+    /// A tenant's standing times its weight; `None` for one the pool has
+    /// forgotten.
+    fn served(&self, tenant: &Uuid) -> Option<f64> {
+        let tenant = self.order.tenant(tenant)?;
+        Some(tenant.v * tenant.weight as f64)
+    }
+
+    fn tenant_standing(&self, tenant: &Uuid) -> Option<f64> {
+        self.order.tenant(tenant).map(|t| t.v)
+    }
+
+    fn tenant_weight(&self, tenant: &Uuid) -> Option<i64> {
+        self.order.tenant(tenant).map(|t| t.weight)
+    }
+
+    fn group_served(&self, group: &str) -> Option<f64> {
+        let group = self.order.groups.get(group)?;
+        Some(group.v * group.weight as f64)
+    }
+
+    fn key_served(&self, key: &Uuid) -> Option<f64> {
+        let key = self.order.keys.get(key)?;
+        Some(key.v * key.weight as f64)
+    }
+
+    fn key_standing(&self, key: &Uuid) -> f64 {
+        self.order.keys[key].v
+    }
+
+    fn key_tenant(&self, key: &Uuid) -> Option<Uuid> {
+        self.order.keys.get(key).map(|k| k.tenant)
+    }
+
+    /// Where a key of `tenant` starts, as [`Pool::key_served`] gives it.
+    fn key_start(&self, tenant: Uuid, key: Uuid) -> f64 {
+        let level = self.order.tenant(&tenant).unwrap().key_level();
+        level * self.order.keys[&key].weight as f64
+    }
+
+    fn idle_keys(&self, tenant: &Uuid) -> usize {
+        self.order.tenant(tenant).map_or(0, |t| t.idle.len())
+    }
+
+    fn is_idle_key(&self, tenant: &Uuid, key: &Uuid) -> bool {
+        let tenant = self.order.tenant(tenant);
+        tenant.is_some_and(|t| t.idle.iter().any(|(_, k)| k == key))
+    }
+
+    fn occupy(&mut self, tenant: Uuid, key: Uuid, cost: u32, slots: usize) {
+        self.take_slots(slots);
+        self.order.serve_now(tenant, key, f64::from(cost));
+    }
+
+    /// Settle a request of `key` that was billed `cost` where the key and
+    /// its tenant stand now.
+    fn settle_now(&mut self, tenant: Uuid, key: Uuid, cost: u32, held: Duration, slots: usize) {
+        let charged = self.order.charged_now(tenant, key, f64::from(cost));
+        self.settle(Some(&charged), held, slots);
+    }
+}
+
+impl TenantQueue {
+    fn key_len(&self, key: &Uuid) -> usize {
+        self.keys.get(key).map(VecDeque::len).unwrap_or(0)
+    }
+}
 
 /// Group standing is actual service, not tenant count: tenants that join
 /// after virtual time has moved each start at that time, and summing raw
@@ -12,23 +82,23 @@ fn many_tenant_group_ties_one_tenant_group_on_equal_service() {
         8,
         tx,
     );
-    pool.tenant_clock.insert("many".into(), 0.5);
-    pool.tenant_clock.insert("one".into(), 0.5);
-
+    // Side by side from the start: a group that came later would start where
+    // the other one is by then.
+    let solo = Uuid::new_v4();
+    pool.order.set_tenant_clock("many", 0.5);
     for _ in 0..4 {
         let t = Uuid::new_v4();
         pool.track_meta(&AdmitRequest::new(t, "m", 10).group("many", 100));
         pool.occupy(t, t, 10, 1);
-    }
-    let solo = Uuid::new_v4();
-    pool.track_meta(&AdmitRequest::new(solo, "m", 10).group("one", 100));
-    for _ in 0..4 {
+        if pool.group_served("one").is_none() {
+            pool.order.set_tenant_clock("one", 0.5);
+        }
+        pool.track_meta(&AdmitRequest::new(solo, "m", 10).group("one", 100));
         pool.occupy(solo, solo, 10, 1);
     }
 
-    let service = pool.group_service();
-    assert_eq!(service["many"], 40.0);
-    assert_eq!(service["one"], 40.0);
+    assert_eq!(pool.group_served("many"), Some(40.0));
+    assert_eq!(pool.group_served("one"), Some(40.0));
 
     let snap = pool.snapshot(usize::MAX, true);
     let score = |name: &str| {
@@ -133,7 +203,7 @@ fn a_quiet_tenant_ahead_of_its_clock_is_forgotten_by_a_sweep_while_the_pool_is_b
     // Quiet, with no slot and nothing queued, but ahead of the clock: kept.
     sim.pool.forget_quiet_tenants();
     assert!(
-        sim.pool.served.contains_key(&ahead),
+        sim.pool.served(&ahead).is_some(),
         "ahead of its clock: kept"
     );
     // The busy tenant keeps being served, moving the clock past `ahead`.
@@ -144,19 +214,19 @@ fn a_quiet_tenant_ahead_of_its_clock_is_forgotten_by_a_sweep_while_the_pool_is_b
     assert!(!sim.pool.is_idle(), "the pool stays busy");
     sim.pool.forget_quiet_tenants();
     assert!(
-        !sim.pool.served.contains_key(&ahead),
+        sim.pool.served(&ahead).is_none(),
         "caught up: forgotten by the sweep"
     );
     assert!(
-        !sim.pool.key_served.contains_key(&ahead_key),
+        sim.pool.key_served(&ahead_key).is_none(),
         "its idle key went with it"
     );
-    assert!(sim.pool.served.contains_key(&busy));
+    assert!(sim.pool.served(&busy).is_some());
 }
 
-/// `key_quiet` reads one queue and the in-flight counts; on random
-/// sequences of queueing, granting and finishing it says what the full
-/// scan says, and a tenant's quiet state matches the scan too.
+/// The order takes a key or tenant for quiet from its counts; on random
+/// sequences of queueing, granting and finishing that is what a full scan of
+/// the queues and the running requests says.
 #[test]
 fn the_constant_time_quiet_checks_match_the_scan_on_random_states() {
     let mut seed: u64 = 0x5eed_c0de_1234_5678;
@@ -189,19 +259,19 @@ fn the_constant_time_quiet_checks_match_the_scan_on_random_states() {
             }
         }
         for (_, key) in &keys {
-            let scan = !sim.pool.key_in_flight.contains_key(key)
-                && sim.pool.queues.values().all(|q| q.key_len(key) == 0);
-            assert_eq!(sim.pool.key_quiet(key), scan, "step {step}");
+            let scan =
+                !sim.is_running(*key) && sim.pool.queues.values().all(|q| q.key_len(key) == 0);
+            let quiet = sim.pool.key_state(key) == (0, 0);
+            assert_eq!(quiet, scan, "step {step}");
         }
         for tenant in &tenants {
             let scan = sim.pool.queues.get(tenant).is_none_or(|q| q.len == 0)
-                && !sim.pool.tenant_in_flight.contains_key(tenant)
                 && !sim
-                    .pool
-                    .key_in_flight
-                    .keys()
-                    .any(|k| sim.pool.key_tenant.get(k) == Some(tenant));
-            assert_eq!(sim.pool.tenant_quiet(tenant), scan, "step {step}");
+                    .running
+                    .iter()
+                    .any(|(t, k)| t == tenant || sim.pool.key_tenant(k) == Some(*tenant));
+            let quiet = sim.pool.order.is_quiet(tenant);
+            assert_eq!(quiet, scan, "step {step}");
         }
     }
 }
@@ -245,10 +315,7 @@ fn returning_key_keeps_the_service_it_is_ahead_by() {
     assert!(sim.grants_before(other) <= 1);
     sim.queue(tenant, other, 2_000);
     assert!(
-        !sim.pool
-            .key_idle
-            .get(&tenant)
-            .is_some_and(|i| i.contains(&other)),
+        !sim.pool.is_idle_key(&tenant, &other),
         "a key that comes back is no longer idle"
     );
     let ahead = sim.grants_before(other);
@@ -390,9 +457,9 @@ fn passing_keys_are_forgotten_and_do_not_starve_the_busy_key() {
         sim.queue(tenant, passing, 300);
         busy_grants += sim.grants_before(passing);
         assert!(
-            sim.pool.key_tenant.len() <= 6,
+            sim.pool.order.keys.len() <= 6,
             "{} keys tracked",
-            sim.pool.key_tenant.len()
+            sim.pool.order.keys.len()
         );
     }
     assert!(
@@ -402,8 +469,8 @@ fn passing_keys_are_forgotten_and_do_not_starve_the_busy_key() {
     for _ in 0..10 {
         assert_eq!(sim.grant(), busy);
     }
-    assert_eq!(sim.pool.key_tenant.len(), 1, "only the busy key is left");
-    assert!(sim.pool.key_idle.is_empty());
+    assert_eq!(sim.pool.order.keys.len(), 1, "only the busy key is left");
+    assert_eq!(sim.pool.idle_keys(&tenant), 0);
 }
 
 /// New keys arriving at half the rate the tenant is served leave a
@@ -428,7 +495,7 @@ fn slower_stream_of_new_keys_leaves_the_busy_key_its_turns() {
         (180..=220).contains(&busy_grants),
         "busy key got {busy_grants} of 400 grants"
     );
-    assert!(sim.pool.key_tenant.len() <= 4);
+    assert!(sim.pool.order.keys.len() <= 4);
 }
 
 /// In a tenant that is never quiet and is served only by new keys, the
@@ -444,13 +511,13 @@ fn idle_keys_kept_for_a_never_quiet_tenant_are_bounded() {
     for _ in 0..(MAX_IDLE_KEYS_PER_TENANT * 3) {
         sim.queue(tenant, Uuid::new_v4(), 100);
         sim.grant();
-        let tracked = sim.pool.key_tenant.len();
+        let tracked = sim.pool.order.keys.len();
         assert!(
             tracked <= MAX_IDLE_KEYS_PER_TENANT + 8,
             "{tracked} keys tracked"
         );
     }
-    assert!(sim.pool.key_idle[&tenant].len() <= MAX_IDLE_KEYS_PER_TENANT);
+    assert!(sim.pool.idle_keys(&tenant) <= MAX_IDLE_KEYS_PER_TENANT);
 }
 
 /// A key sending one small request at a time, its next as each one
@@ -512,25 +579,24 @@ fn moved_key_is_left_alone_by_its_old_tenant() {
     sim.queue(old, moved, 2_000);
     sim.grants_before(moved);
     sim.grant();
-    assert!(sim.pool.key_idle[&old].contains(&moved));
+    assert!(sim.pool.is_idle_key(&old, &moved));
 
     let capped = || AdmitRequest::new(new, "m", 100).key(moved, 100).key_cap(1);
     sim.queue_req(capped());
-    assert!(!sim
-        .pool
-        .key_idle
-        .get(&old)
-        .is_some_and(|i| i.contains(&moved)));
+    assert!(!sim.pool.is_idle_key(&old, &moved));
     while sim.pool.queues.contains_key(&old) {
         sim.grant();
     }
     sim.grants_before(moved);
     sim.queue_req(capped());
-    sim.pool.forget_tenant(&old);
-    assert_eq!(sim.pool.key_tenant.get(&moved), Some(&new));
-    assert_eq!(sim.pool.key_cap.get(&moved), Some(&1));
-    assert!(sim.pool.key_served.contains_key(&moved));
-    assert!(!sim.pool.key_open(&moved), "the key is at its cap of 1");
+    sim.pool.order.forget(&old);
+    assert_eq!(sim.pool.key_tenant(&moved), Some(new));
+    assert_eq!(sim.pool.order.keys[&moved].cap, 1);
+    assert!(sim.pool.key_served(&moved).is_some());
+    assert!(
+        !sim.pool.order.key_has_room(&moved),
+        "the key is at its cap of 1"
+    );
 }
 
 /// A key moved while it still had a request running under its old tenant
@@ -553,21 +619,13 @@ fn moved_key_ending_under_its_old_tenant_is_still_tracked_by_its_owner() {
         sim.running.remove(at);
         sim.pool.release(tenant, key, 1);
     }
-    let tracked = sim.pool.key_tenant.contains_key(&moved);
-    let kept = sim
-        .pool
-        .key_idle
-        .get(&new)
-        .is_some_and(|i| i.contains(&moved));
+    let tracked = sim.pool.key_tenant(&moved).is_some();
+    let kept = sim.pool.is_idle_key(&new, &moved);
     assert!(
         !tracked || kept,
         "a quiet key is either forgotten or kept idle by its owner"
     );
-    assert!(!sim
-        .pool
-        .key_idle
-        .get(&old)
-        .is_some_and(|i| i.contains(&moved)));
+    assert!(!sim.pool.is_idle_key(&old, &moved));
 }
 
 /// Shared mode: a claim refused after the key moved does not undo a
@@ -609,7 +667,7 @@ fn refused_claim_after_a_move_keeps_the_new_standing() {
         key,
         waiter,
     });
-    let served = sim.pool.key_served[&moved];
+    let served = sim.pool.key_served(&moved).unwrap();
     assert!(
         served >= start,
         "standing {served} fell below the new tenant's start {start}"
@@ -650,7 +708,7 @@ fn refused_claims_after_moving_away_and_back_stay_at_the_clock() {
     for claim in claims {
         sim.pool.requeue(claim);
     }
-    let served = sim.pool.key_served[&key];
+    let served = sim.pool.key_served(&key).unwrap();
     assert!(
         served >= start,
         "standing {served} fell below the clock's {start}"
@@ -683,14 +741,16 @@ fn moved_keys_queued_requests_move_with_it() {
     assert!(left > 0);
     sim.queue_req(under(new, "g-new", moved));
     assert_eq!(sim.pool.queues[&old].key_len(&moved), 0);
+    assert_eq!(&*sim.pool.order.tenants[&new].group, "g-new");
     let queue = &sim.pool.queues[&new].keys[&moved];
     assert_eq!(queue.len(), left + 1);
-    assert!(queue.iter().all(|w| w.group == "g-new"));
+    assert_eq!(sim.pool.order.tenants[&new].waiting, left + 1);
+    assert_eq!(sim.pool.order.groups["g-new"].waiting, left + 1);
     assert!(queue
         .iter()
         .zip(queue.iter().skip(1))
         .all(|(x, y)| x.enqueued <= y.enqueued));
-    assert_eq!(sim.pool.key_tenant[&moved], new);
+    assert_eq!(sim.pool.key_tenant(&moved), Some(new));
 }
 
 /// A queued request counts as passed only when session affinity served
@@ -716,12 +776,9 @@ fn only_affinity_reordering_passes_a_queued_request() {
     );
     let t = Uuid::new_v4();
     let (respond, _admitted) = oneshot::channel();
-    pool.enqueue(
-        AdmitRequest::new(t, "m", 10).session("old"),
-        respond,
-        Instant::now(),
-        false,
-    );
+    let old = AdmitRequest::new(t, "m", 10).session("old");
+    pool.track_meta(&old);
+    pool.enqueue(old, respond, Instant::now(), false);
     let passed = |pool: &Pool| pool.queues[&t].keys[&t].front().unwrap().passed;
     let grant = |pool: &mut Pool, jumped: bool| {
         let (respond, _admitted) = oneshot::channel();
@@ -786,10 +843,7 @@ fn moved_key_into_a_quiet_tenant_starts_at_its_clock() {
     for _ in 0..600 {
         sim.grant();
     }
-    assert!(
-        sim.pool.served.contains_key(&b),
-        "b is kept above the clock"
-    );
+    assert!(sim.pool.served(&b).is_some(), "b is kept above the clock");
     sim.queue(b, moved, 100);
     let (mut run, mut longest) = (0, 0);
     for _ in 0..400 {
@@ -840,13 +894,16 @@ fn refused_claim_moved_into_a_quiet_tenant_starts_at_its_clock() {
         if let Some(d) = q.keys.remove(&moved) {
             q.len -= d.len();
             sim.pool.queued_total -= d.len();
+            for waiter in d {
+                sim.pool.order.leave(moved, waiter.place);
+            }
         }
     }
     sim.pool
         .track_meta(&AdmitRequest::new(b, "m", 100).key(moved, 100));
     assert!(sim.pool.queues.get(&b).is_none_or(|q| q.is_empty()));
     sim.pool.requeue(claim);
-    let standing = |t: Uuid| sim.pool.served[&t] / sim.pool.tenant_weight[&t] as f64;
+    let standing = |t: Uuid| sim.pool.tenant_standing(&t).unwrap();
     assert!(
         standing(b) >= standing(c) - 1.0,
         "b went back in line at {}, below c at {}",
@@ -1069,10 +1126,10 @@ fn owner_of_a_key_with_a_claim_out_is_kept() {
         sim.pool.release(t, k, 1);
     }
     sim.pool.release(b, moved, 1);
-    assert!(sim.pool.tenant_weight.contains_key(&b), "b was forgotten");
+    assert!(sim.pool.tenant_weight(&b).is_some(), "b was forgotten");
     sim.pool.requeue(claim);
     sim.queue(b, moved, 100);
-    let standing = |t: Uuid| sim.pool.served[&t] / sim.pool.tenant_weight[&t] as f64;
+    let standing = |t: Uuid| sim.pool.tenant_standing(&t).unwrap();
     assert!(
         standing(b) >= standing(c) - 1.0,
         "b went back in line at {}, below c at {}",
@@ -1103,7 +1160,7 @@ fn tenant_moved_to_another_group_starts_at_its_clock() {
     }
     sim.queue_req(req(moved, "g2", 10));
     let standing = |t: Uuid| sim.pool.tenant_standing(&t).unwrap();
-    let clock = sim.pool.tenant_clock["g2"];
+    let clock = sim.pool.order.tenant_clock("g2");
     assert!(
         standing(moved) >= clock && standing(moved) <= standing(stays) + 1.0,
         "the moved tenant stands at {} in a group whose clock is {clock} and tenant {}",
@@ -1113,7 +1170,7 @@ fn tenant_moved_to_another_group_starts_at_its_clock() {
 }
 
 /// Shared mode: a claim refused after its tenant's or key's weight
-/// changed is refunded at the new weight's scale, so the standing goes
+/// changed is refunded at the weight it was billed at, so the standing goes
 /// back to where it was before the claim was taken.
 #[test]
 fn refused_claim_after_a_weight_change_restores_the_standing() {
@@ -1128,7 +1185,8 @@ fn refused_claim_after_a_weight_change_restores_the_standing() {
         sim.queue_req(at(from));
         sim.queue_req(at(from));
         sim.grant();
-        let actual = |pool: &Pool| pool.served[&tenant] - pool.served_base[&tenant];
+        // The tenant is alone in its group, so this is its service.
+        let actual = |pool: &Pool| pool.group_served(DEFAULT_GROUP).unwrap();
         let actual_before = actual(&sim.pool);
         let before = (
             sim.pool.tenant_standing(&tenant).unwrap(),
@@ -1193,17 +1251,19 @@ fn refused_claim_after_a_group_move_stays_at_the_new_clock() {
         }
         sim.running.push_back((tenant, key));
     };
-    let actual = |pool: &Pool| pool.served[&moved] - pool.served_base[&moved];
-    let billed = actual(&sim.pool);
+    // It was alone in its old group, so that group's service is its own.
+    let billed = sim.pool.group_served("g1").unwrap();
     sim.queue_req(req(moved, "g2", 10));
+    let new_group = sim.pool.group_served("g2").unwrap();
     sim.pool.requeue(claim);
-    let clock = sim.pool.tenant_clock["g2"];
+    let clock = sim.pool.order.tenant_clock("g2");
     let standing = sim.pool.tenant_standing(&moved).unwrap();
     assert!(
         standing >= clock - 1e-9,
         "the moved tenant went back in line at {standing}, below its group's clock {clock}"
     );
-    assert!((actual(&sim.pool) - (billed - 100.0)).abs() < 1e-9);
+    assert_eq!(sim.pool.group_served("g1"), Some(billed - 100.0));
+    assert_eq!(sim.pool.group_served("g2"), Some(new_group));
 }
 
 /// A tenant's new weight reaches the requests it already has queued or
@@ -1228,7 +1288,7 @@ fn new_tenant_weight_reaches_queued_and_refused_requests() {
     for _ in 0..6 {
         let (next, _) = sim.pool.take_next(sim.pool.cap);
         let (t, k, _) = next.expect("a request can be taken");
-        assert_eq!(sim.pool.tenant_weight[&tenant], 300);
+        assert_eq!(sim.pool.tenant_weight(&tenant), Some(300));
         sim.pool.release(t, k, 1);
     }
 }
@@ -1341,7 +1401,7 @@ fn key_held_at_its_cap_gains_no_credit() {
     sim.queue(tenant, capped, 100);
     let grants: Vec<Uuid> = (0..2_000).map(|_| sim.grant()).collect();
     assert!(
-        grants.contains(&capped) && !sim.pool.key_cap.contains_key(&capped),
+        grants.contains(&capped) && sim.pool.order.keys[&capped].cap == 0,
         "the cap was lifted"
     );
     let wait = longest_wait(&grants, busy);
@@ -1362,7 +1422,7 @@ fn lifted_tenant_cap_reaches_queued_requests() {
     for _ in 0..3 {
         sim.grant();
     }
-    assert_eq!(sim.pool.tenant_in_flight.get(&tenant), Some(&4));
+    assert_eq!(sim.pool.order.tenants[&tenant].running, 4);
 }
 
 /// Under the hierarchical algorithm a quiet tenant alone in its group,
@@ -1380,7 +1440,7 @@ fn quiet_tenant_alone_in_its_group_is_forgotten() {
         sim.grant();
     }
     assert!(!sim.is_running(passing));
-    assert!(!sim.pool.served.contains_key(&passing));
+    assert!(sim.pool.served(&passing).is_none());
 }
 
 /// A tenant kept because a key it owns was running under its old tenant
@@ -1417,9 +1477,9 @@ fn owner_kept_for_a_running_key_is_forgotten_when_it_ends() {
         sim.pool.release(t, k, 1);
     }
     sim.pool.release(b, moved, 1);
-    assert!(sim.pool.served.contains_key(&b), "kept while its key runs");
+    assert!(sim.pool.served(&b).is_some(), "kept while its key runs");
     sim.pool.release(a, moved, 1);
-    assert!(!sim.pool.served.contains_key(&b), "forgotten once it ends");
+    assert!(sim.pool.served(&b).is_none(), "forgotten once it ends");
 }
 
 /// Shared mode: a round of claims refused together leaves a tenant or
@@ -1610,7 +1670,7 @@ fn claim_of_a_moved_key_does_not_keep_its_old_tenant_waiting() {
         },
     );
     sim.queue(c, moved, 10);
-    assert!(sim.pool.tenant_held(&a));
+    assert!(sim.pool.order.is_held(&a));
 }
 
 /// Two keys of one tenant, both always backlogged, in a pool of 10: one
@@ -1645,7 +1705,7 @@ fn long_answer_share(settle: bool) -> f64 {
             let (cost, ms) = bill(key);
             if settle {
                 sim.pool
-                    .settle(tenant, key, cost, Duration::from_millis(ms), 1);
+                    .settle_now(tenant, key, cost, Duration::from_millis(ms), 1);
             }
             sim.pool.release(tenant, key, 1);
         }
@@ -1681,23 +1741,26 @@ fn settling_trues_up_to_the_going_rate() {
     sim.queue(tenant, b, 100);
     sim.grant();
     sim.grant();
-    let (before_a, before_b) = (sim.pool.key_served[&a], sim.pool.key_served[&b]);
+    let (before_a, before_b) = (
+        sim.pool.key_served(&a).unwrap(),
+        sim.pool.key_served(&b).unwrap(),
+    );
     sim.pool
-        .settle(tenant, a, 100, Duration::from_millis(1_000), 1);
+        .settle_now(tenant, a, 100, Duration::from_millis(1_000), 1);
     assert!(
-        (sim.pool.key_served[&a] - before_a).abs() < 1e-9,
+        (sim.pool.key_served(&a).unwrap() - before_a).abs() < 1e-9,
         "first sets the rate"
     );
     sim.pool
-        .settle(tenant, b, 100, Duration::from_millis(3_000), 1);
+        .settle_now(tenant, b, 100, Duration::from_millis(3_000), 1);
     assert!(
-        sim.pool.key_served[&b] > before_b + 40.0,
+        sim.pool.key_served(&b).unwrap() > before_b + 40.0,
         "held longer: billed more"
     );
     // Nothing billed, or a key the pool forgot: no change, no panic.
     sim.pool
-        .settle(tenant, a, 0, Duration::from_millis(5_000), 1);
-    sim.pool.settle(
+        .settle_now(tenant, a, 0, Duration::from_millis(5_000), 1);
+    sim.pool.settle_now(
         Uuid::new_v4(),
         Uuid::new_v4(),
         10,
@@ -1784,7 +1847,7 @@ fn intermittent_wait(bot_cap: usize) -> (f64, f64, f64) {
                     (user_cost, user_hold)
                 };
                 sim.pool
-                    .settle(tenant, key, cost, Duration::from_secs_f64(hold), 1);
+                    .settle_now(tenant, key, cost, Duration::from_secs_f64(hold), 1);
                 sim.pool.release(tenant, key, 1);
                 if let Some(i) = users.iter().position(|u| *u == key) {
                     events.push((now + gap(), Ev::Ready(i)));
@@ -1834,10 +1897,10 @@ fn settling_counts_every_slot_held() {
     sim.grant();
     sim.grant();
     sim.pool
-        .settle(tenant, a, 100, Duration::from_millis(1_000), 4);
+        .settle_now(tenant, a, 100, Duration::from_millis(1_000), 4);
     sim.pool
-        .settle(tenant, b, 100, Duration::from_millis(4_000), 1);
-    assert!((sim.pool.key_served[&a] - sim.pool.key_served[&b]).abs() < 1e-9);
+        .settle_now(tenant, b, 100, Duration::from_millis(4_000), 1);
+    assert!((sim.pool.key_served(&a).unwrap() - sim.pool.key_served(&b).unwrap()).abs() < 1e-9);
 }
 
 /// A pardoned request releases with nothing charged, so its bill stays as
@@ -1845,7 +1908,12 @@ fn settling_counts_every_slot_held() {
 #[test]
 fn a_pardoned_permit_releases_with_nothing_to_settle() {
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let charged = Sim::new(1)
+        .pool
+        .order
+        .charged_now(Uuid::new_v4(), Uuid::new_v4(), 500.0);
     let permit = Permit {
+        run: 0,
         release: Some(tx),
         tenant: Uuid::new_v4(),
         key: Uuid::new_v4(),
@@ -1853,14 +1921,14 @@ fn a_pardoned_permit_releases_with_nothing_to_settle() {
         session: None,
         slots: 3,
         granted: Instant::now(),
-        charged: 500,
+        charged: Some(charged),
         pardoned: Arc::new(AtomicBool::new(false)),
     };
     permit.pardon().grant();
     drop(permit);
     match rx.try_recv() {
         Ok(Ctl::Release { charged, slots, .. }) => {
-            assert_eq!(charged, 0);
+            assert_eq!(charged, None);
             assert_eq!(slots, 3);
         }
         _ => panic!("the permit releases on drop"),
@@ -1892,7 +1960,6 @@ fn the_floor_never_exceeds_the_background_share() {
         queued: 1,
         next: Some(next),
         floor: 4,
-        claim_floor: None,
     };
     // Background waits with a request that fits within its floor:
     // interactive leaves one request free for it, not the whole floor.
@@ -1975,4 +2042,74 @@ fn an_arrival_is_not_put_behind_a_backlogged_key_the_clock_has_passed() {
             "new tenant {new_tenant}: {before} grants went to the backlogged key first"
         );
     }
+}
+
+/// Leaving the cluster's order again and again: keys that only had their idle
+/// lead here, and that the cluster has forgotten, are not kept for good.
+#[test]
+fn leaving_the_order_does_not_pile_up_idle_keys() {
+    let mut sim = Sim::with(FairshareAlgorithm::Hierarchical, 4);
+    let (busy, tenant) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    for id in [busy, tenant] {
+        sim.pool.track_meta(&AdmitRequest::new(id, "m", 10));
+    }
+    // The pool is never idle.
+    sim.pool.occupy(busy, busy, 10, 1);
+    for round in 0..20u128 {
+        for i in 0..50 {
+            let key = Uuid::from_u128(1_000 + round * 1_000 + i);
+            let request = AdmitRequest::new(tenant, "m", 10).key(key, 100);
+            sim.pool.track_meta(&request);
+            sim.pool.occupy(tenant, key, 10, 1);
+            sim.pool.release(tenant, key, 1);
+        }
+        sim.pool.set_copy(crate::cluster::OrderUsage {
+            ledger: 7,
+            ..Default::default()
+        });
+        sim.pool.adopt_copy();
+        sim.pool.order.check();
+        let keys = sim.pool.order.keys.len();
+        assert!(keys <= 1, "{keys} keys after {} rounds", round + 1);
+    }
+    assert!(sim.pool.order.tenant(&busy).is_some(), "it still runs one");
+}
+
+/// Background work that waits for its model's servers is not held up by the
+/// calls of the cluster's order: one more call would not take it along.
+#[test]
+fn work_without_room_on_the_servers_is_not_held_up_by_calls() {
+    let mut sim = Sim::with(FairshareAlgorithm::Hierarchical, 8);
+    sim.pool.key = PoolKey::Background("m".into());
+    for i in 1..=3 {
+        sim.queue(Uuid::from_u128(i), Uuid::from_u128(i), 10);
+    }
+    let room = |left| {
+        let queueing = false;
+        Some(ServerRoom { left, queueing })
+    };
+    let mut next_id = 1;
+    sim.pool.enlist_all(&mut next_id);
+    assert!(sim.pool.could_send(), "nothing is known of the servers");
+    sim.pool.set_server_room(room(0));
+    assert!(
+        sim.pool.to_send() && !sim.pool.could_send(),
+        "they are full"
+    );
+    sim.pool.set_server_room(room(2));
+    assert!(sim.pool.could_send(), "they have room");
+    let sent = sim.pool.next_arrivals(8, Instant::now());
+    let sent: Vec<u64> = sent.iter().map(|w| w.id).collect();
+    assert_eq!(sent.len(), 2);
+    assert!(sim.pool.to_send() && !sim.pool.could_send(), "it is used");
+    // Who steps back is somebody new in the line.
+    sim.pool.lined_up(&sent, 1);
+    sim.pool.set_server_room(room(0));
+    sim.pool.step_back(&mut next_id);
+    assert_eq!(sim.pool.line.leaving.len(), 2);
+    assert!(!sim.pool.could_send());
+    sim.pool.set_server_room(room(2));
+    let again = sim.pool.next_arrivals(8, Instant::now());
+    assert_eq!(again.len(), 2);
+    assert!(again.iter().all(|w| !sent.contains(&w.id)));
 }
