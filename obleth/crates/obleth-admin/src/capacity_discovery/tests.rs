@@ -1488,3 +1488,109 @@ async fn servers_that_cannot_be_read_are_reported() {
     assert_eq!((s.servers_read, s.servers_unread), (None, None));
     assert_eq!(off.server_counts(), (0, 0));
 }
+
+/// One slice of the Service `m-served`, with a server at `port` of this host.
+fn local_slice(port: u16) -> Value {
+    json!({
+        "metadata": {"name": "m-served-a", "labels": {"kubernetes.io/service-name": "m-served"}},
+        "addressType": "IPv4",
+        "endpoints": [ready("a", "127.0.0.1")],
+        "ports": [{"name": "http", "port": port, "protocol": "TCP"}]
+    })
+}
+
+/// A port of this host, held but refusing until [`serve_metrics`] listens.
+fn refusing() -> (tokio::net::TcpSocket, u16) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (socket, port)
+}
+
+fn serve_metrics(socket: tokio::net::TcpSocket, body: &'static str) {
+    let app = Router::new().route("/metrics", get(move || async move { body }));
+    let listener = socket.listen(16).unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+}
+
+const VLLM: &str = "vllm:num_requests_running 1\nvllm:num_requests_waiting 0\n";
+
+/// A refusal on the first reading is not reported and asks for another pass
+/// soon; one that lasts is reported then. Later refusals wait for the next
+/// pass as usual.
+#[tokio::test]
+async fn a_refusal_on_the_first_reading_is_read_again_before_it_is_reported() {
+    use server_load::Unread;
+    let (socket, port) = refusing();
+    let (client, api) = fake_api().await;
+    let handle = settings(&["inference"], TEMPLATE);
+    let mut d = Discoverer::new(Some(Ok(client)), fairshare(), 32);
+    let targets = || vec![kube_target("m")];
+
+    // No server is up yet: that is no first reading.
+    answer(&api, "inference", "m-served", vec![]);
+    assert_eq!(d.pass(&handle, targets()).await, None);
+
+    answer(&api, "inference", "m-served", vec![local_slice(port)]);
+    assert_eq!(d.pass(&handle, targets()).await, Some(FIRST_READ_AGAIN));
+    assert!(d.unread.is_empty(), "{:?}", d.unread);
+    assert_eq!(status(&handle, "m").servers_unread, Some(1));
+
+    assert_eq!(d.pass(&handle, targets()).await, None);
+    assert_eq!(d.unread.get("m"), Some(&Unread::All));
+
+    serve_metrics(socket, VLLM);
+    assert_eq!(d.pass(&handle, targets()).await, None);
+    assert!(d.unread.is_empty(), "{:?}", d.unread);
+}
+
+/// A model whose servers are not vLLM is reported as such, and stays so while
+/// none of them is up.
+#[tokio::test]
+async fn servers_that_are_not_vllm_are_reported_once() {
+    use server_load::Unread;
+    let (socket, port) = refusing();
+    serve_metrics(socket, "flux_up 1\n");
+    let (client, api) = fake_api().await;
+    let handle = settings(&["inference"], TEMPLATE);
+    let mut d = Discoverer::new(Some(Ok(client)), fairshare(), 32);
+
+    let mut scaled_to_zero = local_slice(port);
+    scaled_to_zero["endpoints"] = json!([]);
+    let up = local_slice(port);
+    for slices in [vec![up.clone()], vec![scaled_to_zero], vec![], vec![up]] {
+        answer(&api, "inference", "m-served", slices);
+        assert_eq!(d.pass(&handle, vec![kube_target("m")]).await, None);
+        assert_eq!(d.unread.get("m"), Some(&Unread::NotVllm));
+    }
+    // A model that is gone is forgotten.
+    d.pass(&handle, vec![]).await;
+    assert!(d.unread.is_empty(), "{:?}", d.unread);
+}
+
+/// The loop reads again well before its interval of 15 seconds.
+#[tokio::test]
+async fn the_loop_comes_back_soon_after_a_refused_first_reading() {
+    let (socket, port) = refusing();
+    let (client, api) = fake_api().await;
+    answer(&api, "inference", "m-served", vec![local_slice(port)]);
+    let handle = CapacityDiscovery::with_kube(
+        settings(&["inference"], TEMPLATE).settings().clone(),
+        client,
+    );
+    let targets: TargetsFn = Arc::new(|| vec![kube_target("m")]);
+    let running = handle.spawn(fairshare(), 32, targets).unwrap();
+    let reads = |want: (usize, usize)| {
+        let handle = handle.clone();
+        async move {
+            while handle.server_counts() != want {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let within = Duration::from_secs(8);
+    tokio::time::timeout(within, reads((0, 1))).await.unwrap();
+    serve_metrics(socket, VLLM);
+    tokio::time::timeout(within, reads((1, 0))).await.unwrap();
+    running.abort();
+}

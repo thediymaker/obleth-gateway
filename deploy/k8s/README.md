@@ -377,12 +377,16 @@ metrics cannot be read (no answer within 3 seconds, refused, not vLLM, or no
 port to read) counts as having all its sequences free, and a model none of
 whose servers answer is not limited at all. Servers that cannot be read are
 reported: a warning in the gateway's log when some or all of a model's
-servers stop answering, the model's capacity status (**Server metrics** on
+servers stop answering (one information line for servers that are not vLLM),
+the model's capacity status (**Server metrics** on
 its Capacity card, `servers_read` and `servers_unread` in
 `GET /api/v1/capacity/discovery`), and the
 `obleth_capacity_discovery_servers{state="unread"}` gauge. The gateway reads
 each pod directly, so a network policy that admits only an ingress or proxy
-in front of the model pods shows them all as not read.
+in front of the model pods shows them all as not read. A policy that does admit
+the gateway may still refuse it for a second or two after it starts, so servers
+that refuse the first reading are read again after 2 seconds, before anything
+is logged.
 
 **Where replicas are counted** (`capacity_source`, per model):
 

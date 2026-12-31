@@ -200,8 +200,27 @@ pub(crate) fn model_load(
     })
 }
 
+/// Why one server's metrics could not be read.
+#[derive(Debug, Clone, PartialEq)]
+enum NotRead {
+    /// It took no connection.
+    Refused,
+    /// It answered, and has no vLLM metrics to give.
+    NotVllm(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for NotRead {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotRead::Refused => f.write_str("could not connect"),
+            NotRead::NotVllm(why) | NotRead::Failed(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Read one server's metrics, or say why they could not be read.
-async fn read(http: &reqwest::Client, url: &str) -> Result<ServerReading, String> {
+async fn read(http: &reqwest::Client, url: &str) -> Result<ServerReading, NotRead> {
     let response = http
         .get(url)
         .timeout(READ_TIMEOUT)
@@ -209,22 +228,39 @@ async fn read(http: &reqwest::Client, url: &str) -> Result<ServerReading, String
         .await
         .map_err(|e| {
             if e.is_timeout() {
-                format!("no answer within {}s", READ_TIMEOUT.as_secs())
+                NotRead::Failed(format!("no answer within {}s", READ_TIMEOUT.as_secs()))
             } else if e.is_connect() {
-                "could not connect".to_string()
+                NotRead::Refused
             } else {
-                "the request failed".to_string()
+                NotRead::Failed("the request failed".to_string())
             }
         })?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("answered HTTP {}", status.as_u16()));
+        let why = format!("answered HTTP {}", status.as_u16());
+        return Err(match status {
+            reqwest::StatusCode::NOT_FOUND => NotRead::NotVllm(why),
+            _ => NotRead::Failed(why),
+        });
     }
     let text = response
         .text()
         .await
-        .map_err(|_| "the answer was cut off".to_string())?;
-    parse_reading(&text).ok_or_else(|| "no vLLM metrics in its answer".to_string())
+        .map_err(|_| NotRead::Failed("the answer was cut off".to_string()))?;
+    parse_reading(&text)
+        .ok_or_else(|| NotRead::NotVllm("no vLLM metrics in its answer".to_string()))
+}
+
+/// How a model's servers that could not be read are reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// Some were read and some were not.
+    Some,
+    /// None was read.
+    All,
+    /// None was read, and one that answered has no vLLM metrics: a server of
+    /// another kind, which nothing is wrong with.
+    NotVllm,
 }
 
 /// What reading one model's servers gave.
@@ -237,8 +273,24 @@ pub(crate) struct ModelServers {
     pub(crate) read: usize,
     /// Serving servers whose metrics could not be read.
     pub(crate) unread: usize,
+    /// Of those, the ones that took no connection.
+    pub(crate) refused: usize,
+    /// Of those, the ones that answered without vLLM metrics.
+    pub(crate) not_vllm: usize,
     /// Why, for the first of them: the same for all of them in practice.
     pub(crate) reason: Option<String>,
+}
+
+impl ModelServers {
+    /// How to report the servers that were not read; `None` when all were.
+    pub(crate) fn report(&self) -> Option<Unread> {
+        match (self.read, self.unread) {
+            (_, 0) => None,
+            (0, _) if self.not_vllm > 0 => Some(Unread::NotVllm),
+            (0, _) => Some(Unread::All),
+            _ => Some(Unread::Some),
+        }
+    }
 }
 
 /// One model to read: its name, requests a server takes, its servers'
@@ -261,7 +313,7 @@ pub(crate) async fn read_models(
         .enumerate()
         .flat_map(|(i, m)| m.urls.iter().map(move |u| (i, u.clone())))
         .collect();
-    let results: Vec<(usize, String, Result<ServerReading, String>)> = stream::iter(jobs)
+    let results: Vec<(usize, String, Result<ServerReading, NotRead>)> = stream::iter(jobs)
         .map(|(i, url)| async move {
             let reading = read(http, &url).await;
             (i, url, reading)
@@ -269,7 +321,7 @@ pub(crate) async fn read_models(
         .buffer_unordered(READS_AT_ONCE)
         .collect()
         .await;
-    let mut per_model: Vec<Vec<(String, Result<ServerReading, String>)>> =
+    let mut per_model: Vec<Vec<(String, Result<ServerReading, NotRead>)>> =
         vec![Vec::new(); models.len()];
     for (i, url, reading) in results {
         per_model[i].push((url, reading));
@@ -282,10 +334,16 @@ pub(crate) async fn read_models(
             results.sort_by(|a, b| a.0.cmp(&b.0));
             let mut readings: Vec<Option<ServerReading>> = Vec::new();
             let mut reason = None;
+            let (mut refused, mut not_vllm) = (0, 0);
             for (url, r) in results {
                 match r {
                     Ok(reading) => readings.push(Some(reading)),
                     Err(why) => {
+                        match why {
+                            NotRead::Refused => refused += 1,
+                            NotRead::NotVllm(_) => not_vllm += 1,
+                            NotRead::Failed(_) => {}
+                        }
                         let host = url
                             .strip_prefix("http://")
                             .and_then(|u| u.strip_suffix("/metrics"))
@@ -305,6 +363,8 @@ pub(crate) async fn read_models(
                 load: model_load(&readings, m.per_replica),
                 read,
                 unread: readings.len() - read,
+                refused,
+                not_vllm,
                 reason,
             };
             (m.model, servers)
@@ -546,6 +606,8 @@ mod tests {
                 }),
                 read: 2,
                 unread: 0,
+                refused: 0,
+                not_vllm: 0,
                 reason: None,
             }
         );
@@ -559,10 +621,17 @@ mod tests {
             })
         );
         assert_eq!((one_down.read, one_down.unread), (1, 1));
+        assert_eq!((one_down.refused, one_down.not_vllm), (1, 0));
+        assert_eq!(one_down.report(), Some(Unread::Some));
         assert_eq!(
             one_down.reason,
             Some(format!("{closed}: could not connect"))
         );
+        assert_eq!(get("busy").report(), None);
+        assert_eq!(get("not-vllm").report(), Some(Unread::NotVllm));
+        assert_eq!(get("missing").report(), Some(Unread::NotVllm));
+        assert_eq!(get("no-port").report(), Some(Unread::All));
+        assert_eq!(get("no-servers").report(), None);
         // None read: nothing held back, and why is said.
         let not_vllm = get("not-vllm");
         assert_eq!(
@@ -583,6 +652,8 @@ mod tests {
                 load: None,
                 read: 0,
                 unread: 3,
+                refused: 0,
+                not_vllm: 0,
                 reason: Some(NO_METRICS_PORT.to_string()),
             }
         );
@@ -592,6 +663,8 @@ mod tests {
                 load: None,
                 read: 0,
                 unread: 0,
+                refused: 0,
+                not_vllm: 0,
                 reason: None,
             }
         );
