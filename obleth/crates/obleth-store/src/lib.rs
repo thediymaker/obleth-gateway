@@ -169,6 +169,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     migration!("0056_model_hardware_kind"),
     migration!("0057_batch_item_response_headers"),
     migration!("0058_batch_runs"),
+    migration!("0059_batch_limited_tries"),
 ];
 
 /// Arbitrary, fixed key for the advisory lock that serializes `migrate()`

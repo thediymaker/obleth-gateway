@@ -4,6 +4,12 @@ The release workflow uses the matching `## vX.Y.Z` section below as the GitHub
 Release notes. Add a section here when cutting a release; if none exists, the
 workflow falls back to auto-generated notes.
 
+## v2.18.1
+
+> **Upgrade note.** One Postgres migration, 0059, runs when the gateway starts. It adds a count to batch requests and rewrites nothing.
+
+- **A batch request that runs out of time gets its second try, whatever happened before.** It may run out of time at its model server twice (`OBLETH_BATCH_MAX_ATTEMPTS`), but earlier tries that failed for the platform's reasons (a 429, a 500, a 503) were counted too. After one of those, the first timeout failed the request for good. Now only the tries that ran out of time, or that the gateway itself broke off, count toward that number.
+
 ## v2.18.0
 
 The Overview shows how busy the hardware is, for the models and for the whole cluster. With several gateways, a tenant's share of a model can hold over all of them, by one order of waiting requests kept in Redis: off by default, and worth switching on when you run more than one gateway. Batches take a model family's name, have no limit per key by default, and say how each request was served. A model server's refusal of an over-long prompt reaches the client as OpenAI's `context_length_exceeded`. The rest are fixes from a review of v2.17.0 and what followed it. Batches: their metadata and the number of requests a key may have in them are bounded, a key with many batches or an empty budget no longer slows the others, and a request whose end could not be recorded no longer holds its batch open or loses its answer. Auto judges a model's room by the limits the scheduler admits by. A busy copy of a model is not waited for while another is free, and a model with no servers running answers `503` with `Retry-After`. Keys work again within a second or two of a Redis restart. Usage spilled during a ClickHouse outage survives a volume the gateway could not write and two gateways on one volume.

@@ -60,8 +60,8 @@ use futures_util::{StreamExt, TryStreamExt};
 use obleth_config::{parse_window, BatchSettings, JobScope, ResolvedKey};
 use obleth_store::batches::{
     BatchFile, BatchOutput, BatchRecord, ClaimedItem, Created, NewBatch, NewBatchFile,
-    NewBatchItem, OutputRow, RunnableBatch, StoredAnswer, PURPOSE_BATCH, PURPOSE_BATCH_ERROR,
-    PURPOSE_BATCH_OUTPUT,
+    NewBatchItem, OutputRow, RunnableBatch, StoredAnswer, Tried, PURPOSE_BATCH,
+    PURPOSE_BATCH_ERROR, PURPOSE_BATCH_OUTPUT,
 };
 use obleth_store::JobOwner;
 use uuid::Uuid;
@@ -2104,14 +2104,22 @@ pub(crate) fn classify(status: StatusCode) -> Outcome {
     }
 }
 
-/// Times a request that ended with the retryable `status` is tried in all.
-/// One that ran out of time at its model server (a 504) held its slot for
-/// the whole limit and mostly does so again, so it gets `max_attempts`.
-/// Every other such answer (a 429, another 5xx) is the platform's doing, not
-/// the request's: `None`, tried until it succeeds or the batch's window
-/// ends.
-pub(crate) fn attempts_for(status: StatusCode, max_attempts: i32) -> Option<i32> {
-    (status == StatusCode::GATEWAY_TIMEOUT).then_some(max_attempts)
+/// How a try that ended with the retryable `status` counts. One that ran out
+/// of time at its model server (a 504) held its slot for the whole limit and
+/// mostly does so again, so there are at most `max_attempts` of those. Every
+/// other such answer (a 429, another 5xx) is the platform's doing, not the
+/// request's: tried until it succeeds or the batch's window ends.
+pub(crate) fn tried(status: StatusCode) -> Tried {
+    if status == StatusCode::GATEWAY_TIMEOUT {
+        Tried::Limited
+    } else {
+        Tried::Platform
+    }
+}
+
+/// Whether `item` is tried again after a try that counts as `tried`.
+fn tries_left(item: &ClaimedItem, tried: Tried, max_attempts: i32) -> bool {
+    tried != Tried::Limited || item.limited_tries + 1 < max_attempts
 }
 
 /// Delay before attempt `attempts + 1`: doubling from 5 s, at most 30 min,
@@ -2588,8 +2596,7 @@ enum Ended {
     Again {
         delay: f64,
         error: String,
-        /// The try is not counted.
-        refund: bool,
+        tried: Tried,
     },
 }
 
@@ -2610,7 +2617,7 @@ impl Ended {
         Ended::Again {
             delay,
             error: error_text(code, message),
-            refund: true,
+            tried: Tried::Unstarted,
         }
     }
 
@@ -2639,11 +2646,11 @@ async fn or_after_panic(
                 "internal_error",
                 "the gateway failed while running the request",
             );
-            if item.attempts < max_attempts {
+            if tries_left(item, Tried::Limited, max_attempts) {
                 Ended::Again {
                     delay: backoff(item.attempts),
                     error: error_text(code, message),
-                    refund: false,
+                    tried: Tried::Limited,
                 }
             } else {
                 Ended::failed(code, message)
@@ -2689,10 +2696,10 @@ async fn settle(batches: &Batches, item: &ClaimedItem, ended: Ended) {
             Ended::Again {
                 delay,
                 error,
-                refund,
+                tried,
             } => {
                 store
-                    .retry_batch_item(item, me, *delay, error, *refund)
+                    .retry_batch_item(item, me, *delay, error, *tried)
                     .await
             }
         };
@@ -2898,11 +2905,11 @@ async fn run_item(work: &Work, batch: &RunnableBatch, item: &ClaimedItem, slot: 
     let Ok((status, model_full, over_budget, headers, bytes)) = ran else {
         tracing::warn!(batch = %batch.id, line = item.line, "a batch request ran past its time limit");
         let (code, message) = ("timeout", "the request ran past the batch's time limit");
-        return if item.attempts < cfg.max_attempts {
+        return if tries_left(item, Tried::Limited, cfg.max_attempts) {
             Ended::Again {
                 delay: backoff(item.attempts),
                 error: error_text(code, message),
-                refund: false,
+                tried: Tried::Limited,
             }
         } else {
             Ended::failed(code, message)
@@ -2914,7 +2921,7 @@ async fn run_item(work: &Work, batch: &RunnableBatch, item: &ClaimedItem, slot: 
     if model_full {
         return Ended::unstarted(0.0, "model_full", "the model had no room for the request");
     }
-    let attempts_allowed = attempts_for(status, cfg.max_attempts);
+    let tried = tried(status);
     // An answer worth keeping is stored before the item is finished with it;
     // if the item turns out not to be this run's any more, the object goes
     // again (see [`settle`]).
@@ -2947,7 +2954,7 @@ async fn run_item(work: &Work, batch: &RunnableBatch, item: &ClaimedItem, slot: 
             "response_too_large",
             "the answer was larger than a batch keeps",
         ),
-        (Outcome::Retry, bytes) if attempts_allowed.is_none_or(|most| item.attempts < most) => {
+        (Outcome::Retry, bytes) if tries_left(item, tried, cfg.max_attempts) => {
             let detail = bytes
                 .ok()
                 .map(|b| String::from_utf8_lossy(&b[..b.len().min(500)]).into_owned())
@@ -2960,7 +2967,7 @@ async fn run_item(work: &Work, batch: &RunnableBatch, item: &ClaimedItem, slot: 
             Ended::Again {
                 delay,
                 error: error_text(status.as_str(), &detail),
-                refund: false,
+                tried,
             }
         }
         (_, bytes) => Ended::Failed {
@@ -3200,12 +3207,23 @@ mod tests {
 
     #[test]
     fn only_a_request_that_runs_out_of_time_has_a_limit_of_tries() {
-        assert_eq!(attempts_for(StatusCode::GATEWAY_TIMEOUT, 2), Some(2));
+        assert_eq!(tried(StatusCode::GATEWAY_TIMEOUT), Tried::Limited);
         // The platform's failures are tried until the batch's window ends.
-        assert_eq!(attempts_for(StatusCode::SERVICE_UNAVAILABLE, 2), None);
-        assert_eq!(attempts_for(StatusCode::BAD_GATEWAY, 2), None);
-        assert_eq!(attempts_for(StatusCode::INTERNAL_SERVER_ERROR, 2), None);
-        assert_eq!(attempts_for(StatusCode::TOO_MANY_REQUESTS, 2), None);
+        for status in [
+            StatusCode::SERVICE_UNAVAILABLE,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            assert_eq!(tried(status), Tried::Platform);
+        }
+        // Tries the platform failed take none of the ones that are limited.
+        let mut item = claimed("batch_a", 0);
+        item.attempts = 9;
+        assert!(tries_left(&item, Tried::Limited, 2));
+        item.limited_tries = 1;
+        assert!(!tries_left(&item, Tried::Limited, 2));
+        assert!(tries_left(&item, Tried::Platform, 2));
     }
 
     /// An item waits from its claim until it is given a slot or ends without
@@ -3266,6 +3284,7 @@ mod tests {
             input_offset: 0,
             input_length: 0,
             attempts: 1,
+            limited_tries: 0,
             run_id: Uuid::new_v4(),
             dropped_run: None,
         }
@@ -3442,11 +3461,11 @@ mod tests {
     async fn a_panic_ends_one_item_and_costs_it_a_try() {
         let panics = || async { panic!("expected by this test") };
         let mut item = claimed("batch_a", 0);
-        let Ended::Again { refund, error, .. } = or_after_panic(panics(), &item, 2).await else {
+        let Ended::Again { tried, error, .. } = or_after_panic(panics(), &item, 2).await else {
             panic!("tried again")
         };
-        assert!(!refund && error.contains("internal_error"));
-        item.attempts = 2;
+        assert!(tried == Tried::Limited && error.contains("internal_error"));
+        item.limited_tries = 1;
         let ended = or_after_panic(panics(), &item, 2).await;
         assert!(matches!(ended, Ended::Failed { status: None, .. }));
         let fine = Ended::unstarted(0.0, "model_full", "full");
@@ -4158,7 +4177,7 @@ mod tests {
             let (store, item) = (&run.batches().store, claim_one(run.batches(), b).await);
             let me = &run.batches().cfg.instance;
             assert!(store
-                .retry_batch_item(&item, me, 600.0, "{}", false)
+                .retry_batch_item(&item, me, 600.0, "{}", Tried::Platform)
                 .await
                 .unwrap());
         }

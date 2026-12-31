@@ -274,6 +274,8 @@ pub struct ClaimedItem {
     pub input_length: i32,
     /// Including this one.
     pub attempts: i32,
+    /// The earlier tries that count toward the limit on tries ([`Tried::Limited`]).
+    pub limited_tries: i32,
     /// This run of the item, new with every claim: also the id of its request,
     /// and part of the name of the object its answer is stored in.
     pub run_id: Uuid,
@@ -281,6 +283,18 @@ pub struct ClaimedItem {
     /// queue ([`Store::retry_failed_batch_items`]). Nothing names it any more,
     /// so its object is the claimer's to delete.
     pub dropped_run: Option<Uuid>,
+}
+
+/// How a try that did not finish its item counts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Tried {
+    /// Not at all: the request never reached an upstream.
+    Unstarted,
+    /// The platform failed it: the next try waits longer, and there may be any
+    /// number of them.
+    Platform,
+    /// Toward the limit on tries as well.
+    Limited,
 }
 
 /// A stored answer, as what names its object.
@@ -484,7 +498,7 @@ const CLAIM_ITEMS_SQL: &str = "with next as (
      from taken t
      where i.batch_id = t.batch_id and i.line = t.line
      returning i.batch_id, i.line, i.custom_id, i.input_offset, i.input_length,
-               i.attempts, i.run_id, t.dropped_run";
+               i.attempts, i.limited_tries, i.run_id, t.dropped_run";
 
 /// Starts a claim's transaction, and ends a claim that runs for longer. Lines
 /// waiting out a retry delay are read and passed over, so a claim can find
@@ -979,7 +993,8 @@ impl Store {
         if running {
             retried = sqlx::query(
                 "update batch_items
-                 set status = 'pending', attempts = 0, next_attempt_at = now(),
+                 set status = 'pending', attempts = 0, limited_tries = 0,
+                     next_attempt_at = now(),
                      finished_at = null, response_status = null, response_headers = null,
                      lease_owner = null, lease_until = null,
                      run_id = case when response_bytes is not null then run_id end
@@ -1215,6 +1230,7 @@ impl Store {
                     input_offset: r.try_get("input_offset")?,
                     input_length: r.try_get("input_length")?,
                     attempts: r.try_get("attempts")?,
+                    limited_tries: r.try_get("limited_tries")?,
                     run_id: r.try_get("run_id")?,
                     dropped_run: r.try_get("dropped_run")?,
                 })
@@ -1340,21 +1356,21 @@ impl Store {
     }
 
     /// Put `item` back in the queue, to be tried again after `delay_secs`,
-    /// noting why (JSON text). With `refund`, the attempt is not counted (the
-    /// request never reached an upstream). Returns false as
-    /// [`Store::complete_batch_item`] does.
+    /// noting why (JSON text) and counting the try as `tried` says. Returns
+    /// false as [`Store::complete_batch_item`] does.
     pub async fn retry_batch_item(
         &self,
         item: &ClaimedItem,
         instance: &str,
         delay_secs: f64,
         error: &str,
-        refund: bool,
+        tried: Tried,
     ) -> Result<bool> {
         let done = sqlx::query(
             "update batch_items
              set status = 'pending', error = $6::jsonb,
                  attempts = case when $7 then greatest(attempts - 1, 0) else attempts end,
+                 limited_tries = limited_tries + case when $8 then 1 else 0 end,
                  next_attempt_at = now() + make_interval(secs => $5),
                  lease_owner = null, lease_until = null, run_id = null
              where batch_id = $1 and line = $2 and run_id = $3 and lease_owner = $4
@@ -1366,7 +1382,8 @@ impl Store {
         .bind(instance)
         .bind(delay_secs.max(0.0))
         .bind(error)
-        .bind(refund)
+        .bind(tried == Tried::Unstarted)
+        .bind(tried == Tried::Limited)
         .execute(&self.pool)
         .await?;
         Ok(done.rows_affected() > 0)
@@ -1970,13 +1987,25 @@ mod tests {
         assert_eq!(ready(store.clone()).await.get(&busy), Some(&6));
         // An item waiting out a retry delay cannot start yet.
         assert!(store
-            .retry_batch_item(&claimed[0], "gw-a", 600.0, r#"{"code":"503"}"#, false)
+            .retry_batch_item(
+                &claimed[0],
+                "gw-a",
+                600.0,
+                r#"{"code":"503"}"#,
+                Tried::Platform
+            )
             .await
             .unwrap());
         assert_eq!(ready(store.clone()).await.get(&busy), Some(&6));
         // One retried at once is ready again.
         assert!(store
-            .retry_batch_item(&claimed[1], "gw-a", 0.0, r#"{"code":"503"}"#, false)
+            .retry_batch_item(
+                &claimed[1],
+                "gw-a",
+                0.0,
+                r#"{"code":"503"}"#,
+                Tried::Platform
+            )
             .await
             .unwrap());
         assert_eq!(ready(store.clone()).await.get(&busy), Some(&7));
@@ -1987,6 +2016,57 @@ mod tests {
         let elsewhere = [(busy.clone(), Uuid::new_v4())];
         let counts = store.ready_batch_items_by_model(&elsewhere).await.unwrap();
         assert!(counts.contains(&(busy, 7)));
+    }
+
+    /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn tries_the_platform_failed_leave_the_limited_ones() {
+        let _g = serial().lock().await;
+        let Some(store) = store().await else {
+            return;
+        };
+        let owner = JobOwner::key(Uuid::new_v4(), Uuid::new_v4());
+        let hour = Utc::now() + chrono::Duration::hours(1);
+        let batch = make_batch(&store, owner, 1, hour).await;
+        let claim = || async {
+            let mut items = store
+                .claim_batch_items(&[&batch.id], "gw", 1, 60)
+                .await
+                .unwrap();
+            items.remove(0)
+        };
+        let mut seen = Vec::new();
+        for tried in [
+            Tried::Platform,
+            Tried::Platform,
+            Tried::Unstarted,
+            Tried::Limited,
+            Tried::Platform,
+        ] {
+            let item = claim().await;
+            seen.push((item.attempts, item.limited_tries));
+            assert!(store
+                .retry_batch_item(&item, "gw", 0.0, "{}", tried)
+                .await
+                .unwrap());
+        }
+        assert_eq!(seen, [(1, 0), (2, 0), (3, 0), (3, 0), (4, 1)]);
+
+        // Retrying the batch's failed requests starts both counts over.
+        let item = claim().await;
+        assert_eq!((item.attempts, item.limited_tries), (5, 1));
+        assert!(store
+            .fail_batch_item(&item, "gw", Some(504), None, "{}", None)
+            .await
+            .unwrap());
+        let (_, retried) = store
+            .retry_failed_batch_items(&batch.id, owner)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(retried, 1);
+        let item = claim().await;
+        assert_eq!((item.attempts, item.limited_tries), (1, 0));
     }
 
     /// Integration test; runs only when `OBLETH_TEST_DATABASE_URL` is set.
@@ -2085,7 +2165,7 @@ mod tests {
             .unwrap());
         // A retry puts it back; the next claim takes it again.
         assert!(store
-            .retry_batch_item(&b[1], "gw-b", 0.0, r#"{"code":"503"}"#, false)
+            .retry_batch_item(&b[1], "gw-b", 0.0, r#"{"code":"503"}"#, Tried::Platform)
             .await
             .unwrap());
         let again = store
@@ -2506,7 +2586,7 @@ mod tests {
         store.cancel_batch(&batch.id, owner).await.unwrap().unwrap();
         // The request running at the cancel is retried: back to pending.
         store
-            .retry_batch_item(&running[0], "gw", 0.0, "{}", false)
+            .retry_batch_item(&running[0], "gw", 0.0, "{}", Tried::Platform)
             .await
             .unwrap();
         let done = store.advance_batches(&|| uid("file")).await.unwrap();
@@ -2620,7 +2700,7 @@ mod tests {
         // An item waiting out a delay is not due.
         let first = first.iter().find(|i| i.batch_id == a.id).unwrap();
         store
-            .retry_batch_item(first, "gw", 600.0, "{}", false)
+            .retry_batch_item(first, "gw", 600.0, "{}", Tried::Platform)
             .await
             .unwrap();
         let got = store
@@ -2747,7 +2827,7 @@ mod tests {
             .await
             .unwrap());
         assert!(!store
-            .retry_batch_item(&lapsed, "gw", 0.0, "{}", false)
+            .retry_batch_item(&lapsed, "gw", 0.0, "{}", Tried::Platform)
             .await
             .unwrap());
         assert!(store
